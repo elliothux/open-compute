@@ -151,6 +151,19 @@ Profile 让模型事实可复用而不变成隐式猜测。维度、最大输入
 
 `cohere_rerank_v2` 发送带 `top_n` 的固定 Cohere v2 shape；`rerank_v1` 发送不含 `top_n` 的 `/v1/rerank` 公共子集。两者都要求完整的 `results[{index,relevance_score}]`。`max_provider_request_bytes` 与 `max_provider_response_bytes` 同时约束 embeddings、chat、rewrite 和 rerank 正文。
 
+[AssetFeed reranker](https://assetfeed.com/models/reranker) 接受 `rerank_v1` 请求，并返回 `results[{index, relevance_score}]`。在 <https://assetfeed.com/api-keys> 创建 API key，并导出为 `ASSETFEED_API_KEY`：
+
+```toml
+[ai.backends.assetfeed-rerank]
+protocol = "rerank_v1"
+endpoint = "https://api.assetfeed.com/api/v1/models/rerank"
+auth = { kind = "bearer", secret = { env = "ASSETFEED_API_KEY" } }
+
+[ai.reranking_models."assetfeed/rerank"]
+backend = "assetfeed-rerank"
+remote_model = "assetfeed/assetfeed-rerank-v1"
+```
+
 ## `[data]`：平台状态与锁
 
 `[data]` 必填，其中的 `path` 也必填。运行时不会根据配置文件名、配置父目录或 `instances/` 目录推断数据目录：
