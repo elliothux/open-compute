@@ -231,7 +231,7 @@ test("AI Search instance and namespace bindings preserve each other across Versi
     for (let index = 0; index < instanceCount; index++)
       await api.aiSearch.namespaces.instances.delete(instances[index]!, {
         account_id: accountId,
-        name: namespaces[index]!,
+        namespace: namespaces[index]!,
       });
     for (let index = 0; index < namespaceCount; index++)
       await api.aiSearch.namespaces.delete(namespaces[index]!, {

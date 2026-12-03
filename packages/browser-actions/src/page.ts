@@ -37,10 +37,11 @@ export async function preparePage(
     await page.setRequestInterception(true);
     page.on("request", (request) => {
       void (async () => {
+        const resourceType = request.resourceType();
         let deny =
-          options.rejectResourceTypes?.includes(request.resourceType()) ||
+          options.rejectResourceTypes?.some((type) => type === resourceType) ||
           (options.allowResourceTypes &&
-            !options.allowResourceTypes.includes(request.resourceType()));
+            !options.allowResourceTypes.some((type) => type === resourceType));
         try {
           if (matcher && !deny) {
             deny = await matcher.evaluate(
@@ -74,8 +75,24 @@ export async function preparePage(
       waitUntil:
         options.gotoOptions?.waitUntil ?? ("domcontentloaded" as const),
     };
-    if (options.url) navigation = await page.goto(options.url, defined(goto));
-    else await page.setContent(options.html ?? "", defined(goto));
+    if (options.url) {
+      navigation = await page.goto(options.url, defined(goto));
+    } else {
+      const { timeout, waitUntil } = goto;
+      const events = Array.isArray(waitUntil) ? waitUntil : [waitUntil];
+      const lifecycle = events.filter(
+        (event) => event === "load" || event === "domcontentloaded",
+      );
+      const idle = events.includes("networkidle0")
+        ? page.waitForNetworkIdle({ concurrency: 0, timeout })
+        : events.includes("networkidle2")
+          ? page.waitForNetworkIdle({ concurrency: 2, timeout })
+          : undefined;
+      await Promise.all([
+        idle,
+        page.setContent(options.html ?? "", { timeout, waitUntil: lifecycle }),
+      ]);
+    }
   } catch (error: unknown) {
     if (!options.bestAttempt) throw error;
   }

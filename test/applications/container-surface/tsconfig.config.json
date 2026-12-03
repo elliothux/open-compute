@@ -2,8 +2,8 @@
   "extends": "../../../tsconfig.json",
   "compilerOptions": {
     "lib": ["ES2024", "ESNext.Disposable"],
-    "types": ["node"],
+    "types": [],
     "allowImportingTsExtensions": true
   },
-  "include": ["cloudflare.config.ts", "vite.config.ts"]
+  "include": ["cloudflare.config.ts", ".cloudflare/types/index.d.ts"]
 }

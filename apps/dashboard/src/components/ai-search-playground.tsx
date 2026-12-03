@@ -308,7 +308,7 @@ export function AISearchPlayground({
     mutationFn: (message: string) =>
       client!.aiSearch.namespaces.instances.search(instanceId, {
         account_id: selectedInstanceId!,
-        name: namespaceName,
+        namespace: namespaceName,
         messages: [{ role: "user", content: message }],
         ai_search_options: options,
       }),
@@ -324,7 +324,7 @@ export function AISearchPlayground({
             instanceId,
             {
               account_id: selectedInstanceId!,
-              name: namespaceName,
+              namespace: namespaceName,
               messages: [{ role: "user", content: message }],
               stream: true,
               ai_search_options: options,

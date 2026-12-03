@@ -174,7 +174,7 @@ Rust 命令直接使用 `cargo`。
 cargo fmt --all --check
 ./test/check-rust-clippy.sh
 RUSTFLAGS='-D warnings' cargo check --workspace --no-default-features
-cargo +1.98.0 check --workspace --all-targets
+cargo +1.100.1 check --workspace --all-targets
 ./test/check-boundaries.sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p 'test_gate.py'
 ./test/check-production.py

@@ -36,10 +36,9 @@
     "pre-commit": "bun run check:staged"
   },
   "devDependencies": {
-    "@cloudflare/config": "0.28.0",
+    "@cloudflare/config": "1.0.0-rc.5",
     "@cloudflare/containers": "catalog:",
     "@cloudflare/vite-plugin": "catalog:",
-    "@cloudflare/workers-utils": "0.46.0",
     "@ianvs/prettier-plugin-sort-imports": "4.7.1",
     "@open-compute/workers-types": "workspace:*",
     "@types/node": "catalog:",
@@ -58,7 +57,7 @@
   "catalog": {
     "@astrojs/react": "6.0.5",
     "@astrojs/starlight": "0.42.0",
-    "rolldown": "1.2.6",
+    "rolldown": "1.4.0",
     "typescript": "7.0.2",
     "@types/node": "24.13.3",
     "@types/react": "19.3.0",
@@ -66,7 +65,7 @@
     "@cloudflare/kumo": "2.14.0",
     "@cloudflare/workers-types": "5.20260930.2",
     "@cloudflare/containers": "0.3.7",
-    "cloudflare": "7.3.0",
+    "cloudflare": "7.5.0",
     "@tabler/icons-react": "3.46.0",
     "@tailwindcss/vite": "4.3.3",
     "@tanstack/react-query": "5.103.2",
@@ -80,15 +79,9 @@
     "react-dom": "19.3.0",
     "tailwindcss": "4.3.3",
     "vite": "8.3.0",
-    "cf": "1.0.0-beta.21",
-    "@cloudflare/vite-plugin": "2.0.0-beta.sha-52b0dc0e9",
-    "@cloudflare/puppeteer": "1.4.0",
+    "cf": "1.0.0-rc.7",
+    "@cloudflare/vite-plugin": "2.0.0-rc.8",
+    "@cloudflare/puppeteer": "2.0.1",
     "zod": "4.5.4"
-  },
-  "patchedDependencies": {
-    "@cloudflare/config@0.22.0": "patches/@cloudflare%2Fconfig@0.22.0.patch",
-    "@cloudflare/vite-plugin@2.0.0-beta.sha-52b0dc0e9": "patches/@cloudflare%2Fvite-plugin@2.0.0-beta.sha-52b0dc0e9.patch",
-    "@cloudflare/workers-types@5.20260930.2": "patches/@cloudflare%2Fworkers-types@5.20260930.2.patch",
-    "@cloudflare/config@0.28.0": "patches/@cloudflare%2Fconfig@0.28.0.patch"
   }
 }

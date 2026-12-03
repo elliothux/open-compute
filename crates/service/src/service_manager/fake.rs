@@ -50,16 +50,14 @@ impl FakeServiceManager {
     pub fn installed(&self) -> Vec<ServiceScope> {
         self.inner
             .lock()
-            .map(|state| state.installed.clone())
-            .unwrap_or_default()
+            .map_or_default(|state| state.installed.clone())
     }
 
     /// Snapshot of active scopes.
     pub fn started(&self) -> Vec<ServiceScope> {
         self.inner
             .lock()
-            .map(|state| state.active.clone())
-            .unwrap_or_default()
+            .map_or_default(|state| state.active.clone())
     }
 }
 

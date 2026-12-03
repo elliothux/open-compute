@@ -475,8 +475,7 @@ fn load_record(
     let external_hostnames = loaded
         .config
         .external_ingress
-        .map(|external| external.hostnames)
-        .unwrap_or_default();
+        .map_or_default(|external| external.hostnames);
     let bound = inspect_external_hostnames(
         &data_path.join("control.sqlite"),
         loaded.config.data.sqlite_busy_timeout_ms,

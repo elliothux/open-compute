@@ -171,7 +171,7 @@ async fn deploy_postgres(
         vec![ModuleInput {
             name: "index.js".to_owned(),
             module_type: ModuleType::EsModule,
-            bytes: include_bytes!("../../../../test/applications/postgres-driver/.cloudflare/output/v0/workers/default/bundle/index.js")
+            bytes: include_bytes!("../../../../test/applications/postgres-driver/.cloudflare/output/v1/workers/default/bundle/index.js")
                 .to_vec(),
         }],
         BundleLimits::default(),

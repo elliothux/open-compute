@@ -5,5 +5,9 @@
     "types": [],
     "allowImportingTsExtensions": true
   },
-  "include": ["src/**/*.ts", "types/**/*.d.ts"]
+  "include": [
+    "src/**/*.ts",
+    "types/**/*.d.ts",
+    "../../../packages/browser-actions/src/browser-run.d.ts"
+  ]
 }

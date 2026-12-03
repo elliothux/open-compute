@@ -68,7 +68,7 @@ pub fn platform_capabilities(
         git_revision: option_env!("OPEN_COMPUTE_GIT_REVISION")
             .unwrap_or("unknown")
             .to_owned(),
-        rust_msrv: "1.98.0".to_owned(),
+        rust_msrv: "1.100.1".to_owned(),
         workerd_version: runtime_lock.expected_version_output.clone(),
         workerd_lock_sha256: lock_sha256.clone(),
         runtime_assets_sha256: assets_sha256,

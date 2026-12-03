@@ -96,6 +96,12 @@ fn managed_scope_fences_context_target_attachment_and_privileged_methods() {
         )
         .unwrap();
     assert_eq!(attachment.as_deref(), Some("private-attachment"));
+    assert_eq!(
+        scope
+            .command("Audits.enable", json!({}), Some(&session))
+            .unwrap(),
+        (json!({}), Some("private-attachment".to_owned()))
+    );
     for url in [
         "http://127.0.0.1:8123/",
         "http://10.0.0.1/",
@@ -141,6 +147,8 @@ fn managed_scope_fences_context_target_attachment_and_privileged_methods() {
         );
     }
     for (method, params, attachment) in [
+        ("Audits.enable", json!({}), None),
+        ("Audits.enable", json!({}), Some("private-attachment")),
         ("Runtime.evaluate", json!({"expression":"1"}), None),
         (
             "Runtime.evaluate",
@@ -439,6 +447,7 @@ fn managed_frames_share_target_identity_without_granting_target_access_or_rewrit
         "Page.createIsolatedWorld",
         "Page.setDocumentContent",
         "DOM.getFrameOwner",
+        "Accessibility.getFullAXTree",
     ] {
         let (params, _) = scope
             .command(method, json!({"frameId":child}), Some(&attachment))
@@ -455,6 +464,24 @@ fn managed_frames_share_target_identity_without_granting_target_access_or_rewrit
                 .is_err()
         );
     }
+    assert_eq!(
+        scope
+            .command("Accessibility.getFullAXTree", json!({}), Some(&attachment))
+            .unwrap()
+            .0,
+        json!({})
+    );
+    let accessibility = scope
+        .reply(
+            "Accessibility.getFullAXTree",
+            &json!({}),
+            json!({"result":{"nodes":[{"nodeId":"1","frameId":"child"},{"nodeId":"2"}]}}),
+        )
+        .unwrap();
+    assert_eq!(
+        accessibility["result"]["nodes"],
+        json!([{"nodeId":"1","frameId":child},{"nodeId":"2"}])
+    );
     for method in [
         "Page.frameAttached",
         "Page.frameDetached",
@@ -496,6 +523,10 @@ fn managed_frames_share_target_identity_without_granting_target_access_or_rewrit
         ("Page.getFrameTree", json!({"frameTree":{"frame":null}})),
         ("DOM.getDocument", json!({"root":1})),
         ("DOM.describeNode", json!({"node":{"children":42}})),
+        (
+            "Accessibility.getFullAXTree",
+            json!({"nodes":[{"frameId":42}]}),
+        ),
     ] {
         assert!(
             scope

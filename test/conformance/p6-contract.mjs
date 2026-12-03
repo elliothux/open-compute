@@ -49,8 +49,8 @@ export function officialCfSchema(root) {
     import { dirname, join } from 'node:path';
     import { pathToFileURL } from 'node:url';
     const schemaPath = join(dirname(realpathSync(process.argv[1])), '../@cloudflare/config/dist/index.mjs');
-    const { InputWorkerSchema } = await import(pathToFileURL(schemaPath));
-    console.log(JSON.stringify(InputWorkerSchema.toJSONSchema({ unrepresentable: 'any' })));
+    const { WorkerConfigSchema } = await import(pathToFileURL(schemaPath));
+    console.log(JSON.stringify(WorkerConfigSchema.toJSONSchema({ unrepresentable: 'any' })));
   `,
       join(root, "package.json"),
     ],

@@ -154,7 +154,7 @@ impl ParserChildFailure {
     }
 
     fn report(&self) {
-        let stderr_sha256 = self.stderr_sha256.map(hex::encode).unwrap_or_default();
+        let stderr_sha256 = self.stderr_sha256.map_or_default(hex::encode);
         tracing::warn!(
             failure = self.kind.as_str(),
             exit_code = ?self.exit_code,

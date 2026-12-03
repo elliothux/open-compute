@@ -54,10 +54,6 @@ pub(super) fn append_resource_config(
 [observability]
 external_control_origin = "http://{}"
 
-[durable_objects]
-disk_degraded_free_bytes = 2
-disk_stop_writes_free_bytes = 1
-
 {}"#,
         admin_addr,
         search::ai_config_toml(embedding_base_url),

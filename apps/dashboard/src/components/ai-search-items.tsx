@@ -13,6 +13,7 @@ import {
 } from "@tabler/icons-react";
 import { useQuery } from "@tanstack/react-query";
 import { Fragment, useDeferredValue, useState } from "react";
+import type { InstanceReadResponse } from "@open-compute/sdk";
 import { useAuth } from "../features/auth/auth-atoms";
 import { queryKeys } from "../lib/query-options";
 import { AISearchItemDetail } from "./ai-search-item-detail";
@@ -96,7 +97,7 @@ export function AISearchItems({
   namespaceName: string;
   instanceId: string;
   source?: string | null | undefined;
-  sourceType?: "r2" | "web-crawler" | null | undefined;
+  sourceType?: InstanceReadResponse["type"] | undefined;
   metadataFields: MetadataField[];
 }) {
   const { client, instanceId: selectedInstanceId } = useAuth();
@@ -145,7 +146,7 @@ export function AISearchItems({
         instanceId,
         {
           account_id: selectedInstanceId!,
-          name: namespaceName,
+          namespace: namespaceName,
           page,
           per_page: 20,
           sort_by: "modified_at",

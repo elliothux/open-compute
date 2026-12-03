@@ -110,7 +110,7 @@ class GateTests(unittest.TestCase):
             manifest.write_text('{}')
             blob = root / 'blob'
             blob.write_bytes(b'prepared layer')
-            bundle = root / 'test/applications/containers/.cloudflare/output/v0/workers/default/bundle'
+            bundle = root / 'test/applications/containers/.cloudflare/output/v1/workers/default/bundle'
             bundle.mkdir(parents=True)
             module = bundle / 'index.js'
             module.write_text('export default {}')

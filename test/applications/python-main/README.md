@@ -14,8 +14,9 @@ Python-only development builds use `scripts/build-python.ts`: the project's
 `.venv/bin/pywrangler` or the user's PATH installation. Missing PyWrangler is an
 error with `uv tool install workers-py` guidance. We do not bundle, install or
 check its version. Install Wrangler yourself as a development dependency with
-`bun add --dev wrangler`; PyWrangler proxies the local build to it. Authentication,
-uploads, deployment and resource management continue to use cf.
+`bun add --dev wrangler`. PyWrangler calls the project-local Wrangler to build.
+The qualification build used Wrangler 4.170.0 and produced Build Output v1.
+Use cf for authentication, uploads, deployment and resource management.
 
 Keep the Python entrypoint and local package/data in a separate directory inside
 the project, such as `src/main.py`. The bridge rejects project-root or external
@@ -47,16 +48,18 @@ TODO(P26): remove this bridge, its scripts/dependency/tests and these temporary
 Wrangler inputs when the official cf Python builder produces equivalent qualified
 Build Output. See [PyWrangler removal TODO](../../../docs/p26-platform-follow-ups.md).
 
-After generating official Python Build Output in a project under `.temp/`, run:
+After the build writes `.cloudflare/output/v1/config.json` in a project under
+`.temp/`, run:
 
 ```sh
 node test/conformance/applications/prepare-python-main.ts /absolute/prebuilt-project /absolute/new-destination
 ```
 
-The capture runs pinned cf `workers versions create --prebuilt` against an
-authenticated loopback fixture. It records original multipart bytes, MIME, wire/canonical module names, module
-digests, executable and output config digests. It supplies only the fixed test
-`TOKEN` value and the metadata reads required by cf; it uploads one Version. It rejects unknown API
+The capture runs cf 1.0.0-rc.7 with `workers versions create --prebuilt`
+against an authenticated loopback fixture. It records the original multipart
+bytes, MIME types, wire and canonical module names, and digests for the modules,
+CLI and output config. The fixture supplies a fixed test `TOKEN` value and the
+metadata reads required by cf. It accepts one Version upload and rejects unknown API
 requests and incomplete SDK/package input, retains failure evidence and refuses
 an existing destination. It never builds dependencies, downloads a runtime or
 writes to remote resources. Product Gates consume reviewed static input and do

@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "sourceDigest": "efc8c4e5fb4d9a6bc76fa6b8df8717cf74f4c4b7fff2d80f99218933b39db9f1",
+  "sourceDigest": "626a4bb5fd0edd5299d6ad775b79cf89b60b0f1071d94f529d836f9e93321f5c",
   "sourceDigestScope": "tracked production, test, toolchain, manifest, and embedded runbook inputs; excludes rule files, .agents/**, .claude/**, other docs, generated Python caches, and test/conformance/baseline.json",
-  "workerdLockSha256": "640179283aac2e47343ad20a116bcf372731f8fc71864f9bc4f7c47609f1589f",
+  "workerdLockSha256": "c1e08af02784a910852277f9b0df590f1f2520fa2fec995a11a24a44d0dc6e4a",
   "workerd": {
     "release": "v1.20260930.0-open-compute-r26.8c3699444",
     "revision": "8c3699444017902d9079d14e61eb6e81410c8262",
@@ -21,23 +21,23 @@
     "gitHead": "d99bc6b777e35d72d71c2f1fe2fd1db53284528a",
     "packageSha256": "0488b340017b706e19e521b96cf28efe3732206acc322344c74c7e4cc3823250",
     "astSha256": "c49a9c138ef23712f324432807840b7eec7cbcd696487ad9c42217015482be5b",
-    "lockSha256": "d7e5d650a833b02e963c5f1e81a2e7dc08432897091f9bfa3ef47219f816a1ee",
+    "lockSha256": "c290bb8971c6e64af8305414c3b6fdaad17a697bf3d1dfe0b3c2bbb2cea8edaf",
     "indexSha256": "5cba0df0ed430c5ba6bdf249221c2be24f4344e539e29f2113a042a5e5d23a6f"
   },
   "workersSdk": {
-    "revision": "52b0dc0e99b5bbdb86c06ed53fb703048efc36cf",
-    "lockSha256": "8e7338ab60174f111da39013b3e5dfa1ba94e1ae35e27dab15ceada60567fbf1",
-    "treeSha256": "a429b0f027a078d29b22ff2e6f9133587e70544a8b071c7dae9e89a20e8966f9"
+    "revision": "b1e0183c6755fc52e9a09739ddf768d582cd4e99",
+    "lockSha256": "7f67ebd6c731bd151788d4d95910bd8fffc35f1df3b2ef1b882dc7d9b227418c",
+    "treeSha256": "bdfb201d7364a4b853c7edb3bf54ac7a582310baa8d937f02be6d518ad519bf2"
   },
   "vitePlugin": {
-    "version": "2.0.0-beta.sha-52b0dc0e9"
+    "version": "2.0.0-rc.8"
   },
   "toolchain": {
     "bun": "1.3.14",
     "typescript": "7.0.2",
-    "rolldown": "1.2.6"
+    "rolldown": "1.4.0"
   },
   "cf": {
-    "version": "1.0.0-beta.21"
+    "version": "1.0.0-rc.7"
   }
 }

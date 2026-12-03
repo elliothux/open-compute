@@ -120,7 +120,7 @@ workspace/final binary。当前没有应用 benchmark，且仓库 cache 已接�
 
 - `main` 和普通 PR：`failfast` 同时完成变更分类与 source/release-tool contract；full scope 的 core、
   Clippy、production hygiene 三个职责并行执行，完整覆盖 build/typecheck、快速工具测试、format、
-  no-default-features、Rust 1.98 compile check、metadata 和边界检查；这些任务统一依赖
+  no-default-features、Rust 1.100.1 compile check、metadata 和边界检查；这些任务统一依赖
   秒级 `failfast`。release-only tooling scope 不启动 Rust。release tag 校验精确 source commit 已通过该静态资格，不再重跑。
 - CI 的静态检查先按变更路径分类：非嵌入文档、README 和 release notes 执行文档检查；SDK、dashboard、
   website 变更执行对应 JavaScript 检查；产品 Gate 由 `test/ci_scope.py` 取并集，共享或未知路径运行全部产品；release workflow/assembler/test 使用独立
@@ -202,7 +202,7 @@ SKU，单独增加 SKU 预算不能覆盖它。要允许 cache 写入，Actions 
 | Fat LTO → ThinLTO               | timing 证实最终 binary 单元占 524.74 秒；改 ThinLTO，保留单 codegen unit，暂不叠加未测的运行时权衡                              |
 | 增加 codegen units              | 暖跑剩余 245.58 秒为最终 ThinLTO/link；没有应用 benchmark 前不拿未知运行时退化换几十秒构建时间                                  |
 | 缓存完整 workspace/final binary | 当前 target/compiler cache 已证明 9 分钟暖跑；不增加 source-keyed 全量 target 缓存挤占 20 GB 配额                               |
-| nightly 编译参数 / 替换 linker  | 不引入 nightly 或未验证 linker；保持正式 Rust 1.98 和原生链接契约                                                               |
+| nightly 编译参数 / 替换 linker  | 不引入 nightly 或未验证 linker；保持正式 Rust 1.100.1 和原生链接契约                                                            |
 | Gate 调度                       | 保持 `--jobs 2`；service lib 的 787/8 case 分区并行调度，但三分片 P0.5 矩阵继续独占，避免以资源争用换时序失败                   |
 
 ## 测试与复用边界

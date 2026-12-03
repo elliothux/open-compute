@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0" />
   <img src="https://img.shields.io/badge/runtime-verified%20workerd%20fork-f38020" alt="verified workerd fork" />
   <img src="https://img.shields.io/badge/API%20inventory-2%2C256%20members-success" alt="2256 stable members and overloads" />
-  <img src="https://img.shields.io/badge/rust-1.98-orange" alt="Rust 1.98" />
+  <img src="https://img.shields.io/badge/rust-1.100.1-orange" alt="Rust 1.100.1" />
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="macOS | Linux" />
 </p>
 
@@ -68,18 +68,18 @@ open-compute _is_ that layer — and it ships as **one file**.
 
 Write standard module workers (`export default { fetch }`) with the bindings you already know. **Supported** means the documented public API matches Cloudflare. Single-node differences are listed in the [compatibility guide](https://open-compute.dev/docs/platform/compatibility/). A running daemon reports its surface with `ocd capabilities --json`. If behavior differs from Cloudflare, please [open an issue](https://github.com/elliothux/open-compute/issues/new).
 
-| Supported                                                     | Partial                                                                                                                                                            | Not yet                       |
-| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------- |
-| Workers, Workers Standard limits                              | Cloudflare v4 API: `/client/v4` works with cf and the official SDK                                                                                                 | General Workers AI inference  |
-| KV, R2, D1                                                    | Dashboard: operator UI on the same `/client/v4` API                                                                                                                | Hyperdrive                    |
-| Durable Objects, Alarms                                       | Workers Logs and Live Tail, on one node                                                                                                                            | Analytics Engine              |
-| Queues, Cron, Workflows                                       | Workers AI: Markdown Conversion and AI Search only                                                                                                                 | Workers for Platforms         |
-| Static Assets, Service Bindings                               | Browser Run: CDP, managed browser, Quick Actions, DevTools, Live View, Custom AI ([operator guide](docs/references/runbooks/install-and-first-start.md))           | Pipelines                     |
-| Cache, Images                                                 | Containers: 65-member API with directory restore; needs an operator-owned Linux Broker; [tag qualification pending](docs/implemented/p23-cloudflare-containers.md) | Rate Limiting                 |
-| Version Metadata, WebSocket Hibernation                       |                                                                                                                                                                    | mTLS certificates             |
-| Vectorize, Markdown Conversion, AI Search                     |                                                                                                                                                                    | Tail Workers, traces, Logpush |
-| Artifacts, Dynamic Workers                                    |                                                                                                                                                                    |                               |
-| cf `1.0.0-beta.21` deploys and manages the supported products |                                                                                                                                                                    |                               |
+| Supported                                                  | Partial                                                                                                                                                            | Not yet                       |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------- |
+| Workers, Workers Standard limits                           | Cloudflare v4 API: `/client/v4` works with cf and the official SDK                                                                                                 | General Workers AI inference  |
+| KV, R2, D1                                                 | Dashboard: operator UI on the same `/client/v4` API                                                                                                                | Hyperdrive                    |
+| Durable Objects, Alarms                                    | Workers Logs and Live Tail, on one node                                                                                                                            | Analytics Engine              |
+| Queues, Cron, Workflows                                    | Workers AI: Markdown Conversion and AI Search only                                                                                                                 | Workers for Platforms         |
+| Static Assets, Service Bindings                            | Browser Run: CDP, managed browser, Quick Actions, DevTools, Live View, Custom AI ([operator guide](docs/references/runbooks/install-and-first-start.md))           | Pipelines                     |
+| Cache, Images                                              | Containers: 65-member API with directory restore; needs an operator-owned Linux Broker; [tag qualification pending](docs/implemented/p23-cloudflare-containers.md) | Rate Limiting                 |
+| Version Metadata, WebSocket Hibernation                    |                                                                                                                                                                    | mTLS certificates             |
+| Vectorize, Markdown Conversion, AI Search                  |                                                                                                                                                                    | Tail Workers, traces, Logpush |
+| Artifacts, Dynamic Workers                                 |                                                                                                                                                                    |                               |
+| cf `1.0.0-rc.7` deploys and manages the supported products |                                                                                                                                                                    |                               |
 
 Uploads or configuration that need a "Not yet" capability are rejected.
 
@@ -115,10 +115,10 @@ curl -fsSL https://open-compute.dev/install.sh | sudo sh
 sudo ocd setup --system --yes
 ```
 
-Use `cloudflare.config.ts` and the official cf + Vite plugin v2 workflow. Node.js 22.18+ runs cf; `ocd cf` selects the deployment target. CI pins cf 1.0.0-beta.21; user versions outside 1.0.x only warn:
+Use `cloudflare.config.ts` and the official cf + Vite plugin v2 workflow. Node.js 22.18+ runs cf; `ocd cf` selects the deployment target. CI pins cf 1.0.0-rc.7; user versions outside 1.0.x only warn:
 
 ```sh
-npm install --save-dev cf@1.0.0-beta.21 @cloudflare/vite-plugin@beta vite typescript
+npm install --save-dev cf@1.0.0-rc.7 @cloudflare/vite-plugin@2.0.0-rc.8 vite typescript
 npm run dev
 npm run build
 ocd cf deploy --prebuilt --mode production

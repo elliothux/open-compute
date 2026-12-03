@@ -163,8 +163,7 @@ pub(super) fn request_fingerprint(
             .map(DurableObjectMigrationPlan::fingerprint)
             .transpose()?
             .as_ref()
-            .map(<[u8; 32]>::as_slice)
-            .unwrap_or_default(),
+            .map_or_default(<[u8; 32]>::as_slice),
     )?;
     canonical.extend_from_slice(
         request

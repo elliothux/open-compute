@@ -76,7 +76,7 @@ fn p1_capabilities_are_complete_and_identical_across_fresh_processes() {
     let config = config(&temp);
     let first = capabilities(&config);
     assert_eq!(first["schema_version"], 1);
-    assert_eq!(first["release"]["rust_msrv"], "1.98.0");
+    assert_eq!(first["release"]["rust_msrv"], "1.100.1");
     assert_eq!(
         first["runtime"]["workerd_lock_sha256"],
         first["release"]["workerd_lock_sha256"]

@@ -101,9 +101,9 @@ jobs:
       - name: no-default-features
         if: matrix.suite == 'core'
         run: cargo check --workspace --no-default-features
-      - name: Rust 1.98 workspace and target compile check
+      - name: Rust 1.100.1 workspace and target compile check
         if: matrix.suite == 'core'
-        run: cargo +1.98.0 check --workspace --all-targets
+        run: cargo +1.100.1 check --workspace --all-targets
       - name: metadata
         if: matrix.suite == 'core'
         run: cargo metadata --no-deps --format-version 1

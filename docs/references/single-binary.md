@@ -45,14 +45,14 @@ TS 源码、Bun、Node、Rolldown、用户 bundle、数据库、master key、S3 
 授权边界见根 [AGENTS.md](../../AGENTS.md#working-here)。复用已验证输入，下载和发行包装须有明确授权；
 它们不属于默认本地检查。打包/部署确认所需信息见[发布流程](releasing.md)。
 
-构建机器需要 Rust 1.98、Bun 1.3.14、Git LFS 和锁定的 workspace 依赖。
+构建机器需要 Rust 1.100.1、Bun 1.3.14、Git LFS 和锁定的 workspace 依赖。
 每个目标嵌入自己的 archive；不能把一个二进制横跨 OS/CPU 使用。
 当前正式目标为 Darwin ARM64、Linux GNU ARM64/x64。
 
 ### Windows 和 macOS Intel 手动编译
 
 这两个平台不进入官方 `ocd` release 矩阵，也不会出现在 GitHub Release。维护者需要在目标机安装
-Rust 1.98、Bun 1.3.14 和 Git LFS，按 lock 显式准备匹配输入，再完成 `ocd` 编译、启动与 Gate 验证。
+Rust 1.100.1、Bun 1.3.14 和 Git LFS，按 lock 显式准备匹配输入，再完成 `ocd` 编译、启动与 Gate 验证。
 macOS Intel 可使用 lock 中的 `darwin-x64` archive。Windows 需要使用适用的 Rust target
 和本机编译的 workerd；仓库不提供 Windows 的预构建 archive、交叉编译配置或兼容性保证。
 

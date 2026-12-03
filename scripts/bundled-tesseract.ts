@@ -29,7 +29,7 @@ export async function verifyBundledTesseractSources(
   const lock = JSON.parse(await readFile(lockPath, "utf8")) as SourceLock;
   if (
     lock.schema_version !== 1 ||
-    lock.xberg_tesseract_version !== "1.1.5" ||
+    lock.xberg_tesseract_version !== "1.5.5" ||
     lock.assets.length !== 3
   ) {
     throw new Error("invalid xberg-tesseract source lock");

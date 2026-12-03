@@ -41,7 +41,7 @@ submodule 仓库构建并发布四目标 Release，再同步 gitlink、lock 和�
 `.github/workflows/ci.yml` 只在 `main` push 和以 `main` 为 base 的 pull request 上执行静态资格：
 所有变更先在同一个只读 `failfast` job 中完成路径分类、`sourceDigest` 和 release-tool contracts；通过后再按路径选择
 runtime/tooling build 与 typecheck、快速 JS/Python 测试、format、clippy、no-default-features、
-Rust 1.98 workspace/all-targets check、production hygiene、metadata 和依赖边界。普通 CI 不执行完整
+Rust 1.100.1 workspace/all-targets check、production hygiene、metadata 和依赖边界。普通 CI 不执行完整
 workspace Gate、coverage 或发行打包。
 full scope 将 core checks、Clippy 与 production executable hygiene 分成三个并行 matrix leg；每个 Cargo leg
 都先执行完整 `bun run build`，汇总 `ci` 只有在三者全部成功后才通过。
@@ -130,7 +130,7 @@ GitHub Release，上传七个公开 assets，再全部下载回来逐字节比�
 `./scripts/release-dry-run.sh` 是本地 Docker 隔离的 Linux ARM64 package 诊断，不是第二套远端发布资格。
 它只接受干净的当前 `HEAD`，在保留的 detached worktree 中准备锁定依赖，然后断网执行 source/release-tool
 fail-fast、正式 `package-release.sh`、一次 `single-binary` Gate 和与正式 Linux ARM64 package job 相同的
-Dashboard smoke。工具链镜像固定 Rust 1.98.0、Bun 1.3.14、Node 26.8.1、Playwright 1.63.0、zig 0.14.1 和 cargo-zigbuild 0.24.1；容器不挂载
+Dashboard smoke。工具链镜像固定 Rust 1.100.1、Bun 1.3.14、Node 26.8.1、Playwright 1.63.0、zig 0.14.1 和 cargo-zigbuild 0.24.1；容器不挂载
 宿主 HOME、凭据、SSH agent 或 Docker socket。
 根构建包含 Containers fixture，所以运行前须把 `OPEN_COMPUTE_TEST_CONTAINERS_INPUT` 设为已准备的 P23 镜像输入；
 输入文件所在目录须包含它引用的 OCI 镜像，脚本把该目录只读挂载到同一路径。准备方法见 [Containers 运维](containers.md#ci-夹具输入)。候选二进制、package report、runtime 和 Dashboard server
@@ -188,7 +188,7 @@ vinext/Next.js 端到端或 hosted Cloudflare differential。其冻结摘要和�
 
 6. 提交版本变更与 release notes 到 `main`，等待 main 的静态 `ci` 通过。main CI 先完成 `sourceDigest` 与
    release-tool contract fail-fast，再完成 build、快速
-   JS/Python、fmt、clippy、no-default-features、Rust 1.98 workspace check、production hygiene、metadata
+   JS/Python、fmt、clippy、no-default-features、Rust 1.100.1 workspace check、production hygiene、metadata
    和边界检查；coverage、完整 workspace Gate、Linux egress、三个正式平台打包和发布验证由 tag
    触发的 release workflow 负责；
 7. 以 `main` 为 head、`release` 为 base 创建并合并一个 version PR。`release` 受保护，不能直接

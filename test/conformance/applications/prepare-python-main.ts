@@ -265,7 +265,7 @@ async function main() {
   }
   // The official builder owns the supplied output; this tool never creates a bundle.
   const outputConfig = await readFile(
-    join(project, ".cloudflare/output/v0/config.json"),
+    join(project, ".cloudflare/output/v1/config.json"),
   );
   const cli = join(repository, "node_modules/.bin/cf");
   await mkdir(destination, { mode: 0o700 }); // Refuse overwrite; retain failure evidence.
@@ -287,7 +287,7 @@ async function main() {
   const rejected: string[] = [];
   const assetDirectory = join(
     project,
-    ".cloudflare/output/v0/workers/default/assets",
+    ".cloudflare/output/v1/workers/default/assets",
   );
   let assets: PythonAssetCapture | undefined;
   try {
@@ -528,7 +528,7 @@ async function main() {
       project,
       env,
     );
-    const cf = /\bv?(1\.0\.0-beta\.21)(?:\s|$)/.exec(versionOutput)?.[1];
+    const cf = /\bv?(1\.0\.0-rc\.7)(?:\s|$)/.exec(versionOutput)?.[1];
     if (!cf) throw new Error("cf version differs from fixture pin");
     const output = await command(
       "node",

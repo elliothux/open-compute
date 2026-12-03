@@ -147,11 +147,11 @@ pub(super) async fn exercise_p20_project_workflow(fixture: &Fixture) {
     args.extend([
         "workers",
         "secrets",
-        "bulk",
+        "bulk-edit",
         "--worker",
         "p20-wrapper-alpha-dev",
-        "--body",
-        &body,
+        "--file",
+        secret_file.to_str().unwrap(),
     ]);
     assert_success(&run_ocd(&config_home, &args, Some(&alpha)).await);
     args = prefix.to_vec();
@@ -194,10 +194,10 @@ pub(super) async fn exercise_p20_project_workflow(fixture: &Fixture) {
     assert!(!String::from_utf8_lossy(&output.stdout).contains("P20_KEEP"));
 
     // A recorded Build Output account must not redirect the selected credentials.
-    let output_config = framework.join(".cloudflare/output/v0/config.json");
+    let output_config = framework.join(".cloudflare/output/v1/config.json");
     let original = fs::read(&output_config).unwrap();
     let mut output: Value = serde_json::from_slice(&original).unwrap();
-    output["accountId"] = json!("00000000000000000000000000000000");
+    output["settings"]["accountId"] = json!("00000000000000000000000000000000");
     fs::write(&output_config, output.to_string()).unwrap();
     let output = run_ocd(
         &config_home,

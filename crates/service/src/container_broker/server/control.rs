@@ -125,8 +125,7 @@ pub(super) async fn dispatch(
         let start_identity = entry
             .process_identity
             .as_ref()
-            .map(|identity| process_start_identity(key, identity))
-            .unwrap_or_default();
+            .map_or_default(|identity| process_start_identity(key, identity));
         let observation = ProviderLeaseObservation {
             directories_prepared: !entry.fenced
                 && (entry.lease.directory_snapshots.is_empty()

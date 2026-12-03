@@ -47,7 +47,7 @@ async function deleteAiSearchFixture(
     await deleted(() =>
       api.aiSearch.namespaces.instances.delete(instance, {
         account_id: account,
-        name: namespace,
+        namespace: namespace,
       }),
     );
   await deleted(() =>
@@ -100,7 +100,7 @@ test.describe("AI Search create stepper", () => {
       });
       const created = await api.aiSearch.namespaces.instances.read(name, {
         account_id: account,
-        name: namespace,
+        namespace: namespace,
       });
       expect(created.max_num_results).toBe(12);
     } finally {
@@ -226,7 +226,7 @@ test("shows AI Search job history and logs in a detail dialog", async ({
     });
     const job = await api.aiSearch.namespaces.instances.jobs.create(name, {
       account_id: account,
-      name: namespace,
+      namespace: namespace,
       description: "Dashboard job detail test",
     });
     await signIn(page);
@@ -277,7 +277,7 @@ test("filters AI Search items through the server and keeps the current page boun
     });
     await api.aiSearch.namespaces.instances.items.upload(name, {
       account_id: account,
-      name: namespace,
+      namespace,
       file: {
         file: new File(["Visual QA text"], "guide.txt", { type: "text/plain" }),
         metadata: JSON.stringify({ category: "guide" }),

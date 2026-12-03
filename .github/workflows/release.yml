@@ -504,7 +504,7 @@ jobs:
           ref: ${{ inputs.candidate-revision || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: llvm-tools-preview
       - name: Reserve disk for exact coverage objects
         run: |
@@ -520,7 +520,7 @@ jobs:
         env:
           OPEN_COMPUTE_COVERAGE_HTML: "0"
           # Merge needs only llvm-tools; skip the rustfmt and clippy downloads from rust-toolchain.toml.
-          RUSTUP_TOOLCHAIN: 1.98.0
+          RUSTUP_TOOLCHAIN: 1.100.1
         run: |
           set -euo pipefail
           extract() {

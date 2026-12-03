@@ -24,9 +24,8 @@ async fn response(
             request.push(stream.read_u8().await.unwrap());
             assert!(request.len() < 4096);
         }
-        let length = content_length
-            .map(|length| format!("Content-Length: {length}\r\n"))
-            .unwrap_or_default();
+        let length =
+            content_length.map_or_default(|length| format!("Content-Length: {length}\r\n"));
         stream
             .write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{length}\r\n").as_bytes())
             .await

@@ -87,9 +87,7 @@ impl ContainerService {
         let directory_snapshots = if request.startup.is_some() {
             startup.directory_snapshots.clone().unwrap_or_default()
         } else {
-            frozen
-                .map(|lease| lease.directory_snapshots.clone())
-                .unwrap_or_default()
+            frozen.map_or_default(|lease| lease.directory_snapshots.clone())
         };
         let mut paths = std::collections::BTreeSet::new();
         for directory in &directory_snapshots {
@@ -220,9 +218,7 @@ impl ContainerService {
             return Err(unavailable());
         }
         let mut startup_metadata = if request.startup.is_none() {
-            frozen
-                .map(|lease| lease.startup.clone())
-                .unwrap_or_default()
+            frozen.map_or_default(|lease| lease.startup.clone())
         } else {
             ContainerLeaseStartup {
                 snapshot_id,

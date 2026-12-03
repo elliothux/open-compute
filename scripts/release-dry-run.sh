@@ -39,11 +39,11 @@ inside() {
   export GIT_OPTIONAL_LOCKS=0
   export PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
   export RUSTFLAGS='-D warnings'
-  export RUSTUP_TOOLCHAIN=1.98.0
+  export RUSTUP_TOOLCHAIN=1.100.1
 
   [ "$(uname -s)" = Linux ] || fail "container must run Linux"
   [ "$(uname -m)" = aarch64 ] || fail "container must run Linux ARM64"
-  [ "$(rustc --version | awk '{print $2}')" = 1.98.0 ] || fail "Rust 1.98.0 is required"
+  [ "$(rustc --version | awk '{print $2}')" = 1.100.1 ] || fail "Rust 1.100.1 is required"
   [ "$(bun --version)" = 1.3.14 ] || fail "Bun 1.3.14 is required"
   [ "$(node --version)" = v26.8.1 ] || fail "Node.js 26.8.1 is required"
   [ "$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" = 3.12 ] || fail "Python 3.12 is required"

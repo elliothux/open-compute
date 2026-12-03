@@ -32177,9 +32177,9 @@
   ],
   "cf": {
     "authority": "openapi/p6-capability.json",
-    "version": "1.0.0-beta.21",
+    "version": "1.0.0-rc.7",
     "status": "planned",
-    "fieldCount": 24,
+    "fieldCount": 25,
     "bindingCount": 30,
     "commandCount": 36
   }

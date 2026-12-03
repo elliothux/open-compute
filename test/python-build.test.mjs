@@ -51,9 +51,9 @@ if (args[0] === "sync") {
 } else if (args[0] === "build") {
   if (fs.existsSync("wrangler.jsonc")) process.exit(99);
   fs.copyFileSync("wrangler.config.ts", "build-input.ts");
-  fs.mkdirSync(".cloudflare/output/v0", { recursive: true });
+  fs.mkdirSync(".cloudflare/output/v1", { recursive: true });
   // Launcher fixture only: this is never used as SDK/Gate qualification input.
-  fs.writeFileSync(".cloudflare/output/v0/config.json", "{}");
+  fs.writeFileSync(".cloudflare/output/v1/config.json", "{}");
 } else process.exit(98); // Reject version probes and every deployment command.
 if (args[0] === ${JSON.stringify(fail)}) process.exit(23);
 `,
