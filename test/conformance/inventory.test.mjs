@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -107,18 +108,18 @@ function hasCommit(repository, revision) {
 }
 
 const PINNED = {
-  workers_types_version: "5.20260930.2",
+  workers_types_version: "5.20261201.1",
   ast_sha256:
-    "c49a9c138ef23712f324432807840b7eec7cbcd696487ad9c42217015482be5b",
-  named_declarations: 1217,
-  target_declarations: 547,
-  target_declarations_with_surface: 492,
-  target_declarations_type_only: 55,
-  inventoried_members: 2846,
-  inventoried_symbols: 440,
+    "6f7954aea43db25769c34591bf88c329af3bdd1afd7192ac4a201f671e6e2c65",
+  named_declarations: 1261,
+  target_declarations: 585,
+  target_declarations_with_surface: 527,
+  target_declarations_type_only: 58,
+  inventoried_members: 3077,
+  inventoried_symbols: 473,
 };
 
-const NEW_PIN_BLOCKED_MEMBERS = [
+const PREVIOUSLY_UNQUALIFIED_MEMBERS = [
   "artifacts::ArtifactsCommitMetadata::author:property#0",
   "artifacts::ArtifactsCommitMetadata::authoredAt:property#0",
   "artifacts::ArtifactsCommitMetadata::committedAt:property#0",
@@ -477,7 +478,7 @@ test("pinned socket metadata distinguishes outbound peers from inbound connect a
     );
     assert.match(
       globalScope,
-      /setupSocket\(js,[\s\S]{0,320}kj::mv\(clientAddress\),[\s\n]*kj::mv\(host\)/,
+      /setupSocket\(js,[\s\S]{0,320}kj::mv\(clientAddress\),\s*kj::str\(host\)/,
     );
   }
   const serviceTransport = await readFile(
@@ -517,7 +518,7 @@ test("target member evidence is complete and raw TCP coverage is exact", async (
   const browser = inventory.products.browser_rendering;
   assert.equal(browser.kind, "target");
   assert.equal(browser.status, "blocked");
-  assert.equal(browser.members.length, 417);
+  assert.equal(browser.members.length, 444);
   assert.ok(browser.members.every((member) => member.status === "blocked"));
   const containers = inventory.products.containers;
   assert.equal(containers.kind, "target");
@@ -566,6 +567,7 @@ test("target member evidence is complete and raw TCP coverage is exact", async (
       "limits",
       "listSessions",
       "quickAction",
+      "script",
     ]),
   );
   assert.equal(
@@ -574,15 +576,48 @@ test("target member evidence is complete and raw TCP coverage is exact", async (
     ).length,
     9,
   );
-  assert.deepEqual(
-    blocked,
-    [
-      ...browser.members.map((member) => member.id),
-      ...NEW_PIN_BLOCKED_MEMBERS,
-      "dynamic_workers::WorkerLoaderWorkerCode::allowExperimental:property#0",
-      "dynamic_workers::WorkerLoaderWorkerCode::streamingTails:property#0",
-    ].sort(),
+  for (const id of [
+    ...PREVIOUSLY_UNQUALIFIED_MEMBERS,
+    "dynamic_workers::WorkerLoaderWorkerCode::allowExperimental:property#0",
+    "dynamic_workers::WorkerLoaderWorkerCode::streamingTails:property#0",
+  ]) {
+    assert.equal(byId.get(id)?.status, "blocked", id);
+  }
+  assert.equal(blocked.length, 807);
+  assert.equal(
+    createHash("sha256").update(blocked.join("\n")).digest("hex"),
+    "008a2b43430469bd1bc663de5e2492aae048f245604e2476e1f49b2e96622660",
   );
+
+  const constructor = byId.get("workers::DOMException::new:construct#0");
+  assert.equal(
+    constructor?.signature,
+    "new (message?: string, name?: string): DOMException;",
+  );
+  assert.equal(constructor?.static, true);
+  assert.equal(constructor?.status, "supported");
+  assert.ok(
+    constructor.runtime_cases.includes("cf-diff::workers/portable/runtime"),
+  );
+  assert.equal(namesOf(inventory, "DOMException").has("stack"), false);
+  const abortConstants = membersOf(inventory, "DOMException").filter(
+    (member) => member.member === "ABORT_ERR",
+  );
+  assert.deepEqual(
+    abortConstants.map((member) => member.static),
+    [false, true],
+  );
+  assert.ok(abortConstants.every((member) => member.status === "blocked"));
+
+  assert.equal(
+    byId.get("workflows::Workflow::createBatch:method#0")?.status,
+    "blocked",
+  );
+  assert.equal(
+    byId.get("workflows::Workflow::createBatch:method#1")?.status,
+    "supported_with_deviation",
+  );
+
   assert.equal(
     inventory.products.dynamic_workers.status,
     "supported_with_deviation",
@@ -613,11 +648,11 @@ test("target member evidence is complete and raw TCP coverage is exact", async (
     ["aiGatewayLogId", "toMarkdown"],
   );
   assert.equal(membersOf(inventory, "Ai").length, 4);
-  assert.equal(
-    catalog.blockedGaps.some(
+  assert.deepEqual(
+    catalog.blockedGaps.find(
       (gap) => gap.id === "workers.raw-tcp-security-boundary",
-    ),
-    false,
+    )?.memberIds,
+    ["workers::Socket::protocol:get#0"],
   );
   const raw = catalog.memberEvidence.filter((item) =>
     item.compileCases?.includes(

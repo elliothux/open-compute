@@ -64,7 +64,7 @@ export async function publicTypesSurface(): Promise<void> {
   );
   if (
     packageJson.version !== lockTypes.version ||
-    packageJson.version !== "5.20260930.2"
+    packageJson.version !== "5.20261201.1"
   ) {
     throw new Error("installed @cloudflare/workers-types version drift");
   }
@@ -109,7 +109,7 @@ export async function publicTypesSurface(): Promise<void> {
   ) {
     throw new Error("workers-types AST digest drift");
   }
-  if (installedAst.lines !== 18494 || installedAst.statements < 100) {
+  if (installedAst.lines !== 19353 || installedAst.statements < 100) {
     throw new Error("upstream stable declaration is incomplete");
   }
   execFileSync(

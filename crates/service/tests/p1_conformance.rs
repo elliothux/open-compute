@@ -101,11 +101,9 @@ fn p1_capabilities_are_complete_and_identical_across_fresh_processes() {
         "kv",
         "r2",
         "d1",
-        "durable_objects",
         "alarms",
         "queues",
         "cron",
-        "cache_api",
         "ai",
         "vectorize",
         "version_metadata",
@@ -152,6 +150,45 @@ fn p1_capabilities_are_complete_and_identical_across_fresh_processes() {
             )),
             "{name}"
         );
+    }
+    for (name, expected_blocked) in [
+        (
+            "cache_api",
+            &["cache_api::CacheContext::invalidate:method#0"][..],
+        ),
+        (
+            "durable_objects",
+            &[
+                "durable_objects::DurableObjectNamespaceGetDurableObjectOptions::retry:property#0",
+                "durable_objects::DurableObjectRetryOptions::maxRetries:property#0",
+                "durable_objects::DurableObjectRetryOptions::timeoutMs:property#0",
+            ][..],
+        ),
+    ] {
+        let product = &products[name];
+        assert_eq!(product["kind"], "target", "{name}");
+        assert_eq!(product["status"], "blocked", "{name}");
+        assert!(product.get("capability_version").is_none(), "{name}");
+        assert!(product.get("methods").is_none(), "{name}");
+        assert_eq!(
+            *product,
+            serde_json::to_value(&inventory.products[name]).expect("fixed product projection"),
+            "{name}"
+        );
+        let blocked = product["members"]
+            .as_array()
+            .expect(name)
+            .iter()
+            .filter_map(|member| match member["status"].as_str() {
+                Some("blocked") => Some(member["id"].as_str().expect("blocked member ID")),
+                Some("supported" | "supported_with_deviation") => None,
+                status => panic!(
+                    "unexpected {name} member status {status:?}: {}",
+                    member["id"]
+                ),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(blocked, expected_blocked, "{name}");
     }
     for name in ["static_assets", "images"] {
         assert_eq!(

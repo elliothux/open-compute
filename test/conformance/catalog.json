@@ -290,7 +290,7 @@
       "id": "durable-objects.namespace.storage",
       "product": "durable_objects",
       "surface": "namespace/id/stub/fetch/rpc/storage/transaction/basic-websocket",
-      "status": "supported_with_deviation",
+      "status": "blocked",
       "sources": [
         {
           "kind": "cloudflare-doc",
@@ -458,7 +458,7 @@
       "id": "cache.api.methods",
       "product": "cache_api",
       "surface": "caches.default/open/put/match/delete",
-      "status": "supported_with_deviation",
+      "status": "blocked",
       "sources": [
         {
           "kind": "cloudflare-doc",
@@ -3099,6 +3099,13 @@
       "deviations": ["OC-DO-001"]
     },
     {
+      "id": "durable_objects::SqlStorageCursor::close:method#0",
+      "status": "supported_with_deviation",
+      "compileCases": ["ts::test/conformance/fixtures/do-surface.ts"],
+      "runtimeCases": ["durable-objects::p0_7_real_durable_objects_matrix"],
+      "deviations": ["OC-DO-001"]
+    },
+    {
       "id": "durable_objects::SqlStorageCursor::columnNames:property#0",
       "status": "supported_with_deviation",
       "compileCases": ["ts::test/conformance/fixtures/do-surface.ts"],
@@ -3112,10 +3119,7 @@
       "id": "durable_objects::SqlStorageCursor::next:method#0",
       "status": "supported_with_deviation",
       "compileCases": ["ts::test/conformance/fixtures/do-surface.ts"],
-      "runtimeCases": [
-        "durable-objects::p0_7_real_durable_objects_matrix",
-        "cf-diff::durable-objects/portable/object"
-      ],
+      "runtimeCases": ["durable-objects::p0_7_real_durable_objects_matrix"],
       "deviations": ["OC-DO-001"]
     },
     {
@@ -3368,13 +3372,6 @@
       "deviations": []
     },
     {
-      "id": "dynamic_workers::WorkerLoaderWorkerCode::allowExperimental:property#0",
-      "status": "blocked",
-      "compileCases": [],
-      "runtimeCases": [],
-      "deviations": []
-    },
-    {
       "id": "dynamic_workers::WorkerLoaderWorkerCode::compatibilityDate:property#0",
       "status": "supported",
       "compileCases": [
@@ -3449,13 +3446,6 @@
       "runtimeCases": [
         "cf-resources::worker_loader::worker_loader_native_binding_versions_delete_and_restart"
       ],
-      "deviations": []
-    },
-    {
-      "id": "dynamic_workers::WorkerLoaderWorkerCode::streamingTails:property#0",
-      "status": "blocked",
-      "compileCases": [],
-      "runtimeCases": [],
       "deviations": []
     },
     {
@@ -9524,21 +9514,6 @@
       "deviations": []
     },
     {
-      "id": "workers::CompressionStream::constructor:constructor#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
       "id": "workers::CompressionStream::readable:get#0",
       "status": "supported",
       "compileCases": [
@@ -10679,381 +10654,6 @@
       "deviations": []
     },
     {
-      "id": "workers::DOMException::ABORT_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::DATA_CLONE_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::DOMSTRING_SIZE_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::HIERARCHY_REQUEST_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::INDEX_SIZE_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::INUSE_ATTRIBUTE_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::INVALID_ACCESS_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::INVALID_CHARACTER_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::INVALID_MODIFICATION_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::INVALID_NODE_TYPE_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::INVALID_STATE_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::NAMESPACE_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::NETWORK_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::NOT_FOUND_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::NOT_SUPPORTED_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::NO_DATA_ALLOWED_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::NO_MODIFICATION_ALLOWED_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::QUOTA_EXCEEDED_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::SECURITY_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::SYNTAX_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::TIMEOUT_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::TYPE_MISMATCH_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::URL_MISMATCH_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::VALIDATION_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::WRONG_DOCUMENT_ERR:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
       "id": "workers::DOMException::code:property#0",
       "status": "supported",
       "compileCases": [
@@ -11069,7 +10669,7 @@
       "deviations": []
     },
     {
-      "id": "workers::DOMException::constructor:constructor#0",
+      "id": "workers::DOMException::new:construct#0",
       "status": "supported",
       "compileCases": [
         "ts::test/conformance/fixtures/upstream-stable-surface.ts",
@@ -11100,51 +10700,6 @@
     },
     {
       "id": "workers::DOMException::name:property#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::stack:get#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DOMException::stack:set#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::DecompressionStream::constructor:constructor#0",
       "status": "supported",
       "compileCases": [
         "ts::test/conformance/fixtures/upstream-stable-surface.ts",
@@ -25414,36 +24969,6 @@
       "deviations": []
     },
     {
-      "id": "workers::Span::setAttribute:method#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::Span::setAttributes:method#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
       "id": "workers::StreamPipeOptions::preventAbort:property#0",
       "status": "supported",
       "compileCases": [
@@ -26923,21 +26448,6 @@
       "deviations": []
     },
     {
-      "id": "workers::URL::canParse:method#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
       "id": "workers::URL::constructor:constructor#0",
       "status": "supported",
       "compileCases": [
@@ -27089,21 +26599,6 @@
     },
     {
       "id": "workers::URL::origin:get#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::URL::parse:method#0",
       "status": "supported",
       "compileCases": [
         "ts::test/conformance/fixtures/upstream-stable-surface.ts",
@@ -27524,21 +27019,6 @@
     },
     {
       "id": "workers::URLPattern::username:get#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
-      "id": "workers::URLPatternComponentResult::groups:property#0",
       "status": "supported",
       "compileCases": [
         "ts::test/conformance/fixtures/upstream-stable-surface.ts",
@@ -29263,21 +28743,6 @@
       "deviations": []
     },
     {
-      "id": "workers::WebSocket::send:method#0",
-      "status": "supported",
-      "compileCases": [
-        "ts::test/conformance/fixtures/upstream-stable-surface.ts",
-        "ts::test/conformance/fixtures/workers/portable-runtime/src/index.ts"
-      ],
-      "runtimeCases": [
-        "workers::p0_2_real_worker_create_validate_dispatch_promote_rollback_restart",
-        "workers::nodejs::p0_2_nodejs_default_surface_isolation_and_unsupported_stubs",
-        "cf-diff::workers/portable/runtime",
-        "services-rpc::p3_services_native_rpc_type_pipeline_and_lifecycle_matrix"
-      ],
-      "deviations": []
-    },
-    {
       "id": "workers::WebSocket::url:property#0",
       "status": "supported",
       "compileCases": [
@@ -30387,7 +29852,7 @@
       "deviations": ["OC-WORKFLOW-001"]
     },
     {
-      "id": "workflows::Workflow::createBatch:method#0",
+      "id": "workflows::Workflow::createBatch:method#1",
       "status": "supported_with_deviation",
       "compileCases": ["ts::test/conformance/fixtures/workflow-surface.ts"],
       "runtimeCases": [
@@ -31646,6 +31111,8 @@
         "browser_rendering::BrowserRun::quickAction:method#6",
         "browser_rendering::BrowserRun::quickAction:method#7",
         "browser_rendering::BrowserRun::quickAction:method#8",
+        "browser_rendering::BrowserRun::script:method#0",
+        "browser_rendering::BrowserRun::script:method#1",
         "browser_rendering::BrowserRunAccessibilityTreeOptions::actionTimeout:property#0",
         "browser_rendering::BrowserRunAccessibilityTreeOptions::addScriptTag:property#0",
         "browser_rendering::BrowserRunAccessibilityTreeOptions::addStyleTag:property#0",
@@ -31712,6 +31179,7 @@
         "browser_rendering::BrowserRunCommonOptions::allowResourceTypes:property#0",
         "browser_rendering::BrowserRunCommonOptions::authenticate:property#0",
         "browser_rendering::BrowserRunCommonOptions::bestAttempt:property#0",
+        "browser_rendering::BrowserRunCommonOptions::browser:property#0",
         "browser_rendering::BrowserRunCommonOptions::cacheTTL:property#0",
         "browser_rendering::BrowserRunCommonOptions::cookies:property#0",
         "browser_rendering::BrowserRunCommonOptions::emulateMediaType:property#0",
@@ -31834,6 +31302,7 @@
         "browser_rendering::BrowserRunLinksOptions::allowResourceTypes:property#0",
         "browser_rendering::BrowserRunLinksOptions::authenticate:property#0",
         "browser_rendering::BrowserRunLinksOptions::bestAttempt:property#0",
+        "browser_rendering::BrowserRunLinksOptions::browser:property#0",
         "browser_rendering::BrowserRunLinksOptions::cacheTTL:property#0",
         "browser_rendering::BrowserRunLinksOptions::cookies:property#0",
         "browser_rendering::BrowserRunLinksOptions::emulateMediaType:property#0",
@@ -31935,6 +31404,7 @@
         "browser_rendering::BrowserRunScrapeOptions::allowResourceTypes:property#0",
         "browser_rendering::BrowserRunScrapeOptions::authenticate:property#0",
         "browser_rendering::BrowserRunScrapeOptions::bestAttempt:property#0",
+        "browser_rendering::BrowserRunScrapeOptions::browser:property#0",
         "browser_rendering::BrowserRunScrapeOptions::cacheTTL:property#0",
         "browser_rendering::BrowserRunScrapeOptions::cookies:property#0",
         "browser_rendering::BrowserRunScrapeOptions::elements:property#0",
@@ -31978,6 +31448,18 @@
         "browser_rendering::BrowserRunScreenshotOptions::viewport:property#0",
         "browser_rendering::BrowserRunScreenshotOptions::waitForSelector:property#0",
         "browser_rendering::BrowserRunScreenshotOptions::waitForTimeout:property#0",
+        "browser_rendering::BrowserRunScriptOptions::browser:property#0",
+        "browser_rendering::BrowserRunScriptOptions::keepAlive:property#0",
+        "browser_rendering::BrowserRunScriptOptions::lab:property#0",
+        "browser_rendering::BrowserRunScriptOptions::library:property#0",
+        "browser_rendering::BrowserRunScriptOptions::recording:property#0",
+        "browser_rendering::BrowserRunScriptOptions::timeout:property#0",
+        "browser_rendering::BrowserRunScriptSessionOptions::library:property#0",
+        "browser_rendering::BrowserRunScriptSessionOptions::sessionId:property#0",
+        "browser_rendering::BrowserRunScriptSessionOptions::targetId:property#0",
+        "browser_rendering::BrowserRunScriptSessionOptions::timeout:property#0",
+        "browser_rendering::BrowserRunScriptSuccessResponse::result:property#0",
+        "browser_rendering::BrowserRunScriptSuccessResponse::success:property#0",
         "browser_rendering::BrowserRunSerializedAXNode::autocomplete:property#0",
         "browser_rendering::BrowserRunSerializedAXNode::checked:property#0",
         "browser_rendering::BrowserRunSerializedAXNode::children:property#0",
@@ -32022,20 +31504,30 @@
         "browser_rendering::BrowserRunSnapshotOptions::allowResourceTypes:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::authenticate:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::bestAttempt:property#0",
+        "browser_rendering::BrowserRunSnapshotOptions::browser:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::cacheTTL:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::cookies:property#0",
+        "browser_rendering::BrowserRunSnapshotOptions::custom_ai:property#0",
+        "browser_rendering::BrowserRunSnapshotOptions::elements:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::emulateMediaType:property#0",
+        "browser_rendering::BrowserRunSnapshotOptions::excludeExternalLinks:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::formats:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::gotoOptions:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::html:property#0",
+        "browser_rendering::BrowserRunSnapshotOptions::interestingOnly:property#0",
+        "browser_rendering::BrowserRunSnapshotOptions::pdfOptions:property#0",
+        "browser_rendering::BrowserRunSnapshotOptions::prompt:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::rejectRequestPattern:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::rejectResourceTypes:property#0",
+        "browser_rendering::BrowserRunSnapshotOptions::response_format:property#0",
+        "browser_rendering::BrowserRunSnapshotOptions::root:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::screenshotOptions:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::setExtraHTTPHeaders:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::setJavaScriptEnabled:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::url:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::userAgent:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::viewport:property#0",
+        "browser_rendering::BrowserRunSnapshotOptions::visibleLinksOnly:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::waitForSelector:property#0",
         "browser_rendering::BrowserRunSnapshotOptions::waitForTimeout:property#0",
         "browser_rendering::BrowserRunSnapshotSuccessResponse::meta:property#0",
@@ -32173,6 +31665,267 @@
         "workflows::WorkflowInstanceSubscription::next:method#0"
       ],
       "reason": "New or changed signatures in workers-types 5.20260930.2 have no matching prior compile and runtime evidence. These members remain blocked until their owning regressions pass."
+    },
+    {
+      "id": "cache_api.unverified-stable-members",
+      "memberIds": ["cache_api::CacheContext::invalidate:method#0"],
+      "reason": "CacheContext.invalidate() requests soft invalidation. open-compute implements hard purge. Soft invalidation remains blocked until cache revalidation is implemented."
+    },
+    {
+      "id": "durable_objects.unverified-stable-members",
+      "memberIds": [
+        "durable_objects::DurableObjectNamespaceGetDurableObjectOptions::retry:property#0",
+        "durable_objects::DurableObjectRetryOptions::maxRetries:property#0",
+        "durable_objects::DurableObjectRetryOptions::timeoutMs:property#0"
+      ],
+      "reason": "The tenant Durable Object namespace policy does not apply the upstream retry options."
+    },
+    {
+      "id": "workers.raw-tcp-security-boundary",
+      "memberIds": ["workers::Socket::protocol:get#0"]
+    },
+    {
+      "id": "workers.unverified-stable-members",
+      "memberIds": [
+        "workers::BlobOptions::endings:property#0",
+        "workers::CompressionStream::constructor:constructor#0",
+        "workers::DOMException::ABORT_ERR:property#0",
+        "workers::DOMException::ABORT_ERR:property#1",
+        "workers::DOMException::DATA_CLONE_ERR:property#0",
+        "workers::DOMException::DATA_CLONE_ERR:property#1",
+        "workers::DOMException::DOMSTRING_SIZE_ERR:property#0",
+        "workers::DOMException::DOMSTRING_SIZE_ERR:property#1",
+        "workers::DOMException::HIERARCHY_REQUEST_ERR:property#0",
+        "workers::DOMException::HIERARCHY_REQUEST_ERR:property#1",
+        "workers::DOMException::INDEX_SIZE_ERR:property#0",
+        "workers::DOMException::INDEX_SIZE_ERR:property#1",
+        "workers::DOMException::INUSE_ATTRIBUTE_ERR:property#0",
+        "workers::DOMException::INUSE_ATTRIBUTE_ERR:property#1",
+        "workers::DOMException::INVALID_ACCESS_ERR:property#0",
+        "workers::DOMException::INVALID_ACCESS_ERR:property#1",
+        "workers::DOMException::INVALID_CHARACTER_ERR:property#0",
+        "workers::DOMException::INVALID_CHARACTER_ERR:property#1",
+        "workers::DOMException::INVALID_MODIFICATION_ERR:property#0",
+        "workers::DOMException::INVALID_MODIFICATION_ERR:property#1",
+        "workers::DOMException::INVALID_NODE_TYPE_ERR:property#0",
+        "workers::DOMException::INVALID_NODE_TYPE_ERR:property#1",
+        "workers::DOMException::INVALID_STATE_ERR:property#0",
+        "workers::DOMException::INVALID_STATE_ERR:property#1",
+        "workers::DOMException::NAMESPACE_ERR:property#0",
+        "workers::DOMException::NAMESPACE_ERR:property#1",
+        "workers::DOMException::NETWORK_ERR:property#0",
+        "workers::DOMException::NETWORK_ERR:property#1",
+        "workers::DOMException::NOT_FOUND_ERR:property#0",
+        "workers::DOMException::NOT_FOUND_ERR:property#1",
+        "workers::DOMException::NOT_SUPPORTED_ERR:property#0",
+        "workers::DOMException::NOT_SUPPORTED_ERR:property#1",
+        "workers::DOMException::NO_DATA_ALLOWED_ERR:property#0",
+        "workers::DOMException::NO_DATA_ALLOWED_ERR:property#1",
+        "workers::DOMException::NO_MODIFICATION_ALLOWED_ERR:property#0",
+        "workers::DOMException::NO_MODIFICATION_ALLOWED_ERR:property#1",
+        "workers::DOMException::QUOTA_EXCEEDED_ERR:property#0",
+        "workers::DOMException::QUOTA_EXCEEDED_ERR:property#1",
+        "workers::DOMException::SECURITY_ERR:property#0",
+        "workers::DOMException::SECURITY_ERR:property#1",
+        "workers::DOMException::SYNTAX_ERR:property#0",
+        "workers::DOMException::SYNTAX_ERR:property#1",
+        "workers::DOMException::TIMEOUT_ERR:property#0",
+        "workers::DOMException::TIMEOUT_ERR:property#1",
+        "workers::DOMException::TYPE_MISMATCH_ERR:property#0",
+        "workers::DOMException::TYPE_MISMATCH_ERR:property#1",
+        "workers::DOMException::URL_MISMATCH_ERR:property#0",
+        "workers::DOMException::URL_MISMATCH_ERR:property#1",
+        "workers::DOMException::VALIDATION_ERR:property#0",
+        "workers::DOMException::VALIDATION_ERR:property#1",
+        "workers::DOMException::WRONG_DOCUMENT_ERR:property#0",
+        "workers::DOMException::WRONG_DOCUMENT_ERR:property#1",
+        "workers::DOMException::prototype:property#0",
+        "workers::Datagram::constructor:constructor#0",
+        "workers::Datagram::data:get#0",
+        "workers::DecompressionStream::constructor:constructor#0",
+        "workers::ExecutionContext::mapVirtualHost:method#0",
+        "workers::FileOptions::endings:property#0",
+        "workers::LoopbackForExport::createBatch:method#1",
+        "workers::OidcTokenBinding::getToken:method#0",
+        "workers::RealtimeKitAIConfig::summarization:property#0",
+        "workers::RealtimeKitAIConfig::transcription:property#0",
+        "workers::RealtimeKitAddParticipantOptions::custom_participant_id:property#0",
+        "workers::RealtimeKitAddParticipantOptions::name:property#0",
+        "workers::RealtimeKitAddParticipantOptions::picture:property#0",
+        "workers::RealtimeKitAddParticipantOptions::preset_name:property#0",
+        "workers::RealtimeKitAddParticipantOptions::token:property#0",
+        "workers::RealtimeKitAudioConfig::channel:property#0",
+        "workers::RealtimeKitAudioConfig::codec:property#0",
+        "workers::RealtimeKitAudioConfig::export_file:property#0",
+        "workers::RealtimeKitBinding::createMeeting:method#0",
+        "workers::RealtimeKitBucketConfig::enabled:property#0",
+        "workers::RealtimeKitCreateMeetingOptions::ai_config:property#0",
+        "workers::RealtimeKitCreateMeetingOptions::live_stream_on_start:property#0",
+        "workers::RealtimeKitCreateMeetingOptions::persist_chat:property#0",
+        "workers::RealtimeKitCreateMeetingOptions::record_on_start:property#0",
+        "workers::RealtimeKitCreateMeetingOptions::recording_config:property#0",
+        "workers::RealtimeKitCreateMeetingOptions::session_keep_alive_time_in_secs:property#0",
+        "workers::RealtimeKitCreateMeetingOptions::summarize_on_end:property#0",
+        "workers::RealtimeKitCreateMeetingOptions::title:property#0",
+        "workers::RealtimeKitCreateMeetingOptions::transcribe_on_end:property#0",
+        "workers::RealtimeKitLivestreamingConfig::rtmp_url:property#0",
+        "workers::RealtimeKitMeeting::addParticipant:method#0",
+        "workers::RealtimeKitMeeting::ai_config:property#0",
+        "workers::RealtimeKitMeeting::created_at:property#0",
+        "workers::RealtimeKitMeeting::id:property#0",
+        "workers::RealtimeKitMeeting::live_stream_on_start:property#0",
+        "workers::RealtimeKitMeeting::persist_chat:property#0",
+        "workers::RealtimeKitMeeting::record_on_start:property#0",
+        "workers::RealtimeKitMeeting::recording_config:property#0",
+        "workers::RealtimeKitMeeting::session_keep_alive_time_in_secs:property#0",
+        "workers::RealtimeKitMeeting::status:property#0",
+        "workers::RealtimeKitMeeting::summarize_on_end:property#0",
+        "workers::RealtimeKitMeeting::title:property#0",
+        "workers::RealtimeKitMeeting::transcribe_on_end:property#0",
+        "workers::RealtimeKitMeeting::updated_at:property#0",
+        "workers::RealtimeKitParticipant::created_at:property#0",
+        "workers::RealtimeKitParticipant::custom_participant_id:property#0",
+        "workers::RealtimeKitParticipant::expires_on:property#0",
+        "workers::RealtimeKitParticipant::id:property#0",
+        "workers::RealtimeKitParticipant::name:property#0",
+        "workers::RealtimeKitParticipant::not_before:property#0",
+        "workers::RealtimeKitParticipant::picture:property#0",
+        "workers::RealtimeKitParticipant::preset_name:property#0",
+        "workers::RealtimeKitParticipant::token:property#0",
+        "workers::RealtimeKitParticipant::updated_at:property#0",
+        "workers::RealtimeKitParticipantTokenValidity::expires_on:property#0",
+        "workers::RealtimeKitParticipantTokenValidity::not_before:property#0",
+        "workers::RealtimeKitRecordingConfig::audio_config:property#0",
+        "workers::RealtimeKitRecordingConfig::file_name_prefix:property#0",
+        "workers::RealtimeKitRecordingConfig::live_streaming_config:property#0",
+        "workers::RealtimeKitRecordingConfig::max_seconds:property#0",
+        "workers::RealtimeKitRecordingConfig::realtimekit_bucket_config:property#0",
+        "workers::RealtimeKitRecordingConfig::storage_config:property#0",
+        "workers::RealtimeKitRecordingConfig::video_config:property#0",
+        "workers::RealtimeKitRecordingConfigResponse::storage_config:property#0",
+        "workers::RealtimeKitStorageConfig::access_key:property#0",
+        "workers::RealtimeKitStorageConfig::access_key:property#1",
+        "workers::RealtimeKitStorageConfig::access_key:property#2",
+        "workers::RealtimeKitStorageConfig::auth_method:property#0",
+        "workers::RealtimeKitStorageConfig::auth_method:property#1",
+        "workers::RealtimeKitStorageConfig::auth_method:property#2",
+        "workers::RealtimeKitStorageConfig::bucket:property#0",
+        "workers::RealtimeKitStorageConfig::host:property#0",
+        "workers::RealtimeKitStorageConfig::host:property#1",
+        "workers::RealtimeKitStorageConfig::password:property#0",
+        "workers::RealtimeKitStorageConfig::password:property#1",
+        "workers::RealtimeKitStorageConfig::path:property#0",
+        "workers::RealtimeKitStorageConfig::port:property#0",
+        "workers::RealtimeKitStorageConfig::port:property#1",
+        "workers::RealtimeKitStorageConfig::private_key:property#0",
+        "workers::RealtimeKitStorageConfig::private_key:property#1",
+        "workers::RealtimeKitStorageConfig::region:property#0",
+        "workers::RealtimeKitStorageConfig::region:property#1",
+        "workers::RealtimeKitStorageConfig::region:property#2",
+        "workers::RealtimeKitStorageConfig::secret:property#0",
+        "workers::RealtimeKitStorageConfig::type:property#0",
+        "workers::RealtimeKitStorageConfig::type:property#1",
+        "workers::RealtimeKitStorageConfig::type:property#2",
+        "workers::RealtimeKitStorageConfig::username:property#0",
+        "workers::RealtimeKitStorageConfig::username:property#1",
+        "workers::RealtimeKitStorageConfigBase::access_key:property#0",
+        "workers::RealtimeKitStorageConfigBase::auth_method:property#0",
+        "workers::RealtimeKitStorageConfigBase::bucket:property#0",
+        "workers::RealtimeKitStorageConfigBase::host:property#0",
+        "workers::RealtimeKitStorageConfigBase::password:property#0",
+        "workers::RealtimeKitStorageConfigBase::path:property#0",
+        "workers::RealtimeKitStorageConfigBase::port:property#0",
+        "workers::RealtimeKitStorageConfigBase::private_key:property#0",
+        "workers::RealtimeKitStorageConfigBase::region:property#0",
+        "workers::RealtimeKitStorageConfigBase::secret:property#0",
+        "workers::RealtimeKitStorageConfigBase::username:property#0",
+        "workers::RealtimeKitStorageConfigResponse::auth_method:property#0",
+        "workers::RealtimeKitStorageConfigResponse::auth_method:property#1",
+        "workers::RealtimeKitStorageConfigResponse::bucket:property#0",
+        "workers::RealtimeKitStorageConfigResponse::host:property#0",
+        "workers::RealtimeKitStorageConfigResponse::host:property#1",
+        "workers::RealtimeKitStorageConfigResponse::path:property#0",
+        "workers::RealtimeKitStorageConfigResponse::port:property#0",
+        "workers::RealtimeKitStorageConfigResponse::port:property#1",
+        "workers::RealtimeKitStorageConfigResponse::region:property#0",
+        "workers::RealtimeKitStorageConfigResponse::region:property#1",
+        "workers::RealtimeKitStorageConfigResponse::region:property#2",
+        "workers::RealtimeKitStorageConfigResponse::type:property#0",
+        "workers::RealtimeKitStorageConfigResponse::type:property#1",
+        "workers::RealtimeKitStorageConfigResponse::type:property#2",
+        "workers::RealtimeKitStorageConfigResponse::username:property#0",
+        "workers::RealtimeKitStorageConfigResponse::username:property#1",
+        "workers::RealtimeKitSummarizationConfig::summary_type:property#0",
+        "workers::RealtimeKitSummarizationConfig::text_format:property#0",
+        "workers::RealtimeKitSummarizationConfig::word_limit:property#0",
+        "workers::RealtimeKitTranscriptionConfig::keywords:property#0",
+        "workers::RealtimeKitTranscriptionConfig::language:property#0",
+        "workers::RealtimeKitTranscriptionConfig::profanity_filter:property#0",
+        "workers::RealtimeKitVideoConfig::codec:property#0",
+        "workers::RealtimeKitVideoConfig::export_file:property#0",
+        "workers::RealtimeKitVideoConfig::height:property#0",
+        "workers::RealtimeKitVideoConfig::watermark:property#0",
+        "workers::RealtimeKitVideoConfig::width:property#0",
+        "workers::ServiceWorkerGlobalScope::Datagram:property#0",
+        "workers::Span::addLink:method#0",
+        "workers::Span::addLinks:method#0",
+        "workers::Span::setAttribute:method#0",
+        "workers::Span::setAttributes:method#0",
+        "workers::Span::spanContext:method#0",
+        "workers::StreamAccessRule::action:property#0",
+        "workers::StreamAccessRule::action:property#1",
+        "workers::StreamAccessRule::action:property#2",
+        "workers::StreamAccessRule::country:property#0",
+        "workers::StreamAccessRule::ip:property#0",
+        "workers::StreamAccessRule::type:property#0",
+        "workers::StreamAccessRule::type:property#1",
+        "workers::StreamAccessRule::type:property#2",
+        "workers::StreamClipParams::endTimeSeconds:property#0",
+        "workers::StreamClipParams::startTimeSeconds:property#0",
+        "workers::StreamSignedTokenFlags::original:property#0",
+        "workers::StreamSignedTokenOptions::accessRules:property#0",
+        "workers::StreamSignedTokenOptions::downloadable:property#0",
+        "workers::StreamSignedTokenOptions::expiresAt:property#0",
+        "workers::StreamSignedTokenOptions::flags:property#0",
+        "workers::StreamSignedTokenOptions::notBefore:property#0",
+        "workers::StreamSignedTokenOptions::signingKey:property#0",
+        "workers::StreamSigningKey::id:property#0",
+        "workers::StreamSigningKey::pem:property#0",
+        "workers::Tracing::withActiveSpan:method#0",
+        "workers::TracingSpanContext::spanId:property#0",
+        "workers::TracingSpanContext::traceFlags:property#0",
+        "workers::TracingSpanContext::traceId:property#0",
+        "workers::TracingSpanLink::attributes:property#0",
+        "workers::TracingSpanLink::context:property#0",
+        "workers::TracingSpanLink::droppedAttributesCount:property#0",
+        "workers::URL::canParse:method#0",
+        "workers::URL::parse:method#0",
+        "workers::URLPatternComponentResult::groups:property#0",
+        "workers::WebSocket::bufferedAmount:property#0",
+        "workers::WebSocket::onclose:property#0",
+        "workers::WebSocket::onerror:property#0",
+        "workers::WebSocket::onmessage:property#0",
+        "workers::WebSocket::onopen:property#0",
+        "workers::WebSocket::send:method#0"
+      ]
+    },
+    {
+      "id": "workflows.unverified-stable-members",
+      "memberIds": [
+        "workflows::Workflow::createBatch:method#0",
+        "workflows::WorkflowBatchCreateOptions::count:property#0",
+        "workflows::WorkflowBatchCreateOptions::count:property#1",
+        "workflows::WorkflowBatchCreateOptions::instances:property#0",
+        "workflows::WorkflowBatchCreateOptions::instances:property#1",
+        "workflows::WorkflowBatchCreateOptions::locationHint:property#0",
+        "workflows::WorkflowBatchCreateOptions::locationHint:property#1",
+        "workflows::WorkflowBatchCreateOptions::params:property#0",
+        "workflows::WorkflowBatchCreateOptions::params:property#1",
+        "workflows::WorkflowBatchCreateOptions::retention:property#0",
+        "workflows::WorkflowBatchCreateOptions::retention:property#1",
+        "workflows::WorkflowBatchCreateResult::created:property#0",
+        "workflows::WorkflowBatchCreateResult::errors:property#0"
+      ]
     }
   ],
   "cf": {

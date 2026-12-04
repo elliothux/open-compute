@@ -8,7 +8,7 @@ R26 的四平台原生资格与不可变 Release 的 10 项资产校验已通过
 四个平台的 gzip 由 workerd fork 的 GitHub Release 托管，lock 固定 URL、archive/binary digest 与构建身份；macOS Intel
 仍不进入官方 `ocd` release。Caddy 使用独立的 `elliothux/open-compute-caddy` 源码 submodule、Release 与
 [`caddy.lock.json`](../../packages/runtime/caddy.lock.json)，不与 `ocd` 产品 Release 混用。
-平台无关的 Pyodide `314.0.6_2026-08-17_6` Cap'n Proto bundle 以固定 gzip 保存在
+平台无关的 Pyodide `314.0.6_2026-08-17_13` Cap'n Proto bundle 以固定 gzip 保存在
 `share/pyodide/` 并由同一 lock 记录压缩与解压 SHA-256；它同样通过 Git LFS 进入构建输入。
 
 macOS 的文档解析功能完整保留，但解析子进程尚无可强制执行的内存硬上限。
@@ -124,7 +124,7 @@ ocd（用户下载的唯一文件）
   ├─ OCD_DIR/cache/packages/<payload-sha256>/
   │    ├─ workerd
   │    ├─ caddy
-  │    ├─ pyodide-bundle-cache/pyodide_314.0.6_2026-08-17_6.capnp.bin
+  │    ├─ pyodide-bundle-cache/pyodide_314.0.6_2026-08-17_13.capnp.bin
   │    └─ runtime/{workerd.lock.json,config.capnp,dist/...}
   ├─ INSTANCE_DIR/runtime/config.*           # 每实例编译配置、lease 与 staging
   ├─ INSTANCE_DIR/tessdata/<contract-sha256>/ # OCR 语言资产，逐项复验

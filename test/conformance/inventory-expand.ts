@@ -95,6 +95,7 @@ interface ExpandState {
   added: number;
   surface: boolean;
   includeStatic: boolean;
+  staticOverride?: boolean;
   optionalOverride?: boolean;
   readonlyOverride?: boolean;
   allowedMembers?: ReadonlySet<string>;
@@ -312,7 +313,10 @@ function pushMember(
   state.seen.add(node);
   state.added += 1;
   state.surface = true;
-  const isStatic = flags?.static ?? hasModifier(node, ModifierFlags.Static);
+  const isStatic =
+    flags?.static ??
+    state.staticOverride ??
+    hasModifier(node, ModifierFlags.Static);
   state.members.push({
     product: memberProduct(state.symbol, member, state.product),
     symbol: state.symbol,
@@ -381,11 +385,13 @@ function expandHeritage(
   if (statement.heritageClauses === undefined) return;
   for (const clause of statement.heritageClauses) {
     if (clause.token !== SyntaxKind.ExtendsKeyword) continue;
-    state.surface = true;
     runWith(state, { includeStatic: false }, () => {
       for (const type of clause.types) {
         const name = entityNameText(type.expression);
-        if (name !== undefined) expandReference(state, name);
+        // An inherited declaration can be an empty compatibility shim. Still flag
+        // unresolved heritage so the inventory cannot silently drop unknown members.
+        if (name === undefined || !expandReference(state, name))
+          state.surface = true;
       }
     });
   }
@@ -533,15 +539,13 @@ function expandDeclarationShape(
   statement: Statement,
 ): void {
   if (isInterfaceDeclaration(statement)) {
-    if (statement.members.length || statement.heritageClauses !== undefined)
-      state.surface = true;
+    if (statement.members.length) state.surface = true;
     expandTypeElements(state, [...statement.members]);
     expandHeritage(state, statement);
     return;
   }
   if (isClassDeclaration(statement)) {
-    if (statement.members.length || statement.heritageClauses !== undefined)
-      state.surface = true;
+    if (statement.members.length) state.surface = true;
     expandTypeElements(state, [...statement.members]);
     expandHeritage(state, statement);
     return;
@@ -592,16 +596,32 @@ export function expandTargetDeclaration(
       if (classifySymbol(qualified).class !== "target") continue;
       const exported =
         aliases.get(declaration.name.text) ?? declaration.name.text;
+      const type = declaration.type;
+      // DOMException moved its constructor and statics to a separate Web IDL value.
+      const constructorValue =
+        qualified === "DOMException" &&
+        type !== undefined &&
+        isTypeLiteralNode(type) &&
+        type.members.some(isConstructSignatureDeclaration) &&
+        index
+          .get(qualified)
+          ?.some((row) => isInterfaceDeclaration(row.statement));
+      const valueSymbol = constructorValue ? qualified : symbol;
       const state = createState(
         members,
-        memberProduct(symbol, exported, product),
-        symbol,
+        memberProduct(valueSymbol, exported, product),
+        valueSymbol,
         prefix,
         index,
         allowedMembers,
       );
       state.includeStatic = true;
-      pushMember(state, exported, "var", declaration);
+      if (constructorValue) {
+        state.staticOverride = true;
+        expandTypeElements(state, type.members);
+      } else {
+        pushMember(state, exported, "var", declaration);
+      }
       added += state.added;
       surface = true;
       names.push(qualified);

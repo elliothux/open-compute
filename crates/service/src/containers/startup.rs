@@ -74,11 +74,6 @@ impl ContainerService {
         {
             return Err(wire::invalid());
         }
-        if startup.instance_profile
-            == Some(open_compute_core::containers::ContainerInstanceProfile::Basic)
-        {
-            return Err(wire::invalid());
-        }
         if (startup.resources.is_some() && startup.instance_profile.is_some())
             || (startup.image.is_some() && startup.container_snapshot_id.is_some())
         {
