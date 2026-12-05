@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "package": "@open-compute/sdk",
-  "packageVersion": "0.4.0",
+  "packageVersion": "0.4.1",
   "surfaceDigest": "60274e822c1a67d4c4f894178bf9163aa5375bfaf1de8e0c94ba6724af407993",
   "authority": {
     "openapiRevision": "6ec8f104045b1c32c5f2e58975fb32f274d403a6",
