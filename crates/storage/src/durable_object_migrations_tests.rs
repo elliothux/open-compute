@@ -519,3 +519,255 @@ fn different_workers_can_migrate_the_same_class_name_without_resource_collisions
     }
     assert_ne!(namespaces[0], namespaces[1]);
 }
+
+#[test]
+fn failed_namespace_assignment_and_rollback_preserve_worker_scoped_resources() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = storage_config(&temp.path().join("data"));
+    let hardening = open_compute_core::config::HardeningConfig {
+        emergency_reserve_bytes: 1,
+        max_resources_per_kind: 5,
+        ..open_compute_core::config::HardeningConfig::default()
+    };
+    let storage =
+        PlatformStorage::bootstrap_with_hardening(&config, &hardening, &SystemClock).unwrap();
+    let account = storage.identity().instance_id;
+    let workers = WorkerRepository::new(storage.db());
+    let repository = DurableObjectRepository::new(&storage);
+    let worker = |name| {
+        workers
+            .create_worker(account, name, RequestId::generate(), 100, 100)
+            .unwrap()
+            .0
+            .id
+    };
+    let owner = worker("rollback-owner");
+    let neighbor = worker("rollback-neighbor");
+    let create = DurableObjectMigrationPlan {
+        new_sqlite_classes: vec!["Counter".into(), "Occupied".into(), "Retired".into()],
+        ..create_plan()
+    };
+    repository
+        .prepare_worker_migration(account, owner, &create, 101)
+        .unwrap();
+    let lookup =
+        |worker, class, tag| repository.namespace_for_worker_upload(account, worker, class, tag);
+    let counter = lookup(owner, "Counter", Some("v1")).unwrap();
+    let retired = lookup(owner, "Retired", Some("v1")).unwrap();
+    let v1 = insert_validating_version(&storage, account, owner, 102);
+    workers
+        .mark_ready_with_durable_object_migration(v1, owner, &create, 102)
+        .unwrap();
+    let retire = DurableObjectMigrationPlan {
+        declarative: false,
+        old_tag: Some("v1".into()),
+        new_tag: "v2".into(),
+        new_sqlite_classes: vec![],
+        renamed_classes: vec![],
+        deleted_classes: vec!["Retired".into()],
+    };
+    repository
+        .prepare_worker_migration(account, owner, &retire, 103)
+        .unwrap();
+    let v2 = insert_validating_version(&storage, account, owner, 104);
+    workers
+        .mark_ready_with_durable_object_migration(v2, owner, &retire, 104)
+        .unwrap();
+    let mut next = DurableObjectMigrationPlan {
+        declarative: false,
+        old_tag: Some("v2".into()),
+        new_tag: "v3".into(),
+        new_sqlite_classes: vec!["Retired".into(), "Fresh".into()],
+        renamed_classes: vec![DurableObjectClassRename {
+            from: "Counter".into(),
+            to: "Occupied".into(),
+        }],
+        deleted_classes: vec![],
+    };
+    assert_eq!(
+        repository
+            .prepare_worker_migration(account, owner, &next, 105)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ResourceNameConflict
+    );
+    assert!(lookup(owner, "Fresh", Some("v3")).is_err());
+    assert!(lookup(owner, "Retired", Some("v3")).is_err());
+    assert_eq!(
+        lookup(owner, "Counter", None).unwrap().resource.id,
+        counter.resource.id
+    );
+
+    let neighbor_plan = DurableObjectMigrationPlan {
+        new_tag: "v3".into(),
+        new_sqlite_classes: vec!["Fresh".into()],
+        ..create_plan()
+    };
+    repository
+        .prepare_worker_migration(account, neighbor, &neighbor_plan, 106)
+        .unwrap();
+    let neighbor_fresh = lookup(neighbor, "Fresh", Some("v3")).unwrap().resource.id;
+
+    next.renamed_classes[0].to = "Renamed".into();
+    let missing_delete = DurableObjectMigrationPlan {
+        deleted_classes: vec!["Missing".into()],
+        ..next.clone()
+    };
+    let over_quota = DurableObjectMigrationPlan {
+        new_sqlite_classes: vec!["Retired".into(), "Fresh".into(), "Excess".into()],
+        ..next.clone()
+    };
+    assert_eq!(
+        repository
+            .prepare_worker_migration(account, owner, &over_quota, 107)
+            .unwrap_err()
+            .code(),
+        ErrorCode::QuotaExceeded
+    );
+    assert_eq!(
+        repository
+            .prepare_worker_migration(account, owner, &missing_delete, 107)
+            .unwrap_err()
+            .code(),
+        ErrorCode::DoNamespaceNotFound
+    );
+    assert!(lookup(owner, "Fresh", Some("v3")).is_err());
+    assert!(lookup(owner, "Retired", Some("v3")).is_err());
+    assert_eq!(
+        lookup(owner, "Counter", None).unwrap().resource.id,
+        counter.resource.id
+    );
+
+    for now in [107, 108] {
+        repository
+            .prepare_worker_migration(account, owner, &next, now)
+            .unwrap();
+    }
+    assert_eq!(
+        lookup(owner, "Retired", Some("v3")).unwrap().resource.id,
+        retired.resource.id
+    );
+    let fresh = lookup(owner, "Fresh", Some("v3")).unwrap().resource.id;
+    assert_ne!(fresh, neighbor_fresh);
+    assert_eq!(
+        lookup(owner, "Renamed", Some("v3")).unwrap().resource.id,
+        counter.resource.id
+    );
+
+    let v3 = insert_validating_version(&storage, account, owner, 109);
+    for wrong_plan in [
+        DurableObjectMigrationPlan {
+            new_sqlite_classes: vec!["Retired".into()],
+            ..next.clone()
+        },
+        DurableObjectMigrationPlan {
+            new_sqlite_classes: vec!["Retired".into(), "Fresh".into(), "Missing".into()],
+            ..next.clone()
+        },
+        missing_delete,
+    ] {
+        assert_eq!(
+            workers
+                .mark_ready_with_durable_object_migration(v3, owner, &wrong_plan, 110)
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceInvariantViolation
+        );
+    }
+    assert_eq!(
+        lookup(owner, "Fresh", Some("v3")).unwrap().resource.id,
+        fresh
+    );
+    repository
+        .rollback_worker_migration(owner, "v3", 111)
+        .unwrap();
+    drop(storage);
+
+    let hardening = open_compute_core::config::HardeningConfig {
+        emergency_reserve_bytes: 1,
+        max_resources_per_kind: 5,
+        ..open_compute_core::config::HardeningConfig::default()
+    };
+    let storage =
+        PlatformStorage::bootstrap_with_hardening(&config, &hardening, &SystemClock).unwrap();
+    let workers = WorkerRepository::new(storage.db());
+    let repository = DurableObjectRepository::new(&storage);
+    assert_eq!(
+        workers
+            .get_worker_version(account, owner, v3)
+            .unwrap()
+            .state,
+        crate::worker_repository::VersionState::Validating
+    );
+    assert_eq!(
+        repository
+            .current_worker_migration(owner)
+            .unwrap()
+            .unwrap()
+            .version_id,
+        v2
+    );
+    let reused_tag = DurableObjectMigrationPlan {
+        old_tag: Some("v2".into()),
+        ..create
+    };
+    assert_eq!(
+        repository
+            .prepare_worker_migration(account, owner, &reused_tag, 112)
+            .unwrap_err()
+            .code(),
+        ErrorCode::IdempotencyConflict
+    );
+    assert_eq!(
+        repository
+            .validate_worker_migration_version(owner, v3, &reused_tag)
+            .unwrap_err()
+            .code(),
+        ErrorCode::IdempotencyConflict
+    );
+    let restored = repository
+        .namespace_for_worker_upload(account, owner, "Counter", None)
+        .unwrap();
+    assert_eq!(restored.resource.id, counter.resource.id);
+    assert_eq!(
+        restored.namespace_storage_key,
+        counter.namespace_storage_key
+    );
+    let states = storage
+        .db()
+        .with_read(|conn| {
+            let state = |id| {
+                conn.query_row(
+                    "SELECT r.state, n.lifecycle_state FROM resources r
+                 LEFT JOIN do_namespaces n ON n.resource_id = r.id WHERE r.id = ?1",
+                    [id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .unwrap()
+            };
+            Ok([
+                state(retired.resource.id),
+                state(fresh),
+                state(neighbor_fresh),
+            ])
+        })
+        .unwrap();
+    assert_eq!(
+        states
+            .each_ref()
+            .map(|(resource, namespace)| (resource.as_str(), namespace.as_deref())),
+        [
+            ("ready", Some("retired")),
+            ("tombstoned", None),
+            ("ready", Some("pending"))
+        ]
+    );
+    assert_eq!(
+        repository
+            .namespace_for_worker_upload(account, neighbor, "Fresh", Some("v3"))
+            .unwrap()
+            .resource
+            .id,
+        neighbor_fresh
+    );
+}

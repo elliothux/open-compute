@@ -52,6 +52,9 @@ pub(super) async fn interactive_instance_setup(
             binary.parent().unwrap().join("test-ocd"),
         );
     }
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        process.env("LLVM_PROFILE_FILE", profile);
+    }
     let child = process.spawn().unwrap();
     let mut master = fs::File::from(master);
     let answers: &[u8] = if confirm {

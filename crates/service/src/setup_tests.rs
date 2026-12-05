@@ -695,3 +695,324 @@ fn interactive_user_defaults_with_start_service() {
     execute_plan(&plan, temp.path(), &fake, &mut Vec::new()).unwrap();
     assert!(!fake.installed().is_empty());
 }
+
+#[test]
+fn setup_directory_tree_rejects_unowned_leaf_and_blocked_parent() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new().unwrap();
+    let outside = temp.path().join("operator");
+    fs::create_dir(&outside).unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+    let sentinel = outside.join("keep");
+    fs::write(&sentinel, b"operator data").unwrap();
+    let link = temp.path().join("alias");
+    symlink(&sentinel, &link).unwrap();
+    for scope in [ServiceScope::User, ServiceScope::System] {
+        let error = ensure_dir_tree(&link, scope).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PathInvalid);
+        assert_eq!(
+            error.message().contains("sudo ocd setup"),
+            scope == ServiceScope::System,
+        );
+    }
+    for (path, diagnostic) in [
+        (PathBuf::new(), "setup directory path is empty"),
+        (sentinel.join("child"), "failed to create a setup directory"),
+    ] {
+        let error = ensure_dir_tree(&path, ServiceScope::User).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PathInvalid);
+        assert_eq!(error.message(), diagnostic);
+    }
+    let blocked = sentinel.join("child");
+    assert_eq!(
+        refuse_nonempty_data(&blocked).unwrap_err().message(),
+        "cannot inspect setup data directory",
+    );
+    assert_eq!(
+        refuse_existing(&blocked, "setup target")
+            .unwrap_err()
+            .message(),
+        "failed to inspect a setup target path",
+    );
+    create_dir_mapped(&outside, ServiceScope::System).unwrap();
+    assert_eq!(fs::read_link(&link).unwrap(), sentinel);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"operator data");
+    assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o755);
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+}
+
+#[test]
+fn setup_publication_rolls_back_on_invalid_source_or_destination() {
+    let temp = TempDir::new().unwrap();
+    let (options, _) = test_options(&temp);
+    let mut plan = plan_yes(&options);
+    let missing_stage = temp.path().join("missing/stage");
+    let error = prepare_staging(
+        &plan,
+        &missing_stage,
+        &plan.secrets_dir.join("deployer.token"),
+        &plan.secrets_dir.join("read-only.token"),
+        &plan.secrets_dir.join("master.key"),
+        &plan.data_dir.join("objects"),
+        temp.path(),
+    )
+    .unwrap_err();
+    assert_eq!(error.message(), "failed to exclusive-create a setup file");
+    assert!(!missing_stage.exists());
+    let admin = temp.path().join("admin.token");
+    let deployer = temp.path().join("deployer.token");
+    let reader = temp.path().join("read-only.token");
+    let unowned = temp.path().join("keep");
+    fs::write(&unowned, b"operator data").unwrap();
+    plan.config_path = PathBuf::new();
+
+    for (index, (destination, diagnostic)) in [
+        (
+            temp.path().join("missing/read-only.token"),
+            "failed to exclusive-create a setup file",
+        ),
+        (reader.clone(), "failed to publish a setup file"),
+        (reader, "setup config path must name a regular file"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let stage = temp.path().join(format!("stage-{index}"));
+        let staged_keys = stage.join("secrets");
+        fs::create_dir_all(&staged_keys).unwrap();
+        for name in ["admin.token", "deployer.token"] {
+            fs::write(staged_keys.join(name), b"staged").unwrap();
+        }
+        let source = staged_keys.join("read-only.token");
+        if index == 1 {
+            fs::create_dir(&source).unwrap();
+        } else {
+            fs::write(&source, b"staged").unwrap();
+        }
+        let error = publish_exclusive(&plan, &stage, &staged_keys, &admin, &deployer, &destination)
+            .unwrap_err();
+        assert_eq!(error.message(), diagnostic);
+        assert!(!admin.exists() && !deployer.exists() && !destination.exists());
+        assert_eq!(fs::read(&unowned).unwrap(), b"operator data");
+    }
+
+    let registry = InstanceRegistry::with_roots(plan.system_registry_root, plan.user_registry_root);
+    let owned = exclusive_write_bytes(&admin, b"owned", 0o600, plan.scope).unwrap();
+    let staged_keys = temp.path().join("stage-1/secrets");
+    let error = rollback_pre_start(
+        &[
+            owned,
+            temp.path().join("already-absent"),
+            staged_keys.clone(),
+        ],
+        None,
+        false,
+        &registry,
+        &FakeServiceManager::default(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.message(),
+        "failed to remove published setup files during rollback"
+    );
+    assert!(staged_keys.is_dir());
+    assert!(!admin.exists());
+    assert_eq!(fs::read(&unowned).unwrap(), b"operator data");
+}
+
+// Run the hook once for each setup output line, even when a line uses several format arguments.
+struct SetupOutput<F>(F);
+
+impl<F: FnMut(std::fmt::Arguments<'_>) -> std::io::Result<()>> Write for SetupOutput<F> {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        unreachable!("setup writes formatted output")
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn write_fmt(&mut self, args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+        (self.0)(args)
+    }
+}
+
+#[test]
+fn setup_execute_removes_owned_staging_and_preserves_late_symlinks() {
+    use std::os::unix::{ffi::OsStringExt, fs::symlink};
+
+    for (case, expected) in [
+        ("invalid-name", ErrorCode::ConfigPathInvalid),
+        ("publication", ErrorCode::PathInvalid),
+        ("bootstrap", ErrorCode::PathInvalid),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let (options, _) = test_options(&temp);
+        let mut plan = plan_yes(&options);
+        plan.start_service = false;
+        let operator = temp.path().join("operator");
+        fs::create_dir(&operator).unwrap();
+        let sentinel = operator.join("keep");
+        fs::write(&sentinel, b"retain").unwrap();
+        if case == "invalid-name" {
+            plan.config_path
+                .set_file_name(std::ffi::OsString::from_vec(vec![0xff]));
+        }
+        let blocker = match case {
+            "publication" => Some(plan.config_path.clone()),
+            "bootstrap" => Some(plan.data_dir.join("platform.lock")),
+            _ => None,
+        };
+        let manager = FakeServiceManager::default();
+        let mut output = SetupOutput(|_: std::fmt::Arguments<'_>| {
+            if let Some(path) = &blocker {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                symlink(&operator, path).unwrap();
+            }
+            Ok(())
+        });
+
+        let error = execute_plan(&plan, temp.path(), &manager, &mut output).unwrap_err();
+        assert_eq!(error.code(), expected, "{case}: {error:?}");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"retain");
+        assert_eq!(fs::read_dir(&operator).unwrap().count(), 1);
+        if let Some(path) = &blocker {
+            assert_eq!(fs::read_link(path).unwrap(), operator);
+        }
+        if case != "publication" {
+            assert!(!plan.config_path.exists());
+        }
+        assert!(!plan.user_registry_root.join("keys/admin.token").exists());
+        assert!(!plan.user_registry_root.join("ocd.toml").exists());
+        assert_eq!(
+            fs::read_dir(plan.user_registry_root.join("tmp"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(fs::read_dir(&plan.secrets_dir).unwrap().count(), 0);
+        assert!(manager.installed().is_empty() && manager.started().is_empty());
+    }
+}
+
+#[test]
+fn setup_execute_output_failure_respects_publication_boundary() {
+    for failure_line in 1..=3 {
+        let temp = TempDir::new().unwrap();
+        let (options, config) = test_options(&temp);
+        let mut plan = plan_yes(&options);
+        plan.start_service = false;
+        let unowned = temp.path().join("operator-notes");
+        fs::write(&unowned, b"retain").unwrap();
+        let manager = FakeServiceManager::default();
+        let mut lines = Vec::new();
+        let mut output = SetupOutput(|args: std::fmt::Arguments<'_>| {
+            lines.push(args.to_string());
+            if lines.len() == failure_line {
+                return Err(std::io::Error::other("setup output closed"));
+            }
+            Ok(())
+        });
+        let error = execute_plan(&plan, temp.path(), &manager, &mut output).unwrap_err();
+        assert_eq!(
+            error.code(),
+            ErrorCode::Internal,
+            "{failure_line}: {error:?}"
+        );
+        assert_eq!(error.message(), "failed to write setup output");
+        assert_eq!(lines.len(), failure_line);
+        let registry =
+            InstanceRegistry::with_roots(plan.system_registry_root, plan.user_registry_root);
+        let records = registry.list_scope(plan.scope).unwrap();
+        if failure_line == 1 {
+            assert!(!config.exists() && !plan.data_dir.exists());
+            assert!(records.is_empty() && manager.installed().is_empty());
+        } else {
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].config_path(), config.canonicalize().unwrap());
+            assert!(plan.data_dir.join("control.sqlite").is_file());
+            assert_eq!(manager.installed(), [plan.scope]);
+        }
+        assert!(manager.started().is_empty());
+        assert_eq!(fs::read(&unowned).unwrap(), b"retain");
+    }
+}
+
+#[test]
+fn setup_staging_recovery_keeps_entries_with_unproven_ownership() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new().unwrap();
+    let (options, _) = test_options(&temp);
+    let root = &options.roots.user_registry_root;
+    let tmp = root.join("tmp");
+    fs::create_dir_all(root).unwrap();
+    fs::write(&tmp, b"operator file").unwrap();
+    let manager = FakeServiceManager::default();
+    let mut out = Vec::new();
+    let error = execute_plan(&plan_yes(&options), temp.path(), &manager, &mut out).unwrap_err();
+    assert_eq!(error.message(), "failed to inspect OCD temporary directory");
+    assert_eq!(fs::read(&tmp).unwrap(), b"operator file");
+    assert!(out.is_empty() && !options.config_path.exists() && !options.roots.data_dir.exists());
+
+    fs::remove_file(&tmp).unwrap();
+    fs::create_dir(&tmp).unwrap();
+    let operator = temp.path().join("operator");
+    fs::write(&operator, b"retain").unwrap();
+    let marker = format!("{SETUP_STAGING_MARKER}compute.toml\n");
+    let oversized = "x".repeat(513);
+    for (body, entry) in [
+        (oversized.as_str(), None),
+        ("unrecognized marker\n", None),
+        ("open-compute setup staging\n../compute.toml\n", None),
+        (&marker, Some("compute.toml")),
+        (&marker, Some("unexpected")),
+    ] {
+        let stage = tmp.join(format!(".ocd-setup-staging-{}", Uuid::now_v7()));
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join(".owner"), body).unwrap();
+        if let Some(name) = &entry {
+            symlink(&operator, stage.join(name)).unwrap();
+        }
+        recover_setup_staging(root).unwrap();
+        assert_eq!(fs::read_to_string(stage.join(".owner")).unwrap(), body);
+        if let Some(name) = entry {
+            assert_eq!(fs::read_link(stage.join(name)).unwrap(), operator);
+        }
+    }
+    assert_eq!(fs::read(&operator).unwrap(), b"retain");
+    assert!(manager.installed().is_empty());
+}
+
+#[test]
+fn setup_ownership_rejects_a_symlink_root_and_missing_ancestor() {
+    let temp = TempDir::new().unwrap();
+    let (options, _) = test_options(&temp);
+    let operator = temp.path().join("operator");
+    fs::create_dir(&operator).unwrap();
+    let sentinel = operator.join("keep");
+    fs::write(&sentinel, b"retain").unwrap();
+    fs::create_dir_all(options.roots.data_dir.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&operator, &options.roots.data_dir).unwrap();
+    let service_user = crate::service_manager::SystemServiceUser {
+        name: "test-user".to_owned(),
+        uid: rustix::process::getuid().as_raw(),
+        gid: rustix::process::getgid().as_raw(),
+    };
+    let error =
+        assign_initialized_data_ownership(&options.roots.data_dir, &service_user).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::PathInvalid);
+    assert!(error.message().contains("refusing ownership transfer"));
+    let error = assign_scoped_ancestors(
+        &options.roots.system_registry_root,
+        &options.config_path,
+        &service_user,
+    )
+    .unwrap_err();
+    assert_eq!(error.message(), "system OCD root is unavailable");
+    assert_eq!(fs::read_link(&options.roots.data_dir).unwrap(), operator);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"retain");
+    assert_eq!(fs::read_dir(&operator).unwrap().count(), 1);
+    assert!(!options.roots.system_registry_root.exists());
+}
