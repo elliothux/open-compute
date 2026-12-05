@@ -151,6 +151,19 @@ Profiles keep model facts reusable without making them implicit. Dimensions, max
 
 `cohere_rerank_v2` sends the fixed Cohere v2 shape with `top_n`. `rerank_v1` sends the shared `/v1/rerank` subset without `top_n`; both require a complete `results[{index,relevance_score}]` response. `max_provider_request_bytes` and `max_provider_response_bytes` bound embeddings, chat, rewrite, and rerank bodies.
 
+The [AssetFeed reranker](https://assetfeed.com/models/reranker) takes the `rerank_v1` request and returns `results[{index, relevance_score}]`. Create an API key at <https://assetfeed.com/api-keys> and export it as `ASSETFEED_API_KEY`:
+
+```toml
+[ai.backends.assetfeed-rerank]
+protocol = "rerank_v1"
+endpoint = "https://api.assetfeed.com/api/v1/models/rerank"
+auth = { kind = "bearer", secret = { env = "ASSETFEED_API_KEY" } }
+
+[ai.reranking_models."assetfeed/rerank"]
+backend = "assetfeed-rerank"
+remote_model = "assetfeed/assetfeed-rerank-v1"
+```
+
 ## `[data]`: platform state and lock
 
 `[data]` is required, and `path` is required inside it. The runtime never infers a data directory from the config filename, its parent, or an `instances/` directory:
