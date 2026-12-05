@@ -279,7 +279,7 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
         assert_eq!(
             catalog.get(instance, id).unwrap().resource.state,
             ResourceState::Creating
-        )
+        );
     };
     assert_creating();
     assert!(!live.exists());

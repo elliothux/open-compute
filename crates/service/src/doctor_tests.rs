@@ -306,7 +306,7 @@ fn assert_diagnostic<'a>(
         .find(|check| check.name == name)
         .unwrap_or_else(|| panic!("missing diagnostic {name}"));
     assert_eq!(check.status, status, "{check:?}");
-    assert_eq!(check.code, code.map(|code| code.as_str()), "{check:?}");
+    assert_eq!(check.code, code.map(ErrorCode::as_str), "{check:?}");
     check
 }
 
