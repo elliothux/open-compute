@@ -818,6 +818,15 @@ test("release assembly requires and describes the exact three native executables
     workerd: "v1.20260830.1",
     workerdLockSha256: "a".repeat(64),
   };
+  const upstreamLock = JSON.parse(
+    await readFile(
+      new URL(
+        "../openapi/upstream/cloudflare-openapi.lock.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
   const sdkReport = {
     schemaVersion: 1,
     package: "@open-compute/sdk",
@@ -827,7 +836,7 @@ test("release assembly requires and describes the exact three native executables
     tarballIntegrity: "sha512-cdkovenkZmV2ZGVk",
     surfaceDigest: "c".repeat(64),
     openapiRevision: "d".repeat(40),
-    cloudflareSdkVersion: "7.3.0",
+    cloudflareSdkVersion: upstreamLock.cloudflareSdk.version,
     files: ["package/package.json"],
   };
   assert.deepEqual(parseSdkPackageReport(sdkReport), sdkReport);
@@ -921,7 +930,7 @@ test("release assembly requires and describes the exact three native executables
       tarballIntegrity: "sha512-cdkovenkZmV2ZGVk",
       surfaceDigest: "c".repeat(64),
       openapiRevision: "d".repeat(40),
-      cloudflareSdkVersion: "7.3.0",
+      cloudflareSdkVersion: upstreamLock.cloudflareSdk.version,
     });
     assert.deepEqual(
       manifest.artifacts.map((artifact) => [artifact.target, artifact.glibc]),

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "sourceDigest": "aaea9f0787e421e575da3b012ad0223c0eb887edd51653860f927979a2899a19",
+  "sourceDigest": "97d2caac375089b3e5d41d0ebae88db4a3435d87b2bbaf588190aaf0d85c8fba",
   "sourceDigestScope": "tracked production, test, toolchain, manifest, and embedded runbook inputs; excludes rule files, .agents/**, .claude/**, other docs, generated Python caches, and test/conformance/baseline.json",
   "workerdLockSha256": "f9deb5f10814217311b36d174499c66fe2001b643c524aaa0bde0fab91915552",
   "workerd": {
@@ -20,7 +20,7 @@
     "gitHead": "d37a9a309131fec5c6c3a6ea6db15fe42904cd6a",
     "packageSha256": "a35b78f3d4d6c8d7f980a92ca4effd5510f18c2d6364145f62d0aee2014b9aef",
     "astSha256": "6f7954aea43db25769c34591bf88c329af3bdd1afd7192ac4a201f671e6e2c65",
-    "lockSha256": "01515f267e23d386bc87284368e42631a3c9e7d8abd18e883d456ac7addc1b95",
+    "lockSha256": "cbd27422e68dc189473590b4abb53857830bd6d0c5aeef872a6b99c1e2b4a50f",
     "indexSha256": "6a8ef7e49684ca1bb00b9ee9af4f53b75c560e694b3f9c28392e9fbeca80ff5d"
   },
   "workersSdk": {

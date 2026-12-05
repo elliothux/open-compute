@@ -851,9 +851,9 @@ jobs:
     env:
       # Authorizes product-scope writes only on these disposable hosted OS fixtures.
       OPEN_COMPUTE_INSTALL_TEST_DISPOSABLE: "1"
-      # Breaking pre-1.0 changes must declare both a code and release-note reason.
-      UPGRADE_REJECT_CODE: "MIGRATION_FAILED"
-      UPGRADE_REJECT_REASON: "0.4.0 changes the immutable Worker loader schema; instances retaining older executable Worker versions require a separate fresh installation, explicit data transfer and redeployment."
+      # 0.4.0 and 0.4.1 both use loader schema 2. Verify tenant data and Workers upgrade.
+      UPGRADE_REJECT_CODE: ""
+      UPGRADE_REJECT_REASON: ""
     steps:
       - uses: actions/checkout@v7
         with:
