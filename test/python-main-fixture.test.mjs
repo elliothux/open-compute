@@ -257,7 +257,7 @@ test("cf captures a prebuilt Python protocol fixture through its real version up
   await mkdir(base, { recursive: true });
   const root = await mkdtemp(join(base, "cf-"));
   const project = join(root, "project");
-  const output = join(project, ".cloudflare/output/v0");
+  const output = join(project, ".cloudflare/output/v1");
   const worker = join(output, "workers/default");
   const bundle = join(worker, "bundle");
   const input = await upload();
@@ -319,7 +319,7 @@ test("cf captures a prebuilt Python protocol fixture through its real version up
     await readFile(join(result, "manifest.json"), "utf8"),
   );
   assert.equal(recorded.producer, "cf workers versions create --prebuilt");
-  assert.equal(recorded.cf, "1.0.0-beta.21");
+  assert.equal(recorded.cf, "1.0.0-rc.7");
   assert.equal(recorded.metadata.main_module, "main.py");
   assert.equal(recorded.modules.length, 4);
   const bindings = Object.fromEntries(
@@ -335,7 +335,7 @@ test("cf captures a prebuilt Python protocol fixture through its real version up
   assert.equal(sha256(multipart), recorded.sha256);
   assert.equal(
     recorded.modules.find((m) => m.name === "greeting/message.json").uploadName,
-    "./greeting/message.json",
+    "greeting/message.json",
   );
   await rm(root, { recursive: true }); // Failure preserves the owned input and diagnostics.
 });

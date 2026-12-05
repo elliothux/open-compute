@@ -656,25 +656,22 @@ fn redacted_url(raw: &str) -> String {
     }
     url.set_username("").ok();
     url.set_password(None).ok();
-    let path = url
-        .path_segments()
-        .map(|parts| {
-            parts
-                .map(|part| {
-                    if part.len() >= 24
-                        && part
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-                    {
-                        "REDACTED".to_owned()
-                    } else {
-                        part.to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("/")
-        })
-        .unwrap_or_default();
+    let path = url.path_segments().map_or_default(|parts| {
+        parts
+            .map(|part| {
+                if part.len() >= 24
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                {
+                    "REDACTED".to_owned()
+                } else {
+                    part.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    });
     url.set_path(&format!("/{path}"));
     url.into()
 }

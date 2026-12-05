@@ -22,7 +22,7 @@
     "react-server-dom-webpack": "19.2.7",
     "vinext": "1.0.0-beta.8",
     "vite": "8.3.0",
-    "@cloudflare/workers-types": "5.20260930.2",
+    "@cloudflare/workers-types": "5.20261201.1",
     "@playwright/test": "1.62.1",
     "@types/react": "19.2.16",
     "@types/react-dom": "19.2.3",
@@ -34,7 +34,7 @@
     "compatibilityDate": "2026-09-08",
     "compatibilityFlags": ["nodejs_compat"]
   },
-  "rootLockSha256": "d7e5d650a833b02e963c5f1e81a2e7dc08432897091f9bfa3ef47219f816a1ee",
+  "rootLockSha256": "01515f267e23d386bc87284368e42631a3c9e7d8abd18e883d456ac7addc1b95",
   "fixtureTreeSha256": "d0de9671c5a5e39a47dfa8a7761dce8f9e4c0244badcb77076cad7d38fb0be7a",
   "casesSha256": "da8016338267ddb8be6fb9d35d9d85ad83271d8f28ee6e4b11b2967844b6b4e3",
   "browser": {

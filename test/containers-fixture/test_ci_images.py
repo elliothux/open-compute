@@ -78,7 +78,7 @@ class ImageWorkflowTests(unittest.TestCase):
                 self.assertNotRegex(source, r'\bmbx\b|MBX_|mr-boxington|rust-cache-backend')
         setup = (ROOT / '.github/actions/setup-open-compute/action.yml').read_text()
         self.assertNotIn('Intel', setup)
-        self.assertIn('toolchain: 1.98.0', setup)
+        self.assertIn('toolchain: 1.100.1', setup)
         self.assertIn('Cache Cargo downloads', setup)
         self.assertIn('cargo build --locked', (ROOT / 'test/gateway/runtime.Dockerfile').read_text())
 

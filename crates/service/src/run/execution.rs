@@ -144,8 +144,7 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
                 .config
                 .external_ingress
                 .as_ref()
-                .map(|external| external.hostnames.clone())
-                .unwrap_or_default(),
+                .map_or_default(|external| external.hostnames.clone()),
             opts.external_ingress_bound.clone(),
         );
     record(&opts, "listen");

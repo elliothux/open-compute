@@ -174,27 +174,23 @@
   "sdkExcludedOperations": [
     {
       "operation": "PUT /accounts/{account_id}/r2/buckets/{bucket_name}",
-      "reason": "the pinned official cloudflare@7.3.0 SDK does not implement r2-create-bucket-by-name; every SDK method must delegate to an official implementation, so this otherwise supported route stays outside the SDK surface"
-    },
-    {
-      "operation": "PATCH /accounts/{account_id}/ai-search/namespaces/{namespace}/instances/{id}",
-      "reason": "the pinned official cloudflare@7.3.0 SDK does not implement ai-search-instance-move; every SDK method must delegate to an official implementation, so this otherwise supported route stays outside the SDK surface"
+      "reason": "cloudflare@7.5.0 creates buckets with POST /accounts/{account_id}/r2/buckets and has no method for this PUT route."
     },
     {
       "operation": "POST /accounts/{account_id}/ai-search/namespaces/{namespace}/instances/{id}/purge_cache",
-      "reason": "the pinned official cloudflare@7.3.0 SDK does not implement ai-search-instance-purge-cache; every SDK method must delegate to an official implementation, so this otherwise supported route stays outside the SDK surface"
+      "reason": "cloudflare@7.5.0 has no AI Search instance cache purge method."
     },
     {
       "operation": "GET /accounts/{account_id}/containers/me",
-      "reason": "The fixed cloudflare@7.3.0 SDK has no Container management method for this cf-observed route; use the qualified cf deployment flow. The tenant runtime API is independent of SDK management coverage."
+      "reason": "cloudflare@7.5.0 has no method for the cf-observed GET /containers/me request."
     },
     {
       "operation": "GET /accounts/{account_id}/containers/applications/{application_id}/rollouts",
-      "reason": "The fixed cloudflare@7.3.0 SDK has no Container management method for this cf-observed route; use the qualified cf deployment flow. The tenant runtime API is independent of SDK management coverage."
+      "reason": "cloudflare@7.5.0 can create a rollout with POST but has no method to list rollouts with GET."
     },
     {
       "operation": "GET /accounts/{account_id}/containers/applications/{application_id}/rollouts/{rollout_id}",
-      "reason": "The fixed cloudflare@7.3.0 SDK has no Container management method for this cf-observed route; use the qualified cf deployment flow. The tenant runtime API is independent of SDK management coverage."
+      "reason": "cloudflare@7.5.0 has no method to get a rollout by ID."
     }
   ],
   "supportedWithDeviationOperations": [

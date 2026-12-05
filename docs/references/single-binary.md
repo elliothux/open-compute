@@ -8,7 +8,7 @@ R26 的四平台原生资格与不可变 Release 的 10 项资产校验已通过
 四个平台的 gzip 由 workerd fork 的 GitHub Release 托管，lock 固定 URL、archive/binary digest 与构建身份；macOS Intel
 仍不进入官方 `ocd` release。Caddy 使用独立的 `elliothux/open-compute-caddy` 源码 submodule、Release 与
 [`caddy.lock.json`](../../packages/runtime/caddy.lock.json)，不与 `ocd` 产品 Release 混用。
-平台无关的 Pyodide `314.0.6_2026-08-17_6` Cap'n Proto bundle 以固定 gzip 保存在
+平台无关的 Pyodide `314.0.6_2026-08-17_13` Cap'n Proto bundle 以固定 gzip 保存在
 `share/pyodide/` 并由同一 lock 记录压缩与解压 SHA-256；它同样通过 Git LFS 进入构建输入。
 
 macOS 的文档解析功能完整保留，但解析子进程尚无可强制执行的内存硬上限。
@@ -45,14 +45,14 @@ TS 源码、Bun、Node、Rolldown、用户 bundle、数据库、master key、S3 
 授权边界见根 [AGENTS.md](../../AGENTS.md#working-here)。复用已验证输入，下载和发行包装须有明确授权；
 它们不属于默认本地检查。打包/部署确认所需信息见[发布流程](releasing.md)。
 
-构建机器需要 Rust 1.98、Bun 1.3.14、Git LFS 和锁定的 workspace 依赖。
+构建机器需要 Rust 1.100.1、Bun 1.3.14、Git LFS 和锁定的 workspace 依赖。
 每个目标嵌入自己的 archive；不能把一个二进制横跨 OS/CPU 使用。
 当前正式目标为 Darwin ARM64、Linux GNU ARM64/x64。
 
 ### Windows 和 macOS Intel 手动编译
 
 这两个平台不进入官方 `ocd` release 矩阵，也不会出现在 GitHub Release。维护者需要在目标机安装
-Rust 1.98、Bun 1.3.14 和 Git LFS，按 lock 显式准备匹配输入，再完成 `ocd` 编译、启动与 Gate 验证。
+Rust 1.100.1、Bun 1.3.14 和 Git LFS，按 lock 显式准备匹配输入，再完成 `ocd` 编译、启动与 Gate 验证。
 macOS Intel 可使用 lock 中的 `darwin-x64` archive。Windows 需要使用适用的 Rust target
 和本机编译的 workerd；仓库不提供 Windows 的预构建 archive、交叉编译配置或兼容性保证。
 
@@ -124,7 +124,7 @@ ocd（用户下载的唯一文件）
   ├─ OCD_DIR/cache/packages/<payload-sha256>/
   │    ├─ workerd
   │    ├─ caddy
-  │    ├─ pyodide-bundle-cache/pyodide_314.0.6_2026-08-17_6.capnp.bin
+  │    ├─ pyodide-bundle-cache/pyodide_314.0.6_2026-08-17_13.capnp.bin
   │    └─ runtime/{workerd.lock.json,config.capnp,dist/...}
   ├─ INSTANCE_DIR/runtime/config.*           # 每实例编译配置、lease 与 staging
   ├─ INSTANCE_DIR/tessdata/<contract-sha256>/ # OCR 语言资产，逐项复验

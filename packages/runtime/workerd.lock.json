@@ -1,98 +1,112 @@
 {
   "schemaVersion": 4,
-  "release": "v1.20260930.0-open-compute-r26.8c3699444",
-  "revision": "8c3699444017902d9079d14e61eb6e81410c8262",
-  "expectedVersionOutput": "workerd 2026-09-30",
+  "release": "v1.20261201.1-open-compute-r27.976935249",
+  "revision": "976935249a14daf08ef8bcc846695ae215611c12",
+  "expectedVersionOutput": "workerd 2026-12-01",
   "systemCompatibilityDate": "2026-09-08",
   "systemCompatibilityFlags": [
     "experimental",
     "service_binding_extra_handlers"
   ],
-  "binaryMaximumCompatibilityDate": "2026-10-07",
+  "binaryMaximumCompatibilityDate": "2026-12-15",
   "compatibilityCatalog": {
     "schemaVersion": 1,
-    "sha256": "a6a00dc87f3e246dbc29ee32a5ab06db2867ad165798b3f71b131cfc5c1281b4"
+    "sha256": "5164d3b3fc3a60c5ee2763ad0d5d3528c9e7da078aac65fed1fd5a18e3449668"
   },
   "processFlags": ["--experimental"],
   "pyodideBundle": {
-    "version": "314.0.6_2026-08-17_6",
-    "fileName": "pyodide_314.0.6_2026-08-17_6.capnp.bin",
-    "archiveName": "pyodide_314.0.6_2026-08-17_6.capnp.bin.gz",
-    "archiveSha256": "043d493bd89473409cdbf8504b0a35cdc31122b3effd87067cacbf19fa8e976b",
-    "bundleSha256": "3c3fd5a4179230e21e018e28b0e735e7c4abd8fe8e4ff39d2fd6bb2ea3a2e260"
+    "version": "314.0.6_2026-08-17_13",
+    "fileName": "pyodide_314.0.6_2026-08-17_13.capnp.bin",
+    "archiveName": "pyodide_314.0.6_2026-08-17_13.capnp.bin.gz",
+    "archiveSha256": "bba56d947f46bca4866c6c8aaad1e58485f5626f62124e93a39edee7d0b8c330",
+    "bundleSha256": "be7045d1b63520c23a26c4e895b77d5eedc53736db7bb45063caa3f8c8dc6a71"
   },
   "workersTypes": {
-    "version": "5.20260930.2",
-    "gitHead": "d99bc6b777e35d72d71c2f1fe2fd1db53284528a",
-    "packageSha256": "0488b340017b706e19e521b96cf28efe3732206acc322344c74c7e4cc3823250",
-    "astSha256": "c49a9c138ef23712f324432807840b7eec7cbcd696487ad9c42217015482be5b"
+    "version": "5.20261201.1",
+    "gitHead": "d37a9a309131fec5c6c3a6ea6db15fe42904cd6a",
+    "packageSha256": "a35b78f3d4d6c8d7f980a92ca4effd5510f18c2d6364145f62d0aee2014b9aef",
+    "astSha256": "6f7954aea43db25769c34591bf88c329af3bdd1afd7192ac4a201f671e6e2c65"
   },
   "workersSdk": {
-    "revision": "52b0dc0e99b5bbdb86c06ed53fb703048efc36cf",
-    "cfVersion": "1.0.0-beta.21",
-    "vitePluginVersion": "2.0.0-beta.sha-52b0dc0e9"
+    "revision": "b1e0183c6755fc52e9a09739ddf768d582cd4e99",
+    "cfVersion": "1.0.0-rc.7",
+    "vitePluginVersion": "2.0.0-rc.8"
   },
   "targets": {
     "darwin-arm64": {
       "archiveName": "workerd-darwin-arm64.gz",
-      "archiveSha256": "80f38e1126a379d04ddfcb04872d849543d8062933b29d87d4444e0db2004218",
-      "binarySha256": "95c97b801fb857378ccc7c25deccc4eec3242b9e893b5eb0c2e52b29fc5ab491",
-      "archiveUrl": "https://github.com/elliothux/workerd/releases/download/v1.20260930.0-open-compute-r26.8c3699444/workerd-darwin-arm64.gz"
+      "archiveSha256": "b3316b05d4f650bd6bf6bce0a4bdc81813be9ad5285ca4218646e7a4e74da340",
+      "binarySha256": "6b2ecd9391369e13dc9d0cd4d0587ca7b7dd80bdf492efd018236abaf019aede",
+      "archiveUrl": "https://github.com/elliothux/workerd/releases/download/v1.20261201.1-open-compute-r27.976935249/workerd-darwin-arm64.gz"
     },
     "darwin-x64": {
       "archiveName": "workerd-darwin-64.gz",
-      "archiveSha256": "d5fd79a0fd471cbac34a312bd5a570957d5b7f6d8cb6ba9912e714cc82fc2f22",
-      "binarySha256": "13af37cdb048c53929425260b107658305fd8af07bfdb27ab30ec7be1a4bbb80",
-      "archiveUrl": "https://github.com/elliothux/workerd/releases/download/v1.20260930.0-open-compute-r26.8c3699444/workerd-darwin-64.gz"
+      "archiveSha256": "d1924817502a2c77a7077aec9d7e7878bb208b29a9abd791de7d4ad10156e10d",
+      "binarySha256": "134e900d9ca7ab33bba264eeb3fc806963dd10aa6e2f378d73958750eadac6c4",
+      "archiveUrl": "https://github.com/elliothux/workerd/releases/download/v1.20261201.1-open-compute-r27.976935249/workerd-darwin-64.gz"
     },
     "linux-arm64": {
       "archiveName": "workerd-linux-arm64.gz",
-      "archiveSha256": "2514de54cc63ca92d94cacfc85ee64044666f0c5ea9a4c962ba750cf7ca3403b",
-      "binarySha256": "db3a9c8725204ca846380d36ed335cacf4816e2ad267f2bc8453a9ae203cb769",
-      "archiveUrl": "https://github.com/elliothux/workerd/releases/download/v1.20260930.0-open-compute-r26.8c3699444/workerd-linux-arm64.gz"
+      "archiveSha256": "2ca0cf095d767c88d2d83a4ade7fd4c13cb38d3b7a3d5abd4f28035e6708aa4a",
+      "binarySha256": "c55a9e9fc90b644ea025bb45264a34395bf954f2624637c7304010ff4df2d6bd",
+      "archiveUrl": "https://github.com/elliothux/workerd/releases/download/v1.20261201.1-open-compute-r27.976935249/workerd-linux-arm64.gz"
     },
     "linux-x64": {
       "archiveName": "workerd-linux-64.gz",
-      "archiveSha256": "f01f2db59f7fa01d7910ef715a99c6a8ab6e2d4e1755aed0fd4a836983b3737b",
-      "binarySha256": "71ce6f522a9d1d8381ef16fbb0585d812f578441ea37bf99c94c3b4d05e57e52",
-      "archiveUrl": "https://github.com/elliothux/workerd/releases/download/v1.20260930.0-open-compute-r26.8c3699444/workerd-linux-64.gz"
+      "archiveSha256": "e82636839c9a4227f0d2dca4280a038e61777abc9fc1c697b952e36da3df65af",
+      "binarySha256": "2475db5033138da875e8911570edcb7b0ec8904f6ff04bee15d928ae06669d04",
+      "archiveUrl": "https://github.com/elliothux/workerd/releases/download/v1.20261201.1-open-compute-r27.976935249/workerd-linux-64.gz"
     }
   },
   "source": {
     "repository": "https://github.com/elliothux/workerd",
-    "upstreamBase": "d99bc6b777e35d72d71c2f1fe2fd1db53284528a",
+    "upstreamBase": "d37a9a309131fec5c6c3a6ea6db15fe42904cd6a",
     "buildInputs": {
-      "bazel": "9.2.0",
       "target": "//src/workerd/server:workerd",
       "mode": "opt",
       "strip": "always",
       "macosExecRustStrip": "none",
-      "workflowRun": "https://github.com/elliothux/workerd/actions/runs/42421490269",
-      "sourceTreeSha256": "340ff410e184f33aa142e0a62a6b446bfc38d223506dd8639af46969f2346a19",
-      "darwinArm64Config": "release_macos",
-      "darwinX64Config": "release_macos_cross_x86_64",
-      "linuxConfig": "release_linux",
-      "macosRunner": "macos-15",
-      "linuxArm64Runner": "ubuntu-24.04-arm",
-      "linuxX64Runner": "ubuntu-24.04",
-      "linuxCompiler": "/opt/llvm/bin/clang 22.1.8 (kernel.org) in the manylinux_2_34 glibc 2.34 builder; libc++ and libunwind rebuilt from llvm-project 22.1.8",
-      "linuxLinker": "/opt/llvm/bin/ld.lld 22.1.8 with gcc-toolset-14 crt and libgcc; LLVM libunwind ahead of libgcc_eh",
-      "archive": "GNU gzip -9n -c on ubuntu-24.04 publisher; mtime 0; no filename",
       "pyodideBundleTarget": "//src/pyodide:pyodide.capnp.bin@rule@314.0.6",
       "pyodideBundleArchive": "Bun 1.3.14 node:zlib gzipSync level 9; mtime 0; no filename; OS 255",
-      "sourceArchiveTarSha256": "4a7b643a05c8e5294ed0dc4100cf42806bdf97ae372188e59c5d86adb84186e3",
-      "sourceArchiveMethod": "git archive --format=tar 8c3699444017902d9079d14e61eb6e81410c8262",
-      "darwinArm64BuildInputsSha256": "af1da307b018be6f05dc3c5d63373ce42414cc47813a407c2436b74fdda1c6de",
-      "darwinX64BuildInputsSha256": "093cd2e554834b5dc91ebc957c4a0671cc951c18848e15b6e3ab54c770aa5698",
-      "linuxArm64BuildInputsSha256": "cd4bad18b3aca8ddd10a36676bae119eadcbc5c8fd206cd06f3bc2bb77c19172",
-      "linuxX64BuildInputsSha256": "0f63f463f042be0fb8240ebbd3cb811d40b6296ee1a0529c88237e4e14f01da5",
-      "recordedToolchains": "See per-target build-inputs digests; configured compiler/linker from exact workflow source",
-      "workflowSha256": "b5a9e34b470990d244b9f34c481307ccf9fb7442ef7dbbeed5f39af299a508b7",
-      "nativeContainerQualification": "Eight Container and KJ HTTP owning targets and eleven maintained Root-owner regressions on each release matrix target",
+      "bazel": "9.3.3",
+      "gitTree": "48df24f3a81ac34beab5a15da602c801d347ec39",
+      "workflowRevision": "976935249a14daf08ef8bcc846695ae215611c12",
+      "workflowRun": "https://github.com/elliothux/workerd/actions/runs/47269970900",
+      "workflowSha256": "de744ae046233517ec39ea906a41686ce462e79403a49121ca7fd14a4fdce990",
       "privateContainerProtocol": "open-compute-container-protocol-v4",
-      "releaseImmutability": "GitHub immutable release with signed release and asset attestations",
-      "workflowRevision": "8c3699444017902d9079d14e61eb6e81410c8262",
-      "nativeReactorQualification": "52 normal Rust targets, eight critical reactor targets and Tokio Rust lint per matrix target; two sanitizer-only incompatible targets explicitly reported"
+      "archive": "gzip 1.14; gzip -9n -c; local assembly",
+      "darwinArm64Config": "release_macos_arm64",
+      "darwinX64Config": "release_macos_cross_x86_64",
+      "linuxArm64Config": "release_linux_arm64",
+      "linuxX64Config": "release_linux_x64",
+      "darwinArm64BuildInputsSha256": "2038f7ddb8e3b480b6d212796574f5e249102ded16ea41c6bc8f5e2878764271",
+      "darwinX64BuildInputsSha256": "6ddb1990fba9e891d417632a5f3717d1feed52cce45122c27dfa547a0691287c",
+      "linuxArm64BuildInputsSha256": "6be544c0c0f82c2400164a20781431bd0214b8f75cea642330afe490d684961d",
+      "linuxX64BuildInputsSha256": "3f17ad55bb32eeb127628c8380c3893db2284cdcfd450dd3b70006e5e0c5a378",
+      "darwinArm64Producer": "local",
+      "darwinArm64SourceRevision": "976935249a14daf08ef8bcc846695ae215611c12",
+      "darwinArm64SourceTree": "48df24f3a81ac34beab5a15da602c801d347ec39",
+      "darwinArm64QualificationWorkflowRevision": "976935249a14daf08ef8bcc846695ae215611c12",
+      "darwinArm64LinkerSha256": "ee71ee849251934ddb5e6fca1532d5c7522802ab42a6381d75aaa1bf9b1c6043",
+      "darwinX64Producer": "local",
+      "darwinX64SourceRevision": "976935249a14daf08ef8bcc846695ae215611c12",
+      "darwinX64SourceTree": "48df24f3a81ac34beab5a15da602c801d347ec39",
+      "darwinX64QualificationWorkflowRevision": "976935249a14daf08ef8bcc846695ae215611c12",
+      "darwinX64LinkerSha256": "ee71ee849251934ddb5e6fca1532d5c7522802ab42a6381d75aaa1bf9b1c6043",
+      "linuxArm64Producer": "github-actions",
+      "linuxArm64SourceRevision": "976935249a14daf08ef8bcc846695ae215611c12",
+      "linuxArm64SourceTree": "48df24f3a81ac34beab5a15da602c801d347ec39",
+      "linuxArm64JobId": "144829912678",
+      "linuxArm64JobAttempt": "1",
+      "linuxArm64ArtifactId": "15814057378",
+      "linuxArm64ArtifactDigest": "sha256:b89e641fb5b3f2d9a4d2a2a5e847c96a179af65d6d25fa3ab9671020d5d446b1",
+      "linuxX64Producer": "github-actions",
+      "linuxX64SourceRevision": "976935249a14daf08ef8bcc846695ae215611c12",
+      "linuxX64SourceTree": "48df24f3a81ac34beab5a15da602c801d347ec39",
+      "linuxX64JobId": "144829913020",
+      "linuxX64JobAttempt": "1",
+      "linuxX64ArtifactId": "15816022885",
+      "linuxX64ArtifactDigest": "sha256:c69991bde85a5e3959b16466400d12ab679d0ea0390a880cb75bb1c1a64c2751"
     }
   }
 }

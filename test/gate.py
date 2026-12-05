@@ -670,7 +670,7 @@ def container_inputs_identity():
                 raise ValueError('P23 OCI blob digest mismatch')
         if sum(file['size'] for file in files[graph_start:]) > 1 << 30:
             raise ValueError('P23 OCI graph exceeds the explicit 1 GiB budget')
-    bundle = ROOT / 'test/applications/containers/.cloudflare/output/v0/workers/default/bundle'
+    bundle = ROOT / 'test/applications/containers/.cloudflare/output/v1/workers/default/bundle'
     if not (bundle / 'index.js').is_file():
         raise ValueError('P23 ordinary SDK Worker must be explicitly built')
     built = []

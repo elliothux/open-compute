@@ -575,7 +575,7 @@
       "workers secrets update",
       "workers secrets list",
       "workers secrets delete",
-      "workers secrets bulk",
+      "workers secrets bulk-edit",
       "kv namespaces create",
       "kv namespaces list",
       "kv namespaces delete",

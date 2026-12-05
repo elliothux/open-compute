@@ -9,7 +9,7 @@ use hyper_util::rt::TokioExecutor;
 use std::panic::AssertUnwindSafe;
 use std::process::Output;
 
-const CF_VERSION: &str = "1.0.0-beta.21";
+const CF_VERSION: &str = "1.0.0-rc.7";
 const WORKER_NAME: &str = "cf-runtime-gate";
 const WORKFLOW_NAME: &str = "cf-runtime-gate-flow";
 const FIXTURE_SECRET: &str = "cf-runtime-gate-secret";
@@ -570,7 +570,7 @@ impl CfCommand<'_> {
 fn fixed_cf() -> PathBuf {
     let root = repo_root();
     let lock = std::fs::read_to_string(root.join("bun.lock")).unwrap();
-    assert!(lock.contains("\"cf\": [\"cf@1.0.0-beta.21\""));
+    assert!(lock.contains("\"cf\": [\"cf@1.0.0-rc.7\""));
     let package = root.join("node_modules/cf");
     let metadata: serde_json::Value =
         serde_json::from_slice(&std::fs::read(package.join("package.json")).unwrap()).unwrap();

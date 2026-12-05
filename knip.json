@@ -15,11 +15,7 @@
     ".": {
       "entry": ["scripts/*.ts"],
       "project": ["scripts/**/*.ts"],
-      "ignoreDependencies": [
-        "@cloudflare/vite-plugin",
-        "vite",
-        "@cloudflare/workers-utils"
-      ]
+      "ignoreDependencies": ["@cloudflare/vite-plugin", "vite"]
     },
     "apps/website": {
       "entry": [

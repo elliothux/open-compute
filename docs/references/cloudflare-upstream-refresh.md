@@ -86,6 +86,21 @@ HEAD；上游再次变化时由下一次 scanner 明确刷新 candidate，而不
 普通 reporting job 只有 `issues: write`；创建 Draft PR 的独立 job 按需增加最小 `contents: write` 与 `pull-requests: write`，不能获得
 release/package/environment 权限。branch、commit 与 PR 内容必须可追溯到 report 中的 frozen identities。
 
+## 2026-12-03 候选的产品边界
+
+本次刷新固定 OpenAPI `6ec8f104045b1c32c5f2e58975fb32f274d403a6`、SDK `7.5.0` 和 cf `1.0.0-rc.7`。
+现有请求格式继续有效。候选增加的可选能力不计入本次支持面。
+
+| 候选选项                                                      | open-compute 当前行为                                                                                                        |
+| ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| D1 list 的 `fields` 与 export 的 `dump_options.compatibility` | D1 拒绝投影参数 `fields`。D1 也拒绝 `compatibility`，包括 `sqlite3_cli_only`。                                               |
+| Workflow update 的 `jurisdiction`                             | Workflow 拒绝 `eu`、`fedramp` 和 `us`。                                                                                      |
+| Worker version get 的 `include=modules,sourcemaps`            | Workers 继续接受 `include=modules`。Workers 拒绝新增的组合值。                                                               |
+| Worker script settings 的 `observability.agents`              | Workers 拒绝这个字段。                                                                                                       |
+| AI Search 实例的 `type: "d1"` 和 `source_params.d1`           | AI Search 拒绝 D1 数据源。创建请求中的 `source_params.d1` 按上游 schema 要求 `query`。Dashboard 只显示服务返回的数据源类型。 |
+
+cf 和 SDK 的端到端 Gate 仍须验证实际使用的请求。只有现有默认请求与候选客户端不相容时，才在本次刷新中调整实现。
+
 ## 验收顺序
 
 每个候选先完成便宜、确定的检查，再进入完整资格：
@@ -112,4 +127,4 @@ unknown 降级成 compatible。PR 合并后关闭当前 tracking cycle，下一�
 scanner、classification fixture 与 workflow 本身属于普通 CI 检查范围。上游布局、npm metadata 或 schema 格式变化导致 scanner 无法继续时，
 必须显式失败并更新 issue，不能把“没有结果”解释为“没有更新”。
 
-P20 当前内部 CI 固定 `cf@1.0.0-beta.21`；用户版本不受该准确 pin 限制。scanner 若无法加载候选的准确 `cf/config` 依赖图，必须报告 blocked，不能用已安装旧 schema 代替。安装并资格验证该候选后才能刷新正式组合。
+P20 当前内部 CI 固定 `cf@1.0.0-rc.7`；用户版本不受该准确 pin 限制。scanner 若无法加载候选的准确 `cf/config` 依赖图，必须报告 blocked，不能用已安装旧 schema 代替。安装并资格验证该候选后才能刷新正式组合。

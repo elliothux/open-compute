@@ -786,6 +786,45 @@ async fn exercise_settings_and_delete(
         assert!(!response.status().is_success());
     }
 
+    let bulk_body = r#"{"secrets":{"TOKEN":null},"version_tags":{}}"#;
+    for (suffix, body, content_types) in [
+        ("/secrets-bulk", bulk_body, &[][..]),
+        ("/secrets-bulk", bulk_body, &["text/plain"][..]),
+        (
+            "/secrets-bulk",
+            bulk_body,
+            &["application/json-patch+json"][..],
+        ),
+        (
+            "/secrets-bulk",
+            bulk_body,
+            &["application/json", "application/merge-patch+json"][..],
+        ),
+        (
+            "/script-settings",
+            "{}",
+            &["application/merge-patch+json"][..],
+        ),
+    ] {
+        let mut request = Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("{prefix}{suffix}"))
+            .header(header::AUTHORIZATION, "Bearer deployer-token");
+        for &content_type in content_types {
+            request = request.header(header::CONTENT_TYPE, content_type);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{suffix}: {content_types:?}"
+        );
+    }
+
     for (method, suffix, body, content_type) in [
         (
             Method::POST,
@@ -808,7 +847,13 @@ async fn exercise_settings_and_delete(
         (
             Method::PATCH,
             "/secrets-bulk",
-            r#"{"secrets":{"TOKEN":null},"version_tags":{}}"#,
+            bulk_body,
+            "application/merge-patch+json",
+        ),
+        (
+            Method::PATCH,
+            "/secrets-bulk",
+            bulk_body,
             "application/json",
         ),
         (

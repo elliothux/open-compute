@@ -87,6 +87,7 @@ pub(super) fn page_method(method: &str) -> bool {
             | "Accessibility.enable"
             | "Accessibility.getFullAXTree"
             | "Accessibility.getPartialAXTree"
+            | "Audits.enable"
             | "Input.dispatchKeyEvent"
             | "Input.dispatchMouseEvent"
             | "Input.dispatchTouchEvent"

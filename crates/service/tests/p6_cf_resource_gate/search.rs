@@ -116,6 +116,7 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
         &command
             .run(&[
                 "vectorize",
+                "vectors",
                 "insert",
                 VECTOR_INDEX,
                 "--file",
@@ -137,6 +138,7 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
         &command
             .run(&[
                 "vectorize",
+                "vectors",
                 "upsert",
                 VECTOR_INDEX,
                 "--file",
@@ -151,7 +153,9 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
     let fetched = command
         .run(&[
             "vectorize",
-            "get-by-ids",
+            "vectors",
+            "bulk-get",
+            "--index-name",
             VECTOR_INDEX,
             "--body",
             r#"{"ids":["first","second"]}"#,
@@ -165,6 +169,7 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
     let query = command
         .run(&[
             "vectorize",
+            "vectors",
             "query",
             VECTOR_INDEX,
             "--body",
@@ -187,7 +192,7 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
         &command
             .run(&[
                 "vectorize",
-                "metadata-index",
+                "metadata-indexes",
                 "create",
                 VECTOR_INDEX,
                 "--property-name",
@@ -202,7 +207,7 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
     let metadata = command
         .run(&[
             "vectorize",
-            "metadata-index",
+            "metadata-indexes",
             "list",
             "--index-name",
             VECTOR_INDEX,
@@ -224,7 +229,7 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
         &command
             .run(&[
                 "vectorize",
-                "metadata-index",
+                "metadata-indexes",
                 "delete",
                 VECTOR_INDEX,
                 "--property-name",
@@ -239,7 +244,9 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
         &command
             .run(&[
                 "vectorize",
-                "delete-by-ids",
+                "vectors",
+                "bulk-delete",
+                "--index-name",
                 VECTOR_INDEX,
                 "--body",
                 r#"{"ids":["second"]}"#,
@@ -296,6 +303,7 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
         &command
             .run(&[
                 "vectorize",
+                "vectors",
                 "insert",
                 LARGE_VECTOR_INDEX,
                 "--file",
@@ -390,8 +398,9 @@ pub(super) async fn exercise_ai_search(command: &CfCommand<'_>) {
         .run(&[
             "ai-search",
             "create",
-            AI_NAMESPACE,
             AI_INSTANCE,
+            "--namespace",
+            AI_NAMESPACE,
             "--body",
             &instance_config,
             "--mode",
@@ -643,7 +652,9 @@ async fn wait_for_vector_text(command: &CfCommand<'_>, index: &str, id: &str, ex
         let output = command
             .run(&[
                 "vectorize",
-                "get-by-ids",
+                "vectors",
+                "bulk-get",
+                "--index-name",
                 index,
                 "--body",
                 &serde_json::json!({"ids":[id]}).to_string(),
@@ -672,7 +683,9 @@ async fn wait_for_vector_absent(command: &CfCommand<'_>, index: &str, id: &str) 
         let output = command
             .run(&[
                 "vectorize",
-                "get-by-ids",
+                "vectors",
+                "bulk-get",
+                "--index-name",
                 index,
                 "--body",
                 &serde_json::json!({"ids":[id]}).to_string(),

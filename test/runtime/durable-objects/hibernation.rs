@@ -11,6 +11,8 @@ pub(super) fn storage_members(storage_result: &serde_json::Value) {
         "transactionSync",
         "listOptions",
         "sqlCursor",
+        "sqlCursorNext",
+        "sqlCursorClose",
         "sync",
         "bookmarks",
         "pitrUnsupported",

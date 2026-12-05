@@ -1,5 +1,7 @@
 import { bindings, defineConfig, defineContainer, exports } from "cf/config";
 
+declare const process: { env: Record<string, string | undefined> };
+
 const name = process.env.OPEN_COMPUTE_CONTAINER_DIFFERENTIAL_NAME;
 const image = process.env.OPEN_COMPUTE_CONTAINER_DIFFERENTIAL_IMAGE;
 if (name === undefined || !/^oc-p23-full-[a-z0-9-]{1,30}$/.test(name))

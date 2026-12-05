@@ -74,11 +74,6 @@ impl ContainerService {
         {
             return Err(wire::invalid());
         }
-        if startup.instance_profile
-            == Some(open_compute_core::containers::ContainerInstanceProfile::Basic)
-        {
-            return Err(wire::invalid());
-        }
         if (startup.resources.is_some() && startup.instance_profile.is_some())
             || (startup.image.is_some() && startup.container_snapshot_id.is_some())
         {
@@ -87,9 +82,7 @@ impl ContainerService {
         let directory_snapshots = if request.startup.is_some() {
             startup.directory_snapshots.clone().unwrap_or_default()
         } else {
-            frozen
-                .map(|lease| lease.directory_snapshots.clone())
-                .unwrap_or_default()
+            frozen.map_or_default(|lease| lease.directory_snapshots.clone())
         };
         let mut paths = std::collections::BTreeSet::new();
         for directory in &directory_snapshots {
@@ -220,9 +213,7 @@ impl ContainerService {
             return Err(unavailable());
         }
         let mut startup_metadata = if request.startup.is_none() {
-            frozen
-                .map(|lease| lease.startup.clone())
-                .unwrap_or_default()
+            frozen.map_or_default(|lease| lease.startup.clone())
         } else {
             ContainerLeaseStartup {
                 snapshot_id,

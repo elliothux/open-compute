@@ -287,7 +287,7 @@ export type CacheStatus = {
 
 export type Capabilities = {
   readonly release: string;
-  readonly cf_version: "1.0.0-beta.21";
+  readonly cf_version: "1.0.0-rc.7";
   readonly compatibility: {
     readonly validation: "workerd_code_version";
     readonly binary_maximum_date: string;
@@ -1143,6 +1143,7 @@ export interface OpenComputeAiSearchNamespacesInstancesNode {
   readonly create: BaseInstances["create"];
   readonly delete: BaseInstances["delete"];
   readonly list: BaseInstances["list"];
+  readonly move: BaseInstances["move"];
   readonly read: BaseInstances["read"];
   readonly search: BaseInstances["search"];
   readonly stats: BaseInstances["stats"];
@@ -1970,6 +1971,9 @@ export function buildFacade(transport: BaseCloudflare): OpenComputeSurface {
           list: aiSearchnamespacesinstances.list.bind(
             aiSearchnamespacesinstances,
           ),
+          move: aiSearchnamespacesinstances.move.bind(
+            aiSearchnamespacesinstances,
+          ),
           read: aiSearchnamespacesinstances.read.bind(
             aiSearchnamespacesinstances,
           ),
@@ -2296,6 +2300,8 @@ export type {
   InstanceChatCompletionsResponse,
   InstanceDeleteParams,
   InstanceDeleteResponse,
+  InstanceMoveParams,
+  InstanceMoveResponse,
   InstanceReadParams,
   InstanceReadResponse,
   InstanceSearchParams,
@@ -2481,7 +2487,7 @@ export type {
   QueueGetMetricsResponse,
   QueueGetParams,
   QueueListParams,
-  QueuesSinglePage,
+  QueuesV4PagePaginationArray,
   QueueUpdateParams,
 } from "cloudflare/resources/queues/queues";
 export type {
@@ -2516,6 +2522,7 @@ export type {
   IndexDimensionConfigurationParam,
   IndexGetByIDsParams,
   IndexGetByIDsResponse,
+  IndexGetByIDsResponsesSinglePage,
   IndexGetParams,
   IndexInfoParams,
   IndexInfoResponse,

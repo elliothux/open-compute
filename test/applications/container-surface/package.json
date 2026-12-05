@@ -4,8 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc --project tsconfig.json --noEmit && tsc --project tsconfig.config.json --noEmit && cf build --mode production",
-    "typecheck": "tsc --project tsconfig.json --noEmit && tsc --project tsconfig.config.json --noEmit"
+    "build": "bun run typecheck && cf build --mode production",
+    "typecheck": "bun run types:config && tsc --project tsconfig.json --noEmit && tsc --project tsconfig.config.json --noEmit && tsc --project tsconfig.vite.json --noEmit",
+    "types:config": "OPEN_COMPUTE_CONTAINER_DIFFERENTIAL_NAME=oc-p23-full-typecheck OPEN_COMPUTE_CONTAINER_DIFFERENTIAL_IMAGE=example.invalid/container:typecheck cf workers types --mode production"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "catalog:",

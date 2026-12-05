@@ -108,7 +108,7 @@ impl AdmissionReservations {
     pub fn reserve(&self, bytes: u64) -> Result<AdmissionReservation, PlatformError> {
         let previous = self
             .bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current.checked_add(bytes)
             })
             .map_err(|_| {

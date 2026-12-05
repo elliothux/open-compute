@@ -100,7 +100,16 @@
  			log.Println("error writing missing target response:", writeErr)
  		}
  
-@@ -417,6 +434,7 @@
+@@ -420,7 +437,7 @@
+ 		s.handleConnectUDP(ctx, clientConn, reader, targetAddr)
+ 		return
+ 	default:
+-		if writeErr := (&http.Response{ProtoMajor: 1, ProtoMinor: 1, StatusCode: http.StatusBadRequest}).Write(clientConn); writeErr != nil {
++		if writeErr := (&http.Response{ProtoMajor: 1, ProtoMinor: 1, StatusCode: http.StatusBadRequest, Close: true}).Write(clientConn); writeErr != nil {
+ 			log.Println("error writing unknown protocol response:", writeErr)
+ 		}
+ 
+@@ -432,6 +449,7 @@
  	response := http.Response{ProtoMajor: 1, ProtoMinor: 1}
  	if err != nil {
  		response.StatusCode = http.StatusBadRequest
@@ -108,7 +117,7 @@
  		if writeErr := response.Write(clientConn); writeErr != nil {
  			log.Println("error writing ingress dial failure response:", writeErr)
  		}
-@@ -476,7 +494,7 @@
+@@ -491,7 +509,7 @@
  
  func (s *ingressServer) handleGet(conn net.Conn, req *http.Request) {
  	if req.URL.Path != "/ca" {
@@ -117,7 +126,7 @@
  			log.Println("error writing not found response:", err)
  		}
  
-@@ -485,7 +503,7 @@
+@@ -500,7 +518,7 @@
  
  	certPEM, err := os.ReadFile("/ca/ca.crt")
  	if err != nil {
@@ -126,7 +135,7 @@
  			log.Println("error writing cert not found response:", err)
  		}
  
-@@ -497,6 +515,7 @@
+@@ -512,6 +530,7 @@
  		ProtoMajor:    1,
  		ProtoMinor:    1,
  		StatusCode:    http.StatusOK,
@@ -134,7 +143,7 @@
  		Header:        http.Header{"Content-Type": {"application/x-pem-file"}},
  		Body:          io.NopCloser(bytes.NewReader(certPEM)),
  		ContentLength: int64(len(certPEM)),
-@@ -509,7 +528,7 @@
+@@ -524,7 +543,7 @@
  
  func (s *ingressServer) handlePut(conn net.Conn, req *http.Request) {
  	if req.URL.Path != "/egress" {
@@ -143,7 +152,7 @@
  			log.Println("error writing not found response:", err)
  		}
  
-@@ -527,7 +546,7 @@
+@@ -542,7 +561,7 @@
  	}
  
  	if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
@@ -152,7 +161,7 @@
  			log.Println("error writing bad put response:", err)
  		}
  
-@@ -536,7 +555,7 @@
+@@ -551,7 +570,7 @@
  	}
  
  	if payload.Port == nil && payload.Internet == nil && payload.DNS == nil {
@@ -161,7 +170,7 @@
  			log.Println("error writing empty put response:", err)
  		}
  
-@@ -546,7 +565,7 @@
+@@ -561,7 +580,7 @@
  
  	if payload.Port != nil {
  		if err := s.egress.SetPort(*payload.Port); err != nil {
@@ -170,7 +179,7 @@
  				log.Println("error writing invalid port response:", err)
  			}
  
-@@ -564,7 +583,7 @@
+@@ -579,7 +598,7 @@
  
  	if payload.DNS != nil {
  		if err := s.egress.SetDNSConfig(payload.DNS.AllowHostnames); err != nil {
@@ -179,7 +188,7 @@
  				log.Println("error writing invalid dns response:", err)
  			}
  
-@@ -575,7 +594,7 @@
+@@ -590,7 +609,7 @@
  		log.Println("updated shared dns configuration")
  	}
  
@@ -188,7 +197,7 @@
  		log.Println("error writing put success response:", err)
  	}
  }
-@@ -1160,6 +1179,35 @@
+@@ -1177,6 +1196,35 @@
  }
  
  func main() {
@@ -234,3 +243,53 @@
  COPY --from=compressor /proxy-everything /proxy-everything
 +COPY --from=compressor /proxy-everything /.open-compute-exec/helper
  ENTRYPOINT ["/proxy-everything"]
+--- a/udp_ingress.go
++++ b/udp_ingress.go
+@@ -35,6 +35,7 @@
+ 	response := http.Response{ProtoMajor: 1, ProtoMinor: 1}
+ 	if err != nil {
+ 		response.StatusCode = http.StatusBadRequest
++		response.Close = true
+ 		if writeErr := response.Write(clientConn); writeErr != nil {
+ 			log.Println("error writing ingress udp dial failure response:", writeErr)
+ 		}
+--- a/udp_ingress_test.go
++++ b/udp_ingress_test.go
+@@ -152,8 +152,8 @@
+ 	}
+ }
+ 
+-// startIngressConnection serves one client connection with the ingress handler. Cleanup cancels the
+-// handler context and asserts the handler returns.
++// startIngressConnection exercises CONNECT after authorization. Local ingress tests cover
++// authorization separately. Cleanup cancels the context and waits for the handler.
+ func startIngressConnection(t *testing.T) (*net.TCPConn, <-chan struct{}) {
+ 	t.Helper()
+ 
+@@ -185,7 +185,14 @@
+ 	done := make(chan struct{})
+ 	go func() {
+ 		defer close(done)
+-		(&ingressServer{}).handleConn(ctx, server)
++		defer server.Close()
++		request, reader, err := readControlRequest(server)
++		if err != nil {
++			t.Error(err)
++			return
++		}
++		defer request.Body.Close()
++		(&ingressServer{}).handleConnect(ctx, server, reader, request)
+ 	}()
+ 
+ 	t.Cleanup(func() {
+@@ -469,8 +476,8 @@
+ 				t.Fatal(err)
+ 			}
+ 
+-			if response.StatusCode != http.StatusBadRequest {
+-				t.Errorf("status = %d, want 400", response.StatusCode)
++			if response.StatusCode != http.StatusBadRequest || !response.Close {
++				t.Errorf("status = %d, close = %t, want 400 and close", response.StatusCode, response.Close)
+ 			}
+ 
+ 			waitForHandler(t, done)
