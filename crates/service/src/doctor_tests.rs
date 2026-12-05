@@ -273,6 +273,21 @@ async fn doctor_report_flags_impossible_free_space_thresholds() {
 }
 
 #[tokio::test]
+async fn doctor_report_full_with_available_lock_runs_extras() {
+    let temporary = tempfile::tempdir().unwrap();
+    let (loaded, storage) = bootstrapped_loaded(&temporary);
+    drop(storage);
+    let report = doctor_report(&loaded, DoctorMode::Full, ServiceScope::User, None).await;
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.name == "object_storage_canary")
+    );
+    assert!(report.checks.iter().any(|c| c.name == "runtime_cycle"));
+}
+
+#[tokio::test]
 async fn doctor_report_full_rejects_unbound_local_authority() {
     let temporary = tempfile::tempdir().unwrap();
     let (loaded, storage) = bootstrapped_loaded(&temporary);
