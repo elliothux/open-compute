@@ -679,8 +679,8 @@ jobs:
 
   upgrade-driver:
     name: upgrade-driver (${{ matrix.target }}, ${{ matrix.os }})
-    needs: failfast
-    if: ${{ always() && !cancelled() && (github.event_name == 'workflow_dispatch' || needs.failfast.result == 'success') }}
+    needs: [failfast, fixture-images]
+    if: ${{ always() && !cancelled() && (github.event_name == 'workflow_dispatch' || (needs.failfast.result == 'success' && needs.fixture-images.result == 'success')) }}
     strategy:
       fail-fast: false
       matrix:

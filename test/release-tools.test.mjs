@@ -1759,7 +1759,10 @@ test("package uploads unblock qualification while native gates still block assem
     JSON.stringify(packages),
     /install-upgrade-fixture|gate.py single-binary|run-e2e/,
   );
-  assert.equal(jobs["upgrade-driver"].needs, "failfast");
+  assert.deepEqual(jobs["upgrade-driver"].needs, [
+    "failfast",
+    "fixture-images",
+  ]);
   assert.deepEqual(jobs["install-lifecycle"].needs, [
     "failfast",
     "package",
@@ -1900,6 +1903,12 @@ test("package uploads unblock qualification while native gates still block assem
     );
     for (const name of ["package", "upgrade-driver", "install-lifecycle"])
       assert.equal(evaluate(jobs[name].if, event, target, needs), true);
+    needs["fixture-images"].result = "failure";
+    assert.equal(
+      evaluate(jobs["upgrade-driver"].if, event, target, needs),
+      dispatch,
+    );
+    needs["fixture-images"].result = dispatch ? "skipped" : "success";
     for (const name of ["stress", "coverage-shards"])
       assert.equal(
         evaluate(jobs[name].if, event, target, needs),
