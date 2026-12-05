@@ -92,13 +92,17 @@ impl SearchBehaviorFixture {
 
     fn test_ocd() -> PathBuf {
         let harness = std::env::current_exe().unwrap();
-        // Cargo can place the harness in deps/ or in build/<unit>/out/.
+        // Cargo puts the harness under deps/ or build/ in the profile directory.
         harness
             .ancestors()
-            .skip(1)
-            .take(4)
-            .map(|directory| directory.join("ocd"))
-            .find(|candidate| candidate.is_file())
+            .find(|directory| {
+                directory
+                    .file_name()
+                    .is_some_and(|name| name == "deps" || name == "build")
+            })
+            .and_then(std::path::Path::parent)
+            .map(|profile| profile.join("ocd"))
+            .filter(|executable| executable.is_file())
             .unwrap_or_else(|| panic!("missing test ocd for harness at {harness:?}"))
     }
 
