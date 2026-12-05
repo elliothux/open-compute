@@ -83,27 +83,23 @@ impl SearchBehaviorFixture {
     }
 
     async fn create_with_r2() -> Self {
-        let executable = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("ocd");
-        assert!(executable.is_file(), "missing test ocd at {executable:?}");
-        Self::create_with_parser(executable).await
+        Self::create_with_parser(Self::test_ocd()).await
     }
 
     async fn create_with_manual_provider(endpoint: String) -> Self {
-        let executable = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("ocd");
-        assert!(executable.is_file(), "missing test ocd at {executable:?}");
-        Self::create_with_parser_and_manual_endpoint(executable, endpoint).await
+        Self::create_with_parser_and_manual_endpoint(Self::test_ocd(), endpoint).await
+    }
+
+    fn test_ocd() -> PathBuf {
+        let harness = std::env::current_exe().unwrap();
+        // Cargo can place the harness in deps/ or in build/<unit>/out/.
+        harness
+            .ancestors()
+            .skip(1)
+            .take(4)
+            .map(|directory| directory.join("ocd"))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| panic!("missing test ocd for harness at {harness:?}"))
     }
 
     async fn create_with_parser(parser_executable: PathBuf) -> Self {
