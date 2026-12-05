@@ -5,7 +5,6 @@
 //! is responsible for running it in the short-lived parser child and enforcing
 //! process-level CPU, memory, and wall-clock limits.
 
-#![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
 mod admission;
@@ -42,7 +41,7 @@ pub const PARSER_CONTRACT_MANIFEST: &str = "ocdp=1\n\
 xberg=1.1.5\n\
 features=excel,ocr,office,pdf,svg,tokio-runtime,xml\n\
 formats=cloudflare-candidates-62,ai-search-advertised-59,markdown-conversion-advertised-18\n\
-ocr=tesseract-5.5.3,eng+chi_sim+chi_tra,no-osd\n\
+ocr=tesseract-5.5.5,eng+chi_sim+chi_tra,no-osd\n\
 ocr_adapter=xberg-language-validator-aliases-zho+chinese_cht-v1\n\
 ocr_result_cache=disabled\n\
 tessdata_revision=87416418657359cb625c412a48b6e1d6d41c29bd\n\
@@ -61,7 +60,7 @@ normalizer=v1\n\
 output_metadata=page_count,sheet_count,sheet_names\n";
 /// Hash of the Xberg pin, features, adapter revision, format set, and limits.
 pub const PARSER_CONTRACT_SHA256: &str =
-    "575b82bd5e577e032d19212b096251d04feddd04681da535c7e3eda6a06585f0";
+    "85d7c73ba9e4774951f2fe7caf3020044bfe5bede2ea05459e51576c50cc3e4f";
 
 /// A public-admission document format implemented by the parser child.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]

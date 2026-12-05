@@ -1,11 +1,11 @@
 {
-  "cf": "1.0.0-beta.12",
+  "cf": "1.0.0-rc.7",
   "cliSha256": "48b44ab41bc56054f64db01fdbb6f46b91bed9cb065edee229d8732ed8ef0d9d",
-  "buildOutputConfigSha256": "269076d49158e8268afd4fb8ec2da334700f72afab4618e5af38bfc1de974d80",
+  "buildOutputConfigSha256": "fb85c1055c3f49634c86c618cb321c4be90e7fc1bac3925a270086cc942be3d6",
   "producer": "cf workers versions create --prebuilt",
-  "contentType": "multipart/form-data; boundary=----formdata-undici-014531337554",
-  "size": 2222107,
-  "sha256": "0c640ab580508e57763ee871712b50066741caada9fc223bb651eba8785090b6",
+  "contentType": "multipart/form-data; boundary=----formdata-undici-040377372442",
+  "size": 2221239,
+  "sha256": "82e660b305bd787029457b3b3f1af96893f2ea6a72aad09cf5c08b732667f262",
   "metadata": {
     "main_module": "main.py",
     "bindings": [
@@ -37,7 +37,7 @@
       {
         "name": "DB",
         "type": "d1",
-        "id": "019c0000-0000-7000-8000-000000000006"
+        "database_id": "019c0000-0000-7000-8000-000000000006"
       },
       {
         "name": "VECTORS",
@@ -100,47 +100,40 @@
         "not_found_handling": "none",
         "run_worker_first": true
       }
-    },
-    "package_dependencies": [
-      {
-        "name": "wrangler",
-        "packageJsonVersion": "4.143.0",
-        "installedVersion": "4.143.0"
-      }
-    ]
+    }
   },
   "modules": [
     {
       "name": "ai_cases.py",
-      "uploadName": "./ai_cases.py",
+      "uploadName": "ai_cases.py",
       "mime": "text/x-python",
       "size": 2139,
       "sha256": "0e078418ba98b97d38787e3ce2ed356265720638e9ef2d4490e1a90c82c710e7"
     },
     {
       "name": "artifact_cases.py",
-      "uploadName": "./artifact_cases.py",
+      "uploadName": "artifact_cases.py",
       "mime": "text/x-python",
       "size": 2807,
       "sha256": "b77c96c8f3bade7e44caa18e2f3e4f8e6a4ddc430932807a3e8006440df7e72d"
     },
     {
       "name": "cache_cases.py",
-      "uploadName": "./cache_cases.py",
+      "uploadName": "cache_cases.py",
       "mime": "text/x-python",
       "size": 2975,
       "sha256": "21302ad36bbe9fe214d61e0c553ff58f69a7495c5ac7e79915db638cd1e990d1"
     },
     {
       "name": "http_client_cases.py",
-      "uploadName": "./http_client_cases.py",
+      "uploadName": "http_client_cases.py",
       "mime": "text/x-python",
       "size": 5395,
       "sha256": "4293c74611b07159426d5458f6f87b5a9461630d7b040e469211015a75e261be"
     },
     {
       "name": "image_cases.py",
-      "uploadName": "./image_cases.py",
+      "uploadName": "image_cases.py",
       "mime": "text/x-python",
       "size": 2419,
       "sha256": "4a2c571e32cc0dcd7a60dbf1b1f4084c401f2be8124a627fad3006fec6ae04af"
@@ -154,1316 +147,1316 @@
     },
     {
       "name": "python_modules/_cloudflare_compat_flags.pyi",
-      "uploadName": "./python_modules/_cloudflare_compat_flags.pyi",
+      "uploadName": "python_modules/_cloudflare_compat_flags.pyi",
       "mime": "application/octet-stream",
       "size": 131,
       "sha256": "c6f038185b579036caeab22fe06319ff8598a3efb8e5c3af3fb92e35c69e8459"
     },
     {
       "name": "python_modules/_pyodide_entrypoint_helper.pyi",
-      "uploadName": "./python_modules/_pyodide_entrypoint_helper.pyi",
+      "uploadName": "python_modules/_pyodide_entrypoint_helper.pyi",
       "mime": "application/octet-stream",
       "size": 264,
       "sha256": "59b0d818941b36714814396b548787784ba453e1ee027df77bdc1286574b9325"
     },
     {
       "name": "python_modules/_workers_sdk_entropy_import_context.py",
-      "uploadName": "./python_modules/_workers_sdk_entropy_import_context.py",
+      "uploadName": "python_modules/_workers_sdk_entropy_import_context.py",
       "mime": "application/octet-stream",
       "size": 7113,
       "sha256": "604040e7befae759261369fe48987c88e969728c366a0929693cf60659e14a6b"
     },
     {
       "name": "python_modules/_workers_sdk_package_patches.py",
-      "uploadName": "./python_modules/_workers_sdk_package_patches.py",
+      "uploadName": "python_modules/_workers_sdk_package_patches.py",
       "mime": "application/octet-stream",
       "size": 1868,
       "sha256": "5dbb2e92bfa5dbf481591275684ad0edea06a38b2a0c51437c75926d6136597e"
     },
     {
       "name": "python_modules/_workers_sdk_patch_loader.pth",
-      "uploadName": "./python_modules/_workers_sdk_patch_loader.pth",
+      "uploadName": "python_modules/_workers_sdk_patch_loader.pth",
       "mime": "application/octet-stream",
       "size": 33,
       "sha256": "9536373b73d71adbb4dea7682cf1a5aad4a9d112028472429db99c7a5a0398b6"
     },
     {
       "name": "python_modules/_workers_sdk_patch_loader.py",
-      "uploadName": "./python_modules/_workers_sdk_patch_loader.py",
+      "uploadName": "python_modules/_workers_sdk_patch_loader.py",
       "mime": "application/octet-stream",
       "size": 683,
       "sha256": "4f2803722e658e0fcc00a7559620e290ebf4c4c586e037567849e39f6817dc24"
     },
     {
       "name": "python_modules/.synced",
-      "uploadName": "./python_modules/.synced",
+      "uploadName": "python_modules/.synced",
       "mime": "application/octet-stream",
       "size": 6,
       "sha256": "4e41cd2b43269ea713945f41b40fe08149bcbcbc461f00c9dd6c2f6047e33450"
     },
     {
       "name": "python_modules/asgi.py",
-      "uploadName": "./python_modules/asgi.py",
+      "uploadName": "python_modules/asgi.py",
       "mime": "application/octet-stream",
       "size": 148,
       "sha256": "91abb4905574643f8f5ec7fc4cd2575c6d5c09290b843f28d658e382f7a2f5b4"
     },
     {
       "name": "python_modules/certifi-2026.7.22.dist-info/INSTALLER",
-      "uploadName": "./python_modules/certifi-2026.7.22.dist-info/INSTALLER",
+      "uploadName": "python_modules/certifi-2026.7.22.dist-info/INSTALLER",
       "mime": "application/octet-stream",
       "size": 2,
       "sha256": "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"
     },
     {
       "name": "python_modules/certifi-2026.7.22.dist-info/licenses/LICENSE",
-      "uploadName": "./python_modules/certifi-2026.7.22.dist-info/licenses/LICENSE",
+      "uploadName": "python_modules/certifi-2026.7.22.dist-info/licenses/LICENSE",
       "mime": "application/octet-stream",
       "size": 989,
       "sha256": "e93716da6b9c0d5a4a1df60fe695b370f0695603d21f6f83f053e42cfc10caf7"
     },
     {
       "name": "python_modules/certifi-2026.7.22.dist-info/METADATA",
-      "uploadName": "./python_modules/certifi-2026.7.22.dist-info/METADATA",
+      "uploadName": "python_modules/certifi-2026.7.22.dist-info/METADATA",
       "mime": "application/octet-stream",
       "size": 2474,
       "sha256": "ef5af1638fbb23676ac3c5777dfcfc2cd9c348fe4172ed5ba3d277655b248090"
     },
     {
       "name": "python_modules/certifi-2026.7.22.dist-info/RECORD",
-      "uploadName": "./python_modules/certifi-2026.7.22.dist-info/RECORD",
+      "uploadName": "python_modules/certifi-2026.7.22.dist-info/RECORD",
       "mime": "application/octet-stream",
       "size": 1127,
       "sha256": "cff9d243744c96445494c29abee3d592d0a6955d5504f4fbe034dce7aaf38490"
     },
     {
       "name": "python_modules/certifi-2026.7.22.dist-info/REQUESTED",
-      "uploadName": "./python_modules/certifi-2026.7.22.dist-info/REQUESTED",
+      "uploadName": "python_modules/certifi-2026.7.22.dist-info/REQUESTED",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "name": "python_modules/certifi-2026.7.22.dist-info/top_level.txt",
-      "uploadName": "./python_modules/certifi-2026.7.22.dist-info/top_level.txt",
+      "uploadName": "python_modules/certifi-2026.7.22.dist-info/top_level.txt",
       "mime": "application/octet-stream",
       "size": 8,
       "sha256": "28cbb8bd409fb232eb90f6d235d81d7a44bea552730402453bffe723c345ebe5"
     },
     {
       "name": "python_modules/certifi-2026.7.22.dist-info/WHEEL",
-      "uploadName": "./python_modules/certifi-2026.7.22.dist-info/WHEEL",
+      "uploadName": "python_modules/certifi-2026.7.22.dist-info/WHEEL",
       "mime": "application/octet-stream",
       "size": 91,
       "sha256": "2b6eb4118ce7cd7b09601406aa623c553c4476265836f0d9c16f5c061f7efcc0"
     },
     {
       "name": "python_modules/certifi/__init__.py",
-      "uploadName": "./python_modules/certifi/__init__.py",
+      "uploadName": "python_modules/certifi/__init__.py",
       "mime": "application/octet-stream",
       "size": 94,
       "sha256": "7a52e5f4205f9b3d12a31898ceaa7e3f6837d19cc230700bcae1a9d91d1486c1"
     },
     {
       "name": "python_modules/certifi/__main__.py",
-      "uploadName": "./python_modules/certifi/__main__.py",
+      "uploadName": "python_modules/certifi/__main__.py",
       "mime": "application/octet-stream",
       "size": 243,
       "sha256": "c410688fdd394d45812d118034e71fee88ba7beddd30fe1c1281bd3b232cd758"
     },
     {
       "name": "python_modules/certifi/cacert.pem",
-      "uploadName": "./python_modules/certifi/cacert.pem",
+      "uploadName": "python_modules/certifi/cacert.pem",
       "mime": "application/octet-stream",
       "size": 240216,
       "sha256": "9cc2a774b5198dcff14d9be1e66091f538975d867ce029a96bce15a55dfd730f"
     },
     {
       "name": "python_modules/certifi/core.py",
-      "uploadName": "./python_modules/certifi/core.py",
+      "uploadName": "python_modules/certifi/core.py",
       "mime": "application/octet-stream",
       "size": 3394,
       "sha256": "5c55f2727746e697f7edac9e17c377d8752e0da7ecca191531b3b80403d61dad"
     },
     {
       "name": "python_modules/certifi/py.typed",
-      "uploadName": "./python_modules/certifi/py.typed",
+      "uploadName": "python_modules/certifi/py.typed",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "name": "python_modules/certifi/tests/__init__.py",
-      "uploadName": "./python_modules/certifi/tests/__init__.py",
+      "uploadName": "python_modules/certifi/tests/__init__.py",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "name": "python_modules/certifi/tests/test_certify.py",
-      "uploadName": "./python_modules/certifi/tests/test_certify.py",
+      "uploadName": "python_modules/certifi/tests/test_certify.py",
       "mime": "application/octet-stream",
       "size": 467,
       "sha256": "7c179d1edf37f7e912b133663735fb46c6338d5d0e5f8915d11c3bc287d227b8"
     },
     {
       "name": "python_modules/charset_normalizer-3.5.2.dist-info/entry_points.txt",
-      "uploadName": "./python_modules/charset_normalizer-3.5.2.dist-info/entry_points.txt",
+      "uploadName": "python_modules/charset_normalizer-3.5.2.dist-info/entry_points.txt",
       "mime": "application/octet-stream",
       "size": 65,
       "sha256": "0034932ab91767786174e5458ba0dc5041d0452d317f10c813fa44cf8c0b2170"
     },
     {
       "name": "python_modules/charset_normalizer-3.5.2.dist-info/INSTALLER",
-      "uploadName": "./python_modules/charset_normalizer-3.5.2.dist-info/INSTALLER",
+      "uploadName": "python_modules/charset_normalizer-3.5.2.dist-info/INSTALLER",
       "mime": "application/octet-stream",
       "size": 2,
       "sha256": "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"
     },
     {
       "name": "python_modules/charset_normalizer-3.5.2.dist-info/licenses/LICENSE",
-      "uploadName": "./python_modules/charset_normalizer-3.5.2.dist-info/licenses/LICENSE",
+      "uploadName": "python_modules/charset_normalizer-3.5.2.dist-info/licenses/LICENSE",
       "mime": "application/octet-stream",
       "size": 1071,
       "sha256": "6d0d41bfe170ac6c7dc248c9a63e254d0fb45a60d50a8257d0af92c6e249b887"
     },
     {
       "name": "python_modules/charset_normalizer-3.5.2.dist-info/METADATA",
-      "uploadName": "./python_modules/charset_normalizer-3.5.2.dist-info/METADATA",
+      "uploadName": "python_modules/charset_normalizer-3.5.2.dist-info/METADATA",
       "mime": "application/octet-stream",
       "size": 46395,
       "sha256": "89ce6362bb7be88558f4be99a98f5d1b4da93d19cd0323e5ee0bac05cf883dfb"
     },
     {
       "name": "python_modules/charset_normalizer-3.5.2.dist-info/RECORD",
-      "uploadName": "./python_modules/charset_normalizer-3.5.2.dist-info/RECORD",
+      "uploadName": "python_modules/charset_normalizer-3.5.2.dist-info/RECORD",
       "mime": "application/octet-stream",
       "size": 2170,
-      "sha256": "fc3d1fec675294687f802ce72a1d9139e04b3ddb1db3c53c646f5cfe516c7d4f"
+      "sha256": "aa71fb8f234742f64936b4cd8858ea8f968f4e8101cac88f73f1c49ef033c58a"
     },
     {
       "name": "python_modules/charset_normalizer-3.5.2.dist-info/REQUESTED",
-      "uploadName": "./python_modules/charset_normalizer-3.5.2.dist-info/REQUESTED",
+      "uploadName": "python_modules/charset_normalizer-3.5.2.dist-info/REQUESTED",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "name": "python_modules/charset_normalizer-3.5.2.dist-info/top_level.txt",
-      "uploadName": "./python_modules/charset_normalizer-3.5.2.dist-info/top_level.txt",
+      "uploadName": "python_modules/charset_normalizer-3.5.2.dist-info/top_level.txt",
       "mime": "application/octet-stream",
       "size": 19,
       "sha256": "ec04b2cde3ebf3fc6e65626c9ea263201b7257cbe1128d30042bf530f4518b74"
     },
     {
       "name": "python_modules/charset_normalizer-3.5.2.dist-info/WHEEL",
-      "uploadName": "./python_modules/charset_normalizer-3.5.2.dist-info/WHEEL",
+      "uploadName": "python_modules/charset_normalizer-3.5.2.dist-info/WHEEL",
       "mime": "application/octet-stream",
       "size": 118,
       "sha256": "bf1c2d2e0125cda9326eb8e31c3a3a8e9df63d34da8dc4d45e35dddf864d9309"
     },
     {
       "name": "python_modules/charset_normalizer/__init__.py",
-      "uploadName": "./python_modules/charset_normalizer/__init__.py",
+      "uploadName": "python_modules/charset_normalizer/__init__.py",
       "mime": "application/octet-stream",
       "size": 1582,
       "sha256": "997c6fda6b13aee46c685bb1f96e6ee0d37c06702ac4cc38bfb30acce0f1f5b6"
     },
     {
       "name": "python_modules/charset_normalizer/__main__.py",
-      "uploadName": "./python_modules/charset_normalizer/__main__.py",
+      "uploadName": "python_modules/charset_normalizer/__main__.py",
       "mime": "application/octet-stream",
       "size": 109,
       "sha256": "cb3631311f8884a44763071295abc4bfca06770c6c47cf66af65f4f6a5c6769b"
     },
     {
       "name": "python_modules/charset_normalizer/api.py",
-      "uploadName": "./python_modules/charset_normalizer/api.py",
+      "uploadName": "python_modules/charset_normalizer/api.py",
       "mime": "application/octet-stream",
       "size": 35774,
       "sha256": "55455aa5898f169c803379b698a9fdf808d94002312b238968abb870fc427f81"
     },
     {
       "name": "python_modules/charset_normalizer/cd.cpython-314-wasm32-emscripten.so",
-      "uploadName": "./python_modules/charset_normalizer/cd.cpython-314-wasm32-emscripten.so",
+      "uploadName": "python_modules/charset_normalizer/cd.cpython-314-wasm32-emscripten.so",
       "mime": "application/octet-stream",
       "size": 81268,
       "sha256": "ddbb75630449467df6fe2deb4f6ea00857c5cf98dfa36be100f65d503a1d461c"
     },
     {
       "name": "python_modules/charset_normalizer/cd.py",
-      "uploadName": "./python_modules/charset_normalizer/cd.py",
+      "uploadName": "python_modules/charset_normalizer/cd.py",
       "mime": "application/octet-stream",
       "size": 15980,
       "sha256": "e9d24e66f774aeb1045af931e78900132f6a00ffee22e8963008b9c17f0e66c6"
     },
     {
       "name": "python_modules/charset_normalizer/cli/__init__.py",
-      "uploadName": "./python_modules/charset_normalizer/cli/__init__.py",
+      "uploadName": "python_modules/charset_normalizer/cli/__init__.py",
       "mime": "application/octet-stream",
       "size": 136,
       "sha256": "0fc23cea5164dbea72e3926fab19e24e2ad28ffb05c84eac8da63fd3e1b5b217"
     },
     {
       "name": "python_modules/charset_normalizer/cli/__main__.py",
-      "uploadName": "./python_modules/charset_normalizer/cli/__main__.py",
+      "uploadName": "python_modules/charset_normalizer/cli/__main__.py",
       "mime": "application/octet-stream",
       "size": 11949,
       "sha256": "34f2b7c980245d713b52fb3a22a8a39206734ba1ba7e0b9116e297ce0a5ff147"
     },
     {
       "name": "python_modules/charset_normalizer/constant.py",
-      "uploadName": "./python_modules/charset_normalizer/constant.py",
+      "uploadName": "python_modules/charset_normalizer/constant.py",
       "mime": "application/octet-stream",
       "size": 60812,
       "sha256": "b49d4ea5dbc4598665bc66f651caf81564cc1cca4f21a0e45d9491bd5833771b"
     },
     {
       "name": "python_modules/charset_normalizer/legacy.py",
-      "uploadName": "./python_modules/charset_normalizer/legacy.py",
+      "uploadName": "python_modules/charset_normalizer/legacy.py",
       "mime": "application/octet-stream",
       "size": 2651,
       "sha256": "6e091d12fb9b4c238f94c28ecee10d5c73226ab877e956866d1bd64a522bd4a0"
     },
     {
       "name": "python_modules/charset_normalizer/md.cpython-314-wasm32-emscripten.so",
-      "uploadName": "./python_modules/charset_normalizer/md.cpython-314-wasm32-emscripten.so",
+      "uploadName": "python_modules/charset_normalizer/md.cpython-314-wasm32-emscripten.so",
       "mime": "application/octet-stream",
       "size": 157314,
       "sha256": "79efd5bfcd9ac9b282e8f43a385a8e9065b3dbbe76bd6575be10e3f0223a96c1"
     },
     {
       "name": "python_modules/charset_normalizer/md.py",
-      "uploadName": "./python_modules/charset_normalizer/md.py",
+      "uploadName": "python_modules/charset_normalizer/md.py",
       "mime": "application/octet-stream",
       "size": 35274,
       "sha256": "cf596c0498a61f91f8d6fef54e296cba3204b178001deda9371f8a8084c378e3"
     },
     {
       "name": "python_modules/charset_normalizer/models.py",
-      "uploadName": "./python_modules/charset_normalizer/models.py",
+      "uploadName": "python_modules/charset_normalizer/models.py",
       "mime": "application/octet-stream",
       "size": 13530,
       "sha256": "f8350cead0964f25fc4d477ee0355a6005ce07f7311c686b45a4b66bf38e406b"
     },
     {
       "name": "python_modules/charset_normalizer/py.typed",
-      "uploadName": "./python_modules/charset_normalizer/py.typed",
+      "uploadName": "python_modules/charset_normalizer/py.typed",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "name": "python_modules/charset_normalizer/utils.py",
-      "uploadName": "./python_modules/charset_normalizer/utils.py",
+      "uploadName": "python_modules/charset_normalizer/utils.py",
       "mime": "application/octet-stream",
       "size": 14122,
       "sha256": "119ec0e7fb286ef4c8c58585b1f5ee56c9f6261c31c33addd3cb20105d05ae71"
     },
     {
       "name": "python_modules/charset_normalizer/version.py",
-      "uploadName": "./python_modules/charset_normalizer/version.py",
+      "uploadName": "python_modules/charset_normalizer/version.py",
       "mime": "application/octet-stream",
       "size": 115,
       "sha256": "793b9181127b1e37a817ec597c6e6d970bd1130cac7654af99ba2cbda4a9cf57"
     },
     {
       "name": "python_modules/httpx-0.28.1.dist-info/entry_points.txt",
-      "uploadName": "./python_modules/httpx-0.28.1.dist-info/entry_points.txt",
+      "uploadName": "python_modules/httpx-0.28.1.dist-info/entry_points.txt",
       "mime": "application/octet-stream",
       "size": 37,
       "sha256": "da55647509b12c0d6934c812376795f3da3dd070997b3866370b32eabc8a0d20"
     },
     {
       "name": "python_modules/httpx-0.28.1.dist-info/INSTALLER",
-      "uploadName": "./python_modules/httpx-0.28.1.dist-info/INSTALLER",
+      "uploadName": "python_modules/httpx-0.28.1.dist-info/INSTALLER",
       "mime": "application/octet-stream",
       "size": 2,
       "sha256": "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"
     },
     {
       "name": "python_modules/httpx-0.28.1.dist-info/licenses/LICENSE.md",
-      "uploadName": "./python_modules/httpx-0.28.1.dist-info/licenses/LICENSE.md",
+      "uploadName": "python_modules/httpx-0.28.1.dist-info/licenses/LICENSE.md",
       "mime": "application/octet-stream",
       "size": 1508,
       "sha256": "4ec59d544f12b5f539a3a716fd321ac58ccd8030b465221f2c880200cdf28d8d"
     },
     {
       "name": "python_modules/httpx-0.28.1.dist-info/METADATA",
-      "uploadName": "./python_modules/httpx-0.28.1.dist-info/METADATA",
+      "uploadName": "python_modules/httpx-0.28.1.dist-info/METADATA",
       "mime": "application/octet-stream",
       "size": 7178,
       "sha256": "ebda296520a3acd7c53e9ed9745dff6030cfe466c35ccefe0cd7f884b6145a15"
     },
     {
       "name": "python_modules/httpx-0.28.1.dist-info/RECORD",
-      "uploadName": "./python_modules/httpx-0.28.1.dist-info/RECORD",
+      "uploadName": "python_modules/httpx-0.28.1.dist-info/RECORD",
       "mime": "application/octet-stream",
       "size": 2556,
-      "sha256": "ed0cea16bd6d9411c96c422a6a09d19f45f0e5fbae68a7f052af0f487e51b7cd"
+      "sha256": "957285d16429e311ed819f70897fdda2ca034c610cab2459a398d5f5bfd674fa"
     },
     {
       "name": "python_modules/httpx-0.28.1.dist-info/REQUESTED",
-      "uploadName": "./python_modules/httpx-0.28.1.dist-info/REQUESTED",
+      "uploadName": "python_modules/httpx-0.28.1.dist-info/REQUESTED",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "name": "python_modules/httpx-0.28.1.dist-info/WHEEL",
-      "uploadName": "./python_modules/httpx-0.28.1.dist-info/WHEEL",
+      "uploadName": "python_modules/httpx-0.28.1.dist-info/WHEEL",
       "mime": "application/octet-stream",
       "size": 87,
       "sha256": "ccec20e2307acd7da453dd7437e70c6b08e2bc3ead3bc3445af135da37b56d59"
     },
     {
       "name": "python_modules/httpx/__init__.py",
-      "uploadName": "./python_modules/httpx/__init__.py",
+      "uploadName": "python_modules/httpx/__init__.py",
       "mime": "application/octet-stream",
       "size": 2171,
       "sha256": "0ac6997bac998f4ac783adf6d8058a587193315afdb718047c3e4fdff46bcfad"
     },
     {
       "name": "python_modules/httpx/__version__.py",
-      "uploadName": "./python_modules/httpx/__version__.py",
+      "uploadName": "python_modules/httpx/__version__.py",
       "mime": "application/octet-stream",
       "size": 108,
       "sha256": "2e853261e3974e2786cee3ffeb850bd30c5db718eebbf41b3af13b34e83e22a5"
     },
     {
       "name": "python_modules/httpx/_api.py",
-      "uploadName": "./python_modules/httpx/_api.py",
+      "uploadName": "python_modules/httpx/_api.py",
       "mime": "application/octet-stream",
       "size": 11804,
       "sha256": "8429561321858a0eed7200547565ef38f13a5371cf8ff26d536b38c08a8537ea"
     },
     {
       "name": "python_modules/httpx/_auth.py",
-      "uploadName": "./python_modules/httpx/_auth.py",
+      "uploadName": "python_modules/httpx/_auth.py",
       "mime": "application/octet-stream",
       "size": 11891,
       "sha256": "62bdd0c1a5122b5eeb198c7eee3f85762705233cf863d14557ed45e3eed15d7e"
     },
     {
       "name": "python_modules/httpx/_client.py",
-      "uploadName": "./python_modules/httpx/_client.py",
+      "uploadName": "python_modules/httpx/_client.py",
       "mime": "application/octet-stream",
       "size": 65699,
       "sha256": "716428a3f15f278c7c9ba365194776417726fc7e04286a3b4420063ededf4683"
     },
     {
       "name": "python_modules/httpx/_config.py",
-      "uploadName": "./python_modules/httpx/_config.py",
+      "uploadName": "python_modules/httpx/_config.py",
       "mime": "application/octet-stream",
       "size": 8547,
       "sha256": "a4fa7653ec2271f70ab05f8a6111352d876dddee84446788a1767c1a3a372d67"
     },
     {
       "name": "python_modules/httpx/_content.py",
-      "uploadName": "./python_modules/httpx/_content.py",
+      "uploadName": "python_modules/httpx/_content.py",
       "mime": "application/octet-stream",
       "size": 8161,
       "sha256": "2c61b3ac94d1dcebcde0c6f519554d2d7917247fbaa0a97002db4ef69e70ff28"
     },
     {
       "name": "python_modules/httpx/_decoders.py",
-      "uploadName": "./python_modules/httpx/_decoders.py",
+      "uploadName": "python_modules/httpx/_decoders.py",
       "mime": "application/octet-stream",
       "size": 12041,
       "sha256": "a74757f08d0d1077b1b37506a784ac66eb62321b17aeb5a5ebe1a7a956f488a3"
     },
     {
       "name": "python_modules/httpx/_exceptions.py",
-      "uploadName": "./python_modules/httpx/_exceptions.py",
+      "uploadName": "python_modules/httpx/_exceptions.py",
       "mime": "application/octet-stream",
       "size": 9123,
       "sha256": "698273a77f5cd7d90ed722d5bf2700314252ba02d8ac49badd5f02b3d6e8ea6a"
     },
     {
       "name": "python_modules/httpx/_main.py",
-      "uploadName": "./python_modules/httpx/_main.py",
+      "uploadName": "python_modules/httpx/_main.py",
       "mime": "application/octet-stream",
       "size": 15626,
       "sha256": "0a0f4631a6e24d3fecc1a0df5202118ad4b0c4b44c4b05033a6ecb7521aa940e"
     },
     {
       "name": "python_modules/httpx/_models.py",
-      "uploadName": "./python_modules/httpx/_models.py",
+      "uploadName": "python_modules/httpx/_models.py",
       "mime": "application/octet-stream",
       "size": 44700,
       "sha256": "e3ffc6bb2bf580bc6e6428708a6f247d036220e709f5a72b785392babbd97e6b"
     },
     {
       "name": "python_modules/httpx/_multipart.py",
-      "uploadName": "./python_modules/httpx/_multipart.py",
+      "uploadName": "python_modules/httpx/_multipart.py",
       "mime": "application/octet-stream",
       "size": 9843,
       "sha256": "28e1c465997aa28860f663da2b2caedf8e6aab5ac92e0df94d41b7600cd70776"
     },
     {
       "name": "python_modules/httpx/_status_codes.py",
-      "uploadName": "./python_modules/httpx/_status_codes.py",
+      "uploadName": "python_modules/httpx/_status_codes.py",
       "mime": "application/octet-stream",
       "size": 5639,
       "sha256": "0d89fedae7c180c797cb9b3cc77fd307bc2302e00031ec136a43eb9b9ad712c7"
     },
     {
       "name": "python_modules/httpx/_transports/__init__.py",
-      "uploadName": "./python_modules/httpx/_transports/__init__.py",
+      "uploadName": "python_modules/httpx/_transports/__init__.py",
       "mime": "application/octet-stream",
       "size": 687,
       "sha256": "50752ff25b1d9e0522c6c1b00e7a5e4d15030c14b7d3ef951dead33fcdd58e6d"
     },
     {
       "name": "python_modules/httpx/_transports/asgi.py",
-      "uploadName": "./python_modules/httpx/_transports/asgi.py",
+      "uploadName": "python_modules/httpx/_transports/asgi.py",
       "mime": "application/octet-stream",
       "size": 5501,
       "sha256": "1d17e20d830fb78c101f6805807660e1cfa2dec6e5a3a6cbe464ea7044fec73f"
     },
     {
       "name": "python_modules/httpx/_transports/base.py",
-      "uploadName": "./python_modules/httpx/_transports/base.py",
+      "uploadName": "python_modules/httpx/_transports/base.py",
       "mime": "application/octet-stream",
       "size": 2523,
       "sha256": "9194bf54c6d58987c5e7bd29a205022756ee973fb26df2f9d4faacf7292d79b5"
     },
     {
       "name": "python_modules/httpx/_transports/httpcore.py",
-      "uploadName": "./python_modules/httpx/_transports/httpcore.py",
+      "uploadName": "python_modules/httpx/_transports/httpcore.py",
       "mime": "application/octet-stream",
       "size": 14023,
       "sha256": "65c7d0b01d7ba69c0001babce3cbca43c4e6165e341f688515269b574b38816d"
     },
     {
       "name": "python_modules/httpx/_transports/jsfetch.py",
-      "uploadName": "./python_modules/httpx/_transports/jsfetch.py",
+      "uploadName": "python_modules/httpx/_transports/jsfetch.py",
       "mime": "application/octet-stream",
       "size": 13347,
       "sha256": "8710118e879ea03aad9782f7585426b7331f3933cbef465809416c4f4cfe9e48"
     },
     {
       "name": "python_modules/httpx/_transports/mock.py",
-      "uploadName": "./python_modules/httpx/_transports/mock.py",
+      "uploadName": "python_modules/httpx/_transports/mock.py",
       "mime": "application/octet-stream",
       "size": 1232,
       "sha256": "3d3a34779ebb4484d7c46ae48ba90deffebbc300317f088c0dcb972626428c4a"
     },
     {
       "name": "python_modules/httpx/_transports/wsgi.py",
-      "uploadName": "./python_modules/httpx/_transports/wsgi.py",
+      "uploadName": "python_modules/httpx/_transports/wsgi.py",
       "mime": "application/octet-stream",
       "size": 4825,
       "sha256": "35c3d7dd76a9fc4c0215958efce692c9036e227098c7540c35b3bc1807a2ea36"
     },
     {
       "name": "python_modules/httpx/_types.py",
-      "uploadName": "./python_modules/httpx/_types.py",
+      "uploadName": "python_modules/httpx/_types.py",
       "mime": "application/octet-stream",
       "size": 2965,
       "sha256": "272878d4642aec039ebfc20e58a0c083bcc26ef1c07ee7e65b983f3e24ed12b6"
     },
     {
       "name": "python_modules/httpx/_urlparse.py",
-      "uploadName": "./python_modules/httpx/_urlparse.py",
+      "uploadName": "python_modules/httpx/_urlparse.py",
       "mime": "application/octet-stream",
       "size": 18549,
       "sha256": "4fd010510e931ba15f1f62ebaf3dca42699214dc1843a9a41712d25902c7a94b"
     },
     {
       "name": "python_modules/httpx/_urls.py",
-      "uploadName": "./python_modules/httpx/_urls.py",
+      "uploadName": "python_modules/httpx/_urls.py",
       "mime": "application/octet-stream",
       "size": 21562,
       "sha256": "2d0dbb6e97852d5a80ac6a9401dcf8e1ecf3d94fadb1f6e5706cd9cde531c49c"
     },
     {
       "name": "python_modules/httpx/_utils.py",
-      "uploadName": "./python_modules/httpx/_utils.py",
+      "uploadName": "python_modules/httpx/_utils.py",
       "mime": "application/octet-stream",
       "size": 8285,
       "sha256": "fd355ea802afc4990a1ddcfb74579be2cd0b66a41781e1645d281f88704aff5a"
     },
     {
       "name": "python_modules/httpx/py.typed",
-      "uploadName": "./python_modules/httpx/py.typed",
+      "uploadName": "python_modules/httpx/py.typed",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "name": "python_modules/idna-3.20.dist-info/entry_points.txt",
-      "uploadName": "./python_modules/idna-3.20.dist-info/entry_points.txt",
+      "uploadName": "python_modules/idna-3.20.dist-info/entry_points.txt",
       "mime": "application/octet-stream",
       "size": 38,
       "sha256": "ec7de718e1daa778e72c4e5eeeaed8c2bf55abc6b107b5888f9f82ff8376be1c"
     },
     {
       "name": "python_modules/idna-3.20.dist-info/INSTALLER",
-      "uploadName": "./python_modules/idna-3.20.dist-info/INSTALLER",
+      "uploadName": "python_modules/idna-3.20.dist-info/INSTALLER",
       "mime": "application/octet-stream",
       "size": 2,
       "sha256": "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"
     },
     {
       "name": "python_modules/idna-3.20.dist-info/licenses/LICENSE.md",
-      "uploadName": "./python_modules/idna-3.20.dist-info/licenses/LICENSE.md",
+      "uploadName": "python_modules/idna-3.20.dist-info/licenses/LICENSE.md",
       "mime": "application/octet-stream",
       "size": 1541,
       "sha256": "1a9a4f0e3d479a27240ddd59a9137a66ab4a0f9dfdc8ca6188cc0bfd85187f04"
     },
     {
       "name": "python_modules/idna-3.20.dist-info/METADATA",
-      "uploadName": "./python_modules/idna-3.20.dist-info/METADATA",
+      "uploadName": "python_modules/idna-3.20.dist-info/METADATA",
       "mime": "application/octet-stream",
       "size": 7207,
       "sha256": "dbd8c14c1e4ca1e0c9824a6dbc7cbbf78884f38eb52d91148cd3025f671e4b85"
     },
     {
       "name": "python_modules/idna-3.20.dist-info/RECORD",
-      "uploadName": "./python_modules/idna-3.20.dist-info/RECORD",
+      "uploadName": "python_modules/idna-3.20.dist-info/RECORD",
       "mime": "application/octet-stream",
       "size": 1408,
-      "sha256": "de53f7b1f6bdf4ac4e3dbd8fc3640ed54e911de3da0352dc1cbcb79606f18ee1"
+      "sha256": "c6818af9da06a60e183911eeb023c159a1183adc0c484a56a2c79dc68c9d947a"
     },
     {
       "name": "python_modules/idna-3.20.dist-info/REQUESTED",
-      "uploadName": "./python_modules/idna-3.20.dist-info/REQUESTED",
+      "uploadName": "python_modules/idna-3.20.dist-info/REQUESTED",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "name": "python_modules/idna-3.20.dist-info/WHEEL",
-      "uploadName": "./python_modules/idna-3.20.dist-info/WHEEL",
+      "uploadName": "python_modules/idna-3.20.dist-info/WHEEL",
       "mime": "application/octet-stream",
       "size": 81,
       "sha256": "96a37c8d7b7f425a05386731f644adbd66ebca17c45e8236176cfe614466df9d"
     },
     {
       "name": "python_modules/idna/__init__.py",
-      "uploadName": "./python_modules/idna/__init__.py",
+      "uploadName": "python_modules/idna/__init__.py",
       "mime": "application/octet-stream",
       "size": 944,
       "sha256": "8514c3ed53136a3596ebdf512fa487bbdd7da5a99adcaed82e0363d2c306d3af"
     },
     {
       "name": "python_modules/idna/__main__.py",
-      "uploadName": "./python_modules/idna/__main__.py",
+      "uploadName": "python_modules/idna/__main__.py",
       "mime": "application/octet-stream",
       "size": 83,
       "sha256": "e0930aeba5a3e2e2d94ca6c5fac4f72c0c4eb2be9bba283becf98e909091471c"
     },
     {
       "name": "python_modules/idna/cli.py",
-      "uploadName": "./python_modules/idna/cli.py",
+      "uploadName": "python_modules/idna/cli.py",
       "mime": "application/octet-stream",
       "size": 4245,
       "sha256": "2e01972a25e67afdfba5d824013c01e808893916539c0db33f72f37c42b8896a"
     },
     {
       "name": "python_modules/idna/codec.py",
-      "uploadName": "./python_modules/idna/codec.py",
+      "uploadName": "python_modules/idna/codec.py",
       "mime": "application/octet-stream",
       "size": 8002,
       "sha256": "7dff4247d75e6e265cbea1261f10d122ba9299a371429cfa018e091ec0b7602d"
     },
     {
       "name": "python_modules/idna/compat.py",
-      "uploadName": "./python_modules/idna/compat.py",
+      "uploadName": "python_modules/idna/compat.py",
       "mime": "application/octet-stream",
       "size": 1376,
       "sha256": "4ff7995ce52dd1be5381ae7a70fc9b42ef420982b41532b599d88f6fdea76bc0"
     },
     {
       "name": "python_modules/idna/core.py",
-      "uploadName": "./python_modules/idna/core.py",
+      "uploadName": "python_modules/idna/core.py",
       "mime": "application/octet-stream",
       "size": 32580,
       "sha256": "3dd4c3ffee4ff223207fac65f3812a1e6895ae8ad1e7a6ed60115768f3551520"
     },
     {
       "name": "python_modules/idna/idnadata.py",
-      "uploadName": "./python_modules/idna/idnadata.py",
+      "uploadName": "python_modules/idna/idnadata.py",
       "mime": "application/octet-stream",
       "size": 45763,
       "sha256": "23a9a8c1d15de9c634d0bf213d779810f485083fe1b0f7e09044ad04a69cc7eb"
     },
     {
       "name": "python_modules/idna/intranges.py",
-      "uploadName": "./python_modules/idna/intranges.py",
+      "uploadName": "python_modules/idna/intranges.py",
       "mime": "application/octet-stream",
       "size": 1851,
       "sha256": "838f6c70b4a4a89b4084b98e3836bb8551eb8928e66fad2d893b04a287097412"
     },
     {
       "name": "python_modules/idna/package_data.py",
-      "uploadName": "./python_modules/idna/package_data.py",
+      "uploadName": "python_modules/idna/package_data.py",
       "mime": "application/octet-stream",
       "size": 21,
       "sha256": "ae759534a3c582a00ac856cfca464a39ee8251d393208d8af06b605bc20e02a9"
     },
     {
       "name": "python_modules/idna/py.typed",
-      "uploadName": "./python_modules/idna/py.typed",
+      "uploadName": "python_modules/idna/py.typed",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "name": "python_modules/idna/uts46data.py",
-      "uploadName": "./python_modules/idna/uts46data.py",
+      "uploadName": "python_modules/idna/uts46data.py",
       "mime": "application/octet-stream",
       "size": 237174,
       "sha256": "770e849bfa156c71828a89440a57fe9aea70735f103ae4616ee4f682e13d6c00"
     },
     {
       "name": "python_modules/pyvenv.cfg",
-      "uploadName": "./python_modules/pyvenv.cfg",
+      "uploadName": "python_modules/pyvenv.cfg",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "name": "python_modules/requests-2.33.1.dist-info/INSTALLER",
-      "uploadName": "./python_modules/requests-2.33.1.dist-info/INSTALLER",
+      "uploadName": "python_modules/requests-2.33.1.dist-info/INSTALLER",
       "mime": "application/octet-stream",
       "size": 2,
       "sha256": "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"
     },
     {
       "name": "python_modules/requests-2.33.1.dist-info/licenses/LICENSE",
-      "uploadName": "./python_modules/requests-2.33.1.dist-info/licenses/LICENSE",
+      "uploadName": "python_modules/requests-2.33.1.dist-info/licenses/LICENSE",
       "mime": "application/octet-stream",
       "size": 10142,
       "sha256": "09e8a9bcec8067104652c168685ab0931e7868f9c8284b66f5ae6edae5f1130b"
     },
     {
       "name": "python_modules/requests-2.33.1.dist-info/licenses/NOTICE",
-      "uploadName": "./python_modules/requests-2.33.1.dist-info/licenses/NOTICE",
+      "uploadName": "python_modules/requests-2.33.1.dist-info/licenses/NOTICE",
       "mime": "application/octet-stream",
       "size": 38,
       "sha256": "f5110972dedad2b4e9d314518daf3b7d72d6e02e499acd802181de6f74571dcc"
     },
     {
       "name": "python_modules/requests-2.33.1.dist-info/METADATA",
-      "uploadName": "./python_modules/requests-2.33.1.dist-info/METADATA",
+      "uploadName": "python_modules/requests-2.33.1.dist-info/METADATA",
       "mime": "application/octet-stream",
       "size": 4822,
       "sha256": "a984181a5ecc84a63e6f0b60eb575890ffe34426e5351955d342aa2b3147b823"
     },
     {
       "name": "python_modules/requests-2.33.1.dist-info/RECORD",
-      "uploadName": "./python_modules/requests-2.33.1.dist-info/RECORD",
+      "uploadName": "python_modules/requests-2.33.1.dist-info/RECORD",
       "mime": "application/octet-stream",
       "size": 2058,
       "sha256": "3e4fce70a2d1d32abffbac828278ee041a8bc3eb66a36873be2b5ed55c473c7b"
     },
     {
       "name": "python_modules/requests-2.33.1.dist-info/REQUESTED",
-      "uploadName": "./python_modules/requests-2.33.1.dist-info/REQUESTED",
+      "uploadName": "python_modules/requests-2.33.1.dist-info/REQUESTED",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "name": "python_modules/requests-2.33.1.dist-info/top_level.txt",
-      "uploadName": "./python_modules/requests-2.33.1.dist-info/top_level.txt",
+      "uploadName": "python_modules/requests-2.33.1.dist-info/top_level.txt",
       "mime": "application/octet-stream",
       "size": 9,
       "sha256": "7cc4959877dbe6b6c63a8eb1bfe3bfb545fa8fe5b28b1b2c13e4a7c1c0d1c4d4"
     },
     {
       "name": "python_modules/requests-2.33.1.dist-info/WHEEL",
-      "uploadName": "./python_modules/requests-2.33.1.dist-info/WHEEL",
+      "uploadName": "python_modules/requests-2.33.1.dist-info/WHEEL",
       "mime": "application/octet-stream",
       "size": 91,
       "sha256": "69e6228a0d35958183cc1812f07c565ce837b95eb51bd8a33acba9fa4f68d6c9"
     },
     {
       "name": "python_modules/requests/__init__.py",
-      "uploadName": "./python_modules/requests/__init__.py",
+      "uploadName": "python_modules/requests/__init__.py",
       "mime": "application/octet-stream",
       "size": 5044,
       "sha256": "9800bf41cb6bfff678df0ffeafd121a2abd5b49954d7df92f28e59e1e2d6be64"
     },
     {
       "name": "python_modules/requests/__version__.py",
-      "uploadName": "./python_modules/requests/__version__.py",
+      "uploadName": "python_modules/requests/__version__.py",
       "mime": "application/octet-stream",
       "size": 435,
       "sha256": "9d9df14f61e842310e2f8396ec2336b415adae97dc95ac6e4b3ddb4197ff99b2"
     },
     {
       "name": "python_modules/requests/_internal_utils.py",
-      "uploadName": "./python_modules/requests/_internal_utils.py",
+      "uploadName": "python_modules/requests/_internal_utils.py",
       "mime": "application/octet-stream",
       "size": 1502,
       "sha256": "f7fedf71d61f3050dfc8ae210f63ac4608868aaf240f0759706b91aa43f94758"
     },
     {
       "name": "python_modules/requests/adapters.py",
-      "uploadName": "./python_modules/requests/adapters.py",
+      "uploadName": "python_modules/requests/adapters.py",
       "mime": "application/octet-stream",
       "size": 26172,
       "sha256": "f64950f522f0f5a56627b957064093c462dcbd6cf7e33116848238db01b53e61"
     },
     {
       "name": "python_modules/requests/api.py",
-      "uploadName": "./python_modules/requests/api.py",
+      "uploadName": "python_modules/requests/api.py",
       "mime": "application/octet-stream",
       "size": 6449,
       "sha256": "fd96fd39aeedcd5222cd32b016b3e30c463d7a3b66fce9d2444467003c46b10b"
     },
     {
       "name": "python_modules/requests/auth.py",
-      "uploadName": "./python_modules/requests/auth.py",
+      "uploadName": "python_modules/requests/auth.py",
       "mime": "application/octet-stream",
       "size": 10170,
       "sha256": "2875df9db347d857b8add1892b7ada2f83b79f1917c9494b8b324904482e8527"
     },
     {
       "name": "python_modules/requests/certs.py",
-      "uploadName": "./python_modules/requests/certs.py",
+      "uploadName": "python_modules/requests/certs.py",
       "mime": "application/octet-stream",
       "size": 430,
       "sha256": "fd9c6b83359cef90ff6c4eeeab8dcc2388da382ebca7d00a499b3c0b434a87e4"
     },
     {
       "name": "python_modules/requests/compat.py",
-      "uploadName": "./python_modules/requests/compat.py",
+      "uploadName": "python_modules/requests/compat.py",
       "mime": "application/octet-stream",
       "size": 2142,
       "sha256": "27bb088d1e97a031a9e494d5ccec642b97d2a145546bf3e373b8916610161a62"
     },
     {
       "name": "python_modules/requests/cookies.py",
-      "uploadName": "./python_modules/requests/cookies.py",
+      "uploadName": "python_modules/requests/cookies.py",
       "mime": "application/octet-stream",
       "size": 18590,
       "sha256": "6cd8be8aa123e0d3d9d34fa86feac7bf392f39bccdde5129830de0ea9692dd7c"
     },
     {
       "name": "python_modules/requests/exceptions.py",
-      "uploadName": "./python_modules/requests/exceptions.py",
+      "uploadName": "python_modules/requests/exceptions.py",
       "mime": "application/octet-stream",
       "size": 4261,
       "sha256": "9de3a402478aedebd939faa1b48495b0714894e888267e65071b52d014c56a50"
     },
     {
       "name": "python_modules/requests/help.py",
-      "uploadName": "./python_modules/requests/help.py",
+      "uploadName": "python_modules/requests/help.py",
       "mime": "application/octet-stream",
       "size": 3802,
       "sha256": "bccadffb7379b8e92c9c5a2a4cb1f36c66f7570dbb5b085d85d04984fe652fed"
     },
     {
       "name": "python_modules/requests/hooks.py",
-      "uploadName": "./python_modules/requests/hooks.py",
+      "uploadName": "python_modules/requests/hooks.py",
       "mime": "application/octet-stream",
       "size": 734,
       "sha256": "f5fad88402ec2c19071fbe86f8762abc0becb1296ed42d5becbebc700b3e1398"
     },
     {
       "name": "python_modules/requests/models.py",
-      "uploadName": "./python_modules/requests/models.py",
+      "uploadName": "python_modules/requests/models.py",
       "mime": "application/octet-stream",
       "size": 35465,
       "sha256": "24733d202d7636316123a24a838d51d5d664326798dfc840695876eb2989fadc"
     },
     {
       "name": "python_modules/requests/packages.py",
-      "uploadName": "./python_modules/requests/packages.py",
+      "uploadName": "python_modules/requests/packages.py",
       "mime": "application/octet-stream",
       "size": 904,
       "sha256": "fe0d2067af355320252874631fa91a9db6a8c71d9e01beaacdc5e2383c932287"
     },
     {
       "name": "python_modules/requests/sessions.py",
-      "uploadName": "./python_modules/requests/sessions.py",
+      "uploadName": "python_modules/requests/sessions.py",
       "mime": "application/octet-stream",
       "size": 30645,
       "sha256": "81b9a5b0d4a2f7ab088a0d26aed1f3640653fdf388593a1ef989d6eefe69b4a2"
     },
     {
       "name": "python_modules/requests/status_codes.py",
-      "uploadName": "./python_modules/requests/status_codes.py",
+      "uploadName": "python_modules/requests/status_codes.py",
       "mime": "application/octet-stream",
       "size": 4322,
       "sha256": "889500780db96da4ddc3ee8f7c3d1e178aa1a48343251248fb268cab1b382c42"
     },
     {
       "name": "python_modules/requests/structures.py",
-      "uploadName": "./python_modules/requests/structures.py",
+      "uploadName": "python_modules/requests/structures.py",
       "mime": "application/octet-stream",
       "size": 2912,
       "sha256": "f886e6855cf4e92fb968f499b94b6167afba0fd5ce8d1b935c739a6d8d38d573"
     },
     {
       "name": "python_modules/requests/utils.py",
-      "uploadName": "./python_modules/requests/utils.py",
+      "uploadName": "python_modules/requests/utils.py",
       "mime": "application/octet-stream",
       "size": 32966,
       "sha256": "f67cc0678da27abc9e3f3659d40758f89cb4310be5b7755ebcb0d7d73a4cf2b5"
     },
     {
       "name": "python_modules/urllib3-2.8.0.dist-info/INSTALLER",
-      "uploadName": "./python_modules/urllib3-2.8.0.dist-info/INSTALLER",
+      "uploadName": "python_modules/urllib3-2.8.0.dist-info/INSTALLER",
       "mime": "application/octet-stream",
       "size": 2,
       "sha256": "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"
     },
     {
       "name": "python_modules/urllib3-2.8.0.dist-info/licenses/LICENSE.txt",
-      "uploadName": "./python_modules/urllib3-2.8.0.dist-info/licenses/LICENSE.txt",
+      "uploadName": "python_modules/urllib3-2.8.0.dist-info/licenses/LICENSE.txt",
       "mime": "application/octet-stream",
       "size": 1093,
       "sha256": "130e3a64d5fdd5d096a752694634a7d9df284469de86e5732100268041e3d686"
     },
     {
       "name": "python_modules/urllib3-2.8.0.dist-info/METADATA",
-      "uploadName": "./python_modules/urllib3-2.8.0.dist-info/METADATA",
+      "uploadName": "python_modules/urllib3-2.8.0.dist-info/METADATA",
       "mime": "application/octet-stream",
       "size": 7389,
       "sha256": "10898c620e8007c030e07fa5622b68358a43010025dfbd78a1cb797699de2bb4"
     },
     {
       "name": "python_modules/urllib3-2.8.0.dist-info/RECORD",
-      "uploadName": "./python_modules/urllib3-2.8.0.dist-info/RECORD",
+      "uploadName": "python_modules/urllib3-2.8.0.dist-info/RECORD",
       "mime": "application/octet-stream",
       "size": 3625,
       "sha256": "1753d325c8936a612ecdc947e686ade56b21f591fbb7518330cb0f2f7619c330"
     },
     {
       "name": "python_modules/urllib3-2.8.0.dist-info/REQUESTED",
-      "uploadName": "./python_modules/urllib3-2.8.0.dist-info/REQUESTED",
+      "uploadName": "python_modules/urllib3-2.8.0.dist-info/REQUESTED",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "name": "python_modules/urllib3-2.8.0.dist-info/WHEEL",
-      "uploadName": "./python_modules/urllib3-2.8.0.dist-info/WHEEL",
+      "uploadName": "python_modules/urllib3-2.8.0.dist-info/WHEEL",
       "mime": "application/octet-stream",
       "size": 87,
       "sha256": "ccec20e2307acd7da453dd7437e70c6b08e2bc3ead3bc3445af135da37b56d59"
     },
     {
       "name": "python_modules/urllib3/__init__.py",
-      "uploadName": "./python_modules/urllib3/__init__.py",
+      "uploadName": "python_modules/urllib3/__init__.py",
       "mime": "application/octet-stream",
       "size": 6979,
       "sha256": "24ca35b60d67215d40789daf10d0bf4f17e5d1ee61e86ce5f43195935ad645ba"
     },
     {
       "name": "python_modules/urllib3/_base_connection.py",
-      "uploadName": "./python_modules/urllib3/_base_connection.py",
+      "uploadName": "python_modules/urllib3/_base_connection.py",
       "mime": "application/octet-stream",
       "size": 5580,
       "sha256": "1f37121077b1803ad152beb48cd9e20762908ddc3ded279d0f996e45f1ed0978"
     },
     {
       "name": "python_modules/urllib3/_collections.py",
-      "uploadName": "./python_modules/urllib3/_collections.py",
+      "uploadName": "python_modules/urllib3/_collections.py",
       "mime": "application/octet-stream",
       "size": 17669,
       "sha256": "1fac8ba8659d64d919d0b9bf7e72c4caaba59ce716eaab570a1daacf183bdf15"
     },
     {
       "name": "python_modules/urllib3/_request_methods.py",
-      "uploadName": "./python_modules/urllib3/_request_methods.py",
+      "uploadName": "python_modules/urllib3/_request_methods.py",
       "mime": "application/octet-stream",
       "size": 9931,
       "sha256": "802785f3948efd45385a83f0607228cffb70f9e33f1153a42c5a7c385b02ec30"
     },
     {
       "name": "python_modules/urllib3/_version.py",
-      "uploadName": "./python_modules/urllib3/_version.py",
+      "uploadName": "python_modules/urllib3/_version.py",
       "mime": "application/octet-stream",
       "size": 520,
       "sha256": "7b84320186a7a1805134fd8aeaa0d508e80116851aecbd23f7561042c5073bd4"
     },
     {
       "name": "python_modules/urllib3/connection.py",
-      "uploadName": "./python_modules/urllib3/connection.py",
+      "uploadName": "python_modules/urllib3/connection.py",
       "mime": "application/octet-stream",
       "size": 47903,
       "sha256": "8a59dab3d7b6a0e1b38a5fd6e565ef6a49381bb995729d015e4f6440ab8523e0"
     },
     {
       "name": "python_modules/urllib3/connectionpool.py",
-      "uploadName": "./python_modules/urllib3/connectionpool.py",
+      "uploadName": "python_modules/urllib3/connectionpool.py",
       "mime": "application/octet-stream",
       "size": 45250,
       "sha256": "6a147869216b94449a053e869d4311cba23294551c83ee20fe5d2f1eaff50a3e"
     },
     {
       "name": "python_modules/urllib3/contrib/__init__.py",
-      "uploadName": "./python_modules/urllib3/contrib/__init__.py",
+      "uploadName": "python_modules/urllib3/contrib/__init__.py",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "name": "python_modules/urllib3/contrib/emscripten/__init__.py",
-      "uploadName": "./python_modules/urllib3/contrib/emscripten/__init__.py",
+      "uploadName": "python_modules/urllib3/contrib/emscripten/__init__.py",
       "mime": "application/octet-stream",
       "size": 836,
       "sha256": "c325ef7bcae6a97eecd8aa91401c43e56978f23cd63e7e7ed6efd7a100442d57"
     },
     {
       "name": "python_modules/urllib3/contrib/emscripten/connection.py",
-      "uploadName": "./python_modules/urllib3/contrib/emscripten/connection.py",
+      "uploadName": "python_modules/urllib3/contrib/emscripten/connection.py",
       "mime": "application/octet-stream",
       "size": 8960,
       "sha256": "822125b01a14b0a55445b6736fc182ac99aa5b6dd79ef8f668dc90545e36b258"
     },
     {
       "name": "python_modules/urllib3/contrib/emscripten/emscripten_fetch_worker.js",
-      "uploadName": "./python_modules/urllib3/contrib/emscripten/emscripten_fetch_worker.js",
+      "uploadName": "python_modules/urllib3/contrib/emscripten/emscripten_fetch_worker.js",
       "mime": "application/octet-stream",
       "size": 3677,
       "sha256": "cf5937cd9e3f84329ddfeb4def0cf3f0b1e31c2da9c4dfeebbc07793d0fd0377"
     },
     {
       "name": "python_modules/urllib3/contrib/emscripten/fetch.py",
-      "uploadName": "./python_modules/urllib3/contrib/emscripten/fetch.py",
+      "uploadName": "python_modules/urllib3/contrib/emscripten/fetch.py",
       "mime": "application/octet-stream",
       "size": 23520,
       "sha256": "e7171dfbebe217165dda7072d1a2bbdddb49f53b21d7261953f4945f09f089b9"
     },
     {
       "name": "python_modules/urllib3/contrib/emscripten/request.py",
-      "uploadName": "./python_modules/urllib3/contrib/emscripten/request.py",
+      "uploadName": "python_modules/urllib3/contrib/emscripten/request.py",
       "mime": "application/octet-stream",
       "size": 566,
       "sha256": "98bdbcb33cb52af137349856a2be633666aba7c830a650d4fbb8301996398344"
     },
     {
       "name": "python_modules/urllib3/contrib/emscripten/response.py",
-      "uploadName": "./python_modules/urllib3/contrib/emscripten/response.py",
+      "uploadName": "python_modules/urllib3/contrib/emscripten/response.py",
       "mime": "application/octet-stream",
       "size": 9719,
       "sha256": "083a58d0616896e47723110290cda01f9b837d80ccd042f5156afb07beb0b603"
     },
     {
       "name": "python_modules/urllib3/contrib/pyopenssl.py",
-      "uploadName": "./python_modules/urllib3/contrib/pyopenssl.py",
+      "uploadName": "python_modules/urllib3/contrib/pyopenssl.py",
       "mime": "application/octet-stream",
       "size": 21494,
       "sha256": "5acf2f0ae6527e023a4031da552246600f6e753581f4a2f4c19ff4d7c88a8230"
     },
     {
       "name": "python_modules/urllib3/contrib/socks.py",
-      "uploadName": "./python_modules/urllib3/contrib/socks.py",
+      "uploadName": "python_modules/urllib3/contrib/socks.py",
       "mime": "application/octet-stream",
       "size": 7566,
       "sha256": "81141f708d6928e021e62238fd30c090a6803f737f1f620de49e660652990691"
     },
     {
       "name": "python_modules/urllib3/exceptions.py",
-      "uploadName": "./python_modules/urllib3/exceptions.py",
+      "uploadName": "python_modules/urllib3/exceptions.py",
       "mime": "application/octet-stream",
       "size": 9945,
       "sha256": "8503c7a2aa38cb0e3a7ac3525647225505d5520031580825b21e8c6f242d6be4"
     },
     {
       "name": "python_modules/urllib3/fields.py",
-      "uploadName": "./python_modules/urllib3/fields.py",
+      "uploadName": "python_modules/urllib3/fields.py",
       "mime": "application/octet-stream",
       "size": 10801,
       "sha256": "6862c5015669554f856c996596f7b8021834fa91fd659050d88cfb95fa648e43"
     },
     {
       "name": "python_modules/urllib3/filepost.py",
-      "uploadName": "./python_modules/urllib3/filepost.py",
+      "uploadName": "python_modules/urllib3/filepost.py",
       "mime": "application/octet-stream",
       "size": 2388,
       "sha256": "53c78d67e9a928a1e1ae56c7104893c7180ad7a21e8e111aeeecf8db2a80fdd2"
     },
     {
       "name": "python_modules/urllib3/http2/__init__.py",
-      "uploadName": "./python_modules/urllib3/http2/__init__.py",
+      "uploadName": "python_modules/urllib3/http2/__init__.py",
       "mime": "application/octet-stream",
       "size": 1741,
       "sha256": "c73ac0487ed1e4035190f24ea2de651a70133aadca2aec97cc8e36adc9f09aab"
     },
     {
       "name": "python_modules/urllib3/http2/connection.py",
-      "uploadName": "./python_modules/urllib3/http2/connection.py",
+      "uploadName": "python_modules/urllib3/http2/connection.py",
       "mime": "application/octet-stream",
       "size": 12613,
       "sha256": "9e3960af8c0b862009bed52ac44127e12f79be27db95346b9ab6911e809cbfad"
     },
     {
       "name": "python_modules/urllib3/http2/probe.py",
-      "uploadName": "./python_modules/urllib3/http2/probe.py",
+      "uploadName": "python_modules/urllib3/http2/probe.py",
       "mime": "application/octet-stream",
       "size": 3014,
       "sha256": "9e7024a9b8406a43a217be6bcfb5b4b9d677f047a1fee0fc7e357be0def71442"
     },
     {
       "name": "python_modules/urllib3/poolmanager.py",
-      "uploadName": "./python_modules/urllib3/poolmanager.py",
+      "uploadName": "python_modules/urllib3/poolmanager.py",
       "mime": "application/octet-stream",
       "size": 25026,
       "sha256": "46654506338ff9a0e79baeef8a409af7d37aad001633150384a1eb4a5d1ff4cb"
     },
     {
       "name": "python_modules/urllib3/py.typed",
-      "uploadName": "./python_modules/urllib3/py.typed",
+      "uploadName": "python_modules/urllib3/py.typed",
       "mime": "application/octet-stream",
       "size": 93,
       "sha256": "51a0ae3c56b71fc5006a46edfb91bc48f69c95d4ce1af26fd7ca4f8d42798036"
     },
     {
       "name": "python_modules/urllib3/response.py",
-      "uploadName": "./python_modules/urllib3/response.py",
+      "uploadName": "python_modules/urllib3/response.py",
       "mime": "application/octet-stream",
       "size": 54628,
       "sha256": "0e4559c737914d4f8f941dca9ecfaf6caec6792258302bffec7b8b41dae3c71a"
     },
     {
       "name": "python_modules/urllib3/util/__init__.py",
-      "uploadName": "./python_modules/urllib3/util/__init__.py",
+      "uploadName": "python_modules/urllib3/util/__init__.py",
       "mime": "application/octet-stream",
       "size": 1001,
       "sha256": "faa792d1071e8af6b3bc110a0cd142008fba00271d0ce1384ccbe8ed22cd9404"
     },
     {
       "name": "python_modules/urllib3/util/connection.py",
-      "uploadName": "./python_modules/urllib3/util/connection.py",
+      "uploadName": "python_modules/urllib3/util/connection.py",
       "mime": "application/octet-stream",
       "size": 4444,
       "sha256": "2633bbdb69731e5ccb5cf4e4afd65605d86c7979cc5633126f50c92d5ad74a74"
     },
     {
       "name": "python_modules/urllib3/util/proxy.py",
-      "uploadName": "./python_modules/urllib3/util/proxy.py",
+      "uploadName": "python_modules/urllib3/util/proxy.py",
       "mime": "application/octet-stream",
       "size": 1148,
       "sha256": "b1e3fcf90e41e9b07474cb703e3f98719650df4bc7b8ba91bbeb48d096767f3b"
     },
     {
       "name": "python_modules/urllib3/util/request.py",
-      "uploadName": "./python_modules/urllib3/util/request.py",
+      "uploadName": "python_modules/urllib3/util/request.py",
       "mime": "application/octet-stream",
       "size": 10228,
       "sha256": "d9af3b7ae5309e3ca50777f27994b3fd5b3aeb32c6aaa44a252ddba5366c89b0"
     },
     {
       "name": "python_modules/urllib3/util/response.py",
-      "uploadName": "./python_modules/urllib3/util/response.py",
+      "uploadName": "python_modules/urllib3/util/response.py",
       "mime": "application/octet-stream",
       "size": 3374,
       "sha256": "bd013adfdba81218f5be98c4771bb994d22124249466477ba6a965508d0164e0"
     },
     {
       "name": "python_modules/urllib3/util/retry.py",
-      "uploadName": "./python_modules/urllib3/util/retry.py",
+      "uploadName": "python_modules/urllib3/util/retry.py",
       "mime": "application/octet-stream",
       "size": 20151,
       "sha256": "0fdc26b67d1ecc42b0cab3972f20bb07284d783f4dc318394fe8b99098c42925"
     },
     {
       "name": "python_modules/urllib3/util/ssl_.py",
-      "uploadName": "./python_modules/urllib3/util/ssl_.py",
+      "uploadName": "python_modules/urllib3/util/ssl_.py",
       "mime": "application/octet-stream",
       "size": 17856,
       "sha256": "72c779c13f6e2afa22149d75f98a5fab0cdc886193515d9dae62e12354fd61c4"
     },
     {
       "name": "python_modules/urllib3/util/ssl_match_hostname.py",
-      "uploadName": "./python_modules/urllib3/util/ssl_match_hostname.py",
+      "uploadName": "python_modules/urllib3/util/ssl_match_hostname.py",
       "mime": "application/octet-stream",
       "size": 5479,
       "sha256": "16de38289cd3cc632629f7ff6573fdd658b65785a19af132d7a3ca05cbf8bd99"
     },
     {
       "name": "python_modules/urllib3/util/ssltransport.py",
-      "uploadName": "./python_modules/urllib3/util/ssltransport.py",
+      "uploadName": "python_modules/urllib3/util/ssltransport.py",
       "mime": "application/octet-stream",
       "size": 8847,
       "sha256": "133e0ef2947fbd3f1d6a7fc5bea0584ba7600df05710c7d57ebcdc754a167e2e"
     },
     {
       "name": "python_modules/urllib3/util/timeout.py",
-      "uploadName": "./python_modules/urllib3/util/timeout.py",
+      "uploadName": "python_modules/urllib3/util/timeout.py",
       "mime": "application/octet-stream",
       "size": 10346,
       "sha256": "e1e4f5155799654ee1ee6603d49ab639735ee1fc5e91d36f868594919bac4690"
     },
     {
       "name": "python_modules/urllib3/util/url.py",
-      "uploadName": "./python_modules/urllib3/util/url.py",
+      "uploadName": "python_modules/urllib3/util/url.py",
       "mime": "application/octet-stream",
       "size": 19579,
       "sha256": "6a2814d91987dd9728278d413a154ee5277b15cb262d9945425377f2a693311f"
     },
     {
       "name": "python_modules/urllib3/util/util.py",
-      "uploadName": "./python_modules/urllib3/util/util.py",
+      "uploadName": "python_modules/urllib3/util/util.py",
       "mime": "application/octet-stream",
       "size": 1146,
       "sha256": "8f795b64ad633f28b00f7e13f08809cdd5846554fee04fb4bd82098bd52378d0"
     },
     {
       "name": "python_modules/urllib3/util/wait.py",
-      "uploadName": "./python_modules/urllib3/util/wait.py",
+      "uploadName": "python_modules/urllib3/util/wait.py",
       "mime": "application/octet-stream",
       "size": 4423,
       "sha256": "fe987c22b511deca8faa2d0ea29420254947e30ce419e3390a2c80ed7186b662"
     },
     {
       "name": "python_modules/workers_runtime_sdk-1.9.2.dist-info/INSTALLER",
-      "uploadName": "./python_modules/workers_runtime_sdk-1.9.2.dist-info/INSTALLER",
+      "uploadName": "python_modules/workers_runtime_sdk-1.9.2.dist-info/INSTALLER",
       "mime": "application/octet-stream",
       "size": 2,
       "sha256": "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"
     },
     {
       "name": "python_modules/workers_runtime_sdk-1.9.2.dist-info/METADATA",
-      "uploadName": "./python_modules/workers_runtime_sdk-1.9.2.dist-info/METADATA",
+      "uploadName": "python_modules/workers_runtime_sdk-1.9.2.dist-info/METADATA",
       "mime": "application/octet-stream",
       "size": 521,
       "sha256": "2d37a49978a7eb478ec31b696f5447f65c0d1d0fdfa2da9406671e3c57590546"
     },
     {
       "name": "python_modules/workers_runtime_sdk-1.9.2.dist-info/RECORD",
-      "uploadName": "./python_modules/workers_runtime_sdk-1.9.2.dist-info/RECORD",
+      "uploadName": "python_modules/workers_runtime_sdk-1.9.2.dist-info/RECORD",
       "mime": "application/octet-stream",
       "size": 2138,
       "sha256": "cee5fcd69dd0a7945289a6660c554ad7bb68df9ed2ab56e9bd787b24894e8efe"
     },
     {
       "name": "python_modules/workers_runtime_sdk-1.9.2.dist-info/REQUESTED",
-      "uploadName": "./python_modules/workers_runtime_sdk-1.9.2.dist-info/REQUESTED",
+      "uploadName": "python_modules/workers_runtime_sdk-1.9.2.dist-info/REQUESTED",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "name": "python_modules/workers_runtime_sdk-1.9.2.dist-info/WHEEL",
-      "uploadName": "./python_modules/workers_runtime_sdk-1.9.2.dist-info/WHEEL",
+      "uploadName": "python_modules/workers_runtime_sdk-1.9.2.dist-info/WHEEL",
       "mime": "application/octet-stream",
       "size": 87,
       "sha256": "5b77e4a649bbfb07fdbc123967eeecd1e5a478cfaca6eefc23c35e6fdf037848"
     },
     {
       "name": "python_modules/workers/__init__.py",
-      "uploadName": "./python_modules/workers/__init__.py",
+      "uploadName": "python_modules/workers/__init__.py",
       "mime": "application/octet-stream",
       "size": 1446,
       "sha256": "7c3c5bcc3c2ca594238b96c9a0aa94ef2e45e758bdd9b608c3c747b11c8f6e25"
     },
     {
       "name": "python_modules/workers/asgi.py",
-      "uploadName": "./python_modules/workers/asgi.py",
+      "uploadName": "python_modules/workers/asgi.py",
       "mime": "application/octet-stream",
       "size": 17891,
       "sha256": "f606250b2087c7bfffcdcae8a9dd95f080954820e457e932daa77803c4fdd35d"
     },
     {
       "name": "python_modules/workers/blob.py",
-      "uploadName": "./python_modules/workers/blob.py",
+      "uploadName": "python_modules/workers/blob.py",
       "mime": "application/octet-stream",
       "size": 4767,
       "sha256": "a60824ff75f77c0661aec3f51dc4a0f887a9ba270d3d841d48780e31f4604a2e"
     },
     {
       "name": "python_modules/workers/entrypoints.py",
-      "uploadName": "./python_modules/workers/entrypoints.py",
+      "uploadName": "python_modules/workers/entrypoints.py",
       "mime": "application/octet-stream",
       "size": 12987,
       "sha256": "07dc371cf68e5ebd4683a8c46cf515654798c5320a33f2e014c588b15e89ae49"
     },
     {
       "name": "python_modules/workers/fetch.py",
-      "uploadName": "./python_modules/workers/fetch.py",
+      "uploadName": "python_modules/workers/fetch.py",
       "mime": "application/octet-stream",
       "size": 1416,
       "sha256": "1f02d22f93b847f5e1d0d3de96c963bb59d180ade108cfc275b8ce18c301df74"
     },
     {
       "name": "python_modules/workers/formdata.py",
-      "uploadName": "./python_modules/workers/formdata.py",
+      "uploadName": "python_modules/workers/formdata.py",
       "mime": "application/octet-stream",
       "size": 3025,
       "sha256": "54c4efc11b7c94a774a60b94fe0943c8e34b22568e44409e74a4624a21019aff"
     },
     {
       "name": "python_modules/workers/py.typed",
-      "uploadName": "./python_modules/workers/py.typed",
+      "uploadName": "python_modules/workers/py.typed",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "name": "python_modules/workers/request.py",
-      "uploadName": "./python_modules/workers/request.py",
+      "uploadName": "python_modules/workers/request.py",
       "mime": "application/octet-stream",
       "size": 5270,
       "sha256": "2afb0c6e5bf91495d48f6cec91358a4882854b9405e06ecb6b9135282a0079c5"
     },
     {
       "name": "python_modules/workers/response.py",
-      "uploadName": "./python_modules/workers/response.py",
+      "uploadName": "python_modules/workers/response.py",
       "mime": "application/octet-stream",
       "size": 7128,
       "sha256": "a87282adff519607d2ba3a68a6e7af4ad66a2b95507d9ddfa79ea723931adb80"
     },
     {
       "name": "python_modules/workers/rpc.py",
-      "uploadName": "./python_modules/workers/rpc.py",
+      "uploadName": "python_modules/workers/rpc.py",
       "mime": "application/octet-stream",
       "size": 14182,
       "sha256": "ea2e4e8b9bcc284edccf4c2786218fa049b684fad114e2d41acb4b00bbd5b55d"
     },
     {
       "name": "python_modules/workers/types.py",
-      "uploadName": "./python_modules/workers/types.py",
+      "uploadName": "python_modules/workers/types.py",
       "mime": "application/octet-stream",
       "size": 1468,
       "sha256": "127a8fef1f90c91cf449d8a74db296ccedfb48e54f7ca8a8a36b551e6403349c"
     },
     {
       "name": "python_modules/workers/utils.py",
-      "uploadName": "./python_modules/workers/utils.py",
+      "uploadName": "python_modules/workers/utils.py",
       "mime": "application/octet-stream",
       "size": 9708,
       "sha256": "722d886d6f970e67673a28d5cfe3706c72ed301e643e954b18574003a5b5c382"
     },
     {
       "name": "python_modules/workers/workflows.js",
-      "uploadName": "./python_modules/workers/workflows.js",
+      "uploadName": "python_modules/workers/workflows.js",
       "mime": "application/javascript+module",
       "size": 2898,
       "sha256": "79122b38dde2e597646cbcc9989a5b78921f1ce46b3fb51f625edc15473b22a1"
     },
     {
       "name": "python_modules/workers/workflows.py",
-      "uploadName": "./python_modules/workers/workflows.py",
+      "uploadName": "python_modules/workers/workflows.py",
       "mime": "application/octet-stream",
       "size": 270,
       "sha256": "9379fdf416da56d2400369165a51b72da83f724aea893ac785285631d09803bf"
     },
     {
       "name": "python_modules/workers/wsgi.py",
-      "uploadName": "./python_modules/workers/wsgi.py",
+      "uploadName": "python_modules/workers/wsgi.py",
       "mime": "application/octet-stream",
       "size": 13426,
       "sha256": "64738dbf226a764a1085befaefa8f69c8aee47a1a7ac22ac33458315eb33e97f"
     },
     {
       "name": "search_cases.py",
-      "uploadName": "./search_cases.py",
+      "uploadName": "search_cases.py",
       "mime": "text/x-python",
       "size": 4072,
       "sha256": "96ce76ad7ed91714d05457f98b0777940a091f3e71382207fde997c2581a8206"
     },
     {
       "name": "vector_cases.py",
-      "uploadName": "./vector_cases.py",
+      "uploadName": "vector_cases.py",
       "mime": "text/x-python",
       "size": 1508,
       "sha256": "fa4b81e3e84f2679fc19314d2ec9195a1d871cd005bc5ad26770dd3a5774e106"

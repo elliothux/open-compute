@@ -34,13 +34,6 @@ pub(super) fn handle(
 ) -> Pin<Box<dyn Future<Output = Response> + Send>> {
     Box::pin(async move {
         let headers = request.headers();
-        let token = header_text(headers, TOKEN_HEADER).unwrap_or("").to_owned();
-        let generation = header_text(headers, GENERATION_HEADER)
-            .unwrap_or("")
-            .to_owned();
-        if !state.auth.authorize(&token, &generation) {
-            return StatusCode::NOT_FOUND.into_response();
-        }
         if request
             .uri()
             .path()
@@ -115,15 +108,7 @@ pub(super) fn handle(
         if request.uri().path().starts_with("/internal/services/v1/") {
             return match &state.services {
                 Some(services) => {
-                    handle_service_invocation(
-                        services,
-                        &state.auth,
-                        &token,
-                        &generation,
-                        state.metrics.as_deref(),
-                        request,
-                    )
-                    .await
+                    handle_service_invocation(services, state.metrics.as_deref(), request).await
                 }
                 None => StatusCode::NOT_FOUND.into_response(),
             };
@@ -159,7 +144,7 @@ pub(super) fn handle(
                 .starts_with("/internal/bindings/v1/workflow/")
         {
             return match &state.workflow {
-                Some(workflow) => workflow.handle(request, state.auth.clone()).await,
+                Some(workflow) => workflow.handle(request).await,
                 None => StatusCode::NOT_FOUND.into_response(),
             };
         }
@@ -336,9 +321,6 @@ pub(super) fn handle(
 
 pub(crate) async fn handle_service_invocation(
     registry: &crate::service_invocations::ServiceInvocationRegistry,
-    auth: &GenerationAuthRegistry,
-    token: &str,
-    generation: &str,
     metrics: Option<&MetricsRegistry>,
     request: Request,
 ) -> Response {
@@ -352,8 +334,7 @@ pub(crate) async fn handle_service_invocation(
     };
     let started = Instant::now();
     let mut metric_operation = None;
-    let response = auth.with_authorized(token, generation, || {
-        registry.activate_generation(generation);
+    let response = {
         match path.as_str() {
             "/internal/services/v1/resolve" => {
                 serde_json::from_slice::<ServiceResolveRequest>(&bytes)
@@ -421,18 +402,17 @@ pub(crate) async fn handle_service_invocation(
             }
             _ => Ok(StatusCode::NOT_FOUND.into_response()),
         }
-    });
+    };
     if let Some(metrics) = metrics {
         let (roots, operations, retentions) = registry.counts();
         metrics.set_service_invocation_counts(roots, operations, retentions);
-        if let (Some(operation), Some(result)) = (metric_operation, response.as_ref()) {
-            metrics.observe_service_invocation(operation, result.is_ok(), started.elapsed());
+        if let Some(operation) = metric_operation {
+            metrics.observe_service_invocation(operation, response.is_ok(), started.elapsed());
         }
     }
     match response {
-        Some(Ok(response)) => response,
-        Some(Err(error)) => platform_error(&error),
-        None => StatusCode::NOT_FOUND.into_response(),
+        Ok(response) => response,
+        Err(error) => platform_error(&error),
     }
 }
 
@@ -463,7 +443,7 @@ async fn handle_alarm_index(state: BackendState, request: Request) -> Response {
         .to_owned();
     if !matches!(
         operation.as_str(),
-        "resolve" | "upsert" | "delete" | "clear"
+        "resolve" | "begin" | "upsert" | "delete" | "clear"
     ) {
         return backend_error(
             ErrorCode::SchedulerInternalProtocolError,
@@ -494,7 +474,7 @@ async fn handle_alarm_index(state: BackendState, request: Request) -> Response {
         "clear" => Some(AlarmMutation::Clear),
         _ => None,
     };
-    let admission = if operation == "upsert" {
+    let admission = if matches!(operation.as_str(), "begin" | "upsert") {
         let result = state.storage.reserve_mutation(64 * 1024);
         if let Some(metrics) = &state.metrics {
             metrics.observe_admission(
@@ -527,6 +507,20 @@ async fn handle_alarm_index(state: BackendState, request: Request) -> Response {
                 serde_json::to_vec(&authority)
                     .map(Some)
                     .map_err(|_| alarm_protocol_error())
+            }
+            "begin" => {
+                let store = scheduler.as_ref().ok_or_else(alarm_unavailable)?;
+                let revision = body.row_token.as_deref().ok_or_else(alarm_protocol_error)?;
+                if body.scheduled_time_ms.is_some() || body.retry_count.is_some() {
+                    return Err(alarm_protocol_error());
+                }
+                store.begin_alarm_repair(
+                    body.namespace_resource_id,
+                    body.object_id,
+                    body.object_generation,
+                    revision,
+                )?;
+                Ok(None)
             }
             "upsert" => {
                 let store = scheduler.as_ref().ok_or_else(alarm_unavailable)?;
@@ -700,21 +694,16 @@ async fn resolve_durable_object(state: BackendState, request: Request) -> Respon
     let Ok(object_id) = DurableObjectId::from_str(&body.object_id) else {
         return backend_error(ErrorCode::DoIdInvalid, StatusCode::BAD_REQUEST);
     };
-    let used_percent = match state.storage.filesystem_used_percent() {
-        Ok(value) => value,
+    use open_compute_core::config::DoStorageWatermark;
+    let available_bytes = match state.storage.filesystem_space() {
+        Ok((available_bytes, _)) => available_bytes,
         Err(error) => return platform_error(&error),
     };
+    let watermark = state.do_config.storage_watermark(available_bytes);
     if let Some(metrics) = &state.metrics {
-        let watermark = if used_percent >= state.do_config.disk_stop_writes_percent {
-            2
-        } else if used_percent >= state.do_config.disk_high_watermark_percent {
-            1
-        } else {
-            0
-        };
-        metrics.set_do_storage_watermark(watermark);
+        metrics.set_do_storage_watermark(watermark as usize);
     }
-    let allow_create = used_percent < state.do_config.disk_stop_writes_percent;
+    let allow_create = watermark != DoStorageWatermark::Stop;
     let admission = state.storage.reserve_mutation(64 * 1024);
     if let Some(metrics) = &state.metrics {
         metrics.observe_admission(

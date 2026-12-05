@@ -168,10 +168,6 @@ pub(super) fn canonical_invocation(
     })
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "transport boundary inputs mirror the wire contract"
-)]
 fn public_event(
     invocation_id: &str,
     sequence: usize,
@@ -660,25 +656,22 @@ fn redacted_url(raw: &str) -> String {
     }
     url.set_username("").ok();
     url.set_password(None).ok();
-    let path = url
-        .path_segments()
-        .map(|parts| {
-            parts
-                .map(|part| {
-                    if part.len() >= 24
-                        && part
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-                    {
-                        "REDACTED".to_owned()
-                    } else {
-                        part.to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("/")
-        })
-        .unwrap_or_default();
+    let path = url.path_segments().map_or_default(|parts| {
+        parts
+            .map(|part| {
+                if part.len() >= 24
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                {
+                    "REDACTED".to_owned()
+                } else {
+                    part.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    });
     url.set_path(&format!("/{path}"));
     url.into()
 }

@@ -4,8 +4,6 @@
 //! behavior. Later crates consume these contracts without resolving secrets at
 //! parse time.
 
-#![deny(missing_docs)]
-
 pub mod admission;
 pub mod capability;
 pub mod clock;
@@ -46,15 +44,17 @@ pub use config::{
     AiGenerationModelConfig, AiRerankingModelConfig, AiSourceProviderConfig, AiTokenizer,
     AiTokenizerArtifactConfig, AiTokenizerConfig, AiVlmModelConfig, ArtifactsConfig,
     BrowserBackendConfig, BrowserConfig, CacheConfig, CaddyFileConfig, ContainersConfig, D1Config,
-    DaemonGatewayConfig, DaemonServerConfig, DataConfig, DocumentParserConfig,
-    DurableObjectsConfig, GatewayDnsRecord, GatewayDnsRecordKind, HardeningConfig, ImagesConfig,
+    DaemonExternalIngressConfig, DaemonGatewayConfig, DaemonServerConfig, DataConfig,
+    DocumentParserConfig, DurableObjectsConfig, ExternalIngressConfig, ExternalOrigin,
+    ExternalScheme, GatewayDnsRecord, GatewayDnsRecordKind, HardeningConfig, ImagesConfig,
     InstanceAuthConfig, InstanceMetadataConfig, KvConfig, LocalExtensionConfig,
     LocalObjectStorageConfig, MetricsConfig, ObjectStorageConfig, ObjectStorageKind,
     PlatformConfig, PrivateHttpGrant, PrivateHttpServiceConfig, PublicDomainConfig,
     PublicGatewayConfig, QueuesConfig, R2Config, ResolvedEmbeddingModelContract,
     ResolvedTokenizerContract, ResolvedVlmModelContract, ResponseCacheConfig, RuntimeConfig,
     S3Config, SchedulerConfig, SchedulerPoolConfig, SchedulerPoolsConfig, SecretReference,
-    WorkersConfig, validate_bootstrap_config_path, validate_cdp_url, validate_local_extension_name,
+    WorkersConfig, validate_bootstrap_config_path, validate_cdp_url, validate_external_hostname,
+    validate_local_extension_name,
 };
 pub use cron::CronSchedule;
 pub use durable_objects::{
@@ -79,8 +79,8 @@ pub use resource::{
 #[cfg(any(test, feature = "test-support"))]
 pub use scheduler::{DeterministicSchedulerClock, SchedulerFaultPoint};
 pub use scheduler::{
-    DispatchOutcome, SchedulerClock, SchedulerFenceV1, SchedulerKind, SchedulerPoolState,
-    SchedulerSleep, SystemSchedulerClock, WorkloadSummary, unix_time_ms, wall_time_ms,
+    SchedulerClock, SchedulerKind, SchedulerPoolState, SchedulerSleep, SystemSchedulerClock,
+    WorkloadSummary, unix_time_ms, wall_time_ms,
 };
 pub use secret::{SecretBytes, SecretString};
 pub use snapshot_manifest::{

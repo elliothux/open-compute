@@ -7,10 +7,6 @@ use tokio::time::{Instant, timeout_at};
 
 pub(super) type Client = super::platform_process::Client;
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "raw protocol probes keep HTTP authority, media type, and bytes explicit"
-)]
 pub(super) async fn request(
     client: &Client,
     address: &str,
@@ -98,7 +94,7 @@ pub(super) async fn cf(project: &Path, state: &Path, address: &str, account: &st
     let package: Value =
         serde_json::from_slice(&std::fs::read(root.join("node_modules/cf/package.json")).unwrap())
             .unwrap();
-    assert_eq!(package["version"], "1.0.0-beta.12");
+    assert_eq!(package["version"], "1.0.0-rc.7");
     let output = tokio::time::timeout(
         Duration::from_secs(60),
         tokio::process::Command::new("node")

@@ -11,7 +11,7 @@ const configRoot = resolve(cfRoot, "../@cloudflare/config");
 const configPackage = JSON.parse(
   await readFile(resolve(configRoot, "package.json"), "utf8"),
 );
-assert.equal(configPackage.version, "0.23.0");
+assert.equal(configPackage.version, "1.0.0-rc.5");
 const { bindings, convertToWranglerConfig, resolveAndParseConfig } =
   await import(pathToFileURL(resolve(configRoot, "dist/index.mjs")).href);
 
@@ -38,9 +38,13 @@ async function convert(bindingWorker) {
   return result.durable_objects.bindings;
 }
 
-test("cf config omits script_name for a binding to the configured Worker", async () => {
+test("cf config emits the configured Worker name in a same-Worker binding", async () => {
   assert.deepEqual(await convert("binding-owner"), [
-    { name: "OBJECTS", class_name: "ContainerObject" },
+    {
+      name: "OBJECTS",
+      class_name: "ContainerObject",
+      script_name: "binding-owner",
+    },
   ]);
 });
 

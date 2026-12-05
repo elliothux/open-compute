@@ -424,7 +424,7 @@ export class Counter extends DurableObject {
         "CREATE TABLE IF NOT EXISTS cursor_probe(id INTEGER PRIMARY KEY, value INTEGER NOT NULL)",
       );
       this.ctx.storage.sql.exec(
-        "INSERT INTO cursor_probe(id, value) VALUES (1, 7)",
+        "INSERT INTO cursor_probe(id, value) VALUES (1, 7), (2, 11)",
       );
       const cursor = this.ctx.storage.sql.exec(
         "SELECT id, value FROM cursor_probe WHERE id = ?",
@@ -432,18 +432,41 @@ export class Counter extends DurableObject {
       );
       const one = cursor.one();
       const again = this.ctx.storage.sql.exec(
-        "SELECT id, value FROM cursor_probe",
+        "SELECT id, value FROM cursor_probe ORDER BY id",
       );
       const names = again.columnNames.slice();
       const raw = [...again.raw()];
-      const next = this.ctx.storage.sql
-        .exec("SELECT value FROM cursor_probe")
-        .next();
+      const stepped = this.ctx.storage.sql.exec(
+        "SELECT value FROM cursor_probe ORDER BY id",
+      );
+      const first = stepped.next();
+      const second = stepped.next();
+      const exhausted = stepped.next();
+      result.sqlCursorNext =
+        first.done === false &&
+        first.value.value === 7 &&
+        second.done === false &&
+        second.value.value === 11 &&
+        exhausted.done === true &&
+        exhausted.value === undefined;
+
+      const partial = this.ctx.storage.sql.exec(
+        "SELECT value FROM cursor_probe ORDER BY id",
+      );
+      const beforeClose = partial.next();
+      partial.close();
+      partial.close();
+      const afterClose = partial.next();
+      result.sqlCursorClose =
+        beforeClose.done === false &&
+        beforeClose.value.value === 7 &&
+        afterClose.done === true &&
+        afterClose.value === undefined;
+
       result.sqlCursor =
         Number(one.value) === 7 &&
         names.includes("value") &&
         raw[0][1] === 7 &&
-        next.done === false &&
         again.rowsRead >= 1 &&
         this.ctx.storage.sql.databaseSize > 0 &&
         typeof this.ctx.storage.sql.Cursor === "function" &&

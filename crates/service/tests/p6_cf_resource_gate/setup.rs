@@ -54,10 +54,6 @@ pub(super) fn append_resource_config(
 [observability]
 external_control_origin = "http://{}"
 
-[durable_objects]
-disk_high_watermark_percent = 98
-disk_stop_writes_percent = 99
-
 {}"#,
         admin_addr,
         search::ai_config_toml(embedding_base_url),

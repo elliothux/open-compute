@@ -92,6 +92,13 @@ base_domain = "compute.example.com"
 
 详见 [Dashboard](/zh/docs/ocd/dashboard/) 和 [Gateway](/zh/docs/gateway/)。共享 Gateway listener 与 Caddy 输入仍属于 `ocd.toml`。
 
+实例可为 operator 反向代理授权 exact hostname，此时 `ocd.toml` 需要带 `bind` 与 `trusted_proxies` 的 `[external_ingress]`。见[外部反向代理](/zh/docs/gateway/external-proxy/)。
+
+```toml
+[external_ingress]
+hostnames = ["app.example.com"]
+```
+
 ## `[ai]`：provider backend 与 embedding profile
 
 一个 AI backend 表示一个 operation-specific 最终请求 URL。`ocd` 不会追加 `/embeddings` 或 `/chat/completions`，因此 `endpoint` 必须同时包含 provider 的路径前缀和操作路由：
@@ -143,6 +150,19 @@ remote_model = "BAAI/bge-reranker-v2-m3"
 Profile 让模型事实可复用而不变成隐式猜测。维度、最大输入 token 数、是否发送 `dimensions`，以及 digest-pinned offline tokenizer 都属于 profile；AI Search 的 metric 固定为 cosine。`config check` 只验证 artifact 声明而不读取文件；`ocd` 组合 AI Search 服务时校验本地 bytes，绝不下载 tokenizer。
 
 `cohere_rerank_v2` 发送带 `top_n` 的固定 Cohere v2 shape；`rerank_v1` 发送不含 `top_n` 的 `/v1/rerank` 公共子集。两者都要求完整的 `results[{index,relevance_score}]`。`max_provider_request_bytes` 与 `max_provider_response_bytes` 同时约束 embeddings、chat、rewrite 和 rerank 正文。
+
+[AssetFeed reranker](https://assetfeed.com/models/reranker) 接受 `rerank_v1` 请求，并返回 `results[{index, relevance_score}]`。在 <https://assetfeed.com/api-keys> 创建 API key，并导出为 `ASSETFEED_API_KEY`：
+
+```toml
+[ai.backends.assetfeed-rerank]
+protocol = "rerank_v1"
+endpoint = "https://api.assetfeed.com/api/v1/models/rerank"
+auth = { kind = "bearer", secret = { env = "ASSETFEED_API_KEY" } }
+
+[ai.reranking_models."assetfeed/rerank"]
+backend = "assetfeed-rerank"
+remote_model = "assetfeed/assetfeed-rerank-v1"
+```
 
 ## `[data]`：平台状态与锁
 
@@ -220,11 +240,36 @@ allow = [{ account_id = "<instance-id>", worker_id = "<worker-id>", entrypoint =
 
 ## 其它段
 
-实例模板还包含 `[instance]`、`[auth]`、`[runtime]`、`[cache]`、`[response_cache]`、`[images]`、`[ai]`、`[document_parser]`、`[observability]`、`[metrics]`、`[hardening]`、`[workers]`、`[kv]`、`[r2]`、`[d1]`、`[queues]`、`[durable_objects]`、`[scheduler]`（含 pool）、`[workflows]`，以及可选的 `[browser]`、`[dashboard]`、`[public_gateway]`、`[extensions.<name>]` 和 `[private_services.<name>]`。公共监听设置只属于 `ocd.toml`，不属于 `compute.toml`。这些是本机配额与超时，不是 Cloudflare 套餐。改之前用 `config check`，改完用 `capabilities --json` 看实际 `limits`。
+实例模板还包含 `[instance]`、`[auth]`、`[runtime]`、`[cache]`、`[response_cache]`、`[images]`、`[ai]`、`[document_parser]`、`[observability]`、`[metrics]`、`[hardening]`、`[workers]`、`[kv]`、`[r2]`、`[d1]`、`[queues]`、`[durable_objects]`、`[scheduler]`（含 pool）、`[workflows]`，以及可选的 `[browser]`、`[dashboard]`、`[public_gateway]`、`[external_ingress]`、`[extensions.<name>]` 和 `[private_services.<name>]`。公共监听设置只属于 `ocd.toml`，不属于 `compute.toml`。这些是本机配额与超时，不是 Cloudflare 套餐。改之前用 `config check`，改完用 `capabilities --json` 看实际 `limits`。
 
 `hardening.emergency_reserve_bytes` 必须低于 `[data]` 的 hard reserve。
 
 Browser Run 不默认启用，backend 与容量字段见 [Browser Run](/zh/docs/browser-run/)。
+
+### Durable Object 磁盘预留空间
+
+在 `[durable_objects]` 中以字节设置预留空间。两个值都必须是正整数，且停止阈值必须小于降级阈值。服务启动时检查两个阈值是否都在数据目录所在文件系统的总容量以内。
+
+| 配置项                        | 默认值                     |
+| ----------------------------- | -------------------------- |
+| `disk_stop_writes_free_bytes` | 2 GiB（2147483648 字节）   |
+| `disk_degraded_free_bytes`    | 10 GiB（10737418240 字节） |
+
+| 数据目录所在文件系统的可用字节数 | 健康状态 | `oc_do_storage_watermark` 状态 | 创建新对象              |
+| -------------------------------- | -------- | ------------------------------ | ----------------------- |
+| 大于或等于降级阈值               | 健康     | `normal`                       | 允许                    |
+| 大于或等于停止阈值且小于降级阈值 | 降级     | `high`                         | 允许                    |
+| 小于停止阈值                     | 降级     | `stop`                         | 返回 `DO_STORAGE_LIMIT` |
+
+已有对象仍可按现有存储准入规则解析。
+
+#### 从 v0.4.0 升级
+
+v0.4.0 的 `setup` 即使生成默认实例配置，也会写入 `disk_stop_writes_percent` 和 `disk_high_watermark_percent`。运行 `ocd upgrade` 前，从实例实际使用的 `compute.toml` 中移除这两个字段。省略两项后，v0.4.0 仍使用 95% 的停止阈值和 85% 的降级阈值，升级后则使用 2 GiB 的停止预留和 10 GiB 的降级预留。
+
+如果使用自定义阈值，请显式选择以字节计的新预留值。切换到新版二进制后，设置 `disk_stop_writes_free_bytes` 和 `disk_degraded_free_bytes`，再运行 `config check`。升级时不会自动换算百分比。
+
+当前作用域的守护进程正在运行时，`ocd upgrade` 会先用待安装的二进制检查已登记的实例配置，再替换已安装的二进制。配置中保留旧字段会导致预检失败。
 
 ## Containers
 

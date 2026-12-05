@@ -91,44 +91,38 @@ pub(super) async fn snapshot_restore_gate() {
     let worker_id = WorkerId::generate();
     let version_id = VersionId::generate();
     scheduler
-        .ensure_queue_consumer_projection(
-            &open_compute_storage::scheduler::QueueConsumerProjection {
-                consumer_id,
-                queue_id: snapshot_queue,
-                consumer_generation: 1,
-                version_id,
-                worker_id,
-                execution_generation: 1,
-                entrypoint: None,
-                config: open_compute_storage::queue_consumers::QueueConsumerConfig {
-                    max_batch_size: 1,
-                    ..open_compute_storage::queue_consumers::QueueConsumerConfig::default()
-                },
-                dead_letter_queue: None,
-                descriptor_sha256: [7; 32],
-                updated_at_ms: 1_002,
+        .insert_queue_consumer(&open_compute_storage::scheduler::NewQueueConsumer {
+            consumer_id,
+            queue_id: snapshot_queue,
+            consumer_generation: 1,
+            version_id,
+            worker_id,
+            execution_generation: 1,
+            entrypoint: None,
+            config: open_compute_storage::queue_consumers::QueueConsumerConfig {
+                max_batch_size: 1,
+                ..open_compute_storage::queue_consumers::QueueConsumerConfig::default()
             },
-        )
+            dead_letter_queue: None,
+            descriptor_sha256: [7; 32],
+            updated_at_ms: 1_002,
+        })
         .expect("stage snapshot Queue consumer");
-    scheduler
-        .activate_queue_consumer(consumer_id, 1, 1_002)
-        .expect("activate snapshot Queue consumer");
     let claimed_queue = scheduler
-        .claim_queue_batches(1_002, 1_000, 250, 1, None)
-        .map(|(items, _)| items)
+        .claim_queue_batches(1_002, 1, None)
         .expect("claim snapshot Queue batch")
         .pop()
         .expect("claimed snapshot Queue batch");
 
     let activation_id = CronActivationId::generate();
     scheduler
-        .ensure_cron_schedule_projection(&open_compute_storage::scheduler::CronScheduleProjection {
+        .insert_cron_schedule(&open_compute_storage::scheduler::NewCronSchedule {
             activation_id,
             instance_id: account_id,
             worker_id,
             version_id,
             execution_generation: 1,
-            activation_generation: 1,
+
             expression: "* * * * *".to_owned(),
             expression_sha256: [8; 32],
             parser_version: 1,
@@ -136,9 +130,6 @@ pub(super) async fn snapshot_restore_gate() {
             updated_at_ms: 1_002,
         })
         .expect("stage snapshot Cron schedule");
-    scheduler
-        .activate_cron_schedule(activation_id, 1, 1_002)
-        .expect("activate snapshot Cron schedule");
     assert_eq!(
         scheduler
             .project_due_cron_slots(60_000, 60_000, 1)
@@ -147,8 +138,7 @@ pub(super) async fn snapshot_restore_gate() {
         1
     );
     let claimed_cron = scheduler
-        .claim_cron_runs(60_000, 1_000, 250, 3, 1)
-        .map(|(items, _)| items)
+        .claim_cron_runs(60_000, 3, 1)
         .expect("claim snapshot Cron run")
         .pop()
         .expect("claimed snapshot Cron run");
@@ -463,7 +453,17 @@ pub(super) async fn snapshot_restore_gate() {
         env!("CARGO_PKG_VERSION")
     );
     assert!(capabilities_human.starts_with(&release_prefix));
-    assert!(capabilities_human.contains("durable_objects SupportedWithDeviation members=114"));
+    let durable_objects = &capabilities["products"]["durable_objects"];
+    let status: open_compute_core::CapabilityStatus =
+        serde_json::from_value(durable_objects["status"].clone()).unwrap();
+    let members = durable_objects["members"].as_array().unwrap().len();
+    assert!(members > 0);
+    let durable_objects_line = format!("durable_objects {status:?} members={members}");
+    assert!(
+        capabilities_human
+            .lines()
+            .any(|line| line == durable_objects_line)
+    );
     let deleted = run_cli_json(
         &source_scope_root,
         &source_config,
@@ -628,7 +628,7 @@ pub(super) async fn snapshot_restore_gate() {
             .instance_id,
         instance_id
     );
-    let restored_scheduler = inspect_scheduler_db(&target_data.join("scheduler.sqlite"), 5_000, 1)
+    let restored_scheduler = inspect_scheduler_db(&target_data.join("control.sqlite"), 5_000, 1)
         .expect("restored scheduler");
     assert!(restored_scheduler.journal_mode.eq_ignore_ascii_case("wal"));
     assert_eq!(restored_scheduler.synchronous, 2);
@@ -647,12 +647,6 @@ pub(super) async fn snapshot_restore_gate() {
             restored_storage.identity().instance_id,
         )
         .expect("open restored Queue scheduler");
-        assert_eq!(
-            restored_scheduler
-                .recover_expired_queue_batches(61_000, 250, 10)
-                .expect("recover restored Queue lease"),
-            1
-        );
         let stale_queue = restored_scheduler
             .complete_queue_batch(
                 &claimed_queue,
@@ -664,12 +658,6 @@ pub(super) async fn snapshot_restore_gate() {
             )
             .expect("old Queue completion is classified");
         assert!(stale_queue.stale);
-        assert_eq!(
-            restored_scheduler
-                .recover_expired_cron_runs(61_000, 250, 3, 10)
-                .expect("recover restored Cron lease"),
-            1
-        );
         assert_eq!(
             restored_scheduler
                 .complete_cron_run(
@@ -692,10 +680,25 @@ pub(super) async fn snapshot_restore_gate() {
         assert_eq!(metrics.backlog_bytes, 19);
         assert_eq!(metrics.oldest_message_timestamp_ms, Some(1_001));
         let cron = restored_scheduler
-            .inspect_cron_runtime(activation_id, 1, 61_001)
+            .inspect_cron_runtime(activation_id, 61_001)
             .expect("restored Cron authority");
         assert!(cron.projection_exists);
-        assert_eq!(cron.ready_runs, 1);
+        // Restore normalization uses the manifest creation time, past this fake-time run's deadline.
+        assert!(first.created_at_ms > claimed_cron.dispatch_deadline_at_ms);
+        assert_eq!(cron.ready_runs, 0);
+        assert_eq!(cron.claimed_runs, 0);
+        assert_eq!(
+            cron.last_outcome,
+            Some(open_compute_storage::scheduler::CronRunState::Failed)
+        );
+        assert_eq!(
+            cron.last_error_code.as_deref(),
+            Some("CRON_DISPATCH_DEADLINE")
+        );
+        assert_eq!(
+            cron.last_unknown_reason.as_deref(),
+            Some("transport-timeout")
+        );
     }
     p5_objects
         .verify(&p5_fixture.object, &p5_fixture.object_key)

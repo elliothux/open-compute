@@ -18,16 +18,16 @@ def job(source, name):
 
 class ImageWorkflowTests(unittest.TestCase):
     def test_each_build_consumer_waits_for_current_run_images(self):
-        for workflow, names in [('ci.yml', ('checks', 'ai-search-qualification',
-                                            's3-provider-qualification')),
-                                ('release.yml', ('coverage', 'integration', 'package'))]:
+        for workflow, names in [('ci.yml', ('checks', 'product-gates')),
+                                ('release.yml', ('coverage-shards', 'package-other', 'ai-search-qualification',
+                                                 's3-provider-qualification'))]:
             source = (ROOT / '.github/workflows' / workflow).read_text()
             for name in names:
                 with self.subTest(workflow=workflow, job=name):
                     body = job(source, name)
                     self.assertRegex(body, r'needs: [^\n]*fixture-images')
                     self.assertEqual(body.count(PREPARE), 1)
-                    build = body.index('bun run build' if name != 'package'
+                    build = body.index('bun run build' if name != 'package-other'
                                        else './scripts/package-release.sh')
                     self.assertLess(body.index('uses: ./.github/actions/setup-open-compute'),
                                     body.index(PREPARE))
@@ -48,8 +48,6 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertIn('default: true', source)
         self.assertIn('"os":"ubuntu-24.04","architecture":"amd64"', source)
         self.assertIn('"os":"ubuntu-24.04-arm","architecture":"arm64"', source)
-        self.assertIn('backend: local', source)
-        self.assertIn('version: 1.22.0', source)
         self.assertNotIn('--image ', source)
         self.assertLess(source.index('./scripts/build-container-sidecar-source.sh'),
                         source.index('test/containers-fixture/build-images.py'))
@@ -61,59 +59,62 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertIn('X64) architecture=amd64', consumer)
         self.assertIn('ARM64) architecture=arm64', consumer)
         self.assertIn('name: p23-images-${{ steps.platform.outputs.architecture }}', consumer)
-        self.assertNotIn('run-id:', consumer)
-        self.assertNotIn('github-token:', consumer)
+        # Every cross-run consumer verifies candidate fixture provenance before download.
+        self.assertIn('run-id: ${{ inputs.run-id || github.run_id }}', consumer)
         self.assertLess(consumer.index('test/containers-fixture/consume-images.py'),
                         consumer.index('echo "OPEN_COMPUTE_TEST_CONTAINERS_INPUT='))
         self.assertNotIn('"containers":', consumer)
         self.assertNotIn('qualified-input', consumer)
 
-    def test_build_policy_disables_automatic_gc(self):
+    def test_builds_use_cargo_without_wrapper_policy(self):
         for name in ('.github/actions/setup-open-compute/action.yml',
                      '.github/workflows/container-images.yml',
-                     'test/gateway/runtime.Dockerfile'):
+                     '.github/workflows/container-diagnostic.yml',
+                     '.github/workflows/ci.yml', '.github/workflows/release.yml',
+                     'test/gateway/runtime.Dockerfile', 'test/release-dry-run/Dockerfile',
+                     'test/containers-fixture/Dockerfile.base'):
             with self.subTest(file=name):
                 source = (ROOT / name).read_text()
-                self.assertIn('mbx settings set gc.auto false', source)
-                self.assertRegex(source, r'MBX_GC_AUTO[=:] ?"?false')
-                for setting in ('build_script_execution', 'target.views', 'restore_hardlink'):
-                    self.assertIn('mbx settings set ' + setting + ' false', source)
+                self.assertNotRegex(source, r'\bmbx\b|MBX_|mr-boxington|rust-cache-backend')
+        setup = (ROOT / '.github/actions/setup-open-compute/action.yml').read_text()
+        self.assertNotIn('Intel', setup)
+        self.assertIn('toolchain: 1.100.1', setup)
+        self.assertIn('Cache Cargo downloads', setup)
+        self.assertIn('cargo build --locked', (ROOT / 'test/gateway/runtime.Dockerfile').read_text())
 
-    def test_release_requires_full_linux_final_and_coverage(self):
+    def test_release_requires_full_linux_workspace_and_coverage(self):
         source = (ROOT / '.github/workflows/release.yml').read_text()
-        coverage = job(source, 'coverage')
-        integration = job(source, 'integration')
-        self.assertIn('./test/coverage.sh --jobs 2', coverage)
-        self.assertEqual(integration.count('test/containers-fixture/diagnostic-inputs.py'), 1)
-        self.assertEqual(integration.count('--workspace-final'), 1)
-        guard = (ROOT / 'test/containers-fixture/diagnostic-inputs.py').read_text()
-        self.assertIn("'./test/test-p0-2-egress-linux.sh', '--workspace', '--final', '--jobs', '2'", guard)
-        self.assertIn('OPEN_COMPUTE_EGRESS_FIXTURE_ALLOW_SUDO=1', integration)
-        self.assertNotIn('./test/gate.py --workspace', integration)
+        coverage = job(source, 'coverage-shards')
+        command = './test/coverage.sh --shard ${{ matrix.shard }}/6 --jobs 2'
+        self.assertIn(command, coverage)
+        self.assertIn('shard: [1, 2, 3, 4, 5, 6]', coverage)
+        self.assertIn('needs: [failfast, fixture-images]', coverage)
+        self.assertIn('./test/coverage.sh merge', job(source, 'coverage'))
+        self.assertNotIn('\n  integration:', source)
+        self.assertEqual(source.count(command), 1)
+        self.assertIn('OPEN_COMPUTE_EGRESS_FIXTURE_ALLOW_SUDO: "1"', coverage)
         self.assertIn('runs-on: ubuntu-24.04', coverage)
-        self.assertIn('os: [ubuntu-24.04]', integration)
         self.assertNotIn('intel', source.lower())
-        for body in (coverage, integration):
-            self.assertEqual(body.count('test/containers-fixture/with-ci-linux-engine.sh'), 1)
-            verify = body.index('bun scripts/verify-release-package.ts "$RUNNER_TEMP/release-broker"')
-            self.assertLess(verify, body.index('test/containers-fixture/with-ci-linux-engine.sh'))
-            self.assertIn('--binary "$RUNNER_TEMP/release-broker/ocd-${{ needs.failfast.outputs.tag }}-linux-x64"', body)
-            self.assertIn('.temp/containers-ci-engine/', body)
-        matrix = re.search(r"^        include: (.+)$", job(source, 'package'), re.MULTILINE)
+        self.assertNotIn('release-broker', coverage)
+        self.assertNotIn('needs.package-linux-x64', coverage)
+        self.assertLess(coverage.index('name: Verify candidate fixture provenance'),
+                        coverage.index(PREPARE))
+        script = (ROOT / 'test/coverage.sh').read_text()
+        self.assertIn('"containers" not in json.load(sys.stdin)["targets"]', script)
+        self.assertIn('cargo test --locked --offline --all-features --no-run --workspace --all-targets', script)
+        self.assertIn('--binary "$CARGO_TARGET_DIR/debug/ocd"', script)
+        self.assertIn('.temp/containers-ci-engine/', coverage)
+        matrix = re.search(r"^        include: (.+)$", job(source, 'package-other'), re.MULTILINE)
         self.assertIsNotNone(matrix)
         alternatives = re.findall(r"'(\[.*?\])'", matrix.group(1))
         self.assertEqual(json.loads(alternatives[-1]), [
             {"target": "darwin-arm64", "os": "macos-15"},
             {"target": "linux-arm64", "os": "ubuntu-24.04-arm"},
-            {"target": "linux-x64", "os": "ubuntu-24.04"},
         ])
-
-    def test_supported_hosts_use_one_pinned_mbx_installation(self):
-        source = (ROOT / '.github/actions/setup-open-compute/action.yml').read_text()
-        self.assertNotIn('cargo install mbx', source)
-        self.assertNotIn('Intel', source)
-        self.assertEqual(source.count('uses: jdx/mr-boxington-action@v1'), 1)
-        self.assertIn('version: 1.22.0', source)
+        linux = job(source, 'package-linux-x64')
+        self.assertIn('target: linux-x64', linux)
+        self.assertIn('steps: *package-steps', linux)
+        self.assertIn('needs: [failfast, package-linux-x64, package-other]', job(source, 'package'))
 
 if __name__ == '__main__':
     unittest.main()

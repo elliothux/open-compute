@@ -3,7 +3,7 @@ title: "Browser Run"
 description: "由 operator 配置的浏览器 session、Quick Actions、DevTools 与 Live View。"
 ---
 
-Browser Run 使用所选实例显式配置的 backend。支持固定 `@cloudflare/puppeteer` 1.4.0、`@cloudflare/playwright` 1.3.6 的已验证路径、browser session、DevTools、Live View 与九项 Quick Actions；不承诺全部 CDP 命令、客户端选项或 Cloudflare Browser API。
+Browser Run 使用所选实例显式配置的 backend。支持固定 `@cloudflare/puppeteer` 2.0.1、`@cloudflare/playwright` 1.4.0 的已验证路径、browser session、DevTools、Live View 与九项 Quick Actions；不承诺全部 CDP 命令、客户端选项或 Cloudflare Browser API。
 
 ## 配置 backend
 
@@ -89,7 +89,7 @@ session history 只保留终态记录，同时受条数与保留时间限制。�
 ## 已知限制
 
 - Playwright 下载策略、事件与元数据可用，但 Worker 侧 `saveAs()`、`createReadStream()` 不交付 Chrome 下载文件的字节。`path()` 不授予宿主文件访问权。
-- binding 的 `connectionStartTime` 返回 string，符合固定 Puppeteer 声明，与固定 Playwright 的 number 声明存在差异；公开 v4 API 使用 number。
+- 两个客户端从 binding 收到的 `connectionStartTime` 均为 string。公开 v4 API 使用 number。
 - Browser/CDP 只声明已验证的客户端路径，不代表完整协议对齐。Containers 和 Cloudflare Sandbox 仍未提供。
 
 参见[兼容性](/zh/docs/platform/compatibility/)与[限制](/zh/docs/platform/limits/)。接入流量前用 `ocd capabilities --json` 核对运行中的所选版本。

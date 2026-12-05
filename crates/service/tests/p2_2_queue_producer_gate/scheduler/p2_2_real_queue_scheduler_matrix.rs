@@ -6,7 +6,7 @@ pub(super) async fn run() {
         .expect("OPEN_COMPUTE_TEST_WORKERD must name the verified stock runtime");
     let root = repo_root();
     let lock = root.join("packages/runtime/workerd.lock.json");
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
     let storage = Arc::new(
         PlatformStorage::bootstrap(&storage_config(&temp.path().join("data")), &SystemClock)
             .unwrap(),
@@ -38,12 +38,18 @@ pub(super) async fn run() {
     )
     .await
     .expect("formal pinned runtime");
-    let source_auth = GenerationAuthRegistry::new();
-    let binding_auth = GenerationAuthRegistry::new();
-    let source_listener = bind_runtime_source().await.unwrap();
-    let source_addr = source_listener.local_addr().unwrap();
-    let binding_listener = bind_binding_backend().await.unwrap();
-    let binding_addr = binding_listener.local_addr().unwrap();
+
+    let source_listener =
+        bind_runtime_source(&storage.data_dir().runtime_dir().join("source.sock"))
+            .await
+            .unwrap();
+    let source_addr = source_listener.path().to_owned();
+
+    let binding_listener =
+        bind_binding_backend(&storage.data_dir().runtime_dir().join("binding.sock"))
+            .await
+            .unwrap();
+    let binding_addr = binding_listener.path().to_owned();
     let resource_pins = ResourcePins::new();
     let version_pins = VersionPins::new();
     let service_invocations = Arc::new(ServiceInvocationRegistry::new(
@@ -60,9 +66,9 @@ pub(super) async fn run() {
             open_compute_service::runtime_bridge::python_runtime_pin(&runtime),
         )
         .unwrap();
-        let auth = source_auth.clone();
+
         async move {
-            serve_runtime_source(source_listener, source, auth, None, async move {
+            serve_runtime_source(source_listener, source, None, async move {
                 let _ = source_shutdown.changed().await;
             })
             .await
@@ -71,7 +77,7 @@ pub(super) async fn run() {
     let binding_task = tokio::spawn({
         let backend_storage = storage.clone();
         let executor_storage = storage.clone();
-        let auth = binding_auth.clone();
+
         let pins = resource_pins.clone();
         let scheduler = scheduler_store.clone();
         let artifacts = artifacts.clone();
@@ -88,7 +94,6 @@ pub(super) async fn run() {
             serve_binding_backend_with_assets(
                 binding_listener,
                 backend_storage,
-                auth,
                 pins,
                 Arc::new(SqliteKvBindingExecutor::new(
                     executor_storage,
@@ -98,8 +103,8 @@ pub(super) async fn run() {
                 None,
                 None,
                 DurableObjectsConfig {
-                    disk_high_watermark_percent: 98,
-                    disk_stop_writes_percent: 99,
+                    disk_degraded_free_bytes: 2,
+                    disk_stop_writes_free_bytes: 1,
                     ..DurableObjectsConfig::default()
                 },
                 open_compute_core::QueuesConfig::default(),
@@ -121,16 +126,15 @@ pub(super) async fn run() {
         lock.clone(),
         root.join("packages/runtime"),
         storage.data_dir().runtime_dir(),
+        storage.data_dir().runtime_dir().join("ingress.sock"),
         PlatformReleaseMeta {
             version: "p2.2-scheduler-gate".to_owned(),
         },
         Duration::from_secs(20),
         open_compute_core::Redactor::new(),
-    )
-    .with_generation_auth(source_auth.clone())
-    .with_binding_generation_auth(binding_auth.clone());
+    );
     let supervisor_slot = Arc::new(Mutex::new(None));
-    let transport = WorkerdTransport::new(source_auth.clone(), supervisor_slot.clone());
+    let transport = WorkerdTransport::new(supervisor_slot.clone());
     let do_storage = storage
         .data_dir()
         .prepare_durable_object_storage(
@@ -153,12 +157,11 @@ pub(super) async fn run() {
             ),
         },
         vec![
-            ExternalServiceAddress::loopback("runtime-source", source_addr).unwrap(),
-            ExternalServiceAddress::loopback("binding-backend", binding_addr).unwrap(),
-            ExternalServiceAddress::loopback("observability-backend", binding_addr).unwrap(),
+            ExternalServiceAddress::unix("runtime-source", &source_addr).unwrap(),
+            ExternalServiceAddress::unix("binding-backend", &binding_addr).unwrap(),
+            ExternalServiceAddress::unix("observability-backend", &binding_addr).unwrap(),
         ],
         vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
-        vec![source_auth.clone(), binding_auth.clone()],
     ));
     *supervisor_slot.lock().unwrap() = Some(supervisor.clone());
     supervisor.start();
@@ -205,12 +208,7 @@ pub(super) async fn run() {
         artifacts.clone(),
         validator.clone(),
         BundleLimits::default(),
-    )
-    .with_product_promoter(product_promotion_for_test(
-        storage.clone(),
-        scheduler_store.clone(),
-        validator,
-    ));
+    );
     let version = deploy(
         &versions,
         consumer_request(
@@ -405,9 +403,8 @@ pub(super) async fn run() {
         "retry-then-ack delay {retry_delay}"
     );
     let [second_mixed] = scheduler_store
-        .claim_queue_batches(retried.available_at_ms, 60_000, 0, 1, None)
+        .claim_queue_batches(retried.available_at_ms, 1, None)
         .unwrap()
-        .0
         .try_into()
         .unwrap();
     assert_eq!(second_mixed.messages[0].delivery_attempt, 2);
@@ -468,9 +465,8 @@ pub(super) async fn run() {
         assert!((5_500..=7_500).contains(&delay), "retryAll delay {delay}");
     }
     let [retry_all_second] = scheduler_store
-        .claim_queue_batches(delayed[0].available_at_ms, 60_000, 0, 1, None)
+        .claim_queue_batches(delayed[0].available_at_ms, 1, None)
         .unwrap()
-        .0
         .try_into()
         .unwrap();
     assert_eq!(retry_all_second.messages.len(), 2);
@@ -498,15 +494,8 @@ pub(super) async fn run() {
     assert_eq!(after_throw.state, "ready");
     assert_eq!(after_throw.attempts, 1);
     let [throw_retry] = scheduler_store
-        .claim_queue_batches(
-            after_throw.available_at_ms.max(wall_ms()),
-            60_000,
-            0,
-            1,
-            None,
-        )
+        .claim_queue_batches(after_throw.available_at_ms.max(wall_ms()), 1, None)
         .unwrap()
-        .0
         .try_into()
         .unwrap();
     assert_eq!(throw_retry.messages[0].delivery_attempt, 2);
@@ -528,15 +517,8 @@ pub(super) async fn run() {
     assert_eq!(after_wait.state, "ready");
     assert_eq!(after_wait.attempts, 1);
     let [wait_retry] = scheduler_store
-        .claim_queue_batches(
-            after_wait.available_at_ms.max(wall_ms()),
-            60_000,
-            0,
-            1,
-            None,
-        )
+        .claim_queue_batches(after_wait.available_at_ms.max(wall_ms()), 1, None)
         .unwrap()
-        .0
         .try_into()
         .unwrap();
     scheduler.clone().dispatch_queue_batch(wait_retry).await;
@@ -549,24 +531,18 @@ pub(super) async fn run() {
     let leased = claim_one(&scheduler).await;
     assert_eq!(leased.messages[0].delivery_attempt, 1);
     assert_eq!(claimed_count(&db), 1, "visibility timeout must not ack");
-    assert_eq!(
-        scheduler_store
-            .recover_expired_queue_batches(leased.claim_until_ms, 0, 8)
-            .unwrap(),
-        1
-    );
+    scheduler_store.reset_claims(wall_ms(), 3).unwrap();
     let recovered = text_row(&db, "reclaim").expect("reclaimed message");
     assert_eq!(recovered.state, "ready");
-    assert_eq!(recovered.attempts, 0);
+    assert_eq!(recovered.attempts, 1);
     let [redelivered] = scheduler_store
-        .claim_queue_batches(leased.claim_until_ms, 60_000, 0, 1, None)
+        .claim_queue_batches(recovered.available_at_ms, 1, None)
         .unwrap()
-        .0
         .try_into()
         .unwrap();
     assert_eq!(redelivered.messages[0].id, leased.messages[0].id);
-    assert_eq!(redelivered.messages[0].delivery_attempt, 1);
-    assert_ne!(redelivered.claim_token, leased.claim_token);
+    assert_eq!(redelivered.messages[0].delivery_attempt, 2);
+    assert_ne!(redelivered.id, leased.id);
     scheduler.clone().dispatch_queue_batch(redelivered).await;
     assert!(text_missing(&db, "reclaim"));
 
@@ -580,15 +556,8 @@ pub(super) async fn run() {
     let retried_dlq = text_row(&db, "dlq-me").expect("first retry stays on source");
     assert_eq!(retried_dlq.attempts, 1);
     let [second_dlq] = scheduler_store
-        .claim_queue_batches(
-            retried_dlq.available_at_ms.max(wall_ms()),
-            60_000,
-            0,
-            1,
-            None,
-        )
+        .claim_queue_batches(retried_dlq.available_at_ms.max(wall_ms()), 1, None)
         .unwrap()
-        .0
         .try_into()
         .unwrap();
     assert_eq!(second_dlq.messages[0].delivery_attempt, 2);

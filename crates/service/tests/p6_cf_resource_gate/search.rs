@@ -86,9 +86,9 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
                 "create",
                 "--name",
                 VECTOR_INDEX,
-                "--config-dimensions",
+                "--index-config-dimensions",
                 "3",
-                "--config-metric",
+                "--index-config-metric",
                 "cosine",
                 "--description",
                 "fixed cf resource Gate",
@@ -116,6 +116,7 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
         &command
             .run(&[
                 "vectorize",
+                "vectors",
                 "insert",
                 VECTOR_INDEX,
                 "--file",
@@ -137,6 +138,7 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
         &command
             .run(&[
                 "vectorize",
+                "vectors",
                 "upsert",
                 VECTOR_INDEX,
                 "--file",
@@ -151,7 +153,9 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
     let fetched = command
         .run(&[
             "vectorize",
-            "get-by-ids",
+            "vectors",
+            "bulk-get",
+            "--index-name",
             VECTOR_INDEX,
             "--body",
             r#"{"ids":["first","second"]}"#,
@@ -165,6 +169,7 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
     let query = command
         .run(&[
             "vectorize",
+            "vectors",
             "query",
             VECTOR_INDEX,
             "--body",
@@ -187,7 +192,7 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
         &command
             .run(&[
                 "vectorize",
-                "metadata-index",
+                "metadata-indexes",
                 "create",
                 VECTOR_INDEX,
                 "--property-name",
@@ -202,7 +207,7 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
     let metadata = command
         .run(&[
             "vectorize",
-            "metadata-index",
+            "metadata-indexes",
             "list",
             "--index-name",
             VECTOR_INDEX,
@@ -224,7 +229,7 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
         &command
             .run(&[
                 "vectorize",
-                "metadata-index",
+                "metadata-indexes",
                 "delete",
                 VECTOR_INDEX,
                 "--property-name",
@@ -239,7 +244,9 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
         &command
             .run(&[
                 "vectorize",
-                "delete-by-ids",
+                "vectors",
+                "bulk-delete",
+                "--index-name",
                 VECTOR_INDEX,
                 "--body",
                 r#"{"ids":["second"]}"#,
@@ -269,9 +276,9 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
                 "create",
                 "--name",
                 LARGE_VECTOR_INDEX,
-                "--config-dimensions",
+                "--index-config-dimensions",
                 "1200",
-                "--config-metric",
+                "--index-config-metric",
                 "cosine",
                 "--mode",
                 "production",
@@ -296,6 +303,7 @@ pub(super) async fn exercise_vectorize(command: &CfCommand<'_>, project: &Path) 
         &command
             .run(&[
                 "vectorize",
+                "vectors",
                 "insert",
                 LARGE_VECTOR_INDEX,
                 "--file",
@@ -390,8 +398,9 @@ pub(super) async fn exercise_ai_search(command: &CfCommand<'_>) {
         .run(&[
             "ai-search",
             "create",
-            AI_NAMESPACE,
             AI_INSTANCE,
+            "--namespace",
+            AI_NAMESPACE,
             "--body",
             &instance_config,
             "--mode",
@@ -407,7 +416,7 @@ pub(super) async fn exercise_ai_search(command: &CfCommand<'_>) {
         vec![
             "ai-search",
             "list",
-            "--name",
+            "--namespace",
             AI_NAMESPACE,
             "--mode",
             "production",
@@ -416,7 +425,7 @@ pub(super) async fn exercise_ai_search(command: &CfCommand<'_>) {
             "ai-search",
             "get",
             AI_INSTANCE,
-            "--name",
+            "--namespace",
             AI_NAMESPACE,
             "--mode",
             "production",
@@ -425,7 +434,7 @@ pub(super) async fn exercise_ai_search(command: &CfCommand<'_>) {
             "ai-search",
             "update",
             AI_INSTANCE,
-            "--name",
+            "--namespace",
             AI_NAMESPACE,
             "--max-num-results",
             "7",
@@ -436,7 +445,7 @@ pub(super) async fn exercise_ai_search(command: &CfCommand<'_>) {
             "ai-search",
             "stats",
             AI_INSTANCE,
-            "--name",
+            "--namespace",
             AI_NAMESPACE,
             "--mode",
             "production",
@@ -446,7 +455,7 @@ pub(super) async fn exercise_ai_search(command: &CfCommand<'_>) {
             "search",
             AI_INSTANCE,
             "local resource Gate",
-            "--name",
+            "--namespace",
             AI_NAMESPACE,
             "--mode",
             "production",
@@ -493,7 +502,7 @@ pub(super) async fn exercise_ai_search(command: &CfCommand<'_>) {
                 "ai-search",
                 "delete",
                 AI_INSTANCE,
-                "--name",
+                "--namespace",
                 AI_NAMESPACE,
                 "--force",
                 "--mode",
@@ -505,7 +514,7 @@ pub(super) async fn exercise_ai_search(command: &CfCommand<'_>) {
         .run(&[
             "ai-search",
             "list",
-            "--name",
+            "--namespace",
             AI_NAMESPACE,
             "--mode",
             "production",
@@ -552,7 +561,7 @@ async fn exercise_ai_search_jobs(command: &CfCommand<'_>) {
             "jobs",
             "create",
             AI_INSTANCE,
-            "--name",
+            "--namespace",
             AI_NAMESPACE,
             "--description",
             "fixed cf job",
@@ -567,9 +576,9 @@ async fn exercise_ai_search_jobs(command: &CfCommand<'_>) {
             "ai-search",
             "jobs",
             "list",
-            "--id",
+            "--instance-id",
             AI_INSTANCE,
-            "--name",
+            "--namespace",
             AI_NAMESPACE,
             "--mode",
             "production",
@@ -579,9 +588,9 @@ async fn exercise_ai_search_jobs(command: &CfCommand<'_>) {
             "jobs",
             "get",
             &job_id,
-            "--id",
+            "--instance-id",
             AI_INSTANCE,
-            "--name",
+            "--namespace",
             AI_NAMESPACE,
             "--mode",
             "production",
@@ -591,9 +600,9 @@ async fn exercise_ai_search_jobs(command: &CfCommand<'_>) {
             "jobs",
             "logs",
             &job_id,
-            "--id",
+            "--instance-id",
             AI_INSTANCE,
-            "--name",
+            "--namespace",
             AI_NAMESPACE,
             "--mode",
             "production",
@@ -623,12 +632,13 @@ async fn exercise_ai_search_jobs(command: &CfCommand<'_>) {
                 "jobs",
                 "cancel",
                 &job_id,
-                "--id",
+                "--instance-id",
                 AI_INSTANCE,
-                "--name",
+                "--namespace",
                 AI_NAMESPACE,
                 "--action",
                 "cancel",
+                "--force",
                 "--mode",
                 "production",
             ])
@@ -642,7 +652,9 @@ async fn wait_for_vector_text(command: &CfCommand<'_>, index: &str, id: &str, ex
         let output = command
             .run(&[
                 "vectorize",
-                "get-by-ids",
+                "vectors",
+                "bulk-get",
+                "--index-name",
                 index,
                 "--body",
                 &serde_json::json!({"ids":[id]}).to_string(),
@@ -671,7 +683,9 @@ async fn wait_for_vector_absent(command: &CfCommand<'_>, index: &str, id: &str) 
         let output = command
             .run(&[
                 "vectorize",
-                "get-by-ids",
+                "vectors",
+                "bulk-get",
+                "--index-name",
                 index,
                 "--body",
                 &serde_json::json!({"ids":[id]}).to_string(),

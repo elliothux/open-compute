@@ -19,16 +19,20 @@ const identity = {
 };
 const digest = "c".repeat(64);
 
-test("release report requires the Linux final and all supported native packages", async () => {
+test("release report requires one workspace coverage pass and all supported native packages", async () => {
   const workflow = await readFile(
     new URL("../.github/workflows/release.yml", import.meta.url),
     "utf8",
   );
-  const platform = /os: \[([^\]]+)\]/.exec(workflow)?.[1];
-  assert.equal(platform, "ubuntu-24.04");
+  assert.doesNotMatch(workflow, /\n  integration:/);
+  assert.equal(workflow.match(/run: .*test\/coverage\.sh --shard/g)?.length, 1);
   assert.deepEqual(gateEvidence, [
-    "coverage-gate-evidence",
-    "gate-evidence-ubuntu-24.04",
+    "coverage-shard-1",
+    "coverage-shard-2",
+    "coverage-shard-3",
+    "coverage-shard-4",
+    "coverage-shard-5",
+    "coverage-shard-6",
     "package-gate-darwin-arm64",
     "package-gate-linux-arm64",
     "package-gate-linux-x64",
@@ -43,7 +47,7 @@ test("release report publishes selected metrics and escaped case names; rejects 
     new URL("../.temp/release-report-tests/run-", import.meta.url).pathname,
   );
   await createReleaseEvidence(directory, identity, digest);
-  const gatePath = join(directory, "gate-evidence-ubuntu-24.04/report.json");
+  const gatePath = join(directory, "coverage-shard-1/report.json");
   const gate = JSON.parse(await readFile(gatePath, "utf8"));
   gate.results[0].targets[0].cases = ['<img src=x onerror="throw 1">'];
   gate.targets.push("open-compute-service.bin.ocd");
@@ -69,15 +73,23 @@ test("release report publishes selected metrics and escaped case names; rejects 
     );
   }
   const report = JSON.parse(rendered.json);
-  assert.equal(report.gates.length, 5);
+  assert.equal(report.gates.length, 9);
   assert.deepEqual(
     report.gates
-      .find((entry) => entry.label === "gate-evidence-ubuntu-24.04")
+      .find((entry) => entry.label === "coverage-shard-1")
       .targets.at(-1).cases,
     [],
   );
   assert.equal(report.installs.length, 10);
   assert.equal(report.stress.runs.length, 5);
+  const fourthPath = join(directory, "coverage-shard-4/report.json");
+  const fourth = JSON.parse(await readFile(fourthPath, "utf8"));
+  await rm(fourthPath);
+  await assert.rejects(
+    releaseTestReport(directory, identity, digest),
+    /single Gate report/,
+  );
+  await writeJson(fourthPath, fourth);
   const oldRevision = gate.revision;
   gate.revision = "f".repeat(40);
   await writeJson(gatePath, gate);
@@ -109,10 +121,10 @@ test("release report publishes selected metrics and escaped case names; rejects 
   await writeJson(gatePath, gate);
   const stressPath = join(directory, "stress-qualification/qualification.json");
   const stress = JSON.parse(await readFile(stressPath, "utf8"));
-  assert.equal(report.stress.budgetSeconds, 3600);
-  assert.equal(report.stress.seconds, 3540);
+  assert.equal(report.stress.budgetSeconds, 2400);
+  assert.equal(report.stress.seconds, 1440);
   assert.doesNotMatch(rendered.html, /soak duration: one hour/);
-  for (const seconds of [0, 3601]) {
+  for (const seconds of [2401]) {
     stress.seconds = seconds;
     await writeJson(stressPath, stress);
     await assert.rejects(
@@ -120,20 +132,26 @@ test("release report publishes selected metrics and escaped case names; rejects 
       /stress budget/,
     );
   }
-  stress.seconds = 3509.75;
+  stress.seconds = 0;
   await writeJson(stressPath, stress);
   await assert.rejects(
     releaseTestReport(directory, identity, digest),
     /stage durations/,
   );
-  stress.seconds = 3540;
-  stress.runs.at(-1).soak.events.at(-1).elapsed_sec = 1799;
+  stress.seconds = 1409.75;
   await writeJson(stressPath, stress);
   await assert.rejects(
     releaseTestReport(directory, identity, digest),
-    /minimum 30-minute soak/,
+    /stage durations/,
   );
-  stress.runs.at(-1).soak.events.at(-1).elapsed_sec = 2700;
+  stress.seconds = 1440;
+  stress.runs.at(-1).soak.events.at(-1).elapsed_sec = 599;
+  await writeJson(stressPath, stress);
+  await assert.rejects(
+    releaseTestReport(directory, identity, digest),
+    /minimum 10-minute restart-recovery soak/,
+  );
+  stress.runs.at(-1).soak.events.at(-1).elapsed_sec = 600;
   stress.runs[3].seconds = 659;
   await writeJson(stressPath, stress);
   await assert.rejects(

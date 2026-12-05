@@ -39,11 +39,11 @@ inside() {
   export GIT_OPTIONAL_LOCKS=0
   export PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
   export RUSTFLAGS='-D warnings'
-  export RUSTUP_TOOLCHAIN=1.98.0
+  export RUSTUP_TOOLCHAIN=1.100.1
 
   [ "$(uname -s)" = Linux ] || fail "container must run Linux"
   [ "$(uname -m)" = aarch64 ] || fail "container must run Linux ARM64"
-  [ "$(rustc --version | awk '{print $2}')" = 1.98.0 ] || fail "Rust 1.98.0 is required"
+  [ "$(rustc --version | awk '{print $2}')" = 1.100.1 ] || fail "Rust 1.100.1 is required"
   [ "$(bun --version)" = 1.3.14 ] || fail "Bun 1.3.14 is required"
   [ "$(node --version)" = v26.8.1 ] || fail "Node.js 26.8.1 is required"
   [ "$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" = 3.12 ] || fail "Python 3.12 is required"
@@ -64,7 +64,7 @@ inside() {
   caddy_runtime="$output/build-caddy"
   if [ "$phase" = hydrate ]; then
     bun install --frozen-lockfile --ignore-scripts
-    mbx fetch --locked
+    cargo fetch --locked
     bun scripts/prepare-workerd.ts --dest "$runtime" --download >/dev/null
     bun scripts/prepare-caddy.ts --dest "$caddy_runtime" --download >/dev/null
     return
@@ -72,7 +72,7 @@ inside() {
   [ "$phase" = qualify ] || fail "unknown container phase: $phase"
 
   export CARGO_NET_OFFLINE=true
-  mbx fetch --locked --offline
+  cargo fetch --locked --offline
   bun test/conformance/check.ts --case baseline-identity
   node --test test/release-tools.test.mjs
 
@@ -176,6 +176,12 @@ host_gid=$(id -g)
 [ "$host_uid" -ne 0 ] || fail "run as the owning non-root user, not through sudo"
 status=$(git -C "$root" status --porcelain --untracked-files=all)
 [ -z "$status" ] || fail "the current checkout must be clean so HEAD is the candidate"
+# The root build packages the Containers fixture, which reads prepared P23 OCI images.
+containers_input=${OPEN_COMPUTE_TEST_CONTAINERS_INPUT:-}
+[ -n "$containers_input" ] || fail "set OPEN_COMPUTE_TEST_CONTAINERS_INPUT to the prepared P23 image input"
+case "$containers_input" in /*) ;; *) fail "OPEN_COMPUTE_TEST_CONTAINERS_INPUT must be absolute" ;; esac
+[ -f "$containers_input" ] && [ ! -L "$containers_input" ] || fail "Containers input must be a regular file"
+containers_dir=$(dirname "$containers_input")
 revision=$(git -C "$root" rev-parse --verify HEAD)
 git -C "$root" lfs fsck
 
@@ -191,7 +197,7 @@ elif [ -e "$source" ]; then
 else
   git -C "$root" worktree add --detach "$source" "$revision"
 fi
-git -C "$source" submodule update --init --depth 1 third_party/gitserver
+git -C "$source" submodule update --init --depth 1 third_party/gitserver third_party/workerd
 git -C "$source" lfs checkout
 git -C "$source" lfs fsck
 
@@ -233,12 +239,14 @@ container_args=(
   --mount "type=bind,src=$common_git,dst=$common_git,readonly"
   --mount "type=bind,src=$host_output,dst=$container_output"
   --mount "type=bind,src=$passwd_file,dst=/etc/passwd,readonly"
+  --mount "type=bind,src=$containers_dir,dst=$containers_dir,readonly"
   --tmpfs "$common_git/lfs/tmp:rw,nosuid,nodev,size=512m,mode=1777"
   --tmpfs /tmp:rw,exec,nosuid,nodev,size=8g,mode=1777
   --tmpfs "/home/pwuser:rw,exec,nosuid,nodev,size=4g,mode=0700,uid=$host_uid,gid=$host_gid"
   --env HOME=/home/pwuser
   --env "OPEN_COMPUTE_RELEASE_DRY_RUN_OUTPUT=$container_output"
   --env "OPEN_COMPUTE_RELEASE_DRY_RUN_REVISION=$revision"
+  --env "OPEN_COMPUTE_TEST_CONTAINERS_INPUT=$containers_input"
 )
 
 echo "release dry-run: hydrating locked dependencies"

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "xberg_tesseract_version": "1.1.5",
+  "xberg_tesseract_version": "1.5.5",
   "assets": [
     {
       "name": "leptonica.zip",
@@ -13,12 +13,12 @@
     },
     {
       "name": "tesseract.zip",
-      "source": "https://codeload.github.com/tesseract-ocr/tesseract/zip/db0ec62f81b0737fbbe184d8fea40af5738f8eef",
-      "revision": "db0ec62f81b0737fbbe184d8fea40af5738f8eef",
+      "source": "https://codeload.github.com/tesseract-ocr/tesseract/zip/4292f6890aa86ef64eba32090358f40f69dd6d28",
+      "revision": "4292f6890aa86ef64eba32090358f40f69dd6d28",
       "license": "Apache-2.0",
-      "size": 2533335,
-      "sha256": "d2470cc33ee34deeae6fc47809d0b33a3623a4343d92ff317ac3b9903c507bad",
-      "path": "share/xberg-tesseract-cache/source-artifacts/tesseract-source/d2470cc33ee34deeae6fc47809d0b33a3623a4343d92ff317ac3b9903c507bad/tesseract.zip"
+      "size": 2752925,
+      "sha256": "d590ac276138238eb80e4d5833f65cb057cb90d02088d78a05027190a5318e41",
+      "path": "share/xberg-tesseract-cache/source-artifacts/tesseract-source/d590ac276138238eb80e4d5833f65cb057cb90d02088d78a05027190a5318e41/tesseract.zip"
     },
     {
       "name": "eng.traineddata",

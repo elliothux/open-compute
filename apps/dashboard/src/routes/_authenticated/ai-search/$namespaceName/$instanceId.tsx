@@ -55,12 +55,12 @@ function AISearchDetailPage() {
       Promise.all([
         client!.aiSearch.namespaces.instances.read(
           instanceId,
-          { account_id: selectedInstanceId!, name: namespaceName },
+          { account_id: selectedInstanceId!, namespace: namespaceName },
           { signal },
         ),
         client!.aiSearch.namespaces.instances.stats(
           instanceId,
-          { account_id: selectedInstanceId!, name: namespaceName },
+          { account_id: selectedInstanceId!, namespace: namespaceName },
           { signal },
         ),
         client!.aiSearch.namespaces.read(
@@ -84,7 +84,7 @@ function AISearchDetailPage() {
           instanceId,
           {
             account_id: selectedInstanceId!,
-            name: namespaceName,
+            namespace: namespaceName,
             per_page: 50,
           },
           { signal },
@@ -107,7 +107,7 @@ function AISearchDetailPage() {
         activeJobId!,
         {
           account_id: selectedInstanceId!,
-          name: namespaceName,
+          namespace: namespaceName,
           id: instanceId,
           per_page: 100,
         },
@@ -124,7 +124,7 @@ function AISearchDetailPage() {
     mutationFn: () =>
       client!.aiSearch.namespaces.instances.jobs.create(instanceId, {
         account_id: selectedInstanceId!,
-        name: namespaceName,
+        namespace: namespaceName,
         description: "Manual dashboard sync",
       }),
     onSuccess: async () => {
@@ -140,7 +140,7 @@ function AISearchDetailPage() {
         try {
           await client!.aiSearch.namespaces.instances.delete(instanceId, {
             account_id: selectedInstanceId!,
-            name: namespaceName,
+            namespace: namespaceName,
           });
         } catch (error) {
           feedback.failure(error, "Unable to delete the instance.");

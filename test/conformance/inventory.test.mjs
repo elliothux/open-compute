@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { sourceIdentityExcluded } from "./checks/context.ts";
 import { TYPE_ONLY_TARGET_SYMBOLS } from "./inventory-expand.ts";
 import {
   assertEvidenceBinding,
@@ -16,6 +26,73 @@ import {
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const COMMITTED = join(ROOT, "share/cloudflare-capabilities.json");
 const CATALOG = join(ROOT, "test/conformance/catalog.json");
+
+test("baseline digest excludes rules and prose but retains embedded runbooks and code", () => {
+  for (const path of [
+    "AGENTS.md",
+    "apps/dashboard/AGENTS.md",
+    "CLAUDE.md",
+    ".agents/skills/example/SKILL.md",
+    ".claude/settings.json",
+    "docs/references/testing.md",
+    "docs/references/p1-deviations.md",
+    "docs/plan.md",
+    "test/__pycache__/gate.pyc",
+    "test/conformance/baseline.json",
+  ]) {
+    assert.equal(sourceIdentityExcluded(path), true, path);
+  }
+  for (const path of [
+    "docs/references/runbooks/install-and-first-start.md",
+    "crates/service/src/resources.rs",
+    "test/conformance/checks/context.ts",
+    "packages/runtime/workerd.lock.json",
+    "Cargo.toml",
+    ".github/workflows/ci.yml",
+  ]) {
+    assert.equal(sourceIdentityExcluded(path), false, path);
+  }
+});
+
+test("baseline digest hashes tracked working-tree inputs and ignores untracked local files", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "oc-source-identity-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const context = join(root, "test/conformance/checks/context.ts");
+  mkdirSync(dirname(context), { recursive: true });
+  copyFileSync(join(ROOT, "test/conformance/checks/context.ts"), context);
+  const excluded = [
+    "AGENTS.md",
+    "nested/AGENTS.md",
+    ".agents/rules.md",
+    ".claude/settings.json",
+    "docs/references/testing.md",
+    "docs/references/p1-deviations.md",
+  ];
+  const included = ["source.ts", "docs/references/runbooks/fixture.md"];
+  for (const path of [...excluded, ...included]) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), "original");
+  }
+  execFileSync("git", ["init", "-q"], { cwd: root });
+  execFileSync("git", ["add", "-f", "."], { cwd: root });
+  const { sourceIdentity } = await import(pathToFileURL(context).href);
+  const original = sourceIdentity();
+  for (const path of excluded) writeFileSync(join(root, path), "changed");
+  for (const path of [
+    "REVIEW.md",
+    "local.ts",
+    ".agents/local.md",
+    ".claude/local.json",
+  ])
+    writeFileSync(join(root, path), "untracked");
+  assert.equal(sourceIdentity(), original);
+  for (const path of included) {
+    writeFileSync(join(root, path), "changed");
+    assert.notEqual(sourceIdentity(), original, path);
+    writeFileSync(join(root, path), "original");
+  }
+  assert.equal(sourceIdentity(), original);
+});
 
 function hasCommit(repository, revision) {
   try {
@@ -31,18 +108,18 @@ function hasCommit(repository, revision) {
 }
 
 const PINNED = {
-  workers_types_version: "5.20260930.2",
+  workers_types_version: "5.20261201.1",
   ast_sha256:
-    "c49a9c138ef23712f324432807840b7eec7cbcd696487ad9c42217015482be5b",
-  named_declarations: 1217,
-  target_declarations: 547,
-  target_declarations_with_surface: 492,
-  target_declarations_type_only: 55,
-  inventoried_members: 2846,
-  inventoried_symbols: 440,
+    "6f7954aea43db25769c34591bf88c329af3bdd1afd7192ac4a201f671e6e2c65",
+  named_declarations: 1261,
+  target_declarations: 585,
+  target_declarations_with_surface: 527,
+  target_declarations_type_only: 58,
+  inventoried_members: 3077,
+  inventoried_symbols: 473,
 };
 
-const NEW_PIN_BLOCKED_MEMBERS = [
+const PREVIOUSLY_UNQUALIFIED_MEMBERS = [
   "artifacts::ArtifactsCommitMetadata::author:property#0",
   "artifacts::ArtifactsCommitMetadata::authoredAt:property#0",
   "artifacts::ArtifactsCommitMetadata::committedAt:property#0",
@@ -247,6 +324,10 @@ test("memberEvidence parse and binding invariants use a synthetic fixture", () =
 
 test("generation is deterministic across two runs and matches the committed inventory", async () => {
   const { inventory, encoded, coverage } = await reportPromise;
+  assert.equal(Object.hasOwn(inventory.managementApi, "routeGroups"), false);
+  for (const route of inventory.managementApi.routes)
+    for (const field of ["group", "sdk", "docs", "cf"])
+      assert.equal(Object.hasOwn(route, field), false, `${route.id}: ${field}`);
   const second = encodeInventory(inventory);
   assert.equal(encoded, second);
   const committed = await readFile(COMMITTED, "utf8");
@@ -397,7 +478,7 @@ test("pinned socket metadata distinguishes outbound peers from inbound connect a
     );
     assert.match(
       globalScope,
-      /setupSocket\(js,[\s\S]{0,320}kj::mv\(clientAddress\),[\s\n]*kj::mv\(host\)/,
+      /setupSocket\(js,[\s\S]{0,320}kj::mv\(clientAddress\),\s*kj::str\(host\)/,
     );
   }
   const serviceTransport = await readFile(
@@ -437,7 +518,7 @@ test("target member evidence is complete and raw TCP coverage is exact", async (
   const browser = inventory.products.browser_rendering;
   assert.equal(browser.kind, "target");
   assert.equal(browser.status, "blocked");
-  assert.equal(browser.members.length, 417);
+  assert.equal(browser.members.length, 444);
   assert.ok(browser.members.every((member) => member.status === "blocked"));
   const containers = inventory.products.containers;
   assert.equal(containers.kind, "target");
@@ -453,7 +534,7 @@ test("target member evidence is complete and raw TCP coverage is exact", async (
     assert.deepEqual(
       member.runtime_cases,
       [
-        "p23-containers::ordinary_sdk_native_execution_code_deploy_rollout_and_restart_use_real_containers",
+        "containers::ordinary_sdk_native_execution_code_deploy_rollout_and_restart_use_real_containers",
       ],
       member.id,
     );
@@ -486,6 +567,7 @@ test("target member evidence is complete and raw TCP coverage is exact", async (
       "limits",
       "listSessions",
       "quickAction",
+      "script",
     ]),
   );
   assert.equal(
@@ -494,15 +576,48 @@ test("target member evidence is complete and raw TCP coverage is exact", async (
     ).length,
     9,
   );
-  assert.deepEqual(
-    blocked,
-    [
-      ...browser.members.map((member) => member.id),
-      ...NEW_PIN_BLOCKED_MEMBERS,
-      "dynamic_workers::WorkerLoaderWorkerCode::allowExperimental:property#0",
-      "dynamic_workers::WorkerLoaderWorkerCode::streamingTails:property#0",
-    ].sort(),
+  for (const id of [
+    ...PREVIOUSLY_UNQUALIFIED_MEMBERS,
+    "dynamic_workers::WorkerLoaderWorkerCode::allowExperimental:property#0",
+    "dynamic_workers::WorkerLoaderWorkerCode::streamingTails:property#0",
+  ]) {
+    assert.equal(byId.get(id)?.status, "blocked", id);
+  }
+  assert.equal(blocked.length, 807);
+  assert.equal(
+    createHash("sha256").update(blocked.join("\n")).digest("hex"),
+    "008a2b43430469bd1bc663de5e2492aae048f245604e2476e1f49b2e96622660",
   );
+
+  const constructor = byId.get("workers::DOMException::new:construct#0");
+  assert.equal(
+    constructor?.signature,
+    "new (message?: string, name?: string): DOMException;",
+  );
+  assert.equal(constructor?.static, true);
+  assert.equal(constructor?.status, "supported");
+  assert.ok(
+    constructor.runtime_cases.includes("cf-diff::workers/portable/runtime"),
+  );
+  assert.equal(namesOf(inventory, "DOMException").has("stack"), false);
+  const abortConstants = membersOf(inventory, "DOMException").filter(
+    (member) => member.member === "ABORT_ERR",
+  );
+  assert.deepEqual(
+    abortConstants.map((member) => member.static),
+    [false, true],
+  );
+  assert.ok(abortConstants.every((member) => member.status === "blocked"));
+
+  assert.equal(
+    byId.get("workflows::Workflow::createBatch:method#0")?.status,
+    "blocked",
+  );
+  assert.equal(
+    byId.get("workflows::Workflow::createBatch:method#1")?.status,
+    "supported_with_deviation",
+  );
+
   assert.equal(
     inventory.products.dynamic_workers.status,
     "supported_with_deviation",
@@ -533,11 +648,11 @@ test("target member evidence is complete and raw TCP coverage is exact", async (
     ["aiGatewayLogId", "toMarkdown"],
   );
   assert.equal(membersOf(inventory, "Ai").length, 4);
-  assert.equal(
-    catalog.blockedGaps.some(
+  assert.deepEqual(
+    catalog.blockedGaps.find(
       (gap) => gap.id === "workers.raw-tcp-security-boundary",
-    ),
-    false,
+    )?.memberIds,
+    ["workers::Socket::protocol:get#0"],
   );
   const raw = catalog.memberEvidence.filter((item) =>
     item.compileCases?.includes(

@@ -3,7 +3,7 @@ title: "Get started"
 description: "Install open-compute, start one local instance, and deploy a TypeScript Worker."
 ---
 
-This path installs the current formal release, starts one local instance, and deploys a minimal Worker. Formal binaries are available for macOS on Apple silicon and Linux on ARM64 or x86-64.
+This path installs the current formal release, starts one local instance, and deploys a minimal Worker. Formal binaries are available for macOS on Apple silicon and Linux on ARM64 or x86-64. Linux binaries need glibc 2.34 or newer, for example RHEL, Rocky Linux or AlmaLinux 9, Ubuntu 22.04 or Debian 12; the installer stops on an older host before it downloads the binary.
 
 ## Set up with an AI coding agent
 
@@ -58,7 +58,7 @@ Use Node.js 22.18 or later. Bun manages dependencies; Node runs cf.
 ```sh
 mkdir hello-worker && cd hello-worker
 bun init -y
-bun add -d cf@1.0.0-beta.12 @cloudflare/vite-plugin@2.0.0-beta.sha-52b0dc0e9 vite typescript
+bun add -d cf@1.0.0-rc.7 @cloudflare/vite-plugin@2.0.0-rc.8 vite typescript
 mkdir src
 ```
 

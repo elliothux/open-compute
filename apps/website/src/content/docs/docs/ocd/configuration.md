@@ -92,6 +92,13 @@ base_domain = "compute.example.com"
 
 See [Dashboard](/docs/ocd/dashboard/) and [Gateway](/docs/gateway/). Shared Gateway listeners and Caddy inputs remain in `ocd.toml`.
 
+An instance may authorize exact hostnames for an operator reverse proxy, and `ocd.toml` then needs `[external_ingress]` with `bind` and `trusted_proxies`. See [External reverse proxy](/docs/gateway/external-proxy/).
+
+```toml
+[external_ingress]
+hostnames = ["app.example.com"]
+```
+
 ## `[ai]`: provider backends and embedding profiles
 
 An AI backend is one operation-specific, final request URL. `ocd` never appends `/embeddings` or `/chat/completions`, so include any provider path prefix and the operation route in `endpoint`:
@@ -143,6 +150,19 @@ Authentication is a closed choice: `bearer`, one custom secret `header`, or `non
 Profiles keep model facts reusable without making them implicit. Dimensions, maximum input tokens, whether to send `dimensions`, and a digest-pinned offline tokenizer belong in the profile. AI Search fixes its metric to cosine. `config check` validates the artifact declaration without reading it; `ocd` verifies the local bytes while composing AI Search services and never downloads a tokenizer.
 
 `cohere_rerank_v2` sends the fixed Cohere v2 shape with `top_n`. `rerank_v1` sends the shared `/v1/rerank` subset without `top_n`; both require a complete `results[{index,relevance_score}]` response. `max_provider_request_bytes` and `max_provider_response_bytes` bound embeddings, chat, rewrite, and rerank bodies.
+
+The [AssetFeed reranker](https://assetfeed.com/models/reranker) takes the `rerank_v1` request and returns `results[{index, relevance_score}]`. Create an API key at <https://assetfeed.com/api-keys> and export it as `ASSETFEED_API_KEY`:
+
+```toml
+[ai.backends.assetfeed-rerank]
+protocol = "rerank_v1"
+endpoint = "https://api.assetfeed.com/api/v1/models/rerank"
+auth = { kind = "bearer", secret = { env = "ASSETFEED_API_KEY" } }
+
+[ai.reranking_models."assetfeed/rerank"]
+backend = "assetfeed-rerank"
+remote_model = "assetfeed/assetfeed-rerank-v1"
+```
 
 ## `[data]`: platform state and lock
 
@@ -220,11 +240,36 @@ The endpoint is resolved to a private address and pinned when `ocd` starts. Redi
 
 ## Other sections
 
-The instance template also includes `[instance]`, `[auth]`, `[runtime]`, `[cache]`, `[response_cache]`, `[images]`, `[ai]`, `[document_parser]`, `[observability]`, `[metrics]`, `[hardening]`, `[workers]`, `[kv]`, `[r2]`, `[d1]`, `[queues]`, `[durable_objects]`, `[scheduler]` (including pools), `[workflows]`, optional `[browser]`, `[dashboard]`, `[public_gateway]`, `[extensions.<name>]`, and `[private_services.<name>]`. Public listener settings belong only in `ocd.toml`, not `compute.toml`. These are local quotas and timeouts, not Cloudflare plan SKUs. Run `config check` before changing them, then `capabilities --json` for actual `limits`.
+The instance template also includes `[instance]`, `[auth]`, `[runtime]`, `[cache]`, `[response_cache]`, `[images]`, `[ai]`, `[document_parser]`, `[observability]`, `[metrics]`, `[hardening]`, `[workers]`, `[kv]`, `[r2]`, `[d1]`, `[queues]`, `[durable_objects]`, `[scheduler]` (including pools), `[workflows]`, optional `[browser]`, `[dashboard]`, `[public_gateway]`, `[external_ingress]`, `[extensions.<name>]`, and `[private_services.<name>]`. Public listener settings belong only in `ocd.toml`, not `compute.toml`. These are local quotas and timeouts, not Cloudflare plan SKUs. Run `config check` before changing them, then `capabilities --json` for actual `limits`.
 
 `hardening.emergency_reserve_bytes` must be below the `[data]` hard reserve.
 
 Browser Run is opt-in; see [Browser Run](/docs/browser-run/) for the explicit backend and capacity fields.
+
+### Durable Object disk reserves
+
+Set the reserves in bytes under `[durable_objects]`. Both values must be positive integers. The stop reserve must be smaller than the degraded reserve. At startup, the service checks that both fit within the total capacity of the filesystem that contains the data directory.
+
+| Setting                       | Default                    |
+| ----------------------------- | -------------------------- |
+| `disk_stop_writes_free_bytes` | 2 GiB (2147483648 bytes)   |
+| `disk_degraded_free_bytes`    | 10 GiB (10737418240 bytes) |
+
+| Available bytes on the data filesystem                      | Health   | `oc_do_storage_watermark` state | New objects                      |
+| ----------------------------------------------------------- | -------- | ------------------------------- | -------------------------------- |
+| At or above the degraded reserve                            | Healthy  | `normal`                        | Allowed                          |
+| At or above the stop reserve and below the degraded reserve | Degraded | `high`                          | Allowed                          |
+| Below the stop reserve                                      | Degraded | `stop`                          | Rejected with `DO_STORAGE_LIMIT` |
+
+Existing objects can still resolve subject to the usual storage admission rules.
+
+#### Upgrade from v0.4.0
+
+The v0.4.0 `setup` command writes `disk_stop_writes_percent` and `disk_high_watermark_percent` even in the default instance configuration. Before running `ocd upgrade`, remove both keys from the instance's actual `compute.toml`. With both keys omitted, v0.4.0 keeps its 95% stop and 85% degraded defaults, and the upgraded version uses its 2 GiB stop and 10 GiB degraded reserves.
+
+If you use custom thresholds, choose the new reserves explicitly in bytes. After switching to the new binary, set `disk_stop_writes_free_bytes` and `disk_degraded_free_bytes` and run `config check`. The upgrade does not convert percentages automatically.
+
+When the scoped daemon is running, `ocd upgrade` checks the registered instance configurations with the staged binary before replacing the installed binary. A legacy key fails that check.
 
 ## Containers
 

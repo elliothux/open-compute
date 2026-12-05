@@ -162,16 +162,12 @@ fn migration_plan(
     current_tag: Option<String>,
     bundle: Option<&[u8]>,
 ) -> Result<Option<DurableObjectMigrationPlan>, PlatformError> {
-    let durable_exports = metadata
-        .exports
-        .as_ref()
-        .map(|exports| {
-            exports
-                .iter()
-                .filter(|(_, export)| matches!(export, WorkerUploadExport::DurableObject { .. }))
-                .collect::<BTreeMap<_, _>>()
-        })
-        .unwrap_or_default();
+    let durable_exports = metadata.exports.as_ref().map_or_default(|exports| {
+        exports
+            .iter()
+            .filter(|(_, export)| matches!(export, WorkerUploadExport::DurableObject { .. }))
+            .collect::<BTreeMap<_, _>>()
+    });
     if metadata.migrations.is_some() && !durable_exports.is_empty() {
         return Err(invalid(
             "Durable Object exports and migrations are mutually exclusive",

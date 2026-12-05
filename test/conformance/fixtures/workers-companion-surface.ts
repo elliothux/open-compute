@@ -59,3 +59,11 @@ function serviceWorkerScheduled(event: ScheduledEvent): void {
 
 export default { scheduled } satisfies ExportedHandler<Env>;
 void serviceWorkerScheduled;
+
+function cacheInvalidateSurface(
+  cache: CacheContext,
+  options: CachePurgeOptions,
+): Promise<CachePurgeResult> {
+  return cache.invalidate(options);
+}
+void cacheInvalidateSurface;

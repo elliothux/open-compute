@@ -41,6 +41,7 @@ pub(super) fn command(
             | "Page.createIsolatedWorld"
             | "Page.setDocumentContent"
             | "DOM.getFrameOwner"
+            | "Accessibility.getFullAXTree"
     ) && let Some(value) = fields.get_mut("frameId")
     {
         *value = namespace
@@ -107,6 +108,16 @@ pub(super) fn reply(
         }
         "DOM.getDocument" => node(result.get_mut("root").ok_or_else(denied)?, namespace),
         "DOM.describeNode" => node(result.get_mut("node").ok_or_else(denied)?, namespace),
+        "Accessibility.getFullAXTree" => {
+            for node in result
+                .get_mut("nodes")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(denied)?
+            {
+                field(node, "frameId", namespace)?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

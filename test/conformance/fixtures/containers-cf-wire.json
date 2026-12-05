@@ -1,6 +1,6 @@
 {
-  "cfVersion": "1.0.0-beta.12",
-  "deployModuleSha256": "23e9f03824f33155e17976fc9cca66c8c14a4ffa85d05d5042c93bb6c15b8ac3",
+  "cfVersion": "1.0.0-rc.7",
+  "deployModuleSha256": "3395836e4e816fca422499905916c4079dddfd4c1cc06c79147ae165f03f34a7",
   "application": {
     "name": "container-app",
     "scheduling_policy": "default",

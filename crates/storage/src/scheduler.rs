@@ -1,9 +1,8 @@
-//! Independent SQLite authority for the bounded P0.8 scheduler projection.
+//! Scheduler state in the shared control SQLite database.
 
 use open_compute_core::{
     DurableObjectId, ErrorCode, InstanceId, PlatformError, ResourceId, VersionId, WorkloadSummary,
 };
-use rand::TryRngCore as _;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -26,6 +25,9 @@ mod migration_registry;
 mod queue;
 #[path = "scheduler/queue_consumer.rs"]
 mod queue_consumer;
+#[path = "scheduler/recovery.rs"]
+mod recovery;
+pub(crate) use recovery::reset_claims_tx;
 #[path = "scheduler/summary.rs"]
 mod summary;
 #[path = "scheduler/wake.rs"]
@@ -38,17 +40,18 @@ pub use workflow::{
     WorkflowDelayResolution, WorkflowFailure, WorkflowInspection, WorkflowInstanceAction,
     WorkflowInstanceInspection, WorkflowInstanceRecord, WorkflowState, WorkflowStepAttempt,
     WorkflowStepGrant, WorkflowStepInspection, WorkflowStepOutcome, WorkflowStepResult,
-    inspect_workflow_databases,
+    inspect_workflow_databases, inspect_workflow_databases_readonly,
 };
 
 pub use cron::{
-    ClaimedCronRun, CronCompletion, CronCompletionResult, CronRuntimeInspection,
-    CronScheduleProjection, CronSlotSummary, CronUnknownReason,
+    ClaimedCronRun, CronCompletion, CronCompletionResult, CronRunState, CronRuntimeInspection,
+    CronScheduleState, CronSlotSummary, CronUnknownReason,
 };
 pub(crate) use inspection::inspect_scheduler_schema_version;
 pub use inspection::{
     CronInspectionSummary, P23CrossDatabaseInspection, QueueConsumerInspectionSummary,
-    QueueInspectionSummary, SchedulerInspection, inspect_p23_cross_database, inspect_scheduler_db,
+    QueueInspectionSummary, SchedulerInspection, inspect_p23_cross_database,
+    inspect_p23_cross_database_readonly, inspect_scheduler_db, inspect_scheduler_db_readonly,
 };
 
 /// Ordered legacy scheduler migration identities shipped by this binary.
@@ -65,8 +68,7 @@ pub use queue::{
 };
 pub use queue_consumer::{
     ClaimedQueueBatch, ClaimedQueueMessage, QueueCompletionAction, QueueCompletionDecision,
-    QueueCompletionSummary, QueueConsumerProjection, QueueConsumerRuntimeInspection,
-    QueueDlqForwardSummary,
+    QueueCompletionSummary, QueueConsumerRuntimeInspection, QueueDlqForwardSummary,
 };
 use summary::{summary_connection, workload_summary_connection};
 pub use wake::{SchedulerWakeFuture, SchedulerWakeSignal};
@@ -76,7 +78,7 @@ pub(crate) const DATA_FORMAT: &str = "open-compute-scheduler-v1";
 /// Current scheduler database schema implemented by this binary.
 #[must_use]
 pub fn current_scheduler_schema_version() -> i64 {
-    crate::schema_migrations::current_version(crate::schema_migrations::DatabaseKind::Scheduler)
+    crate::schema_migrations::current_version(crate::schema_migrations::DatabaseKind::Control)
 }
 
 #[cfg(test)]
@@ -107,7 +109,7 @@ pub struct AlarmProjection {
     pub retry_count: u8,
 }
 
-/// One due projection claimed under a random, expiring lease.
+/// One due projection claimed by the scheduler.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaimedJob {
@@ -129,10 +131,6 @@ pub struct ClaimedJob {
     pub execution_generation: u64,
     /// Handler retry count already consumed.
     pub retry_count: u8,
-    /// Random claim lease fence.
-    pub claim_token: String,
-    /// Persisted lease expiry.
-    pub claim_until_ms: i64,
 }
 
 /// Conditional result applied after a claimed job leaves workerd.
@@ -168,11 +166,9 @@ pub struct SchedulerSummary {
     pub discarding: u64,
     /// Oldest scheduled due time, if any.
     pub oldest_due_at_ms: Option<i64>,
-    /// Number of currently expired claims.
-    pub expired_claims: u64,
 }
 
-/// Single-process owner of `scheduler.sqlite` and its bounded writer lane.
+/// Single-process scheduler connection to `control.sqlite` and its bounded writer lane.
 #[derive(Debug)]
 pub struct SchedulerStore {
     connection: Mutex<Connection>,
@@ -191,7 +187,7 @@ impl SchedulerStore {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let open_path = crate::control_db::leaf_nofollow_path(path)?;
+        let open_path = crate::control_db::canonical_database_path(path)?;
         let connection = Connection::open_with_flags(open_path, flags).map_err(map_open_error)?;
         connection
             .busy_timeout(Duration::from_millis(busy_timeout_ms))
@@ -220,11 +216,11 @@ impl SchedulerStore {
         )?;
         store.bind_instance(instance_id)?;
         store.quick_check()?;
-        store.recover_expired(now_ms, 10_000)?;
+        store.reset_claims(now_ms, 3)?;
         Ok(store)
     }
 
-    /// Instance that owns this independent scheduler database.
+    /// Instance that owns this scheduler state.
     #[must_use]
     pub const fn instance_id(&self) -> InstanceId {
         self.instance_id
@@ -290,7 +286,7 @@ impl SchedulerStore {
         }
         crate::schema_migrations::migrate(
             &mut connection,
-            crate::schema_migrations::DatabaseKind::Scheduler,
+            crate::schema_migrations::DatabaseKind::Control,
         )
         .map_err(|error| {
             if error.code() == ErrorCode::SchemaTooNew {
@@ -344,44 +340,118 @@ impl SchedulerStore {
         Ok(())
     }
 
-    /// Insert or replace one object-generation projection, clearing any old lease.
+    /// Insert or replace one object-generation projection, clearing any old claim.
     pub fn upsert_alarm(
         &self,
         projection: &AlarmProjection,
         now_ms: i64,
     ) -> Result<(), PlatformError> {
-        validate_projection(projection)?;
         let connection = self.lock()?;
-        connection
+        write_alarm(&connection, projection, now_ms)?;
+        drop(connection);
+        self.wake.notify();
+        Ok(())
+    }
+
+    /// Mark a live generation dirty before changing its object-local alarm.
+    /// The caller supplies a fresh random UUID for each begin.
+    pub fn begin_alarm_repair(
+        &self,
+        namespace: ResourceId,
+        object: DurableObjectId,
+        generation: u64,
+        revision: &str,
+    ) -> Result<(), PlatformError> {
+        Uuid::parse_str(revision).map_err(|_| invalid())?;
+        let affected = self.lock()?
             .execute(
-                "INSERT INTO scheduled_jobs
-                 (id, kind, namespace_resource_id, object_id, object_generation, row_token,
-                  due_at_ms, target_version_id, execution_generation, state, retry_count,
-                  claim_token, claim_until_ms, last_error_code, created_at_ms, updated_at_ms)
-                 VALUES (?1, 'do_alarm', ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'scheduled', ?9,
-                         NULL, NULL, NULL, ?10, ?10)
-                 ON CONFLICT(namespace_resource_id, object_id, object_generation) DO UPDATE SET
-                   row_token = excluded.row_token,
-                   due_at_ms = excluded.due_at_ms,
-                   target_version_id = excluded.target_version_id,
-                   execution_generation = excluded.execution_generation,
-                   state = 'scheduled', retry_count = excluded.retry_count,
-                   claim_token = NULL, claim_until_ms = NULL, last_error_code = NULL,
-                   updated_at_ms = excluded.updated_at_ms",
+                "INSERT INTO do_alarm_repair (namespace_resource_id, object_id, generation, revision)
+                 SELECT namespace_resource_id, object_id, generation, ?4 FROM do_objects
+                 WHERE (namespace_resource_id, object_id, generation) = (?1, ?2, ?3)
+                   AND state IN ('creating', 'ready')
+                 ON CONFLICT(namespace_resource_id, object_id, generation) DO UPDATE SET
+                   revision = excluded.revision, expected_row_token = NULL,
+                   expected_due_at_ms = NULL, expected_retry_count = NULL",
                 params![
-                    Uuid::now_v7().hyphenated().to_string(),
-                    projection.namespace_resource_id.to_string(),
-                    projection.object_id.to_string(),
-                    i64::try_from(projection.object_generation).map_err(|_| invalid())?,
-                    projection.row_token,
-                    projection.due_at_ms,
-                    projection.target_version_id.to_string(),
-                    i64::try_from(projection.execution_generation).map_err(|_| invalid())?,
-                    i64::from(projection.retry_count),
-                    now_ms,
+                    namespace.to_string(),
+                    object.to_string(),
+                    i64::try_from(generation).map_err(|_| invalid())?,
+                    revision,
                 ],
             )
             .map_err(map_sql_error)?;
+        if affected == 0 {
+            return Err(PlatformError::new(
+                ErrorCode::DoObjectDeleting,
+                "Durable Object generation is no longer live",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Publish the alarm projection only while its repair revision is current.
+    pub fn finish_alarm_repair(
+        &self,
+        namespace: ResourceId,
+        object: DurableObjectId,
+        generation: u64,
+        revision: &str,
+        projection: Option<&AlarmProjection>,
+        now_ms: i64,
+    ) -> Result<(), PlatformError> {
+        Uuid::parse_str(revision).map_err(|_| invalid())?;
+        let mut connection = self.lock()?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_error)?;
+        let namespace_key = namespace.to_string();
+        let object_key = object.to_string();
+        let generation_key = i64::try_from(generation).map_err(|_| invalid())?;
+        let affected = if let Some(projection) = projection {
+            tx.execute(
+                "UPDATE do_alarm_repair
+                 SET expected_row_token = ?5, expected_due_at_ms = ?6, expected_retry_count = ?7
+                 WHERE (namespace_resource_id, object_id, generation, revision) = (?1, ?2, ?3, ?4)",
+                params![
+                    namespace_key,
+                    object_key,
+                    generation_key,
+                    revision,
+                    projection.row_token,
+                    projection.due_at_ms,
+                    projection.retry_count,
+                ],
+            )
+        } else {
+            tx.execute(
+                "DELETE FROM do_alarm_repair
+                 WHERE (namespace_resource_id, object_id, generation, revision) = (?1, ?2, ?3, ?4)",
+                params![namespace_key, object_key, generation_key, revision],
+            )
+        }
+        .map_err(map_sql_error)?;
+        if affected == 0 {
+            return Ok(());
+        }
+        if let Some(projection) = projection {
+            if (
+                projection.namespace_resource_id,
+                projection.object_id,
+                projection.object_generation,
+            ) != (namespace, object, generation)
+            {
+                return Err(invalid());
+            }
+            write_alarm(&tx, projection, now_ms)?;
+        } else {
+            tx.execute(
+                "DELETE FROM scheduled_jobs
+                 WHERE (namespace_resource_id, object_id, object_generation) = (?1, ?2, ?3)",
+                params![namespace_key, object_key, generation_key],
+            )
+            .map_err(map_sql_error)?;
+        }
+        tx.commit().map_err(map_sql_error)?;
         drop(connection);
         self.wake.notify();
         Ok(())
@@ -443,46 +513,14 @@ impl SchedulerStore {
         u64::try_from(affected).map_err(|_| invalid())
     }
 
-    /// Recover expired leases and claim a deterministic bounded due batch atomically.
-    pub fn claim_due(
-        &self,
-        now_ms: i64,
-        lease_ms: u64,
-        batch: u32,
-    ) -> Result<Vec<ClaimedJob>, PlatformError> {
-        self.claim_due_with_recovery(now_ms, lease_ms, batch)
-            .map(|(jobs, _)| jobs)
-    }
-
-    /// Claim a due batch and report the number of expired leases recovered in the transaction.
-    pub fn claim_due_with_recovery(
-        &self,
-        now_ms: i64,
-        lease_ms: u64,
-        batch: u32,
-    ) -> Result<(Vec<ClaimedJob>, u64), PlatformError> {
-        if lease_ms == 0 || batch == 0 {
+    /// Claim a deterministic bounded due batch atomically.
+    pub fn claim_due(&self, now_ms: i64, batch: u32) -> Result<Vec<ClaimedJob>, PlatformError> {
+        if batch == 0 {
             return Err(invalid());
         }
-        let claim_until_ms = now_ms
-            .checked_add(i64::try_from(lease_ms).map_err(|_| invalid())?)
-            .ok_or_else(invalid)?;
         let mut connection = self.lock()?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sql_error)?;
-        let recovered = tx
-            .execute(
-                "UPDATE scheduled_jobs
-                 SET state = 'scheduled', claim_token = NULL, claim_until_ms = NULL,
-                     updated_at_ms = ?1
-                 WHERE id IN (
-                   SELECT id FROM scheduled_jobs
-                   WHERE state = 'claimed' AND claim_until_ms <= ?1
-                   ORDER BY claim_until_ms, id LIMIT ?2
-                 )",
-                params![now_ms, i64::from(batch)],
-            )
             .map_err(map_sql_error)?;
         let candidates = {
             let mut statement = tx
@@ -505,13 +543,11 @@ impl SchedulerStore {
         };
         let mut claimed = Vec::with_capacity(candidates.len());
         for id in candidates {
-            let claim_token = random_token()?;
             let affected = tx
                 .execute(
-                    "UPDATE scheduled_jobs SET state = 'claimed', claim_token = ?1,
-                            claim_until_ms = ?2, updated_at_ms = ?3
-                     WHERE id = ?4 AND state = 'scheduled' AND due_at_ms <= ?3",
-                    params![claim_token, claim_until_ms, now_ms, id],
+                    "UPDATE scheduled_jobs SET state = 'claimed', updated_at_ms = ?1
+                     WHERE id = ?2 AND state = 'scheduled' AND due_at_ms <= ?1",
+                    params![now_ms, id],
                 )
                 .map_err(map_sql_error)?;
             if affected != 1 {
@@ -520,48 +556,25 @@ impl SchedulerStore {
             claimed.push(read_claimed(&tx, &id)?);
         }
         tx.commit().map_err(map_sql_error)?;
-        Ok((claimed, u64::try_from(recovered).map_err(|_| corrupt())?))
+        Ok(claimed)
     }
 
-    /// Recover a bounded number of expired claims without claiming new work.
-    pub fn recover_expired(&self, now_ms: i64, limit: u32) -> Result<u64, PlatformError> {
-        if limit == 0 {
-            return Err(invalid());
-        }
-        let connection = self.lock()?;
-        let recovered = connection
-            .execute(
-                "UPDATE scheduled_jobs
-                 SET state = 'scheduled', claim_token = NULL, claim_until_ms = NULL,
-                     updated_at_ms = ?1
-                 WHERE id IN (
-                   SELECT id FROM scheduled_jobs
-                   WHERE state = 'claimed' AND claim_until_ms <= ?1
-                   ORDER BY claim_until_ms, id LIMIT ?2
-                 )",
-                params![now_ms, i64::from(limit)],
-            )
-            .map_err(map_sql_error)?;
-        drop(connection);
-        if recovered > 0 {
-            self.wake.notify();
-        }
-        u64::try_from(recovered).map_err(|_| corrupt())
-    }
-
-    /// Apply one result only while both the lease token and object row token still match.
+    /// Apply one result only while the row is claimed and its object row token still matches.
     pub fn finish_claim(
         &self,
         job: &ClaimedJob,
         result: ClaimResult,
         now_ms: i64,
     ) -> Result<bool, PlatformError> {
-        let connection = self.lock()?;
+        let mut connection = self.lock()?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_error)?;
         let affected = match result {
-            ClaimResult::Delete => connection.execute(
+            ClaimResult::Delete => tx.execute(
                 "DELETE FROM scheduled_jobs
-                 WHERE id = ?1 AND state = 'claimed' AND claim_token = ?2 AND row_token = ?3",
-                params![job.id, job.claim_token, job.row_token],
+                 WHERE id = ?1 AND state = 'claimed' AND row_token = ?2",
+                params![job.id, job.row_token],
             ),
             ClaimResult::Reschedule {
                 due_at_ms,
@@ -571,36 +584,56 @@ impl SchedulerStore {
                 if due_at_ms <= 0 || retry_count > 6 {
                     return Err(invalid());
                 }
-                connection.execute(
+                let affected = tx.execute(
                     "UPDATE scheduled_jobs SET state = 'scheduled', due_at_ms = ?1,
-                            retry_count = ?2, claim_token = NULL, claim_until_ms = NULL,
+                            retry_count = ?2,
                             last_error_code = ?3, updated_at_ms = ?4
-                     WHERE id = ?5 AND state = 'claimed' AND claim_token = ?6 AND row_token = ?7",
+                     WHERE id = ?5 AND state = 'claimed' AND row_token = ?6",
                     params![
                         due_at_ms,
                         i64::from(retry_count),
                         last_error_code,
                         now_ms,
                         job.id,
-                        job.claim_token,
+
                         job.row_token,
                     ],
-                )
+                ).map_err(map_sql_error)?;
+                if affected == 1 {
+                    // An accepted retry advances an intact projection's expected values.
+                    tx.execute(
+                        "UPDATE do_alarm_repair SET expected_due_at_ms = ?1, expected_retry_count = ?2
+                         WHERE (namespace_resource_id, object_id, generation) = (?3, ?4, ?5)
+                           AND (expected_row_token, expected_due_at_ms, expected_retry_count)
+                               = (?6, ?7, ?8)",
+                        params![
+                            due_at_ms,
+                            retry_count,
+                            job.namespace_resource_id.to_string(),
+                            job.object_id.to_string(),
+                            i64::try_from(job.object_generation).map_err(|_| invalid())?,
+                            job.row_token,
+                            job.due_at_ms,
+                            job.retry_count,
+                        ],
+                    ).map_err(map_sql_error)?;
+                }
+                Ok(affected)
             }
-            ClaimResult::MarkDiscarding { last_error_code } => connection.execute(
-                "UPDATE scheduled_jobs SET state = 'discarding', claim_token = NULL,
-                        claim_until_ms = NULL, last_error_code = ?1, updated_at_ms = ?2
-                 WHERE id = ?3 AND state = 'claimed' AND claim_token = ?4 AND row_token = ?5",
+            ClaimResult::MarkDiscarding { last_error_code } => tx.execute(
+                "UPDATE scheduled_jobs SET state = 'discarding', last_error_code = ?1, updated_at_ms = ?2
+                 WHERE id = ?3 AND state = 'claimed' AND row_token = ?4",
                 params![
                     last_error_code,
                     now_ms,
                     job.id,
-                    job.claim_token,
+
                     job.row_token,
                 ],
             ),
         }
         .map_err(map_sql_error)?;
+        tx.commit().map_err(map_sql_error)?;
         drop(connection);
         if affected > 0 {
             self.wake.notify();
@@ -608,7 +641,7 @@ impl SchedulerStore {
         Ok(affected == 1)
     }
 
-    /// Retarget a live claim to the current version without weakening its token fences.
+    /// Retarget a live claim to the current version while preserving object authority.
     pub fn retarget_claim(
         &self,
         job: &ClaimedJob,
@@ -621,13 +654,12 @@ impl SchedulerStore {
             .execute(
                 "UPDATE scheduled_jobs SET target_version_id = ?1,
                         execution_generation = ?2, updated_at_ms = ?3
-                 WHERE id = ?4 AND state = 'claimed' AND claim_token = ?5 AND row_token = ?6",
+                 WHERE id = ?4 AND state = 'claimed' AND row_token = ?5",
                 params![
                     version_id.to_string(),
                     i64::try_from(execution_generation).map_err(|_| invalid())?,
                     now_ms,
                     job.id,
-                    job.claim_token,
                     job.row_token,
                 ],
             )
@@ -677,8 +709,7 @@ fn read_claimed(connection: &Connection, id: &str) -> Result<ClaimedJob, Platfor
     connection
         .query_row(
             "SELECT id, namespace_resource_id, object_id, object_generation, row_token,
-                    due_at_ms, target_version_id, execution_generation, retry_count,
-                    claim_token, claim_until_ms
+                    due_at_ms, target_version_id, execution_generation, retry_count
              FROM scheduled_jobs WHERE id = ?1 AND state = 'claimed'",
             [id],
             |row| {
@@ -704,8 +735,6 @@ fn read_claimed(connection: &Connection, id: &str) -> Result<ClaimedJob, Platfor
                         .map_err(|_| rusqlite::Error::InvalidQuery)?,
                     retry_count: u8::try_from(retry_count)
                         .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                    claim_token: row.get(9)?,
-                    claim_until_ms: row.get(10)?,
                 })
             },
         )
@@ -714,3 +743,8 @@ fn read_claimed(connection: &Connection, id: &str) -> Result<ClaimedJob, Platfor
 
 #[cfg(test)]
 mod scheduler_tests;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use cron::NewCronSchedule;
+#[cfg(any(test, feature = "test-support"))]
+pub use queue_consumer::NewQueueConsumer;

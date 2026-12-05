@@ -35,7 +35,7 @@ export function AISearchItemDetail({
   const feedback = useMutationFeedback();
   const params = {
     account_id: selectedInstanceId!,
-    name: namespaceName,
+    namespace: namespaceName,
     id: instanceId,
   };
   const prefix = queryKeys.aiSearch(

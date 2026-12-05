@@ -52,7 +52,9 @@ export class Counter extends DurableObject {
       storage.kv.delete("sync");
     });
     const cursor = storage.sql.exec<{ value: number }>("SELECT 1 AS value");
-    const rows = cursor.toArray();
+    const first = cursor.next();
+    const rows = first.done ? [] : [first.value, ...cursor.toArray()];
+    cursor.close();
     const columns = cursor.columnNames;
     const size = storage.sql.databaseSize;
     await storage.setAlarm(Date.now());

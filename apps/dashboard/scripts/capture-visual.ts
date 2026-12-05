@@ -89,7 +89,7 @@ try {
     names.aiInstance,
     {
       account_id: account,
-      name: names.ai,
+      namespace: names.ai,
       description: "Visual QA sync",
     },
   );
@@ -415,7 +415,7 @@ try {
     .waitFor({ state: "hidden" });
   await api.aiSearch.namespaces.instances.items.upload(names.aiInstance, {
     account_id: account,
-    name: names.ai,
+    namespace: names.ai,
     file: {
       file: new File(["Visual QA reference document"], "reference.txt", {
         type: "text/plain",
@@ -551,7 +551,7 @@ try {
     api.aiSearch.namespaces.instances
       .delete(names.aiInstance, {
         account_id: account,
-        name: names.ai,
+        namespace: names.ai,
       })
       .then(() =>
         api.aiSearch.namespaces.delete(names.ai, { account_id: account }),

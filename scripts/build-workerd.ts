@@ -71,4 +71,4 @@ await verifyBundledPyodide(repository, pyodide);
 console.log(`Verified bundled Pyodide: ${pyodide.version}`);
 
 await verifyBundledTesseractSources(repository);
-console.log("Verified bundled xberg-tesseract source inputs: 1.1.5");
+console.log("Verified bundled xberg-tesseract source inputs: 1.5.5");

@@ -258,6 +258,43 @@ async fn active_script_management_routes_project_and_mutate_day1_state() {
     let replacement = seeded.replacement;
     let deployment = seeded.deployment;
 
+    let listener_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let listener_path = listener_dir.path().join("runtime.sock");
+    let listener = tokio::net::UnixListener::bind(&listener_path).unwrap();
+    let port = listener_path.clone();
+    let runtime = Router::new()
+        .route(
+            "/internal/probe",
+            axum::routing::post(move |headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["x-open-compute-instance-id"], account.to_string());
+                assert_eq!(headers["x-open-compute-worker-id"], worker.id.to_string());
+                assert_eq!(
+                    headers["x-open-compute-version-id"],
+                    replacement.to_string()
+                );
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            "/internal/worker-loaders/revoke",
+            axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+        );
+    let (shutdown, receiver) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, runtime)
+            .with_graceful_shutdown(async {
+                let _ = receiver.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let mut transport = crate::runtime_bridge::WorkerdTransport::for_test_endpoint(&port);
+    transport.test_generation = Some(open_compute_core::StartupId::generate());
+    let mut api = state.worker_api().unwrap().as_ref().clone();
+    api.transport = transport;
+    let state = state.with_worker_api(api);
+
     let authority = crate::cloudflare_v4::accounts::V4InstanceContext::new(account, 1);
     let public_account = authority.public_id().to_owned();
     let app: Router = crate::http::admin_router(
@@ -499,6 +536,11 @@ async fn active_script_management_routes_project_and_mutate_day1_state() {
     assert_eq!(missing_namespace.status(), StatusCode::NOT_FOUND);
 
     exercise_settings_and_delete(&app, &prefix, &storage, account, worker.id).await;
+    shutdown.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 struct SeededScript {
@@ -744,6 +786,45 @@ async fn exercise_settings_and_delete(
         assert!(!response.status().is_success());
     }
 
+    let bulk_body = r#"{"secrets":{"TOKEN":null},"version_tags":{}}"#;
+    for (suffix, body, content_types) in [
+        ("/secrets-bulk", bulk_body, &[][..]),
+        ("/secrets-bulk", bulk_body, &["text/plain"][..]),
+        (
+            "/secrets-bulk",
+            bulk_body,
+            &["application/json-patch+json"][..],
+        ),
+        (
+            "/secrets-bulk",
+            bulk_body,
+            &["application/json", "application/merge-patch+json"][..],
+        ),
+        (
+            "/script-settings",
+            "{}",
+            &["application/merge-patch+json"][..],
+        ),
+    ] {
+        let mut request = Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("{prefix}{suffix}"))
+            .header(header::AUTHORIZATION, "Bearer deployer-token");
+        for &content_type in content_types {
+            request = request.header(header::CONTENT_TYPE, content_type);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{suffix}: {content_types:?}"
+        );
+    }
+
     for (method, suffix, body, content_type) in [
         (
             Method::POST,
@@ -766,7 +847,13 @@ async fn exercise_settings_and_delete(
         (
             Method::PATCH,
             "/secrets-bulk",
-            r#"{"secrets":{"TOKEN":null},"version_tags":{}}"#,
+            bulk_body,
+            "application/merge-patch+json",
+        ),
+        (
+            Method::PATCH,
+            "/secrets-bulk",
+            bulk_body,
             "application/json",
         ),
         (
@@ -976,4 +1063,54 @@ async fn beta_worker_delete_resolves_public_identity_and_enforces_authority() {
         .await
         .unwrap();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+mod completed_request_delete;
+mod workflow_delete;
+
+#[tokio::test]
+async fn upload_rejects_binding_environment_with_the_public_invalid_request_code() {
+    let (_temp, _mock, state, account, _storage) =
+        crate::tests::initialized_worker_http_fixture().await;
+    let authority = crate::cloudflare_v4::accounts::V4InstanceContext::new(account, 1);
+    let uri = format!(
+        "/client/v4/accounts/{}/workers/scripts/site",
+        authority.public_id()
+    );
+    let app = crate::http::admin_router(state.with_v4_instance_context(authority));
+    for binding in [
+        serde_json::json!({"type":"service","name":"SERVICE","service":"target"}),
+        serde_json::json!({"type":"durable_object_namespace","name":"OBJECT","class_name":"Object"}),
+    ] {
+        for environment in [serde_json::json!("preview"), serde_json::Value::Null] {
+            let mut binding = binding.clone();
+            binding["environment"] = environment;
+            let metadata = serde_json::json!({
+                "main_module":"index.js",
+                "compatibility_date":"2026-09-08",
+                "bindings":[binding]
+            });
+            let body = format!(
+                "--fixed\r\nContent-Disposition: form-data; name=\"metadata\"\r\nContent-Type: application/json\r\n\r\n{metadata}\r\n--fixed\r\nContent-Disposition: form-data; name=\"index.js\"; filename=\"index.js\"\r\nContent-Type: application/javascript+module\r\n\r\nexport default {{}};\r\n--fixed--\r\n"
+            );
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri(&uri)
+                        .header(header::AUTHORIZATION, "Bearer admin-token")
+                        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=fixed")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                response_json(response).await["errors"][0]["code"],
+                9_100_003
+            );
+        }
+    }
 }

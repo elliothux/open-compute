@@ -236,7 +236,7 @@ export async function buildPython(
     await buildOptions.close();
     await unlink(options);
   }
-  await access(join(project, ".cloudflare/output/v0/config.json"));
+  await access(join(project, ".cloudflare/output/v1/config.json"));
 }
 
 if (

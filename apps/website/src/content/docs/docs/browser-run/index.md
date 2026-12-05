@@ -3,7 +3,7 @@ title: "Browser Run"
 description: "Operator-configured browser sessions, Quick Actions, DevTools and Live View."
 ---
 
-Browser Run uses an explicitly configured browser backend for the selected instance. It supports the tested paths of `@cloudflare/puppeteer` 1.4.0 and `@cloudflare/playwright` 1.3.6, browser sessions, DevTools, Live View and nine Quick Actions. This does not claim support for every CDP command, client option or Cloudflare Browser API.
+Browser Run uses an explicitly configured browser backend for the selected instance. It supports the tested paths of `@cloudflare/puppeteer` 2.0.1 and `@cloudflare/playwright` 1.4.0, browser sessions, DevTools, Live View and nine Quick Actions. This does not claim support for every CDP command, client option or Cloudflare Browser API.
 
 ## Configure a backend
 
@@ -89,7 +89,7 @@ Session history stores only terminal records and is bounded by both entry count 
 ## Known limits
 
 - Playwright download policy, events and metadata are supported, but Worker-side `saveAs()` and `createReadStream()` do not deliver Chrome's downloaded file bytes. `path()` does not grant access to the host file.
-- Binding `connectionStartTime` is a string, matching the fixed Puppeteer declaration and differing from the fixed Playwright number declaration. The public v4 API uses a number.
+- Both clients receive a string for binding `connectionStartTime`. The public v4 API uses a number.
 - Browser/CDP support is scoped to verified client paths, not complete protocol parity. Containers and Cloudflare Sandbox remain unavailable.
 
 See [Compatibility](/docs/platform/compatibility/) and [Limits](/docs/platform/limits/). Inspect the selected running binary with `ocd capabilities --json` before admitting traffic.

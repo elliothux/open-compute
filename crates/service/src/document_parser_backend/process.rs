@@ -2,9 +2,7 @@
 
 use open_compute_core::{ErrorCode, Redactor};
 use open_compute_document_parser::MAX_OUTPUT_FRAME_BYTES;
-use open_compute_runtime::{
-    HostProcessLease, HostProcessSpec, VerifiedLaunchImage, run_host_process,
-};
+use open_compute_runtime::{HostProcessSpec, VerifiedLaunchImage, run_host_process};
 use sha2::{Digest as _, Sha256};
 use std::ffi::OsString;
 #[cfg(test)]
@@ -14,13 +12,8 @@ use std::path::Path;
 use std::process::ExitStatus;
 use std::time::Duration;
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "parser execution limits stay explicit"
-)]
 pub(super) async fn run_parser_child(
     executable: &VerifiedLaunchImage,
-    executable_sha256: &str,
     tmp_root: &Path,
     frame: Vec<u8>,
     deadline: Duration,
@@ -31,7 +24,6 @@ pub(super) async fn run_parser_child(
     let working_dir = ParserWorkingDirectory::create(tmp_root)?;
     let result = run_parser_image(
         executable,
-        executable_sha256,
         frame,
         deadline,
         max_stderr,
@@ -162,7 +154,7 @@ impl ParserChildFailure {
     }
 
     fn report(&self) {
-        let stderr_sha256 = self.stderr_sha256.map(hex::encode).unwrap_or_default();
+        let stderr_sha256 = self.stderr_sha256.map_or_default(hex::encode);
         tracing::warn!(
             failure = self.kind.as_str(),
             exit_code = ?self.exit_code,
@@ -181,13 +173,8 @@ struct CapturedOutput {
     stderr: Vec<u8>,
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "parser execution limits stay explicit"
-)]
 async fn run_parser_image(
     executable: &VerifiedLaunchImage,
-    executable_sha256: &str,
     frame: Vec<u8>,
     deadline: Duration,
     max_stderr: usize,
@@ -235,10 +222,7 @@ async fn run_parser_image(
             max_stdout: MAX_OUTPUT_FRAME_BYTES,
             max_stderr,
             redactor: Redactor::new(),
-            lease: Some(HostProcessLease {
-                path: working_dir.join("child.lease"),
-                binary_sha256: executable_sha256.to_owned(),
-            }),
+            lease: Some(working_dir.join("child.lease")),
         },
     )
     .await
@@ -280,13 +264,10 @@ pub(super) async fn run_parser_child_inner(
     max_cpu_seconds: u64,
     working_dir: &Path,
 ) -> Result<Vec<u8>, ParserChildFailure> {
-    let mut file =
+    let file =
         File::open(executable).map_err(|_| ParserChildFailure::empty(ParserFailureKind::Spawn))?;
-    let digest = super::digest_executable(&mut file)
-        .map_err(|_| ParserChildFailure::empty(ParserFailureKind::Spawn))?;
     run_parser_image(
         &VerifiedLaunchImage::from_verified_file(file),
-        &digest,
         frame,
         deadline,
         max_stderr,

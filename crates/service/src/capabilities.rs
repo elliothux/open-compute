@@ -68,7 +68,7 @@ pub fn platform_capabilities(
         git_revision: option_env!("OPEN_COMPUTE_GIT_REVISION")
             .unwrap_or("unknown")
             .to_owned(),
-        rust_msrv: "1.98.0".to_owned(),
+        rust_msrv: "1.100.1".to_owned(),
         workerd_version: runtime_lock.expected_version_output.clone(),
         workerd_lock_sha256: lock_sha256.clone(),
         runtime_assets_sha256: assets_sha256,
@@ -439,6 +439,14 @@ fn platform_limits(config: &PlatformConfig) -> BTreeMap<String, u64> {
         (
             "durable_objects.max_in_flight_dispatches".to_owned(),
             u64::from(config.durable_objects.max_in_flight_dispatches),
+        ),
+        (
+            "durable_objects.disk_stop_writes_free_bytes".to_owned(),
+            config.durable_objects.disk_stop_writes_free_bytes,
+        ),
+        (
+            "durable_objects.disk_degraded_free_bytes".to_owned(),
+            config.durable_objects.disk_degraded_free_bytes,
         ),
         (
             "scheduler.max_in_flight".to_owned(),

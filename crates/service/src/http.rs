@@ -5,8 +5,8 @@ use crate::artifact_api::ArtifactApiState;
 use crate::auth::{bearer_matches, resolve_admin_auth, resolve_bearer_auth};
 use crate::cache_images_http::CacheImagesApiState;
 use crate::cloudflare_v4::accounts::V4InstanceContext;
-use crate::dashboard::DashboardDispatch;
 use crate::dashboard_auth::DashboardAuth;
+use crate::embedded_dashboard::{content_type, embedded_dashboard_files};
 use crate::health::HealthCoordinator;
 use crate::kv_api::KvApiState;
 use crate::metrics::{CONTENT_TYPE, MetricsRegistry};
@@ -19,7 +19,7 @@ use crate::workers_http::{self, WorkerApiState};
 use crate::workflow_http::WorkflowApiState;
 use axum::body::Body;
 use axum::extract::{MatchedPath, Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -35,7 +35,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Instant;
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
 
 /// Response header carrying the generated request ID.
 pub const REQUEST_ID_HEADER: &str = "x-open-compute-request-id";
@@ -98,6 +97,18 @@ pub fn gateway_router(state: HttpState) -> Router {
         .with_state(state)
 }
 
+/// Tenant-only router for the external ingress listener: every path belongs to the Worker.
+pub fn external_router(state: HttpState) -> Router {
+    let middleware_state = state.clone();
+    Router::new()
+        .fallback(workers_http::external_ingress)
+        .layer(middleware::from_fn_with_state(
+            middleware_state,
+            bounds_middleware,
+        ))
+        .with_state(state)
+}
+
 /// Admin routes, including public health plus operator API and metrics.
 pub fn admin_router(state: HttpState) -> Router {
     let middleware_state = state.clone();
@@ -133,7 +144,8 @@ fn admin_routes(state: &HttpState) -> Router<HttpState> {
         )
         .route(
             "/operator/session",
-            post(operator_session::mint_session_from_admin),
+            post(operator_session::mint_session_from_admin)
+                .delete(operator_session::revoke_session),
         )
         .route("/operator", any(operator_surface))
         .route("/operator/", any(operator_surface))
@@ -220,41 +232,29 @@ async fn operator_surface(State(state): State<HttpState>, request: Request) -> R
     if !state.dashboard.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let dispatch = state.dashboard.dispatch.read().await.clone();
-    let Some(dispatch) = dispatch else {
-        return dashboard_not_ready().into_response();
+    let path = request.uri().path().strip_prefix("/operator").unwrap_or("");
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let files = embedded_dashboard_files();
+    let file = files.iter().find(|(name, _)| *name == path).or_else(|| {
+        if std::path::Path::new(path).extension().is_none() {
+            files.iter().find(|(name, _)| *name == "index.html")
+        } else {
+            None
+        }
+    });
+    let Some((name, bytes)) = file else {
+        return apply_dashboard_security_headers(StatusCode::NOT_FOUND.into_response());
     };
-    let (mut parts, body) = request.into_parts();
-    let host = parts
-        .headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("localhost")
-        .to_owned();
-    let asset_path = dashboard_asset_path(parts.uri.path());
-    let query = parts
-        .uri
-        .query()
-        .map(|value| format!("?{value}"))
-        .unwrap_or_default();
-    let Ok(uri) = Uri::builder()
-        .path_and_query(format!("{asset_path}{query}"))
-        .build()
-    else {
-        return dashboard_not_ready().into_response();
-    };
-    parts.uri = uri;
-    if !parts.headers.contains_key(header::HOST) {
-        parts.headers.insert(
-            header::HOST,
-            HeaderValue::from_str(&host).unwrap_or(HeaderValue::from_static("localhost")),
-        );
-    }
-    let request = Request::from_parts(parts, body);
-    match dispatch.dispatch(request).await {
-        Ok(response) => apply_dashboard_security_headers(response),
-        Err(_) => dashboard_not_ready().into_response(),
-    }
+    apply_dashboard_security_headers(
+        (
+            [
+                (header::CONTENT_TYPE, content_type(name)),
+                (header::CACHE_CONTROL, "no-cache".to_owned()),
+            ],
+            *bytes,
+        )
+            .into_response(),
+    )
 }
 
 fn apply_dashboard_security_headers(mut response: Response) -> Response {
@@ -275,32 +275,6 @@ fn apply_dashboard_security_headers(mut response: Response) -> Response {
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     response
-}
-
-pub(crate) fn dashboard_asset_path(request_path: &str) -> String {
-    let stripped = request_path
-        .strip_prefix("/operator")
-        .unwrap_or(request_path);
-    if stripped.is_empty() || stripped == "/" {
-        "/".to_owned()
-    } else if stripped.starts_with('/') {
-        stripped.to_owned()
-    } else {
-        format!("/{stripped}")
-    }
-}
-
-fn dashboard_not_ready() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({
-            "ok": false,
-            "error": {
-                "code": "platform_unavailable",
-                "message": "dashboard is not ready",
-            }
-        })),
-    )
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -431,7 +405,8 @@ async fn bounds_middleware(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let start = Instant::now();
-    if request.method() != Method::GET
+    if request.extensions().get::<MatchedPath>().is_some()
+        && request.method() != Method::GET
         && request.method() != Method::HEAD
         && matches!(
             request.uri().path(),
@@ -601,6 +576,29 @@ pub async fn bind(addr: std::net::SocketAddr) -> Result<TcpListener, PlatformErr
     })
 }
 
+/// Disable Nagle (`TCP_NODELAY`) on an accepted TCP socket.
+///
+/// HTTP/1 responses are often two small writes: the headers and body, then the
+/// chunked terminator. With Nagle left on, that second write waits for the
+/// peer's delayed ACK. A failed `setsockopt` is logged and the connection is
+/// kept.
+pub(crate) fn disable_nagle(stream: &mut tokio::net::TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!(%error, "failed to disable Nagle on accepted TCP socket");
+    }
+}
+
+/// Apply [`disable_nagle`] to every socket accepted from `listener`.
+///
+/// Linux does not inherit `TCP_NODELAY` from the listening socket, so the
+/// option is set after accept. Unix listeners are left unchanged: Nagle does
+/// not apply to `AF_UNIX`.
+pub(crate) fn nodelay_listener(
+    listener: TcpListener,
+) -> axum::serve::TapIo<TcpListener, fn(&mut tokio::net::TcpStream)> {
+    axum::serve::ListenerExt::tap_io(listener, disable_nagle)
+}
+
 /// Serve a router until `shutdown` resolves.
 pub async fn serve_until(
     listener: TcpListener,
@@ -608,7 +606,7 @@ pub async fn serve_until(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), PlatformError> {
     axum::serve(
-        listener,
+        nodelay_listener(listener),
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown)
@@ -617,16 +615,20 @@ pub async fn serve_until(
 }
 
 /// Private, mode-0600 Unix socket owned by the active platform process.
-pub(crate) struct PrivateUnixListener {
+pub struct PrivateUnixListener {
     listener: Option<tokio::net::UnixListener>,
     path: PathBuf,
 }
 
 impl PrivateUnixListener {
-    pub(crate) fn bind(path: PathBuf) -> Result<Self, PlatformError> {
+    pub fn bind(path: PathBuf) -> Result<Self, PlatformError> {
         if !crate::instance_control::unix_socket_path_is_valid(&path) {
             return Err(private_socket_error());
         }
+        let parent = path.parent().ok_or_else(private_socket_error)?;
+        std::fs::create_dir_all(parent).map_err(|_| private_socket_error())?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| private_socket_error())?;
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_socket() => {
                 std::fs::remove_file(&path).map_err(|_| private_socket_error())?;
@@ -646,7 +648,11 @@ impl PrivateUnixListener {
         })
     }
 
-    pub(crate) fn take_listener(&mut self) -> Result<tokio::net::UnixListener, PlatformError> {
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub fn take_listener(&mut self) -> Result<tokio::net::UnixListener, PlatformError> {
         self.listener.take().ok_or_else(private_socket_error)
     }
 

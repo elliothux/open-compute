@@ -16,6 +16,13 @@ async fn durable_object_named_custom_profiles_and_explicit_image_are_authoritati
             Some("lite"),
         ),
         (
+            Some(json!({"instanceProfile":"basic","enableInternet":false})),
+            250_000_000,
+            1 << 30,
+            4_000_000_000,
+            Some("basic"),
+        ),
+        (
             Some(json!({"resources":{"vcpu":0.125,"memoryMib":512,"diskMb":1000}})),
             125_000_000,
             512 << 20,
@@ -46,7 +53,7 @@ async fn durable_object_named_custom_profiles_and_explicit_image_are_authoritati
             named
         );
         assert_eq!(execution.image_sha256, image);
-        assert!(execution.enable_internet);
+        assert_eq!(execution.enable_internet, named != Some("basic"));
         let options = fixture
             .service
             .open_start_options(
@@ -61,13 +68,14 @@ async fn durable_object_named_custom_profiles_and_explicit_image_are_authoritati
                 &"a".repeat(64),
             )
             .unwrap();
+        assert_eq!(execution.enable_internet, options.enable_internet);
         assert!(options.entrypoint.is_none());
         assert!(options.environment_variables.is_empty());
     }
 }
 
 #[tokio::test]
-async fn omitted_durable_object_lite_exceeding_policy_never_reserves_or_calls_provider() {
+async fn durable_object_profiles_exceeding_policy_never_reserve_or_call_provider() {
     let fixture = fixture().await;
     let image = fixture.admit_image("small-policy").await;
     let policy = open_compute_core::containers::ContainerResources {
@@ -76,8 +84,12 @@ async fn omitted_durable_object_lite_exceeding_policy_never_reserves_or_calls_pr
     };
     let authority =
         do_authority_with_resources(&fixture.service, &fixture._artifacts, image, false, policy);
-    let (auth, credential) = generation();
-    for instance in [json!({}), json!({"instanceProfile":"lite"})] {
+
+    for instance in [
+        json!({}),
+        json!({"instanceProfile":"lite"}),
+        json!({"instanceProfile":"basic"}),
+    ] {
         let mut startup = instance;
         startup["image"] = json!(format!("app@sha256:{}", hex::encode(image)));
         assert!(
@@ -86,8 +98,7 @@ async fn omitted_durable_object_lite_exceeding_policy_never_reserves_or_calls_pr
                 .resolve(
                     authority.request(true, Some(startup)),
                     10,
-                    &auth,
-                    &credential
+                    "container-unit-generation"
                 )
                 .await
                 .is_err()
@@ -132,13 +143,13 @@ async fn invalid_startup_never_reserves_capacity_or_registers_engine_identity() 
     let fixture = fixture().await;
     let image = fixture.admit_image("main").await;
     let authority = do_authority(&fixture.service, &fixture._artifacts, image, false);
-    let (auth, credential) = generation();
+
     for startup in [
         json!({"image":"registry.example.test/app:latest"}),
         json!({"image":format!("app@sha256:{}","f".repeat(64))}),
         json!({"instanceProfile":"standard-1"}),
-        json!({"instanceProfile":"basic"}),
         json!({"instanceProfile":"lite","resources":{"vcpu":0.1,"memoryMib":256,"diskMb":1000}}),
+        json!({"instanceProfile":"basic","resources":{"vcpu":0.1,"memoryMib":256,"diskMb":1000}}),
         json!({"resources":{"vcpu":2.0,"memoryMib":256,"diskMb":1000}}),
         json!({"resources":{"vcpu":0.1,"memoryMib":2048,"diskMb":1000}}),
         json!({"resources":{"vcpu":0.1,"memoryMib":256,"diskMb":5000}}),
@@ -157,8 +168,7 @@ async fn invalid_startup_never_reserves_capacity_or_registers_engine_identity() 
                 .resolve(
                     authority.request(true, Some(startup)),
                     10,
-                    &auth,
-                    &credential
+                    "container-unit-generation"
                 )
                 .await
                 .is_err()
@@ -181,14 +191,13 @@ async fn startup_ciphertext_binds_owner_key_and_replays_frozen_options_after_ser
     let authority = do_authority(&fixture.service, &fixture._artifacts, image, true);
     let startup = json!({"image":format!("app@sha256:{}",hex::encode(override_image)),"instanceProfile":"lite","enableInternet":false,
         "entrypoint":["/app","serve"],"environmentVariables":["API_TOKEN=unit-secret-value"],"labels":[{"name":"app.mode","value":"unit"}]});
-    let (auth, credential) = generation();
+
     let first = fixture
         .service
         .resolve(
             authority.request(true, Some(startup.clone())),
             10,
-            &auth,
-            &credential,
+            "container-unit-generation",
         )
         .await
         .unwrap()
@@ -238,7 +247,11 @@ async fn startup_ciphertext_binds_owner_key_and_replays_frozen_options_after_ser
     );
     let restarted = fixture.restart_service();
     let replay = restarted
-        .resolve(authority.request(true, None), 11, &auth, &credential)
+        .resolve(
+            authority.request(true, None),
+            11,
+            "container-unit-generation",
+        )
         .await
         .unwrap()
         .lease
@@ -273,8 +286,7 @@ async fn startup_ciphertext_binds_owner_key_and_replays_frozen_options_after_ser
                 .resolve(
                     authority.request(true, Some(changed)),
                     12,
-                    &auth,
-                    &credential
+                    "container-unit-generation"
                 )
                 .await
                 .is_err()
@@ -330,12 +342,16 @@ async fn corrupt_persisted_startup_rejects_service_recovery_without_releasing_ca
         .lease(fixture.service.instance_id(), lease.identity)
         .unwrap();
     let restarted = fixture.restart_service();
-    let (auth, credential) = generation();
+
     for service in [fixture.service.as_ref(), &restarted] {
         assert!(service.start_options(&persisted).is_err());
         assert!(
             service
-                .resolve(authority.request(true, None), 11, &auth, &credential)
+                .resolve(
+                    authority.request(true, None),
+                    11,
+                    "container-unit-generation"
+                )
                 .await
                 .is_err()
         );
@@ -365,10 +381,11 @@ async fn default_scheduling_uses_configuration_and_rejects_explicit_image_and_re
         .unwrap();
     assert_eq!(default.image_sha256, image);
     assert_eq!(default.resources, fixture.service.provider.resources());
-    let (auth, credential) = generation();
+
     for startup in [
         json!({"image":format!("app@sha256:{}",hex::encode(image))}),
         json!({"instanceProfile":"lite"}),
+        json!({"instanceProfile":"basic"}),
         json!({"resources":{"vcpu":1.0,"memoryMib":1024,"diskMb":4000}}),
     ] {
         assert!(
@@ -377,8 +394,7 @@ async fn default_scheduling_uses_configuration_and_rejects_explicit_image_and_re
                 .resolve(
                     authority.request(true, Some(startup)),
                     10,
-                    &auth,
-                    &credential
+                    "container-unit-generation"
                 )
                 .await
                 .is_err()

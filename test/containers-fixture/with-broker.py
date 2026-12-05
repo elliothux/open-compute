@@ -18,6 +18,8 @@ import time
 import tomllib
 
 HERE = Path(__file__).resolve().parent
+# Unstripped Linux debug builds of ocd exceed 1 GiB.
+BINARY_LIMIT = 4 << 30
 spec = importlib.util.spec_from_file_location('prepare_input', HERE / 'prepare-input.py')
 prepare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(prepare)
@@ -31,8 +33,13 @@ ASSET_ENV = ('OPEN_COMPUTE_TEST_WORKERD', 'OPEN_COMPUTE_BUILD_CADDY',
     'OPEN_COMPUTE_TEST_OCD')
 BUILD_ENV = ('RUSTUP_TOOLCHAIN', 'RUSTFLAGS', 'CARGO_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR',
     'CARGO_BUILD_JOBS', 'CARGO_NET_OFFLINE', 'CARGO_INCREMENTAL', 'CARGO_PROFILE_DEV_DEBUG',
-    'CARGO_PROFILE_TEST_DEBUG', 'CARGO_HOME', 'RUSTUP_HOME', 'MBX_CACHE_EXPORT_GROUP',
-    'MBX_CACHE_LINKS', 'MALLOC_CONF', 'OPEN_COMPUTE_GATE_ROUNDS',
+    'CARGO_PROFILE_TEST_DEBUG', 'CARGO_HOME', 'RUSTUP_HOME',
+    # setup-python exports it; pkg-config build scripts rerun when it disappears.
+    'PKG_CONFIG_PATH',
+    'RUSTC_WRAPPER', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_LLVM_COV',
+    'CARGO_LLVM_COV_TARGET_DIR', 'LLVM_PROFILE_FILE', 'OPEN_COMPUTE_COVERAGE_RUN_DIR',
+    '__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS',
+    'MALLOC_CONF', 'OPEN_COMPUTE_GATE_ROUNDS',
     'OPEN_COMPUTE_COVERAGE_HTML', 'GITHUB_ACTIONS', 'CI')
 
 
@@ -124,9 +131,8 @@ def relay_gate_progress(log):
 def command_environment(root, source):
     environment = {key: source[key] for key in ('PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'TMPDIR',
         *ASSET_ENV, *BUILD_ENV) if key in source}
-    environment.update(MBX_GC_AUTO='false', MBX_BUILD_SCRIPT_EXECUTION='0',
-                       MBX_TARGET_VIEWS='0', MBX_RESTORE_HARDLINK='0',
-                       DOCKER_CONFIG=str(root / 'docker-config'))
+    environment.update((key, value) for key, value in source.items() if key.startswith('SCCACHE_'))
+    environment['DOCKER_CONFIG'] = str(root / 'docker-config')
     return environment
 
 
@@ -166,7 +172,7 @@ def clone_binary(source, expected, destination):
     with os.fdopen(source_fd, 'rb') as input_file:
         before = os.fstat(input_file.fileno())
         require(stat.S_ISREG(before.st_mode) and before.st_mode & 0o111
-                and 0 < before.st_size <= 1 << 30, 'BINARY_DIGEST_OR_MODE')
+                and 0 < before.st_size <= BINARY_LIMIT, 'BINARY_DIGEST_OR_MODE')
         output_fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         digest = hashlib.sha256()
         copied = 0
@@ -182,7 +188,7 @@ def clone_binary(source, expected, destination):
                 and prepare.oci.identity(before) == prepare.oci.identity(os.fstat(input_file.fileno()))
                 and prepare.oci.identity(before) == prepare.oci.identity(source.lstat()), 'BINARY_CHANGED')
     destination.chmod(0o555)
-    actual, _, _ = prepare.oci.regular(destination, 1 << 30)
+    actual, _, _ = prepare.oci.regular(destination, BINARY_LIMIT)
     require(actual == expected and prepare.oci.identity(before) == prepare.oci.identity(source.lstat())
             and destination.stat().st_nlink == 1
             and (destination.stat().st_dev, destination.stat().st_ino)
@@ -277,7 +283,7 @@ def main():
             result['mainExecuted'] = True
             done = subprocess.run(args.command, env=environment, stdout=log, stderr=subprocess.STDOUT)
             result['mainExitCode'] = done.returncode
-        require(prepare.oci.regular(clone, 1 << 30)[0] == args.binary_sha256, 'BINARY_CHANGED')
+        require(prepare.oci.regular(clone, BINARY_LIMIT)[0] == args.binary_sha256, 'BINARY_CHANGED')
         require(process.poll() is None and prepare.read_contract(Path(config['socket'])) == (body, authority),
                 'PROVIDER_CHANGED_DURING_COMMAND')
         after = inventory(config, environment)

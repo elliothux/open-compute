@@ -1,38 +1,25 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import test from "node:test";
 
 const cfRoot = new URL("../../node_modules/cf/", import.meta.url);
 const cfVersion = JSON.parse(
   readFileSync(new URL("package.json", cfRoot)),
 ).version;
-const dist = new URL("dist/", cfRoot);
-const deployModule = readdirSync(dist).find((name) => {
-  if (!name.startsWith("deploy-context-") || !name.endsWith(".mjs"))
-    return false;
-  return readFileSync(new URL(name, dist), "utf8").includes("deployContainers");
-});
-assert.ok(deployModule, "the pinned cf Container deploy producer is missing");
-const source = new URL(deployModule, dist);
+// The rc.7 deploy implementation imports export g from this exact bundle.
+// Exports f and _ configure its API client and Worker Version discovery.
+const source = new URL("dist/deploy-context-Cxykpw8I.mjs", cfRoot);
 const sourceSha256 = createHash("sha256")
   .update(readFileSync(source))
   .digest("hex");
-const cf = await import(source.href);
-function official(name) {
-  const exported = Object.values(cf).find((value) => value?.name === name);
-  assert.ok(exported, `pinned cf export ${name} is missing`);
-  return exported;
-}
-const deploy = official("deployContainers");
-const configure = official("configureOpenAPIForContainerPull");
-const initialize = official("initContainersSharedContext");
+const { g: deploy, f: configure, _: initialize } = await import(source.href);
 const contract = JSON.parse(
   readFileSync(new URL("fixtures/containers-cf-wire.json", import.meta.url)),
 );
 const account = "00000000000000000000000000000001";
 const namespace = "00000000000000000000000000000002";
-const base = "https://p23-wire.invalid/client/v4";
 const oldImage = `registry.example/app@sha256:${"a".repeat(64)}`;
 const newImage = `registry.example/app@sha256:${"b".repeat(64)}`;
 const container = {
@@ -59,10 +46,86 @@ async function capture({
   image = oldImage,
   config = container,
   failRollout = false,
+  expectedError,
 }) {
   const requests = [];
   const originalFetch = globalThis.fetch;
-  configure(account, "fixture-token", base);
+  const versionPath = `/accounts/${account}/workers/scripts/container-worker/versions/worker-version`;
+  const applicationsPath = `/client/v4/accounts/${account}/containers/applications`;
+  const server = createServer(async (request, response) => {
+    try {
+      assert.equal(request.headers.authorization, "Bearer fixture-token");
+      const path = request.url;
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const wire = { method: request.method, path };
+      if (chunks.length)
+        wire.body = JSON.parse(Buffer.concat(chunks).toString());
+      requests.push(wire);
+      let result;
+      if (request.method === "GET" && path === versionPath) {
+        result = {
+          resources: {
+            bindings: [
+              {
+                type: "durable_object_namespace",
+                class_name: container.class_name,
+                namespace_id: namespace,
+              },
+            ],
+          },
+        };
+      } else if (request.method === "GET" && path === applicationsPath) {
+        result = existing === undefined ? [] : [existing];
+      } else if (request.method === "POST" && path === applicationsPath) {
+        result = { ...wire.body, id: "application-id" };
+      } else if (
+        request.method === "PATCH" &&
+        path === `${applicationsPath}/application-id`
+      ) {
+        result = { ...existing, ...wire.body };
+      } else if (
+        request.method === "POST" &&
+        path === `${applicationsPath}/application-id/rollouts`
+      ) {
+        if (failRollout) {
+          response.writeHead(400, { "content-type": "application/json" });
+          response.end(
+            JSON.stringify({
+              success: false,
+              errors: [{ code: 1001, message: "fixture rollout denied" }],
+              messages: [],
+            }),
+          );
+          return;
+        }
+        result = { id: "rollout-id" };
+      } else {
+        throw new Error(`Unexpected request: ${request.method} ${path}`);
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(
+        JSON.stringify({ success: true, errors: [], messages: [], result }),
+      );
+    } catch (error) {
+      response.writeHead(500, { "content-type": "application/json" });
+      response.end(
+        JSON.stringify({
+          success: false,
+          errors: [{ code: 1002, message: String(error) }],
+          messages: [],
+        }),
+      );
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  globalThis.fetch = (input, options) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    assert.equal(url.origin, origin, "cf must stay on the fixture origin");
+    return originalFetch(input, options);
+  };
+  configure(account, "fixture-token", `${origin}/client/v4`);
   initialize({
     logger: {
       debug() {},
@@ -72,57 +135,15 @@ async function capture({
       error() {},
     },
     async fetchResult(_config, path) {
-      assert.equal(
-        path,
-        `/accounts/${account}/workers/scripts/container-worker/versions/worker-version`,
-      );
-      requests.push({ method: "GET", path });
-      return {
-        resources: {
-          bindings: [
-            {
-              type: "durable_object_namespace",
-              class_name: container.class_name,
-              namespace_id: namespace,
-            },
-          ],
-        },
-      };
+      assert.equal(path, versionPath);
+      const response = await fetch(`${origin}${path}`, {
+        headers: { authorization: "Bearer fixture-token" },
+      });
+      assert.equal(response.status, 200);
+      return (await response.json()).result;
     },
   });
-  globalThis.fetch = async (url, options) => {
-    const parsed = new URL(url);
-    assert.equal(
-      parsed.origin,
-      new URL(base).origin,
-      "the fixture must never use a real network endpoint",
-    );
-    const request = {
-      method: options.method,
-      path: parsed.pathname + parsed.search,
-    };
-    if (options.body !== undefined) request.body = JSON.parse(options.body);
-    requests.push(request);
-    let result;
-    if (options.method === "GET")
-      result = existing === undefined ? [] : [existing];
-    else if (
-      options.method === "POST" &&
-      parsed.pathname.endsWith("/applications")
-    ) {
-      result = { ...request.body, id: "application-id" };
-    } else result = { id: "rollout-id" };
-    if (failRollout && parsed.pathname.endsWith("/rollouts")) {
-      return Response.json(
-        {
-          success: false,
-          errors: [{ code: 1001, message: "fixture rollout denied" }],
-        },
-        { status: 400 },
-      );
-    }
-    return Response.json({ success: true, errors: [], messages: [], result });
-  };
+  let error;
   try {
     await deploy(
       { ...worker, containers: [config] },
@@ -131,12 +152,24 @@ async function capture({
         versionId: "worker-version",
         accountId: account,
         scriptName: "container-worker",
+        configFileName: "cloudflare.config.ts",
       },
     );
-    return requests;
+  } catch (caught) {
+    error = caught;
   } finally {
     globalThis.fetch = originalFetch;
+    await new Promise((resolve, reject) =>
+      server.close((failure) => (failure ? reject(failure) : resolve())),
+    );
   }
+  if (expectedError) {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, expectedError);
+  } else if (error) {
+    throw error;
+  }
+  return requests;
 }
 
 test("P23 pins the actual cf standard Container deploy producer", () => {
@@ -172,24 +205,22 @@ test("cf rollout none prevents both configuration mutation and rollout", async (
 });
 
 test("cf rejects an existing application owned by a different namespace", async () => {
-  await assert.rejects(
-    capture({
-      existing: {
-        ...contract.application,
-        durable_objects: { namespace_id: "other-namespace" },
-      },
-    }),
-    /different durable object namespace/,
-  );
+  const requests = await capture({
+    existing: {
+      ...contract.application,
+      durable_objects: { namespace_id: "other-namespace" },
+    },
+    expectedError: /different durable object namespace/,
+  });
+  assert.deepEqual(requests, contract.create.slice(0, 2));
 });
 
 test("cf propagates rollout failure after the successful application mutation", async () => {
-  await assert.rejects(
-    capture({
-      existing: contract.application,
-      image: newImage,
-      failRollout: true,
-    }),
-    /fixture rollout denied/,
-  );
+  const requests = await capture({
+    existing: contract.application,
+    image: newImage,
+    failRollout: true,
+    expectedError: /fixture rollout denied/,
+  });
+  assert.deepEqual(requests, contract.update);
 });

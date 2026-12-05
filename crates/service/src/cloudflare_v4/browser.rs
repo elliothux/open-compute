@@ -323,8 +323,7 @@ fn rewrite(request: &mut Request, path: &str) -> Result<(), open_compute_core::P
     let query = request
         .uri()
         .query()
-        .map(|query| format!("?{query}"))
-        .unwrap_or_default();
+        .map_or_default(|query| format!("?{query}"));
     *request.uri_mut() = format!("/internal/browser{path}{query}")
         .parse()
         .map_err(|_| crate::browser::invalid())?;

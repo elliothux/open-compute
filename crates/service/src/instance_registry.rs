@@ -1,14 +1,14 @@
 //! Explicit `ocd.toml` instance registration.
 
 use open_compute_core::{
-    DaemonGatewayConfig, DaemonServerConfig, ErrorCode, InstanceId, InstanceSelector,
-    ObjectStorageConfig, PlatformError,
+    DaemonExternalIngressConfig, DaemonGatewayConfig, DaemonServerConfig, ErrorCode, InstanceId,
+    InstanceSelector, ObjectStorageConfig, PlatformError,
 };
 use open_compute_storage::fs::ensure_dir_secure;
-use open_compute_storage::inspect::inspect_control_db;
+use open_compute_storage::inspect::{inspect_control_db, inspect_external_hostnames};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::time::SystemTime;
@@ -22,7 +22,6 @@ mod manifest;
 mod online;
 mod restore;
 mod user_home;
-pub(crate) use manifest::manifest_digest;
 use manifest::{read_manifest, write_manifest};
 pub(crate) use user_home::user_home_for_uid;
 
@@ -77,14 +76,14 @@ pub struct InstanceRecord {
     pub name: Option<String>,
     /// Canonical absolute configuration path.
     pub canonical_config_path: String,
-    /// SHA-256 of the currently loaded configuration bytes.
-    pub config_sha256: String,
     /// Exact absolute data directory resolved from `[data].path`.
     pub data_path: String,
     /// Non-secret object authority resolved from the current config.
     pub object_authority: RegisteredObjectAuthority,
     /// Public base domain declared by this instance, when present.
     pub public_base_domain: Option<String>,
+    /// Exact hostnames delegated to this instance for external proxy origins.
+    pub external_hostnames: Vec<String>,
     /// OCD service scope.
     pub service_scope: ServiceScope,
     /// Instance authority creation time in Unix milliseconds.
@@ -113,6 +112,8 @@ struct OcdManifest {
     server: DaemonServerConfig,
     #[serde(default)]
     gateway: Option<DaemonGatewayConfig>,
+    #[serde(default)]
+    external_ingress: Option<DaemonExternalIngressConfig>,
     #[serde(default)]
     artifacts: DaemonArtifactsConfig,
     #[serde(default)]
@@ -231,6 +232,14 @@ impl InstanceRegistry {
         Ok(read_manifest(self.root_for(scope))?.gateway)
     }
 
+    /// Read the one optional shared external ingress listener configuration.
+    pub fn external_ingress_config(
+        &self,
+        scope: ServiceScope,
+    ) -> Result<Option<DaemonExternalIngressConfig>, PlatformError> {
+        Ok(read_manifest(self.root_for(scope))?.external_ingress)
+    }
+
     pub(crate) fn artifacts_config(
         &self,
         scope: ServiceScope,
@@ -252,7 +261,6 @@ impl InstanceRegistry {
         if manifest.instances.is_empty() {
             return Ok(Vec::new());
         }
-        validate_scope_owner(scope, root)?;
         let mut records = Vec::with_capacity(manifest.instances.len());
         for registration in manifest.instances {
             let config = resolve_registered_config(root, &registration.config)?;
@@ -365,7 +373,6 @@ impl InstanceRegistry {
             }
         }
         ensure_ocd_root(root)?;
-        validate_scope_owner(scope, root)?;
         let canonical_root = canonical_existing_dir(root)?;
         let record = load_record(&canonical_root, canonical_config_path, scope, autostart)?;
         let mut manifest = read_manifest(&canonical_root)?;
@@ -465,6 +472,22 @@ fn load_record(
             "registered instance data is not initialized or its identity is invalid",
         )
     })?;
+    let external_hostnames = loaded
+        .config
+        .external_ingress
+        .map_or_default(|external| external.hostnames);
+    let bound = inspect_external_hostnames(
+        &data_path.join("control.sqlite"),
+        loaded.config.data.sqlite_busy_timeout_ms,
+    )?;
+    if bound
+        .iter()
+        .any(|hostname| !external_hostnames.contains(hostname))
+    {
+        return Err(manifest_invalid(
+            "revoke the external Worker origin before removing its hostname authorization",
+        ));
+    }
     let instance_id = identity.instance_id;
     let object_authority = match &loaded.config.object_storage {
         ObjectStorageConfig::Local(_) => RegisteredObjectAuthority::Local,
@@ -485,13 +508,13 @@ fn load_record(
         instance_id: instance_id.to_string(),
         name: loaded.config.instance.name.map(|name| name.to_string()),
         canonical_config_path: loaded.path.to_string_lossy().into_owned(),
-        config_sha256: loaded.sha256,
         data_path: data_path.to_string_lossy().into_owned(),
         object_authority,
         public_base_domain: loaded
             .config
             .public_gateway
             .map(|gateway| gateway.base_domain),
+        external_hostnames,
         service_scope: scope,
         created_at,
         autostart,
@@ -540,6 +563,27 @@ fn validate_unique_records(records: &[InstanceRecord]) -> Result<(), PlatformErr
                 return Err(manifest_invalid(
                     "registered public gateway base domains overlap",
                 ));
+            }
+            if left
+                .external_hostnames
+                .iter()
+                .any(|hostname| right.external_hostnames.contains(hostname))
+            {
+                return Err(manifest_invalid(
+                    "an external hostname is authorized for more than one instance",
+                ));
+            }
+            for (record, other) in [(left, right), (right, left)] {
+                if let Some(domain) = &other.public_base_domain
+                    && record
+                        .external_hostnames
+                        .iter()
+                        .any(|hostname| public_domains_overlap(hostname, domain))
+                {
+                    return Err(manifest_invalid(
+                        "an external hostname uses a managed public base domain",
+                    ));
+                }
             }
             if let (
                 RegisteredObjectAuthority::S3 {
@@ -599,7 +643,7 @@ pub fn validate_instance_data_path(
         ));
     }
     let normalized_ocd = normalize_real_path(ocd_root)?;
-    let normalized_data = normalize_real_path_checked(data_path, Some(&normalized_ocd))?;
+    let normalized_data = normalize_real_path(data_path)?;
     if normalized_data.starts_with(&normalized_ocd) {
         let instances = normalized_ocd.join(INSTANCES_DIR_NAME);
         if normalized_data == instances || !normalized_data.starts_with(&instances) {
@@ -618,13 +662,6 @@ pub fn validate_instance_data_path(
 }
 
 pub(crate) fn normalize_real_path(path: &Path) -> Result<PathBuf, PlatformError> {
-    normalize_real_path_checked(path, None)
-}
-
-fn normalize_real_path_checked(
-    path: &Path,
-    protected_root: Option<&Path>,
-) -> Result<PathBuf, PlatformError> {
     if !path.is_absolute() {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
@@ -633,8 +670,7 @@ fn normalize_real_path_checked(
     }
     let mut normalized = PathBuf::new();
     let mut missing = false;
-    let mut components = path.components().peekable();
-    while let Some(component) = components.next() {
+    for component in path.components() {
         match component {
             Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
             Component::RootDir => normalized.push(component.as_os_str()),
@@ -654,14 +690,6 @@ fn normalize_real_path_checked(
                 }
                 match fs::symlink_metadata(&normalized) {
                     Ok(metadata) if metadata.file_type().is_symlink() => {
-                        if components.peek().is_none()
-                            || protected_root.is_some_and(|root| normalized.starts_with(root))
-                        {
-                            return Err(PlatformError::new(
-                                ErrorCode::PathInvalid,
-                                "instance path must not traverse a protected symbolic link",
-                            ));
-                        }
                         normalized = fs::canonicalize(&normalized).map_err(|_| {
                             PlatformError::new(
                                 ErrorCode::PathInvalid,
@@ -704,22 +732,6 @@ fn ensure_ocd_root(root: &Path) -> Result<(), PlatformError> {
 
 fn canonical_existing_dir(path: &Path) -> Result<PathBuf, PlatformError> {
     fs::canonicalize(path).map_err(|_| manifest_invalid("OCD_DIR is unavailable"))
-}
-
-fn validate_scope_owner(scope: ServiceScope, root: &Path) -> Result<(), PlatformError> {
-    match scope {
-        ServiceScope::User => Ok(()),
-        ServiceScope::System => {
-            let owner = fs::symlink_metadata(root)
-                .map_err(|_| manifest_invalid("system OCD_DIR is unavailable"))?;
-            if !owner.is_dir() || owner.file_type().is_symlink() || owner.uid() == 0 {
-                return Err(manifest_invalid(
-                    "system OCD_DIR must have a non-root owner",
-                ));
-            }
-            Ok(())
-        }
-    }
 }
 
 pub(crate) fn current_binary_path() -> Result<PathBuf, PlatformError> {

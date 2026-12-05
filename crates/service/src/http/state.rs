@@ -26,6 +26,8 @@ pub(super) struct ListenerState {
     pub(super) local_origin_port: Option<u16>,
     pub(super) control_origin_port: Option<u16>,
     pub(super) public_gateway_process: Option<(Arc<AtomicI32>, Arc<AtomicI32>)>,
+    pub(super) external_hostnames: Arc<Vec<String>>,
+    pub(super) external_listener_bound: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Clone, Default)]
@@ -56,7 +58,6 @@ pub(super) struct ProductState {
 #[derive(Clone)]
 pub(super) struct DashboardState {
     pub(super) enabled: bool,
-    pub(super) dispatch: Arc<RwLock<Option<DashboardDispatch>>>,
     pub(super) auth: Option<Arc<DashboardAuth>>,
 }
 
@@ -97,7 +98,6 @@ impl std::fmt::Debug for HttpState {
                 "cache_images_api",
                 &self.products.cache_images_api.is_some(),
             )
-            .field("dashboard_dispatch", &"<async>")
             .field("search_api", &self.products.search_api.is_some())
             .field("dashboard_auth", &self.dashboard.auth.is_some())
             .finish_non_exhaustive()
@@ -174,7 +174,6 @@ impl HttpState {
             products: ProductState::default(),
             dashboard: DashboardState {
                 enabled: dashboard_enabled,
-                dispatch: Arc::new(RwLock::new(None)),
                 auth: None,
             },
             #[cfg(any(test, feature = "test-support"))]
@@ -193,16 +192,6 @@ impl HttpState {
     #[must_use]
     pub(crate) fn dashboard_auth(&self) -> Option<&DashboardAuth> {
         self.dashboard.auth.as_deref()
-    }
-
-    /// Share the dashboard dispatch slot populated after runtime bootstrap.
-    #[must_use]
-    pub fn with_dashboard_dispatch(
-        mut self,
-        dispatch: Arc<RwLock<Option<DashboardDispatch>>>,
-    ) -> Self {
-        self.dashboard.dispatch = dispatch;
-        self
     }
 
     /// Test helper with no admin auth.
@@ -228,14 +217,13 @@ impl HttpState {
             products: ProductState::default(),
             dashboard: DashboardState {
                 enabled: false,
-                dispatch: Arc::new(RwLock::new(None)),
                 auth: None,
             },
             test_runtime_restart: None,
         }
     }
 
-    /// Enable dashboard surface responses in tests without runtime bootstrap.
+    /// Enable dashboard surface responses in tests.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_dashboard_enabled(mut self, enabled: bool) -> Self {
@@ -308,6 +296,41 @@ impl HttpState {
                 let child = child_pid.load(Ordering::Acquire);
                 child > 0 && qualified_pid.load(Ordering::Acquire) == child
             })
+    }
+
+    /// Publish this instance's authorized external hostnames and the daemon flag that is set
+    /// while the external ingress listener serves.
+    #[must_use]
+    pub fn with_external_ingress(
+        mut self,
+        hostnames: Vec<String>,
+        listener_bound: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Self {
+        self.listener.external_hostnames = Arc::new(hostnames);
+        self.listener.external_listener_bound = listener_bound;
+        self
+    }
+
+    /// Whether the operator authorized `hostname` for this instance.
+    pub(crate) fn external_hostname_authorized(&self, hostname: &str) -> bool {
+        self.listener
+            .external_hostnames
+            .iter()
+            .any(|entry| entry == hostname)
+    }
+
+    /// Exact hostnames that the operator authorized for this instance.
+    pub(crate) fn external_hostnames(&self) -> &[String] {
+        &self.listener.external_hostnames
+    }
+
+    /// Whether the OCD side of the external ingress can serve `hostname` now.
+    pub(crate) fn external_ingress_serves(&self, hostname: &str) -> bool {
+        self.listener
+            .external_listener_bound
+            .as_ref()
+            .is_some_and(|bound| bound.load(Ordering::Acquire))
+            && self.external_hostname_authorized(hostname)
     }
 
     /// Attach a generic supervised-runtime restart hook to test-support builds.

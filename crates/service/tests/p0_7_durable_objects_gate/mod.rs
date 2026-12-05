@@ -22,9 +22,9 @@ use open_compute_core::{
     Redactor, RequestId, ResourceId, WorkerId,
 };
 use open_compute_runtime::{
-    DirectoryServicePath, ExternalServiceAddress, GenerationAuthRegistry, OsJitter,
-    PlatformReleaseMeta, StaticConfigCompiler, SupervisorState, WorkerdSupervisor,
-    WorkerdSupervisorOptions, verify_runtime_binary,
+    DirectoryServicePath, ExternalServiceAddress, OsJitter, PlatformReleaseMeta,
+    StaticConfigCompiler, SupervisorState, WorkerdSupervisor, WorkerdSupervisorOptions,
+    verify_runtime_binary,
 };
 use open_compute_service::runtime_bridge::{
     DispatchTarget, WorkerdTransport, bind_runtime_source, serve_runtime_source,
@@ -62,8 +62,8 @@ async fn p0_7_real_durable_objects_matrix() {
 
 fn durable_objects_config() -> DurableObjectsConfig {
     DurableObjectsConfig {
-        disk_high_watermark_percent: 98,
-        disk_stop_writes_percent: 99,
+        disk_degraded_free_bytes: 2,
+        disk_stop_writes_free_bytes: 1,
         ..DurableObjectsConfig::default()
     }
 }
@@ -115,10 +115,6 @@ async fn deploy(
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "scenario helpers keep distinct fixture identities explicit"
-)]
 fn version_request(
     account_id: InstanceId,
     worker_id: WorkerId,

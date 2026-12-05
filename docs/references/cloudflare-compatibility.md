@@ -10,6 +10,8 @@
 [P6 实现与验证](../implemented/p6-cloudflare-v4-wrangler-compatibility.md)。当前账号权限不足以运行真实 Cloudflare
 Workflow 与完整 P6 management 对照，因此不声明这两部分的托管端一致性。
 
+管理路由的 CF 文档、固定 cf 的请求生成代码使用情况和由 [`packages/sdk/surface.json`](../../packages/sdk/surface.json) 派生的 SDK 来源（`official`、`open-compute`、`not-found`）维护在 [`openapi/p6-capability-source.json`](../../openapi/p6-capability-source.json)，经现有生成器投影到 [`openapi/p6-capability.json`](../../openapi/p6-capability.json)，支持状态沿用现有清单，运行时清单 [`share/cloudflare-capabilities.json`](../../share/cloudflare-capabilities.json) 不包含这些注解。
+
 固定契约输入见 [`baseline.json`](../../test/conformance/baseline.json)，正式 runtime 身份见
 [`workerd.lock.json`](../../packages/runtime/workerd.lock.json)。每个普通 Script/Version 持久化上传的
 `compatibility_date` 与 `compatibility_flags` 原值；正式 pinned workerd 以
@@ -25,24 +27,44 @@ revision 与四目标 binary/archive digest 一起固定。`ocd capabilities --j
 平台 system Workers 继续使用 formal lock 中独立的 `systemCompatibilityDate` / `systemCompatibilityFlags`，这些值不会注入 tenant
 Version。compatibility date 只选择当前 binary 内的运行时行为，不选择旧 binary、旧 schema、旧 artifact 或旧持久化模型。
 
-管理合同使用固定 cf `1.0.0-beta.12`、Cloudflare OpenAPI revision `780de88d0324b007c907a1782259b1a0e5e87c7d`（blob
-`a37bda40bc108c44c135ee69ff83fe666ce4e25d`）与官方 SDK `cloudflare@7.2.0`。Script/Version
+管理合同使用固定 cf `1.0.0-rc.7`、Cloudflare OpenAPI revision `6ec8f104045b1c32c5f2e58975fb32f274d403a6`（blob
+`4b57e9066e4054417fd2ad3b48b041d22b64852d`）与官方 SDK `cloudflare@7.5.0`。Script/Version
 上传统一使用一个 JSON `metadata` multipart part 加具名 module parts；SDK 扩展覆盖官方 SDK 尚未声明的
 Artifacts binding。正式 runtime lock 的 `workersSdk` 字段记录 integration reference 与 cf/Vite pin；CLI 版本只有
 `cfVersion`，不接受旧字段或别名，执行路径只使用 cf。
-当前 scanner 已发现 revision `01a855ec4bd180a1173f1b4587ef0fd0ca9f55e6` 新增 AI Search item schema，而 stable SDK 尚未同步，下一轮继续
-保持 `blocked`，不改变上述 formal pin。
+当前 SDK 7.5.0 通过 `aiSearch.namespaces.instances.move` 提供 instance `PATCH`。`purge_cache` 仍在 [SDK 排除项](../../packages/sdk/surface.json)中。
 
-Worker bundle 使用通用本地结构限制：4096 modules、单 module 8 MiB、总 module bytes 32 MiB、manifest 1 MiB，
-canonical artifact 默认 34 MiB。multipart streaming、离线 base64 encoder 和 framework importer 保持同一预算；
+2026-11-08 刷新（[#139](https://github.com/elliothux/open-compute/issues/139)）的历史合同变化：
+
+- AI Search instance 路径参数改名为 `{namespace}`。服务端路由按参数位置匹配，不受参数名影响。
+- 新选入 instance `PATCH`（在同一实例内把 instance 移到另一个 namespace）和 `purge_cache`。本地不缓存搜索结果，purge
+  校验 instance 后直接成功。官方 SDK 7.3.0 未实现这两个方法，所以当时未选入 SDK surface。
+- `metadata.created_from_emdash_plugin` 按官方形状校验：`type` 为 `native` 或 `rest`，`version` 为字符串。
+- AI Search 查询把本地容量饱和返回为 429 `7119`，把模型 provider 失败返回为 502 `7120`；管理路由的暂时不可用返回为
+  503 `7125`。429 和 503 带 `Retry-After`。
+- 10 个 Container 管理路由进入官方 OpenAPI 与 SDK 7.3.0，从 cf 观察面改为正式选入，仍使用 `OC-CONTAINERS-MGMT-001`；
+  另外 3 个只由 cf 观察的读取路由保持在 SDK surface 外。
+- R2 bucket list 的 `result_info` 返回 `total_count` 与 `per_page`；KV namespace create 接受 `mode: "instant"`，单机
+  SQLite KV 本身即时可见。
+- 官方 SDK 7.3.0 未表达的新增字段（KV `mode` 回显、Workflows jurisdiction 冲突、Observability `$metadata` 时间字段、
+  AI Search 音视频 chunk 字段）不在本地产生；它们在 schema 中都是可选字段或本地不会出现的错误。
+- cf `1.0.0-beta.21` 新增的 `access` 配置字段按 `unsupported` 失败关闭。
+
+Worker bundle 使用通用本地结构限制：4096 modules、总 module bytes 32 MiB、manifest 1 MiB，
+canonical artifact 默认 34 MiB。与 Cloudflare 相同，单个 module 不另设上限，可以使用全部 module 预算。multipart streaming、离线 base64 encoder 和 framework importer 保持同一预算；
 扩大 `workers.max_bundle_bytes` 不解除结构限制。Cloudflare 当前声明 64 MiB uncompressed Worker size，
-本地差异记录于 [`OC-WKR-LIMIT-001`](p1-deviations.md)，不声明 hosted quota parity。Python 普通部署的已记录资格证据使用正式 R4 workerd pin、Pyodide `314.0.6_2026-08-17_6` 与未修改 SDK 1.9.2。Main、完整三框架、Services、Queues、self-owned DO、Workflows 与 Runtime 的九个 ordinary case 已在同一 workspace coverage 轮次通过；Django/FastAPI 包含流式响应，Flask 仅声明普通 HTTP/template。固定输入与测试合同见 [Python Workers](testing.md#python-workers)。最终未插桩 workspace 验收与具体报告由阶段完成记录拥有。
+本地差异记录于 [`OC-WKR-LIMIT-001`](p1-deviations.md)，不声明 hosted quota parity。Python 普通部署的已记录资格证据使用正式 R4 workerd pin、Pyodide `314.0.6_2026-08-17_6` 与未修改 SDK 1.9.2。
 
-Python Runtime 的单轮产品 case 包含原版 Pyodide requests 2.33.1 与同步/异步 httpx 0.28.1 的实际 HTTP 路径、HTTP exception、流、超时、连接拒绝、取消后的有界清理、native subrequest quota 和 restart/rollback。取消 Python task 不作为底层 Fetch 立即 abort 的保证；TLS、数据库驱动、AI/API client 与 HTTP MCP 仍留在 [#128](https://github.com/elliothux/open-compute/issues/128)。当前 Dynamic 基线另记录 fresh child、cached-key 尝试、普通 preparation 后和 daemon restart 后的结果；不拿普通 snapshot 或缓存 key 当成功 warm child。正式输入、执行结果与复现命令由 [P21](../implemented/p21-python-workers.md) 拥有，Dynamic 支持仍留在 [#126](https://github.com/elliothux/open-compute/issues/126)。
+Main、三种框架、Services、Queues、self-owned DO、Workflows 与 Runtime 共九个 ordinary case。Main 集中验证 admission、preparation、完整性与恢复；三种框架验证 HTTP/WSGI/ASGI。
+Django/FastAPI 包含流式响应，Flask 仅声明普通 HTTP/template。
 
-Python Queue 的 ordinary case 覆盖 json/text/bytes/V8 Date、50,000 中文字符、metadata、ack/retry/DLQ、暂停与 fresh restart、两个 Version 和 rollback。正式 fork 使用官方单 batch 参数调用 Python handler；force 只授权 backlog purge，不绕过 live referrer 删除保护。Python scheduled 的 controller/env/ctx、type/noRetry/waitUntil、短签名与输入拒绝已有 source/SDK 组件资格；这些组件不单独证明完整 Python Cron scheduler recovery。
+固定输入与测试合同见 [Python Workers](testing.md#python-workers)。最终未插桩 workspace 验收与具体报告由阶段完成记录拥有。
 
-普通 Python DO case 分别使用两个语言各自 self-owned namespace，覆盖 native ID/name、fetch/RPC、SQL/KV、abort replacement、持久 alarm、WebSocket 消息/attachment/close、promotion/rollback 和 SIGKILL orphan recovery。公开上传拒绝 cross-Script DO/Workflow，不声明 PITR、hibernation eviction 或 live socket 跨进程死亡。
+Python Runtime 的单轮产品 case 包含原版 Pyodide requests 2.33.1 与同步/异步 httpx 0.28.1 的实际 HTTP 路径、HTTP exception、流、超时、连接拒绝、取消后的有界清理、native subrequest quota。重启和 rollback 另验证 Python 临时文件系统与 prepared artifact，产品检查不随重启和 rollback 重复运行。取消 Python task 不作为底层 Fetch 立即 abort 的保证；TLS、数据库驱动、AI/API client 与 HTTP MCP 仍留在 [#128](https://github.com/elliothux/open-compute/issues/128)。当前 Dynamic 基线另记录 fresh child、cached-key 尝试、普通 preparation 后和 daemon restart 后的结果；不拿普通 snapshot 或缓存 key 当成功 warm child。正式输入、执行结果与复现命令由 [P21](../implemented/p21-python-workers.md) 拥有，Dynamic 支持仍留在 [#126](https://github.com/elliothux/open-compute/issues/126)。
+
+Python Queue 的 ordinary case 覆盖 json/text/bytes/V8 Date、50,000 中文字符、metadata、ack/retry/DLQ、暂停、持久消息跨 fresh restart 后由 Python 解码，以及 Python/JS consumer 切换。正式 fork 使用官方单 batch 参数调用 Python handler；force 只授权 backlog purge，不绕过 live referrer 删除保护。Python scheduled 的 controller/env/ctx、type/noRetry/waitUntil、短签名与输入拒绝已有 source/SDK 组件资格；这些组件不单独证明完整 Python Cron scheduler recovery。
+
+普通 Python DO case 分别使用两个语言各自 self-owned namespace，覆盖 native ID/name、fetch/RPC、SQL/KV、abort replacement、持久 alarm、WebSocket 消息/attachment/close、alarm/attachment 重放和 Python 类的 promotion/rollback。通用 SIGKILL orphan recovery 由进程 Gate 验证。公开上传拒绝 cross-Script DO/Workflow，不声明 PITR、hibernation eviction 或 live socket 跨进程死亡。
 
 Dynamic Worker 的 `WorkerCode.compatibilityDate` / `compatibilityFlags` 是独立的官方
 [Loader API 合同](https://developers.cloudflare.com/dynamic-workers/api-reference/)，并经过与普通 Version 相同的 pinned workerd
@@ -127,9 +149,9 @@ Browser Run 已实现 external CDP 和 managed backend：未配置可用 backend
 ### Browser Run
 
 真实正式 pinned workerd 与 chrome-headless-shell 覆盖固定 cf 的上传/session/Live View、
-`@cloudflare/puppeteer` 1.4.0、`@cloudflare/playwright` 1.3.6 默认页面及额外 context、
-九项 Quick Actions、SDK 7.2.0 的原始响应、DevTools JSON/WebSocket 和 restart。
-`p22-browser-run` 的三个产品用例拥有这些路径；权限、CDP/context/file fencing、下载策略、
+`@cloudflare/puppeteer` 2.0.1 的页面与额外 context、`@cloudflare/playwright` 1.4.0 的默认页面、
+九项 Quick Actions、SDK 7.5.0 的原始响应、DevTools JSON/WebSocket 和 restart。
+`browser` 的三个产品用例拥有这些路径；权限、CDP/context/file fencing、下载策略、
 生命周期、SQLite history、metrics、Custom AI 和 Dashboard 另有各自的回归。
 这些证据不将 Browser 的全部 417 个 stable members/overloads 自动变为 qualified。
 
@@ -141,11 +163,10 @@ Browser Run 已实现 external CDP 和 managed backend：未配置可用 backend
   的 inner HTML/rendered text 与固定 types/SDK 的 outer HTML/text 和 results shape 存在冲突。
 - [CDP 文档](https://developers.cloudflare.com/browser-run/cdp/) 的 target close 使用 DELETE，
   固定 SDK 使用 GET；当前采用固定 SDK 的 GET，不增加猜测的 method alias。
-- **acceptance / accepted limitation（用户于 2026-10-08 接受）**：Puppeteer 的
-  `connectionStartTime` 声明为 string，Playwright 声明为 number；binding 采用 Puppeteer
-  类型，公开 SDK v4 projection 为 number。两客户端共享 `/v1/sessions` 且直接返回 JSON，
-  本地实测共同得到 string；接受与 Playwright number 声明的类型差异，不增加客户端识别分支。
-  已确认的是固定上游客户端声明冲突，尚未实测当前 CF 线上该字段的 JSON 类型。
+- **acceptance / accepted limitation（用户于 2026-10-08 接受）**：当时检查的 Puppeteer 1.4.0
+  将 `connectionStartTime` 声明为 string，Playwright 1.3.6 将其声明为 number。
+  当前 Browser Gate 验证两个客户端从 binding 得到同一 string，公开 v4 API 返回 number。
+  该检查使用本地服务。
 - `history()` 采用固定 `ClosedSession` 类型，仅返回 closed/lost。Cloudflare 已认证只读 GraphQL
   introspection 的 `AccountBrowserRenderingEventsAdaptiveGroupsDimensions.browserCloseReason`
   描述明确给出 `0 / Unknown`、`1 / NormalClosure`、`2 / BrowserIdle`。lost 使用 `0 / Unknown`，
@@ -153,13 +174,11 @@ Browser Run 已实现 external CDP 和 managed backend：未配置可用 backend
   官方语义见[关闭原因](https://developers.cloudflare.com/browser-run/reference/browser-close-reasons/)。
 - **acceptance / accepted limitation（用户于 2026-10-08 接受）**：Worker Download 字节接口
   不支持，不阻塞本次交付。`acceptDownloads` 默认/true 使用受控临时目录与 `allowAndName`，false 使用 `deny`。
-  下载完成事件与文件字节交付分别验收。固定 Playwright `1.3.6` 的 `path()` 返回 Worker VFS
-  `/tmp/playwright-artifacts-*`，其 `saveAs()` / `createReadStream()` 同样读取 Worker VFS；
-  Chrome 的下载文件位于宿主受控目录，CDP 没有为这个客户端提供两者之间的字节传输。
-  真实 Worker 已确认读文件与 `saveAs()` 报文件不存在，流为空；这些字节接口明确为
-  **unsupported**，下载事件成功不计为文件可读。上游仓库的[下载路径问题](https://github.com/cloudflare/playwright/issues/93)
-  是针对 `1.0.0` 的用户报告，不证明当前 CF 线上 `1.3.6` 的行为；当前结论来自固定版本的
-  本地实测，未把历史报告的 skipped 用例当作证据，也不宣称该限制与 CF 线上一致。
+  下载完成事件与文件字节交付分别验收。当前 Browser Gate 使用 Playwright `1.4.0` 验证下载事件与元数据。
+  `path()` 返回 Worker VFS 路径，读文件与 `saveAs()` 报文件不存在，`createReadStream()` 返回空流。
+  这些字节接口为 **unsupported**。2026-10-08 的 Playwright `1.3.6` 历史检查记录了
+  `/tmp/playwright-artifacts-*` 路径。上游的[下载路径问题](https://github.com/cloudflare/playwright/issues/93)
+  记录的是 `1.0.0` 用户报告。
 - `/json` 的 `custom_ai` 复用 operator generation alias catalog 与既有 Provider 客户端，
   接受最多三项候选及顺序 fallback；不提供 Cloudflare 托管模型供应或任意供应商原生协议。
 - public Browser create、DevTools JSON 与 Live View 统一使用 operator `browser.public_origin`，
@@ -182,9 +201,8 @@ instance，官方 `PUT /items`、upload、sync、source enum、response field �
 
 Artifacts 按 [REST API](https://developers.cloudflare.com/artifacts/api/rest-api/)、
 [Git protocol](https://developers.cloudflare.com/artifacts/api/git-protocol/)、
-[Workers binding](https://developers.cloudflare.com/artifacts/api/workers-binding/) 与固定
-`cf@1.0.0-beta.12` 实现。namespace/repository list 只接受官方 `limit` + opaque `cursor`；旧 Wrangler
-专用的 `page` 分支已删除，未知 query field 直接拒绝。固定 cf 的两个 list 命令使用同一 cursor 合同。
+[Workers binding](https://developers.cloudflare.com/artifacts/api/workers-binding/) 实现。namespace/repository list 只接受官方 `limit` + opaque `cursor`；旧 Wrangler
+专用的 `page` 分支已删除，未知 query field 直接拒绝。历史证据中的 `cf@1.0.0-beta.21` 两个 list 命令使用同一 cursor 合同。
 token list 保持官方 `page` / `per_page`。repo token 精确采用
 `art_v1_<40 lowercase hex>?expires=<unix_seconds>`；Bearer 使用完整值，Git Basic password 使用 `?expires`
 之前的 secret，plaintext 只在创建响应出现，SQLite 只保存 keyed digest、scope、expiry 与 revoke metadata。
@@ -209,7 +227,7 @@ deviation 规范文本、官方来源和边界见 [`p1-deviations.md`](p1-deviat
 `cloudflare:sockets.connect()`、`node:net`、`node:tls` 共用该 IP 能力，可达宿主允许的 public、private、
 loopback、link-local 与 metadata 地址，但不能访问 Unix socket。Service/DO `Fetcher.connect()` 仍只通过
 deployment 明确声明的 capability tunnel。runtime-source、binding backend 和 workerd 内部 listener 仅监听
-loopback 并独立验证 generation credential；operator 负责宿主 firewall／namespace／容器／VM 策略。
+0700 目录下的 Unix socket，不使用 generation credential；operator 负责宿主 firewall／namespace／容器／VM 策略。
 
 ## 关键实现说明
 
@@ -276,6 +294,14 @@ tenant Worker 使用 `http://<worker>.<instance-id>.localhost:<port>/` 的 exact
 和只在 loopback listener 可达时发布 endpoint 都是自托管拓扑差异，不宣称提供 Cloudflare 公共 DNS、TLS、preview URL 或全球路由。
 Host-first dispatch、canonical authority 拒绝、endpoint OpenAPI/SDK shape 和真实进程调用均有回归覆盖。可选 P18 Gateway 另投影 `https://<public-name>.<instance-id>.<base-domain>/`；这是单机 operator 域名、共享 Caddy DNS-01 和各实例 SQLite authority 的明确拓扑偏差，不声明 Cloudflare `workers.dev`、全球路由或托管证书服务。公网 endpoint 仅在当前受管 Caddy PID 完成 TLS 资格化时发布。
 
+### 外部反向代理 origin
+
+P24 让 operator 在 `compute.toml` 授权 exact hostname，deployer 通过 OCD vendor `public-origin` API 把一个完整
+`http(s)://hostname[:port]` origin 绑定到 Worker，由 operator 自己的代理终止 TLS 并回源到 daemon 的 tenant-only
+`[external_ingress]` listener。这是自托管 origin 绑定，不实现 Cloudflare
+[Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) API、Zone/DNS 或证书生命周期；
+项目文件中的 `routes` 仍不允许。Worker 看到绑定 origin 加原始 path/query，`CF-Connecting-IP` 是代理 peer 而不是终端客户端。
+
 ### 固定客户端的 Worker upload wire
 
 `PUT /workers/scripts/{script}` 返回 Script upload 结果。`result.id` 是 Script 名称，
@@ -284,7 +310,7 @@ Host-first dispatch、canonical authority 拒绝、endpoint OpenAPI/SDK shape �
 其中 `result.id` 是 Version ID，包含 `resources`、`metadata` 和 `number`。
 客户端须用 PUT 的 `deployment_id` 读取 fresh Version，不能把 PUT 结果当作 Version。
 PUT 的 Script ID 语义来自 [Workers Scripts update API](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/update/)。
-`deployment_id` 的消费合同来自固定 `cf@1.0.0-beta.12` 的原版 `deployWorker`；该字段未列于当前 API 文档。
+`deployment_id` 的历史消费证据来自 `cf@1.0.0-beta.21` 的原版 `deployWorker`；该字段未列于当前 API 文档。
 本地于 2026-10-11 核对该生产者，并以同一 SQLite authority 覆盖 Applied、Replay 和公开 Version 回读。
 此证据不代表 Cloudflare 托管写入差分已经通过。
 
@@ -294,7 +320,7 @@ Assets bulk upload 的 Axum multipart wire limit 在该路由显式设为 64 MiB
 路由回归包含大于 2 MiB 的二进制文件及超预算拒绝；这不是新的 Cloudflare 托管管理面差分证据。
 
 当前固定 cf 将 D1 配置的 `id` 投影为 Worker multipart binding 的 `id`；固定
-`cloudflare@7.2.0` 的 typed `workers.scripts.update()` 参数则声明 `database_id`。生成的 open-compute SDK client
+`cloudflare@7.5.0` 的 typed `workers.scripts.update()` 参数则声明 `database_id`。生成的 open-compute SDK client
 只在 binding `type` 精确为 `d1` 时把该字段投影为单一 JSON `metadata` part 内的 canonical `id`；其它 binding
 原样保留。服务端在单一解析边界接受当前 cf 的 `id` 与 SDK 的 `database_id`，归一化为同一
 D1 authority identifier，同时提供两个字段则拒绝；这两项当前官方 wire 合同不构成旧 CLI 路径。该客户端 wire 差异没有 tenant runtime 可观察语义，因此不
@@ -343,7 +369,7 @@ Cloudflare 的 [Service Binding HTTP contract](https://developers.cloudflare.com
 允许调用方把目标 Worker 的响应直接返回；[Durable Object WebSocket Hibernation API](https://developers.cloudflare.com/durable-objects/best-practices/websockets/)
 则要求客户端连接在对象 eviction 后继续存在，并在后续消息到达时重建对象。open-compute 因此把 Service fetch
 返回的原生 `Response.webSocket` 沿调用链直接交给最终 workerd/`ocd` upgrade tunnel，不再通过已 `accept()` 的
-普通 `WebSocketPair` 做 JavaScript 双向转发。私有 handoff handle 只在系统模块与 loopback response header
+普通 `WebSocketPair` 做 JavaScript 双向转发。私有 handoff handle 只在系统模块与 Unix socket response header
 之间传递；tenant facade 会移除该 header，最终公开响应也由 Rust sanitizer 移除。Rust tunnel 持有 Service
 operation lease，30 秒普通调用 deadline 不回收活跃 socket 的 target/caller pins；连接 EOF、upgrade 失败或
 workerd generation 退出时幂等释放。
@@ -359,14 +385,12 @@ Queue consumer 响应只投影官方 `script_name`，不再输出旧 CLI 专用�
 当前固定 cf 的消费者命令与 SDK 使用同一 [REST response](https://developers.cloudflare.com/api/resources/queues/subresources/consumers/methods/list/)；
 所属 CRUD 回归同时检查 create/list/get/update 的名称字段和旧别名缺失。
 
-固定 cf 1.0.0-beta.12 所依赖的 `@cloudflare/config` Queue schema 仍声明 `deliveryDelay`；cf 的
+历史检查中的 cf 1.0.0-beta.21 所依赖的 `@cloudflare/config` Queue schema 声明 `deliveryDelay`；cf 的
 upload builder 将 producer 的 `delivery_delay` 原样放入 queue multipart binding，内部 config validator
-又明确警告该字段已弃用且无效果。它属于当前固定 cf 的可观察 upload 合同，不能仅因实现源自 workers-sdk
-就当成旧 CLI shim 删除。两种官方 metadata wire 统一解析该数值并忽略它，不改写 Queue authority 或
+又明确警告该字段已弃用且无效果。这项历史 upload 观察记录了该字段的来源。两种官方 metadata wire 统一解析该数值并忽略它，不改写 Queue authority 或
 immutable descriptor；`/queues/{queue_id}` settings API 才拥有 Queue-level 默认 delay。既有
 `fixed_wrangler_deprecated_queue_delay_metadata_is_accepted` 和
-`deprecated_queue_binding_delay_does_not_change_queue_authority` 两项所属回归保留；名称记录来源，行为按当前 cf
-重新核对。证据是固定 cf 的 `chunk-KKDV4JPS-D3kwd1Nq.mjs`、`dist-CYFkGHYv.mjs` 与 config schema。
+`deprecated_queue_binding_delay_does_not_change_queue_authority` 两项所属回归保留；名称记录来源。该次检查使用 beta.21 的 `chunk-KKDV4JPS-D3kwd1Nq.mjs`、`dist-CYFkGHYv.mjs` 与 config schema。
 官方 producer 文档与 CLI warning 的差异仍未通过同版本 hosted trace 关闭，不宣称托管一致性。
 
 ### Dynamic Workers 生命周期
@@ -387,7 +411,7 @@ D1 `WrappedBinding`。D1 使用上游 `cloudflare-internal:d1-api` wrapper，转
 此行为依据正式 workerd pin 的上游基线 `d99bc6b777e35d72d71c2f1fe2fd1db53284528a` 中
 [D1Database](https://github.com/cloudflare/workerd/blob/d99bc6b777e35d72d71c2f1fe2fd1db53284528a/src/cloudflare/internal/d1-api.ts) 与
 [WrappedBinding serialization](https://github.com/cloudflare/workerd/blob/d99bc6b777e35d72d71c2f1fe2fd1db53284528a/src/workerd/api/wrapped-binding.c%2B%2B)，
-并由 `p6-cf-resources` 验证 parent 写入、child 绑定查询和精确 env keys。测试 compatibility date 为
+并由 `cf-resources` 验证 parent 写入、child 绑定查询和精确 env keys。测试 compatibility date 为
 `2026-09-08`，未启用实验性 `d1_binding_jsrpc`；D1 继续通过原生 Fetcher 的 HTTP 契约访问平台 authority。
 这项证据限定于当前正式 pin，不声明 hosted Cloudflare 差分已通过。
 
@@ -490,17 +514,17 @@ qualification 仍是有效证据，但当前 token 不能生成新的合并报�
 `blocked`；账号权限条件解除前，不得声称 Workflow 已完成真实 Cloudflare differential qualification，
 也不得把其它七项结果外推为“所有产品均与 Cloudflare 托管端实测一致”。
 
-本地证据由 `p3-contract` 的 type/catalog/config/deviation/source 双射、产品 Gates、真实 pinned
+本地证据由 `contract` 的 type/catalog/config/deviation/source 双射、产品 Gates、真实 pinned
 workerd、SQLite 与选定的 Local/S3 object authority、restart/crash tests 和最终 workspace/coverage 共同组成。最终命令、报告和
 实际限制记录在归档完成报告中；机器可读 capability/catalog 仍是支持状态的唯一 authority。
 
-[P20](../implemented/p20-cf-cli-migration.md) 当前应用入口为项目内 cf 与官方 Vite 插件 v2，配置为 `cloudflare.config.ts`，构建产物为 Cloudflare Build Output。内部 CI 固定 cf 1.0.0-beta.12；用户的非 1.0.x 版本警告后仍执行。旧 Wrangler 项目需显式使用 `cf migrate <exact-file> --bundler vite`。终端流式 tail 尚无等价 cf 入口，使用 Dashboard Live Tail。
+[P20](../implemented/p20-cf-cli-migration.md) 当前应用入口为项目内 cf 与官方 Vite 插件 v2，配置为 `cloudflare.config.ts`，构建产物为 Cloudflare Build Output。内部 CI 固定 cf 1.0.0-rc.7；用户的非 1.0.x 版本警告后仍执行。旧 Wrangler 项目需显式使用 `cf migrate <exact-file> --bundler vite`。终端流式 tail 尚无等价 cf 入口，使用 Dashboard Live Tail。
 
 P21 临时例外只限开发侧 Python 构建：调用用户安装的 PyWrangler，不校验版本、不自动安装；
 Worker 配置仍为 `cloudflare.config.ts`，上游构建的 Build Output 只由 cf `--prebuilt` 上传/部署。
 认证与资源管理保持 cf。官方 cf Python builder 可用且资格通过后删除桥接，不保留双构建路径；
 fresh sync/build 与 cf loopback prebuilt capture 已通过并保留真实静态输入；七类 ordinary 场景已在完整 workspace coverage 中执行。Flask context-bearing stream 仍受 SDK 1.9.2 gap 影响并按已知问题暂缓。
-移除 TODO 与具体资格边界见 [P25 构建桥接移除待办](../p25-platform-follow-ups.md)。
+移除 TODO 与具体资格边界见 [P26 构建桥接移除待办](../p26-platform-follow-ups.md)。
 支持范围以本页的普通部署合同和已接受限制为准。
 
 2026-10-04 的 P21 扩展源码审查核对了 shared materializer、核心 binding policy 与 prepared artifact 的
@@ -516,51 +540,20 @@ Flask `stream_with_context` 因此出现 request/app ContextVar 错误，可能�
 官方 stock workerd `v1.20260929.1` 配合未修改 SDK、直接 service binding 已复现；这不是托管端验证。
 Flask 带 request/app context 的流式响应暂不在本轮支持与验收范围，不能从普通 Flask HTTP/template
 Gate 推断 streaming 已通过。原应用路由、失败日志与诊断补丁保留，正式 SDK 不改动。
-其余 Flask HTTP、模板、不可变部署、restart/rollback、密文损坏拒绝和日志安全已在完整三框架聚合中通过。
-TODO(P25)：上游发布修复后重新验证该路由的完整 body、并发上下文与 cancellation cleanup，恢复流式验收并移除该限制。
+Flask 用例验证 HTTP、模板与日志安全；Main 用例验证不可变部署、restart/rollback 和密文损坏拒绝。
+TODO(P26)：上游发布修复后重新验证该路由的完整 body、并发上下文与 cancellation cleanup，恢复流式验收并移除该限制。
 证据见 `.temp/p20-python-flask/diagnostic-01.json` 和 `.temp/p21-flask-context-diagnostic/qualification-01.json`。
 
 P20 支持 cf 当前 Beta Version GET/list 的扁平响应、分页与 `include=modules`；模块来自校验后的不可变 artifact，secret 只返回 binding 名称。版本与 Service 元数据以 `open-compute` 标识平台 producer，不冒充某个客户端品牌或 Cloudflare Dashboard。cf/Vite 动态导入分片的 `./` 模块前缀在上传入口规范化；路径穿越与规范化后的重复名称仍拒绝。Workflow export 与同 Script binding 引用复用现有 definition reservation 和 WorkerId，不开放跨 Script 引用。
 
 P20 的应用 Env 由官方 cf 生成（其 runtime types 输入为 workerd 1.20261001.1）；这不替换平台固定 stable workers-types 或扩大 runtime inventory。新声明全集尚未资格化；实际绑定仍受服务端 admission 和既有 capability 子集约束。
 
-### cf/Vite 构建配置声明补丁
+### cf/Vite 构建配置类型检查
 
-本仓库用 Bun 补丁修正官方构建工具的声明入口。
-2026-10-12 的输入版本为 `@cloudflare/config` 0.22.0/0.23.0、
-`@cloudflare/vite-plugin` 2.0.0-beta.sha-52b0dc0e9 和 `@cloudflare/workers-types` 5.20260930.2。
-上游源码见 [workers-sdk](https://github.com/cloudflare/workers-sdk/tree/main/packages/config)
-和 [workers-types](https://github.com/cloudflare/workers-types)。
+开发构建使用 cf 1.0.0-rc.7 和 Vite 插件 2.0.0-rc.8，生成 `.cloudflare/output/v1/`。
+Container surface fixture 分开检查 Cloudflare 配置与 Vite 配置。Cloudflare 配置使用 `cf workers types`
+生成的 runtime 声明，Vite 配置使用 Node 类型。两项检查均启用 strict 并检查依赖声明。
 
-补丁只改变声明文件和 config 的类型导出项，不改变 JavaScript runtime：
-
-- config 将原 schema 声明按原字节移到 `./schema` 公开入口。原根入口保留 `RawConfig`、转换函数和全部导出。
-- Vite 从 `config/schema`、`config/public` 和 `workers-utils/compatibility-date` 读取所需类型。
-- config 的 public 声明从官方 `workers-types/index.ts` 模块导入 31 个类型。
-- `build-tools-pipelines.d.ts` 从官方 ambient Pipeline block 机械提取完整声明和版权。补丁不改接口、泛型或返回类型。
-
-租户 stable `index.ts` 和 `index.d.ts` 保持原字节。
-Pipeline 新入口只供构建工具使用，不增加租户 runtime 能力。
-Bun 1.3.14 对补丁中的新增目录安装失败，因此 Pipeline 入口位于包根。
-root 的 `workers-utils` 0.46.0 依赖供官方声明 leaf 使用。
-Knip 的 root `ignoreDependencies` 记录这个声明依赖，不添加功能代码导入。
-
-再生成补丁时，应使用未修改的官方包输入。
-输入目录应包含 `config-0.22.0`、`config-0.23.0`、`vite-plugin` 和 `workers-types` 四个包根。
-
-1. 执行 `bun scripts/patch-cloudflare-declarations.ts --self-check`。
-2. 执行 `bun scripts/patch-cloudflare-declarations.ts <originals> <output>`。
-3. 对四个固定版本分别执行 `bun patch <package>@<version>`。
-4. 将 output 中的文件复制到 Bun 指定的包目录。
-5. 执行 `bun patch --commit <package-directory>`。
-6. 执行两个 Container fixture 的 `typecheck`，再重建 runtime assets。
-
-生成脚本用 `scripts/cloudflare-declaration-patches.json` 校验原包输入、完整 schema、完整 Pipeline block 和全部输出的 SHA-256。
-[Bun patch 文档](https://bun.com/docs/pm/cli/patch)说明补丁安装和锁文件记录。
-2026-10-12，两个 Container fixture 的应用与配置 strict 检查均以实际安装依赖通过。
-这只验证所用的公开声明闭包，不表示未引用的 `RawConfig` 根声明全集通过。
-上游补齐公开 schema、模块类型导入和 Pipeline 模块入口后，应移除对应补丁并重验。
-
-cf 1.0.0-beta.12 的已有 Worker redeploy 先 POST Version（带 observability），再创建 Deployment 并 PATCH script-settings。该非版本化字段在上传入口完整验证；单独 Version POST 不更改现有 Script 日志策略，Script PUT 或显式 script-settings PATCH 才更新。正式 OpenAPI 的 Version POST metadata 尚未列出该字段；这是当前官方 cf producer 的已记录差异，不引入客户端版本选择或另一路持久化实现。
+历史记录中的 cf 1.0.0-beta.21 已有 Worker redeploy 先 POST Version（带 observability），再创建 Deployment 并 PATCH script-settings。该非版本化字段在上传入口完整验证；单独 Version POST 不更改现有 Script 日志策略，Script PUT 或显式 script-settings PATCH 才更新。正式 OpenAPI 的 Version POST metadata 尚未列出该字段；该差异来自 beta.21 的记录。
 
 AI Search 实例创建使用 `cf ai-search create <namespace> <id> --body '{"id":"<id>","embedding_model":"<operator-alias>","chunk_size":64}'`。当前 cf 的逐项 flags 自动加入已明确不支持的 hosted cache / hybrid 字段，并将 `@cf/…` 形式的模型别名按文件参数读取；显式 JSON body 保留已声明配置，服务端仍拒绝 unsupported 字段，不静默剥除或忽略。其余 instance 查询、更新、搜索及 jobs 操作按官方命令执行。

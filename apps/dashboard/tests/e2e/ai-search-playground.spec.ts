@@ -182,7 +182,7 @@ test("AI Search Playground sends CF-shaped search and renders streamed chat", as
     }
   } finally {
     await api.aiSearch.namespaces.instances
-      .delete(instance, { account_id: accountId, name: namespace })
+      .delete(instance, { account_id: accountId, namespace: namespace })
       .catch(() => {});
     await api.aiSearch.namespaces
       .delete(namespace, { account_id: accountId })

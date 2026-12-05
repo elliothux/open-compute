@@ -19,12 +19,9 @@ impl SchedulerService {
         let started = self.clock.monotonic_now();
         let store = self.store.clone();
         let now_ms = self.observed_wall_time_ms();
-        let lease_ms = self.config.claim_lease_ms;
-        let result = tokio::task::spawn_blocking(move || {
-            store.claim_due_with_recovery(now_ms, lease_ms, batch)
-        })
-        .await
-        .map_err(|_| scheduler_task_failed())?;
+        let result = tokio::task::spawn_blocking(move || store.claim_due(now_ms, batch))
+            .await
+            .map_err(|_| scheduler_task_failed())?;
         if let Some(metrics) = &self.metrics {
             metrics.observe_scheduler_claim_duration(
                 SchedulerKind::Alarm,
@@ -35,27 +32,50 @@ impl SchedulerService {
             metrics.inc_scheduler_claim(
                 SchedulerKind::Alarm,
                 match &result {
-                    Ok((jobs, _)) if jobs.is_empty() => SchedulerClaimOutcome::Empty,
+                    Ok(jobs) if jobs.is_empty() => SchedulerClaimOutcome::Empty,
                     Ok(_) => SchedulerClaimOutcome::Claimed,
                     Err(_) => SchedulerClaimOutcome::Error,
                 },
             );
-            if let Ok((_, recovered)) = &result {
-                metrics.inc_scheduler_claim_expired(SchedulerKind::Alarm, *recovered);
-            }
             if let Ok(summary) = self.store.summary(now_ms) {
                 metrics.observe_scheduler_summary(summary, now_ms);
                 self.observe_health(summary, now_ms);
             }
         }
         #[cfg(any(test, feature = "test-support"))]
-        if result.as_ref().is_ok_and(|(jobs, _)| !jobs.is_empty()) {
+        if result.as_ref().is_ok_and(|jobs| !jobs.is_empty()) {
             self.hit_fault(SchedulerFaultPoint::AfterClaimCommit);
         }
-        result.map(|(jobs, _)| jobs)
+        result
     }
 
     pub(super) async fn dispatch_one(self: Arc<Self>, job: ClaimedJob) {
+        let retry_at =
+            tokio::time::Instant::now() + Duration::from_millis(self.config.claim_lease_ms);
+        if self.clone().dispatch_alarm_attempt(job.clone()).await {
+            return;
+        }
+        tokio::time::sleep_until(retry_at).await;
+        let store = self.store.clone();
+        let now_ms = self.observed_wall_time_ms();
+        let recovered = tokio::task::spawn_blocking(move || {
+            store.finish_claim(
+                &job,
+                ClaimResult::Reschedule {
+                    due_at_ms: job.due_at_ms,
+                    retry_count: job.retry_count,
+                    last_error_code: Some("transport-timeout"),
+                },
+                now_ms,
+            )
+        })
+        .await;
+        if !matches!(recovered, Ok(Ok(_))) {
+            tracing::warn!("Alarm unknown outcome could not be recorded");
+        }
+    }
+
+    async fn dispatch_alarm_attempt(self: Arc<Self>, job: ClaimedJob) -> bool {
         let started = self.clock.monotonic_now();
         let authority = match self.authority(&job).await {
             Ok(authority) => authority,
@@ -67,9 +87,9 @@ impl SchedulerService {
                         | ErrorCode::DoIdInvalid
                 ) =>
             {
-                let _ = self.finish(job, ClaimResult::Delete).await;
+                let completed = self.finish(job, ClaimResult::Delete).await.is_ok();
                 self.observe_delivery(AlarmOutcome::Stale, 0, started);
-                return;
+                return completed;
             }
             Err(error) => {
                 tracing::warn!(
@@ -77,7 +97,7 @@ impl SchedulerService {
                     "scheduler alarm authority lookup failed"
                 );
                 self.observe_delivery(AlarmOutcome::Error, job.retry_count, started);
-                return;
+                return false;
             }
         };
         let retargeted = {
@@ -93,38 +113,35 @@ impl SchedulerService {
         };
         if !matches!(retargeted, Ok(Ok(true))) {
             self.observe_delivery(AlarmOutcome::Stale, job.retry_count, started);
-            return;
+            return matches!(retargeted, Ok(Ok(false)));
         }
         #[cfg(any(test, feature = "test-support"))]
         self.hit_fault(SchedulerFaultPoint::BeforeDispatch);
         let dispatch = self.transport.dispatch_alarm_unbounded(&job);
-        let response = match scheduler_timeout(
-            self.clock.as_ref(),
-            Duration::from_millis(self.config.dispatch_timeout_ms),
-            dispatch,
-        )
-        .await
-        {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    code = error.code().as_str(),
-                    retry_count = job.retry_count,
-                    "Durable Object alarm result is unknown; claim lease retained"
-                );
-                self.observe_delivery(AlarmOutcome::Error, job.retry_count, started);
-                return;
-            }
-            Err(()) => {
-                tracing::warn!(
-                    retry_count = job.retry_count,
-                    timeout_ms = self.config.dispatch_timeout_ms,
-                    "Durable Object alarm result is unknown; claim lease retained"
-                );
-                self.observe_delivery(AlarmOutcome::Error, job.retry_count, started);
-                return;
-            }
-        };
+        let response =
+            match tokio::time::timeout(Duration::from_millis(self.config.claim_lease_ms), dispatch)
+                .await
+            {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        code = error.code().as_str(),
+                        retry_count = job.retry_count,
+                        "Durable Object alarm result is unknown; retry required"
+                    );
+                    self.observe_delivery(AlarmOutcome::Error, job.retry_count, started);
+                    return false;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        retry_count = job.retry_count,
+                        timeout_ms = self.config.claim_lease_ms,
+                        "Durable Object alarm result is unknown; retry required"
+                    );
+                    self.observe_delivery(AlarmOutcome::Error, job.retry_count, started);
+                    return false;
+                }
+            };
         let metric_outcome = match response.outcome {
             AlarmDispatchOutcome::Success => AlarmOutcome::Success,
             AlarmDispatchOutcome::Stale => AlarmOutcome::Stale,
@@ -145,7 +162,7 @@ impl SchedulerService {
                     (response.scheduled_time_ms, response.retry_count)
                 else {
                     tracing::warn!("private alarm response omitted reschedule authority");
-                    return;
+                    return false;
                 };
                 ClaimResult::Reschedule {
                     due_at_ms,
@@ -155,7 +172,9 @@ impl SchedulerService {
                 }
             }
         };
-        match self.finish(job.clone(), result).await {
+        let result = self.finish(job.clone(), result).await;
+        let completed = result.is_ok();
+        match result {
             Ok(true) if response.outcome == AlarmDispatchOutcome::Exhausted => {
                 #[cfg(any(test, feature = "test-support"))]
                 self.hit_fault(SchedulerFaultPoint::AfterCompleteCommit);
@@ -181,6 +200,7 @@ impl SchedulerService {
             ),
         }
         self.observe_delivery(metric_outcome, metric_retry_count, started);
+        completed
     }
 
     async fn authority(
@@ -215,7 +235,7 @@ impl SchedulerService {
             .map_err(|_| scheduler_task_failed())?
     }
 
-    /// Probe one stable page of live objects and converge the due projection.
+    /// Probe one page of unresolved alarm changes and repair their scheduler entries.
     pub async fn repair_once(&self) -> Result<u32, PlatformError> {
         let after = *self
             .repair_cursor
@@ -224,7 +244,7 @@ impl SchedulerService {
         let storage = self.storage.clone();
         let batch = self.config.repair_batch;
         let candidates = tokio::task::spawn_blocking(move || {
-            DurableObjectRepository::new(&storage).alarm_repair_candidates(after, batch)
+            DurableObjectRepository::new(&storage).pending_alarm_repairs(after, batch)
         })
         .await
         .map_err(|_| scheduler_task_failed())??;
@@ -235,10 +255,10 @@ impl SchedulerService {
                 .map_err(|_| scheduler_task_failed())? = None;
             return Ok(0);
         }
-        let last = candidates.last().map(repair_cursor);
+        let last = candidates.last().map(|(object, _)| repair_cursor(object));
         let mut repaired = 0_u32;
-        for object in candidates {
-            let result = self.repair_object(object).await;
+        for (object, revision) in candidates {
+            let result = self.repair_object(object, revision).await;
             if let Some(metrics) = &self.metrics {
                 metrics.inc_alarm_repair(AlarmRepairSource::Scan, result.is_ok());
             }
@@ -269,7 +289,11 @@ impl SchedulerService {
         Ok(repaired)
     }
 
-    async fn repair_object(&self, object: DurableObjectRecord) -> Result<(), PlatformError> {
+    async fn repair_object(
+        &self,
+        object: DurableObjectRecord,
+        revision: String,
+    ) -> Result<(), PlatformError> {
         let authority = {
             let storage = self.storage.clone();
             tokio::task::spawn_blocking(move || {
@@ -301,44 +325,39 @@ impl SchedulerService {
         })??;
         #[cfg(any(test, feature = "test-support"))]
         self.hit_fault(SchedulerFaultPoint::DuringProjectionRefresh);
-        self.apply_repair(object, authority, result).await
+        self.apply_repair(object, revision, authority, result).await
     }
 
     async fn apply_repair(
         &self,
         object: DurableObjectRecord,
+        revision: String,
         authority: open_compute_storage::durable_objects::AuthorizedDurableObjectDispatch,
         result: AlarmRepairResult,
     ) -> Result<(), PlatformError> {
         let store = self.store.clone();
         let now_ms = self.observed_wall_time_ms();
         tokio::task::spawn_blocking(move || {
-            if !result.exists {
-                store.delete_object(
-                    object.namespace_resource_id,
-                    object.object_id,
-                    object.generation,
-                )?;
-                return Ok(());
-            }
-            let (Some(due_at_ms), Some(retry_count), Some(row_token)) = (
-                result.scheduled_time_ms,
-                result.retry_count,
-                result.row_token,
-            ) else {
-                return Err(scheduler_task_failed());
-            };
-            store.upsert_alarm(
-                &AlarmProjection {
+            let projection = if result.exists {
+                Some(AlarmProjection {
                     namespace_resource_id: object.namespace_resource_id,
                     object_id: object.object_id,
                     object_generation: object.generation,
-                    row_token,
-                    due_at_ms,
+                    row_token: result.row_token.ok_or_else(scheduler_task_failed)?,
+                    due_at_ms: result.scheduled_time_ms.ok_or_else(scheduler_task_failed)?,
                     target_version_id: authority.version_id,
                     execution_generation: authority.route_generation,
-                    retry_count,
-                },
+                    retry_count: result.retry_count.ok_or_else(scheduler_task_failed)?,
+                })
+            } else {
+                None
+            };
+            store.finish_alarm_repair(
+                object.namespace_resource_id,
+                object.object_id,
+                object.generation,
+                &revision,
+                projection.as_ref(),
                 now_ms,
             )
         })

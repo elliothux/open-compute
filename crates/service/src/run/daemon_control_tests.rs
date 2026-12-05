@@ -26,10 +26,10 @@ fn daemon_api_scopes_tokens_and_refreshes_only_stopped_instances() {
         instance_id: id.to_string(),
         name: Some("first".to_owned()),
         canonical_config_path: "/first.toml".to_owned(),
-        config_sha256: "00".repeat(32),
         data_path: "/first-data".to_owned(),
         object_authority: RegisteredObjectAuthority::Local,
         public_base_domain: None,
+        external_hostnames: Vec::new(),
         service_scope: ServiceScope::User,
         created_at: 1,
         autostart: false,
@@ -72,6 +72,7 @@ fn daemon_api_scopes_tokens_and_refreshes_only_stopped_instances() {
             &SecretString::new("deployer"),
             &SecretString::new("reader"),
             None,
+            &[],
         )
         .unwrap()
     );
@@ -82,6 +83,7 @@ fn daemon_api_scopes_tokens_and_refreshes_only_stopped_instances() {
             &SecretString::new("deployer"),
             &SecretString::new("reader"),
             None,
+            &[],
         )
         .unwrap()
     );
@@ -170,10 +172,10 @@ async fn cache_clean_uses_registered_live_cache_and_reports_dry_run() {
         instance_id: id.to_string(),
         name: Some("dev".to_owned()),
         canonical_config_path: temp.path().join("compute.toml").display().to_string(),
-        config_sha256: "00".repeat(32),
         data_path: temp.path().join("data").display().to_string(),
         object_authority: RegisteredObjectAuthority::Local,
         public_base_domain: None,
+        external_hostnames: Vec::new(),
         service_scope: ServiceScope::User,
         created_at: 1,
         autostart: true,

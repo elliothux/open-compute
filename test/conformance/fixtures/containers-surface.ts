@@ -49,3 +49,13 @@ export async function containersSurface(
     containerSnapshot,
   };
 }
+
+export function startBasicContainer(
+  container: NonNullable<DurableObjectState["container"]>,
+): void {
+  const options: ContainerStartupOptions = {
+    instance: "basic",
+    enableInternet: false,
+  };
+  container.start(options);
+}

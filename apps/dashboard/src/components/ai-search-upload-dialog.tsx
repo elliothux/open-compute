@@ -145,7 +145,7 @@ export function AISearchUploadDialog({
         try {
           await client!.aiSearch.namespaces.instances.items.upload(instanceId, {
             account_id: selectedInstanceId!,
-            name: namespaceName,
+            namespace: namespaceName,
             file: { file },
           });
         } catch {

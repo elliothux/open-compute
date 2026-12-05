@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, open, readdir, readFile } from "node:fs/promises";
 import { basename, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkGlibcBaseline, LINUX_GLIBC_BASELINE } from "./glibc-baseline.ts";
 import { releaseTestReport } from "./release-test-report.ts";
 import { command, repository, sha256 } from "./workerd-archive.ts";
 
@@ -210,7 +211,7 @@ export async function verifyPackageArtifact(
   directory: string,
   target: string,
   identity: ReleaseIdentity,
-): Promise<PackageReport> {
+): Promise<{ report: PackageReport; bytes: Buffer }> {
   if (!releaseTargets.some((supported) => supported === target))
     throw new Error("unsupported package target");
   const tag = `v${identity.version}`;
@@ -244,7 +245,7 @@ export async function verifyPackageArtifact(
       `${target} package report does not match the immutable release inputs`,
     );
   }
-  return report;
+  return { report, bytes };
 }
 
 export async function assembleRelease(
@@ -296,8 +297,14 @@ export async function assembleRelease(
   const artifacts = [];
   for (const target of releaseTargets) {
     const filename = `ocd-${tag}-${target}`;
-    const report = await verifyPackageArtifact(directory, target, identity);
+    const { report, bytes } = await verifyPackageArtifact(
+      directory,
+      target,
+      identity,
+    );
     const [os, arch] = target.split("-") as [string, string];
+    // Published Linux artifacts claim the baseline that install.sh enforces.
+    if (os === "linux") checkGlibcBaseline(bytes, filename);
     artifacts.push({
       target,
       os,
@@ -305,6 +312,8 @@ export async function assembleRelease(
       filename,
       bytes: report.bytes,
       sha256: report.sha256,
+      // install.sh refuses an older host before it downloads the binary.
+      ...(os === "linux" ? { glibc: LINUX_GLIBC_BASELINE } : {}),
     });
   }
 

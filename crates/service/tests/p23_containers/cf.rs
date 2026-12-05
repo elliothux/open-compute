@@ -41,14 +41,14 @@ pub(super) fn project(root: &Path) -> PathBuf {
 }
 
 pub(super) fn update_code(project: &Path) {
-    let module = project.join(".cloudflare/output/v0/workers/default/bundle/index.js");
+    let module = project.join(".cloudflare/output/v1/workers/default/bundle/index.js");
     let mut source = fs::read(&module).unwrap();
     source.extend_from_slice(b"\n// code-only revision\n");
     fs::write(module, source).unwrap();
 }
 
 pub(super) fn set_directory_capture(project: &Path, enabled: bool) {
-    let path = project.join(".cloudflare/output/v0/workers/default/worker.config.json");
+    let path = project.join(".cloudflare/output/v1/workers/default/worker.config.json");
     let mut worker: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(worker["name"], "containers-fixture");
     let flags = worker
@@ -79,7 +79,7 @@ pub(super) async fn deploy(
     named_images: [&str; 2],
 ) {
     // Change only test-owned Build Output inputs, never the maintained generated bundle.
-    let worker_path = project.join(".cloudflare/output/v0/workers/default/worker.config.json");
+    let worker_path = project.join(".cloudflare/output/v1/workers/default/worker.config.json");
     let mut worker: Value = serde_json::from_slice(&fs::read(&worker_path).unwrap()).unwrap();
     assert_eq!(worker["name"], "containers-fixture");
     assert_eq!(worker["env"]["CODE_REVISION"]["type"], "text");
@@ -87,7 +87,7 @@ pub(super) async fn deploy(
     fs::write(worker_path, serde_json::to_vec(&worker).unwrap()).unwrap();
     for name in ["containers-fixture", "containers-idle-fixture"] {
         let container_path = project.join(format!(
-            ".cloudflare/output/v0/containers/{name}/container.config.json"
+            ".cloudflare/output/v1/containers/{name}/container.config.json"
         ));
         let mut container: Value =
             serde_json::from_slice(&fs::read(&container_path).unwrap()).unwrap();
@@ -98,7 +98,7 @@ pub(super) async fn deploy(
         fs::write(container_path, serde_json::to_vec(&container).unwrap()).unwrap();
     }
     let named_path = project
-        .join(".cloudflare/output/v0/containers/containers-named-fixture/container.config.json");
+        .join(".cloudflare/output/v1/containers/containers-named-fixture/container.config.json");
     let mut named: Value = serde_json::from_slice(&fs::read(&named_path).unwrap()).unwrap();
     assert_eq!(named["name"], "containers-named-fixture");
     assert_eq!(named["schedulingPolicy"], "durable-object");

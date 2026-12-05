@@ -1,7 +1,7 @@
 //! Strict current Day1 `workerd.lock.json` schema. Obsolete fields are rejected.
 
 use crate::fsutil::{
-    MAX_LOCK_BYTES, parse_sha256_hex, read_regular_nofollow_bounded, require_absolute,
+    MAX_LOCK_BYTES, parse_sha256_hex, read_regular_file_bounded, require_absolute,
     require_regular_file,
 };
 use open_compute_core::{ErrorCode, PlatformError};
@@ -13,7 +13,6 @@ use std::path::Path;
 use url::Url;
 
 const SCHEMA_VERSION: u32 = 4;
-const TOKEN_PLACEHOLDER: &str = "__OPEN_COMPUTE_INTERNAL_TOKEN__";
 
 /// Pinned workerd release lock.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -263,12 +262,6 @@ impl RuntimeLock {
             )
         })?;
         Ok((name, target))
-    }
-
-    /// Token placeholder embedded in the packaged Cap'n Proto template.
-    #[must_use]
-    pub const fn token_placeholder() -> &'static str {
-        TOKEN_PLACEHOLDER
     }
 }
 
@@ -564,7 +557,7 @@ fn current_target_name() -> Result<&'static str, PlatformError> {
 pub fn load_runtime_lock(path: &Path) -> Result<(RuntimeLock, Vec<u8>), PlatformError> {
     require_absolute(path)?;
     require_regular_file(path)?;
-    let bytes = read_regular_nofollow_bounded(path, MAX_LOCK_BYTES)?;
+    let bytes = read_regular_file_bounded(path, MAX_LOCK_BYTES)?;
     Ok((RuntimeLock::parse(&bytes)?, bytes))
 }
 

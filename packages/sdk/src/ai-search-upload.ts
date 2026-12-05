@@ -27,7 +27,7 @@ export function uploadAiSearchItem(
     form.append("metadata", params.file.metadata);
   if (params.file.wait_for_completion !== undefined)
     form.append("wait_for_completion", String(params.file.wait_for_completion));
-  const path = [params.account_id, params.name, id].map((value) => {
+  const path = [params.account_id, params.namespace, id].map((value) => {
     if (value.length === 0 || value === "." || value === "..")
       throw new Error("invalid AI Search path segment");
     return encodeURIComponent(value);

@@ -18,24 +18,29 @@ func TestIngressClosingResponses(t *testing.T) {
 	}
 	server := &ingressServer{egress: egress}
 	for _, test := range []struct {
-		method, path, body string
-		status             int
+		method, path, body, protocol string
+		status                       int
 	}{
-		{"GET", "/unknown", "", 404},
-		{"PUT", "/unknown", "", 404},
-		{"PUT", "/egress", "invalid", 400},
-		{"PUT", "/egress", "{}", 400},
-		{"PUT", "/egress", `{"port":0}`, 400},
-		{"PUT", "/egress", `{"internet":{"enabled":false}}`, 204},
-		{"CONNECT", "/", "", 400},
+		{"GET", "/unknown", "", "", 404},
+		{"PUT", "/unknown", "", "", 404},
+		{"PUT", "/egress", "invalid", "", 400},
+		{"PUT", "/egress", "{}", "", 400},
+		{"PUT", "/egress", `{"port":0}`, "", 400},
+		{"PUT", "/egress", `{"internet":{"enabled":false}}`, "", 204},
+		{"CONNECT", "/", "", "", 400},
+		{"CONNECT", "/", "", "sctp", 400},
 	} {
-		t.Run(test.method+test.path+test.body, func(t *testing.T) {
+		t.Run(test.method+test.path+test.body+test.protocol, func(t *testing.T) {
 			provider, client := net.Pipe()
 			defer client.Close()
 			_ = client.SetDeadline(time.Now().Add(time.Second))
 			request, err := http.NewRequest(test.method, "http://sidecar"+test.path, strings.NewReader(test.body))
 			if err != nil {
 				t.Fatal(err)
+			}
+			if test.protocol != "" {
+				request.Header.Set("X-Dst-Addr", "127.0.0.1:53")
+				request.Header.Set("X-Dst-Protocol", test.protocol)
 			}
 			done := make(chan struct{})
 			go func() {

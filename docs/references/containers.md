@@ -229,10 +229,8 @@ openFiles = 1024
 前者限制快照数量，范围为 1–100000；后者限制保留字节，范围为 1–9223372036854775807。
 
 应用使用固定 cf、官方 Vite 插件和 `@cloudflare/containers`，配置方式见 [P23 标准配置](../implemented/p23-cloudflare-containers.md#51-标准配置)。
-2026-10-13，固定 `@cloudflare/config@0.23.0` 的绑定类型要求 `worker` 字段。
-仓库补丁按该 [官方配置转换器](https://github.com/cloudflare/workers-sdk/tree/main/packages/config) 的 `config.name` 比较目标 Worker。
-同 Worker 绑定省略 `script_name`；跨 Worker 绑定保留该字段，仍受官方跨 Worker 容器校验限制。
-转换回归见 `test/cf-config.test.mjs`；该补丁不增加跨 Worker 容器能力。
+cf 1.0.0-rc.7 使用的 `@cloudflare/config@1.0.0-rc.5` 要求 DO 绑定声明 `worker`。
+上传的 `script_name` 可以是当前 Worker 名称。版本响应以 `namespace_id` 标识本地 DO 命名空间。
 cf 在开发者侧构建和上传镜像。平台验证完整 OCI graph，将 tag 解析为不可变 digest，保存离线 artifact。
 SQLite 同时保存配置 digest 和有序的 layer diff IDs；最多 128 个，每个为 32 bytes。
 application create/update 只验证已准入镜像并提交 target，不导入 Engine，也不启动容器。
@@ -640,7 +638,8 @@ rollout 将 grace 0 传给 Broker；停止意图持久化，重启后继续同�
 rolling rollout 请求在 `steps` 与 `step_percentage` 中选一项，同时提供或同时省略均拒绝。
 `step_percentage` 只接受 5、10、20、25、50、100；平台将每步增量规范为累计百分比，终点为 100。
 例如 25 产生 `[25, 50, 75, 100]`，100 产生 `[100]`。
-固定 `cf@1.0.0-beta.12` 的 deploy producer 在 immediate 模式发送 `step_percentage: 100`。
+历史记录中的 `cf@1.0.0-beta.21` 在 immediate 模式发送 `step_percentage: 100`。
+[当前 rc.7 记录](../../test/conformance/fixtures/containers-cf-wire.json)覆盖的是 `full_auto`，其 `steps` 为 10% 和 100%。
 字段语义见 [Rollout create API](https://developers.cloudflare.com/api/resources/containers/subresources/applications/subresources/rollouts/methods/create/)，于 2026-10-11 核对。
 规范后的步骤仍由同一事务匹配 live target、冻结 cohort；不增加 manual 或 new_instances rollout。
 
@@ -654,10 +653,8 @@ rolling rollout 请求在 `steps` 与 `step_percentage` 中选一项，同时提
 
 ## 公开管理面与 SDK
 
-Container 管理路由由 `openapi/cloudflare-subset-manifest.json` 的 `clientObservedOperations` 登记。
-生成器将固定 cf 使用的 13 条路由投影到 `ocd capabilities --json`，并标注 `OC-CONTAINERS-MGMT-001`。
+生成器将固定 cf 使用的 13 条 Container 管理路由投影到 `ocd capabilities --json`，并标注 `OC-CONTAINERS-MGMT-001`。
 路由包含 application、账号上限、镜像准备、registry credential、rollout 与实例观察。
-这些观察路由不属于固定上游 OpenAPI 子集；不能据此声称完整 Cloudflare 管理面兼容。
-固定 `cloudflare@7.2.0` SDK 没有对应方法，生成的 facade 不提供 Container 管理方法。
-`packages/sdk/surface.json` 登记排除项；应用使用固定 cf 部署流程。
+固定 `cloudflare@7.5.0` 的生成 facade 提供已选入 OpenAPI 子集的 10 条路由。
+[SDK surface](../../packages/sdk/surface.json)登记另外 3 条只由 cf 观察的读取路由为排除项。应用使用固定 cf 部署流程。
 Dashboard 尚无独立的 Container 管理页。65 项 tenant runtime API 与上述管理面分别验收。

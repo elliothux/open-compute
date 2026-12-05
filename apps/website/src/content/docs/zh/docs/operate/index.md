@@ -14,6 +14,8 @@ ocd logs --follow
 ocd restart
 ```
 
+`ocd logs` 输出 daemon 最后 100 行日志，`--follow` 持续输出新行。Linux 读取作用域 unit 的 systemd journal。macOS 上 launchd 把 daemon 输出写入作用域根目录（`~/.open-compute` 或 `/var/lib/open-compute`）下的 `ocd.log`，目前不配置轮转。
+
 `ocd status` 报告所选 user/system 作用域的 daemon 存活状态。`ocd instances` 从控制 socket 读取实时实例状态；daemon 离线时才把显式清单项显示为 stopped。作用域锁仍被占用而控制 socket 不可用时会报错，不会误报 stopped。
 
 使用 `ocd instance start|stop|restart <id-or-name>` 独立管理已登记实例，不改变其 `autostart` 意图。`status` 与 `instances` 只选择当前用户或显式 `--system` 作用域，不接受 `--instance` 或 `--config`。
@@ -47,7 +49,7 @@ ocd upgrade --dry-run
 ocd upgrade
 ```
 
-upgrade 会先下载并验证目标，再让 staged target binary 校验所有 active 已登记 config，并在只读 SQLite snapshot 上试跑 migration，之后才替换已安装 binary。binary 与 receipt 的 digest-bound backup 会保留到 restart/readiness 成功；正常 restart 失败时自动恢复旧 release。如果中断留下 backup，后续 upgrade 会 fail closed，直到 operator 执行 `ocd upgrade --restore`。
+upgrade 会先下载并验证目标，再让 staged target binary 校验所有 active 已登记 config，并在只读 SQLite snapshot 上试跑 migration，之后才替换已安装 binary。binary 与 receipt 的 backup 会保留到 restart/readiness 成功；正常 restart 失败时自动恢复旧 release。如果中断留下 backup，后续 upgrade 会 fail closed，直到 operator 执行 `ocd upgrade --restore`。
 
 upgrade 与 uninstall 处理所选 daemon 作用域中全部显式登记。已登记 config 缺失或无效会使 `ocd.toml` fail closed，并在替换 binary 前停止；清单故意不保存可供 fallback 的身份或数据副本。`ocd uninstall` 注销这些实例后删除 receipt-owned program；未显式 purge 时保留 config 与 data。
 

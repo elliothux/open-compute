@@ -13,6 +13,7 @@ mod ai;
 mod browser;
 mod containers;
 mod extensions;
+mod external_ingress;
 mod public_gateway;
 mod scheduler;
 pub use ai::{
@@ -26,6 +27,10 @@ pub use browser::{BrowserBackendConfig, BrowserConfig, validate_cdp_url};
 pub use containers::{ContainersConfig, validate_container_socket};
 pub use extensions::{
     LocalExtensionConfig, PrivateHttpGrant, PrivateHttpServiceConfig, validate_local_extension_name,
+};
+pub use external_ingress::{
+    DaemonExternalIngressConfig, ExternalIngressConfig, ExternalOrigin, ExternalScheme,
+    validate_external_hostname,
 };
 pub use public_gateway::{
     CaddyFileConfig, DaemonGatewayConfig, GatewayDnsRecord, GatewayDnsRecordKind,
@@ -180,6 +185,9 @@ pub struct PlatformConfig {
     /// Optional public base domain assigned to this instance.
     #[serde(default)]
     pub public_gateway: Option<PublicDomainConfig>,
+    /// Optional exact hostnames delegated to this instance for external proxy origins.
+    #[serde(default)]
+    pub external_ingress: Option<ExternalIngressConfig>,
     /// Statically configured local native extensions keyed by service name.
     #[serde(default)]
     pub extensions: std::collections::BTreeMap<String, LocalExtensionConfig>,
@@ -188,12 +196,36 @@ pub struct PlatformConfig {
     pub private_services: std::collections::BTreeMap<String, PrivateHttpServiceConfig>,
 }
 
+fn platform_toml_error(source: &str) -> PlatformError {
+    if let Ok(table) = toml::from_str::<toml::Table>(source)
+        && let Some(durable_objects) = table.get("durable_objects").and_then(toml::Value::as_table)
+    {
+        let migration = match (
+            durable_objects.contains_key("disk_stop_writes_percent"),
+            durable_objects.contains_key("disk_high_watermark_percent"),
+        ) {
+            (true, true) => Some(
+                "[durable_objects] replace disk_stop_writes_percent with disk_stop_writes_free_bytes and disk_high_watermark_percent with disk_degraded_free_bytes in bytes",
+            ),
+            (true, false) => Some(
+                "[durable_objects] replace disk_stop_writes_percent with disk_stop_writes_free_bytes in bytes",
+            ),
+            (false, true) => Some(
+                "[durable_objects] replace disk_high_watermark_percent with disk_degraded_free_bytes in bytes",
+            ),
+            (false, false) => None,
+        };
+        if let Some(message) = migration {
+            return PlatformError::new(ErrorCode::ConfigParseFailed, message);
+        }
+    }
+    PlatformError::new(ErrorCode::ConfigParseFailed, "invalid platform config TOML")
+}
+
 impl PlatformConfig {
     /// Parse TOML without resolving secrets or reading the environment.
     pub fn from_toml_str(toml: &str) -> Result<Self, PlatformError> {
-        let mut config: Self = toml::from_str(toml).map_err(|_| {
-            PlatformError::new(ErrorCode::ConfigParseFailed, "invalid platform config TOML")
-        })?;
+        let mut config: Self = toml::from_str(toml).map_err(|_| platform_toml_error(toml))?;
         if let Some(gateway) = &mut config.public_gateway {
             gateway.normalize()?;
         }
@@ -206,9 +238,7 @@ impl PlatformConfig {
     /// Parse TOML, resolve every host path against `config_base`, then validate.
     pub fn from_toml_str_at(toml: &str, config_base: &Path) -> Result<Self, PlatformError> {
         require_absolute(config_base, "config_base")?;
-        let mut config: Self = toml::from_str(toml).map_err(|_| {
-            PlatformError::new(ErrorCode::ConfigParseFailed, "invalid platform config TOML")
-        })?;
+        let mut config: Self = toml::from_str(toml).map_err(|_| platform_toml_error(toml))?;
         if let Some(gateway) = &mut config.public_gateway {
             gateway.normalize()?;
         }
@@ -259,6 +289,20 @@ impl PlatformConfig {
         self.dashboard.validate();
         if let Some(gateway) = &self.public_gateway {
             gateway.validate()?;
+        }
+        if let Some(external) = &self.external_ingress {
+            external.validate()?;
+            if let Some(gateway) = &self.public_gateway
+                && external.hostnames.iter().any(|hostname| {
+                    hostname == &gateway.base_domain
+                        || hostname.ends_with(&format!(".{}", gateway.base_domain))
+                })
+            {
+                return Err(PlatformError::new(
+                    ErrorCode::ConfigInvalid,
+                    "external hostnames cannot use the managed public base domain",
+                ));
+            }
         }
         if self.extensions.len() > 64 {
             return Err(PlatformError::new(
@@ -342,6 +386,7 @@ impl PlatformConfig {
             scheduler: SchedulerConfig::default(),
             dashboard: DashboardConfig::default(),
             public_gateway: None,
+            external_ingress: None,
             extensions: std::collections::BTreeMap::new(),
             private_services: std::collections::BTreeMap::new(),
         }

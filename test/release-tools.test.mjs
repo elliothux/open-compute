@@ -29,6 +29,11 @@ import {
   workspaceVersion,
 } from "../scripts/assemble-release.ts";
 import { loadCaddyPin, prepareCaddy } from "../scripts/caddy-archive.ts";
+import {
+  checkGlibcBaseline,
+  elfLinkage,
+  LINUX_GLIBC_BASELINE,
+} from "../scripts/glibc-baseline.ts";
 import { verifyReleaseExecutable } from "../scripts/verify-release-executable.ts";
 import { verifyReleasePackage } from "../scripts/verify-release-package.ts";
 import {
@@ -71,6 +76,134 @@ const cargoConfigPath = fileURLToPath(
 async function writeTestCommand(directory, name, source) {
   await writeFile(join(directory, name), source, { mode: 0o755 });
 }
+
+async function parseWorkflow(path) {
+  const { stdout } = await execFileAsync("bun", [
+    "-e",
+    "console.log(JSON.stringify(Bun.YAML.parse(await Bun.file(process.argv[1]).text())))",
+    path,
+  ]);
+  return JSON.parse(stdout);
+}
+
+test("CI and release workflow YAML, dependencies and Bash commands remain valid without schedules", async () => {
+  for (const name of await readdir(
+    new URL("../.github/workflows/", import.meta.url),
+  )) {
+    if (!name.endsWith(".yml")) continue;
+    const workflow = await parseWorkflow(
+      fileURLToPath(new URL(`../.github/workflows/${name}`, import.meta.url)),
+    );
+    assert.equal(workflow.on.schedule, undefined, name);
+    for (const [id, job] of Object.entries(workflow.jobs)) {
+      for (const need of [job.needs ?? []].flat())
+        assert.ok(workflow.jobs[need], `${name}: ${id} needs ${need}`);
+      for (const step of job.steps ?? []) {
+        if (step.run && (!step.shell || step.shell.startsWith("bash")))
+          await execFileAsync("bash", ["-n", "-c", step.run]);
+      }
+    }
+  }
+});
+
+test("affected product command preserves unions through egress and isolated Containers wrappers", async () => {
+  const workflow = await parseWorkflow(ciWorkflowPath);
+  const ci = await readFile(ciWorkflowPath, "utf8");
+  assert.doesNotMatch(
+    ci,
+    /gate\.py --workspace|test\/coverage\.sh|scripts\/package-release\.sh|packages\/sdk\/scripts\/inspect-package\.ts|install-upgrade-fixture/,
+  );
+  const release = await parseWorkflow(releaseWorkflowPath);
+  for (const name of [
+    "coverage",
+    "package",
+    "install-lifecycle",
+    "sdk-package",
+    "stress",
+    "gateway-caddy-module",
+    "ai-search-qualification",
+    "s3-provider-qualification",
+  ])
+    assert.ok(release.jobs.assemble.needs.includes(name), name);
+  const step = workflow.jobs["product-gates"].steps.find(
+    (entry) => entry.name === "Run affected product Gates",
+  );
+  const root = await mkdtemp(join(tmpdir(), "oc-ci-products-"));
+  try {
+    await mkdir(join(root, "test/containers-fixture"), { recursive: true });
+    const recorder = `#!${process.execPath}
+require('node:fs').appendFileSync(process.env.CI_COMMAND_LOG, JSON.stringify({name: require('node:path').basename(process.argv[1]), args: process.argv.slice(2), sudo: process.env.OPEN_COMPUTE_EGRESS_FIXTURE_ALLOW_SUDO}) + '\\n');
+`;
+    for (const name of [
+      "test/gate.py",
+      "test/test-p0-2-egress-linux.sh",
+      "cargo",
+    ])
+      await writeTestCommand(root, name, recorder);
+    await writeTestCommand(
+      root,
+      "test/containers-fixture/with-ci-linux-engine.sh",
+      `#!/bin/bash
+set -eu
+while [[ "$1" != --command ]]; do shift; done
+shift
+exec env -i PATH="$PATH" CI_COMMAND_LOG="$CI_COMMAND_LOG" "$@"
+`,
+    );
+    for (const targets of [
+      "r2 contract",
+      "workers contract",
+      "containers contract",
+      "workers containers contract",
+    ]) {
+      const log = join(root, "commands.jsonl");
+      await writeFile(log, "");
+      await execFileAsync(
+        "bash",
+        [
+          "-c",
+          step.run.replace(
+            "${{ steps.container-images.outputs.directory }}",
+            join(root, "images"),
+          ),
+        ],
+        {
+          cwd: root,
+          env: {
+            PATH: `${root}:${process.env.PATH}`,
+            GATE_TARGETS: targets,
+            CI_COMMAND_LOG: log,
+          },
+        },
+      );
+      const calls = (await readFile(log, "utf8"))
+        .trim()
+        .split("\n")
+        .map(JSON.parse);
+      assert.equal(calls.length, targets.includes("containers") ? 2 : 1);
+      if (calls.length === 2)
+        assert.deepEqual(calls[0].args, [
+          "build",
+          "--locked",
+          "-p",
+          "open-compute-service",
+          "--bin",
+          "ocd",
+          "--features",
+          "test-support",
+        ]);
+      assert.deepEqual(calls.at(-1), {
+        name: targets.includes("workers")
+          ? "test-p0-2-egress-linux.sh"
+          : "gate.py",
+        args: [...targets.split(" "), "--keep-going", "--jobs", "2"],
+        ...(targets.includes("workers") ? { sudo: "1" } : {}),
+      });
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 async function writeTargetCommands(directory) {
   await writeTestCommand(
@@ -227,13 +360,14 @@ test("release qualification and local Docker diagnostic keep their exact boundar
     ),
     "utf8",
   );
+  assert.doesNotMatch(
+    setup,
+    /mr-boxington|rust-cache-backend|MBX_|settings set|github-cache-mode/,
+  );
   assert.match(
     setup,
-    /backend: \$\{\{ inputs\.llvm-cov == 'true' && 'local' \|\| inputs\.rust-cache-backend \}\}/,
+    /name: Cache Cargo downloads[\s\S]*?key: \$\{\{ runner\.os \}\}-cargo-downloads-/,
   );
-  assert.match(setup, /rust-cache-backend:\n[\s\S]*?default: github/);
-  assert.match(setup, /github-cache-mode: target/);
-  assert.doesNotMatch(setup, /isolate-objects-cache|MBX_CACHE_DIR/);
   const recovery = await readFile(recoveryWorkflowPath, "utf8");
   const ci = await readFile(ciWorkflowPath, "utf8");
   const localDryRun = await readFile(localDryRunPath, "utf8");
@@ -246,7 +380,10 @@ test("release qualification and local Docker diagnostic keep their exact boundar
   await execFileAsync("bash", ["-n", localDryRunPath]);
   assert.equal(
     cargoConfig,
-    '[env]\nTESSERACT_RS_CACHE_DIR = { value = "share/xberg-tesseract-cache", relative = true, force = true }\n',
+    '[env]\nTESSERACT_RS_CACHE_DIR = { value = "share/xberg-tesseract-cache", relative = true, force = true }\n' +
+      "# SQLite's default memory statistics take a process-wide mutex on every\n" +
+      "# allocation; parallel connections parsing the control schema serialize on it.\n" +
+      'LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"\n',
   );
   assert.match(
     workflow,
@@ -257,19 +394,16 @@ test("release qualification and local Docker diagnostic keep their exact boundar
     /release_head="\$\(git rev-parse refs\/remotes\/origin\/release\)"[\s\S]*?if \[ "\$GITHUB_SHA" != "\$release_head" \]/,
   );
   assert.doesNotMatch(workflow, /merge-base --is-ancestor "\$GITHUB_SHA"/);
-  assert.match(workflow, /^cache-mode: read$/m);
+  assert.doesNotMatch(workflow, /^cache-mode:/m);
   assert.match(
     workflow,
-    /  coverage:\n    needs: \[failfast, fixture-images, package\]\n/,
+    /  coverage-shards:\n    needs: \[failfast, fixture-images\]\n/,
   );
   assert.match(
     workflow,
-    /name: Enforce 90 percent Rust line coverage\n\s+env:\n\s+CARGO_BUILD_JOBS: "2"\n\s+OPEN_COMPUTE_COVERAGE_HTML: "0"\n\s+run: \|\n\s+bash test\/containers-fixture\/with-ci-linux-engine\.sh[\s\S]*?--command \.\/test\/coverage\.sh --jobs 2/,
+    /name: Collect Rust coverage shard[\s\S]*?OPEN_COMPUTE_COVERAGE_IMAGES:[\s\S]*?OPEN_COMPUTE_EGRESS_FIXTURE_ALLOW_SUDO: "1"[\s\S]*?run: \.\/test\/coverage\.sh --shard \$\{\{ matrix\.shard \}\}\/6 --jobs 2/,
   );
-  assert.match(
-    workflow,
-    /  integration:\n    needs: \[failfast, fixture-images, package\]\n/,
-  );
+  assert.doesNotMatch(workflow, /\n  integration:/);
   assert.match(
     workflow,
     /  sdk-package:\n    # Build the SDK tarball once[\s\S]*?needs: failfast\n/,
@@ -287,23 +421,23 @@ test("release qualification and local Docker diagnostic keep their exact boundar
   }
   for (const command of [
     "./test/check-rust-clippy.sh",
-    "mbx check --workspace --no-default-features",
-    "mbx +1.98.0 check --workspace --all-targets",
+    "cargo check --workspace --no-default-features",
+    "cargo +1.100.1 check --workspace --all-targets",
     "./test/check-production.py",
   ]) {
     assert.equal(ci.split(command).length - 1, 1);
   }
   assert.match(
-    ci,
+    workflow,
     /  s3-provider-qualification:\n[\s\S]*?environment: s3-provider-qualification[\s\S]*?OPEN_COMPUTE_TEST_R2_S3_ACCESS_KEY_ID: \$\{\{ secrets\.OPEN_COMPUTE_TEST_R2_S3_ACCESS_KEY_ID \}\}[\s\S]*?\.\/test\/gate\.py s3-provider-qualification --jobs 1/,
   );
-  assert.match(
+  assert.doesNotMatch(
     ci,
-    /test "\$\{\{ needs\.s3-provider-qualification\.result \}\}" = success/,
+    /\n  (?:s3-provider-qualification|ai-search-qualification|gateway-caddy-module):/,
   );
   assert.match(
     workflow,
-    /Fetch locked crates for offline packaged-binary tests\n\s+run: mbx fetch --locked/,
+    /Fetch locked crates for offline packaged-binary tests\n\s+run: cargo fetch --locked/,
   );
   assert.doesNotMatch(workflow, /v3-release-|actions\/cache\/save@/);
   const rustSetup = await readFile(
@@ -313,48 +447,38 @@ test("release qualification and local Docker diagnostic keep their exact boundar
     ),
     "utf8",
   );
-  assert.match(rustSetup, /jdx\/mr-boxington-action@v1/);
-  assert.match(rustSetup, /github-cache-mode: target/);
-  assert.match(
-    rustSetup,
-    /uses: jdx\/mr-boxington-action@v1\n\s+env:\n\s+MBX_BUILD_SCRIPT_EXECUTION: "0"\n\s+MBX_TARGET_VIEWS: "0"\n\s+MBX_RESTORE_HARDLINK: "0"/,
+  assert.match(rustSetup, /toolchain: 1\.100\.1/);
+  assert.doesNotMatch(
+    workflow + ci + rustSetup + localDryRunDockerfile,
+    /\bmbx\b|MBX_|mr-boxington/,
   );
-  assert.match(
-    rustSetup,
-    /cache-key-suffix: \$\{\{ github\.job \}\}-\$\{\{ matrix\.suite \|\| 'build' \}\}/,
-  );
-  assert.match(rustSetup, /version: 1\.22\.0/);
+  // Dependency artifacts come from one pinned rust-cache; failed builds never save half-built targets.
+  assert.match(rustSetup, /uses: Swatinem\/rust-cache@v2\.9\.3/);
   assert.doesNotMatch(
     workflow + ci + rustSetup,
-    /Swatinem\/rust-cache|sccache|rust-cache-key|rust-cache-save/,
+    /cache-on-failure|rust-cache-save/,
   );
   assert.match(
     workflow,
-    /unset CARGO_TARGET_DIR[\s\S]*?OPEN_COMPUTE_TEST_OCD="\$destination"[\s\S]*?OPEN_COMPUTE_PACKAGE_GATE_USER_ROOT=1[\s\S]*?\.\/test\/gate\.py single-binary --jobs 1/,
+    /candidate="\$RUNNER_TEMP\/candidate\/ocd-\$RELEASE_TAG-\$RELEASE_TARGET"[\s\S]*?OPEN_COMPUTE_TEST_OCD="\$candidate"[\s\S]*?OPEN_COMPUTE_PACKAGE_GATE_USER_ROOT=1[\s\S]*?\.\/test\/gate\.py single-binary --jobs 1/,
   );
   assert.match(workflow, /path: \.temp\/release-target\/cargo-timings\//);
   assert.match(
     workflow,
-    /name: unverified-native-build-\$\{\{ matrix\.target \}\}[\s\S]*?\.temp\/dashboard-e2e[\s\S]*?\.temp\/dashboard-server[\s\S]*?apps\/dashboard\/test-results/,
+    /name: package-gate-\$\{\{ matrix\.target \}\}[\s\S]*?\.temp\/dashboard-e2e[\s\S]*?\.temp\/dashboard-server[\s\S]*?apps\/dashboard\/test-results/,
   );
-  assert.equal(workflow.match(/--workspace-final/g)?.length, 1);
-  const finalGuard = await readFile(
-    new URL("./containers-fixture/diagnostic-inputs.py", import.meta.url),
+  const coverage = await readFile(
+    new URL("./coverage.sh", import.meta.url),
     "utf8",
   );
-  assert.match(
-    finalGuard,
-    /'\.\/test\/test-p0-2-egress-linux\.sh', '--workspace', '--final', '--jobs', '2'/,
-  );
+  assert.match(coverage, /test-p0-2-egress-linux\.sh --workspace/);
+  assert.match(coverage, /minimum_lines=90\.00/);
   assert.match(
     workflow,
-    /  integration:\n[\s\S]*?CARGO_INCREMENTAL: "0"\n\s+CARGO_PROFILE_DEV_DEBUG: line-tables-only\n\s+CARGO_PROFILE_TEST_DEBUG: line-tables-only/,
+    /  coverage-shards:\n[\s\S]*?CARGO_INCREMENTAL: "0"\n\s+CARGO_PROFILE_DEV_DEBUG: line-tables-only\n\s+CARGO_PROFILE_TEST_DEBUG: line-tables-only/,
   );
-  assert.match(
-    workflow,
-    /browser-fixture: "true"\n\s+rust-cache-backend: local/,
-  );
-  assert.doesNotMatch(workflow, /test-p0-2-egress-linux\.sh p0-2 --jobs 2/);
+  assert.match(workflow, /browser-fixture: "true"/);
+  assert.doesNotMatch(workflow, /test-p0-2-egress-linux\.sh workers --jobs 2/);
   for (const source of [workflow]) {
     assert.match(
       source,
@@ -386,7 +510,7 @@ test("release qualification and local Docker diagnostic keep their exact boundar
   );
   assert.match(
     localDryRun,
-    /export RUSTFLAGS='-D warnings'[\s\S]*?export CARGO_NET_OFFLINE=true[\s\S]*?mbx fetch --locked --offline[\s\S]*?bun test\/conformance\/check\.ts --case baseline-identity[\s\S]*?node --test test\/release-tools\.test\.mjs/,
+    /export RUSTFLAGS='-D warnings'[\s\S]*?export CARGO_NET_OFFLINE=true[\s\S]*?cargo fetch --locked --offline[\s\S]*?bun test\/conformance\/check\.ts --case baseline-identity[\s\S]*?node --test test\/release-tools\.test\.mjs/,
   );
   assert.match(
     localDryRun,
@@ -440,7 +564,7 @@ test("release qualification and local Docker diagnostic keep their exact boundar
   );
   assert.doesNotMatch(localDryRun, /test -[nz] "\$\(git status/);
   assert.deepEqual(localDryRunDockerfile.match(/^FROM .*$/gm), [
-    "FROM rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922 AS rust",
+    "FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS rust",
     "FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4 AS bun",
     "FROM node:26.8.1-bookworm-slim@sha256:367679cf9792759492a486e4aa4b421764d71a9546a6dae8aab81a99eb797b3e AS node",
     "FROM mcr.microsoft.com/playwright:v1.63.0-noble@sha256:eff16c30e6f3f4af0a03fa4b706120d5e9b0891c344a27d64559aff5900a4a27",
@@ -476,30 +600,94 @@ test("release qualification and local Docker diagnostic keep their exact boundar
   assert.doesNotMatch(workflow, /tolerate-republish/);
 });
 
-test("Linux qualification reuses same-run packages without a dependency cycle or debug Broker build", async () => {
+test("coverage starts beside packages and builds only its Containers broker from source", async () => {
   const workflow = await readFile(releaseWorkflowPath, "utf8");
-  for (const name of ["coverage", "integration"]) {
-    const job = workflow.split(`\n  ${name}:`)[1].split(/\n  [a-z][a-z-]*:/)[0];
-    assert.match(job, /needs: \[failfast, fixture-images, package\]/);
-    assert.match(
-      job,
-      /actions\/download-artifact@v8\n\s+with:\n\s+name: release-linux-x64/,
-    );
-    assert.match(
-      job,
-      /bun scripts\/verify-release-package\.ts "\$RUNNER_TEMP\/release-broker"/,
-    );
-    assert.match(
-      job,
-      /--binary "\$RUNNER_TEMP\/release-broker\/ocd-\$\{\{ needs\.failfast\.outputs\.tag \}\}-linux-x64"/,
-    );
-    assert.doesNotMatch(job, /mbx build|target\/debug\/ocd|run-id:/);
-  }
+  const job = workflow
+    .split("\n  coverage-shards:")[1]
+    .split(/\n  [a-z][a-z-]*:/)[0];
+  assert.match(job, /needs: \[failfast, fixture-images\]/);
+  assert.doesNotMatch(
+    job,
+    /needs\.package|release-broker|name: release-linux-x64/,
+  );
+  assert.match(job, /inputs.target == 'linux-x64'/);
+  assert.ok(
+    job.indexOf("name: Verify candidate fixture provenance") <
+      job.indexOf("uses: .\/.github/actions/prepare-container-fixture-images"),
+  );
+  assert.deepEqual(job.match(/run-id: .*/g), [
+    "run-id: ${{ inputs.fixture-run-id }}",
+  ]);
+  const coverage = await readFile(
+    new URL("./coverage.sh", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    coverage,
+    /cargo test --locked --offline --all-features --no-run --workspace --all-targets/,
+  );
+  assert.match(coverage, /--binary "\$CARGO_TARGET_DIR\/debug\/ocd"/);
+  assert.match(
+    coverage,
+    /"containers" not in json.load\(sys.stdin\)\["targets"\]/,
+  );
+  assert.ok(
+    coverage.indexOf('eval "$coverage_env"') <
+      coverage.indexOf("cargo test --locked"),
+  );
+  assert.match(job, /zstd -T0/);
+  assert.match(workflow, /tar --use-compress-program=zstd -xf/);
   const packageJob = workflow
-    .split("\n  package:")[1]
-    .split("\n  install-lifecycle:")[0];
+    .split("\n  package-other:")[1]
+    .split("\n  package-linux-x64:")[0];
   assert.match(packageJob, /needs: \[failfast, fixture-images\]/);
   assert.doesNotMatch(packageJob, /needs:.*(?:coverage|integration)/);
+});
+
+test("Cargo-heavy jobs opt into the pinned compiler cache and report statistics", async () => {
+  const setup = await readFile(
+    new URL(
+      "../.github/actions/setup-open-compute/action.yml",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  assert.match(setup, /mozilla-actions\/sccache-action@v0\.0\.11/);
+  for (const setting of [
+    "SCCACHE_GHA_ENABLED=true",
+    "RUSTC_WRAPPER=sccache",
+    "CARGO_INCREMENTAL=0",
+  ])
+    assert.ok(setup.includes(setting));
+  assert.match(
+    setup,
+    /SCCACHE_GHA_ENABLED=true SCCACHE_IDLE_TIMEOUT=0 sccache --start-server/,
+  );
+  for (const [file, jobs] of [
+    [
+      releaseWorkflowPath,
+      [
+        "coverage-shards",
+        "package-other",
+        "upgrade-driver",
+        "package-gate-other",
+      ],
+    ],
+    [
+      new URL("../.github/workflows/ci.yml", import.meta.url),
+      ["checks", "product-gates"],
+    ],
+  ]) {
+    const workflow = await readFile(file, "utf8");
+    for (const name of jobs) {
+      const body = workflow
+        .split(`\n  ${name}:`)[1]
+        .split(/\n  [a-z][a-z-]*:/)[0];
+      assert.match(body, /sccache: "true"/);
+      assert.match(body, /if: always\(\) && env.RUSTC_WRAPPER == 'sccache'/);
+      assert.match(body, /sccache --show-stats/);
+    }
+  }
 });
 
 test("recovery rebuilds the stress index without accepting failed or unknown results", async () => {
@@ -511,10 +699,16 @@ test("recovery rebuilds the stress index without accepting failed or unknown res
     "coverage",
     "sdk-package",
     "stress",
-    "integration (linux)",
+    "gateway-caddy-module",
+    "ai-search-qualification",
+    "s3-provider-qualification",
     "package (macos)",
     "package (arm64)",
     "package (x64)",
+    ...["macos", "arm64", "x64"].flatMap((target) => [
+      `package-gate (${target})`,
+      `upgrade-driver (${target})`,
+    ]),
     ...Array.from({ length: 5 }, (_, index) => `install-lifecycle (${index})`),
   ];
   const jobs = names.map((name, databaseId) => ({
@@ -624,6 +818,15 @@ test("release assembly requires and describes the exact three native executables
     workerd: "v1.20260830.1",
     workerdLockSha256: "a".repeat(64),
   };
+  const upstreamLock = JSON.parse(
+    await readFile(
+      new URL(
+        "../openapi/upstream/cloudflare-openapi.lock.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
   const sdkReport = {
     schemaVersion: 1,
     package: "@open-compute/sdk",
@@ -633,7 +836,7 @@ test("release assembly requires and describes the exact three native executables
     tarballIntegrity: "sha512-cdkovenkZmV2ZGVk",
     surfaceDigest: "c".repeat(64),
     openapiRevision: "d".repeat(40),
-    cloudflareSdkVersion: "7.2.0",
+    cloudflareSdkVersion: upstreamLock.cloudflareSdk.version,
     files: ["package/package.json"],
   };
   assert.deepEqual(parseSdkPackageReport(sdkReport), sdkReport);
@@ -644,7 +847,9 @@ test("release assembly requires and describes the exact three native executables
   try {
     for (const target of releaseTargets) {
       const filename = `ocd-v1.2.3-${target}`;
-      const bytes = Buffer.from(`native-${target}`);
+      const bytes = target.startsWith("linux-")
+        ? syntheticElf(["libc.so.6"], [["libc.so.6", ["GLIBC_2.34"]]])
+        : Buffer.from(`native-${target}`);
       await writeFile(join(root, filename), bytes);
       await writeFile(
         join(root, `release-report-${target}.json`),
@@ -661,7 +866,7 @@ test("release assembly requires and describes the exact three native executables
     await createReleaseEvidence(
       evidenceDirectory,
       identity,
-      sha256(Buffer.from("native-linux-x64")),
+      sha256(await readFile(join(root, "ocd-v1.2.3-linux-x64"))),
     );
     const badReportPath = join(root, "release-report-linux-x64.json");
     const badReport = JSON.parse(await readFile(badReportPath, "utf8"));
@@ -672,6 +877,27 @@ test("release assembly requires and describes the exact three native executables
       /does not match/,
     );
     badReport.revision = identity.revision;
+    await writeFile(badReportPath, JSON.stringify(badReport));
+    const linuxBinary = join(root, "ocd-v1.2.3-linux-x64");
+    const baselineBytes = await readFile(linuxBinary);
+    const newerGlibc = syntheticElf(
+      ["libc.so.6"],
+      [["libc.so.6", ["GLIBC_2.38"]]],
+    );
+    await writeFile(linuxBinary, newerGlibc);
+    await writeFile(
+      badReportPath,
+      JSON.stringify({
+        ...badReport,
+        bytes: newerGlibc.length,
+        sha256: sha256(newerGlibc),
+      }),
+    );
+    await assert.rejects(
+      assembleRelease(root, "v1.2.3", identity, sdkReport, evidenceDirectory),
+      /GLIBC_2\.38/,
+    );
+    await writeFile(linuxBinary, baselineBytes);
     await writeFile(badReportPath, JSON.stringify(badReport));
     await assembleRelease(
       root,
@@ -704,11 +930,15 @@ test("release assembly requires and describes the exact three native executables
       tarballIntegrity: "sha512-cdkovenkZmV2ZGVk",
       surfaceDigest: "c".repeat(64),
       openapiRevision: "d".repeat(40),
-      cloudflareSdkVersion: "7.2.0",
+      cloudflareSdkVersion: upstreamLock.cloudflareSdk.version,
     });
     assert.deepEqual(
-      manifest.artifacts.map((artifact) => artifact.target),
-      releaseTargets,
+      manifest.artifacts.map((artifact) => [artifact.target, artifact.glibc]),
+      [
+        ["darwin-arm64", undefined],
+        ["linux-arm64", "2.34"],
+        ["linux-x64", "2.34"],
+      ],
     );
     const checksums = await readFile(join(root, "SHA256SUMS"), "utf8");
     assert.equal(checksums.trim().split("\n").length, 6);
@@ -1064,7 +1294,6 @@ test("default non-root install owns one user prefix and configures PATH", async 
           {
             schema_version: 1,
             version: "1.2.3",
-            sha256: sha256(binary),
             target,
             binary_path: destination,
             method: "install.sh",
@@ -1096,7 +1325,7 @@ test("installation qualification is a mandatory publication dependency", async (
   );
   assert.match(
     workflow,
-    /  install-lifecycle:\n    needs: \[failfast, package\]/,
+    /  install-lifecycle:\n    needs: \[failfast, package, upgrade-driver\]/,
   );
   for (const name of [
     "ubuntu-24-x64",
@@ -1110,11 +1339,11 @@ test("installation qualification is a mandatory publication dependency", async (
   assert.match(workflow, /for scope in user system/);
   assert.match(
     ci,
-    /mbx test --locked -p open-compute-service --lib service_manager::tests/,
+    /cargo test --locked -p open-compute-service --lib service_manager::tests/,
   );
   const recovery = await readFile(recoveryWorkflowPath, "utf8");
   assert.match(recovery, /startswith\("install-lifecycle \("\)/);
-  assert.match(recovery, /length == 13 and all\(\.conclusion == "success"\)/);
+  assert.match(recovery, /length == 21 and all\(\.conclusion == "success"\)/);
   await execFileAsync(
     "python3",
     ["-B", "-m", "unittest", "discover", "-s", "test/install-lifecycle"],
@@ -1139,22 +1368,40 @@ test("manual native qualification preserves immutable inputs and cannot publish"
     actions: "read",
   });
   assert.deepEqual(workflow.permissions, { contents: "read", actions: "read" });
-  for (const name of ["package", "install-lifecycle"]) {
-    const matrices = [
-      ...workflow.jobs[name].strategy.matrix.include.matchAll(/'([\[{].*?)'/g),
-    ].map((match) => JSON.parse(match[1]));
-    assert.equal(matrices.length, 3);
-    assert.deepEqual(
-      matrices[0].map((item) => item.target),
+  const packageMatrices = [
+    ...workflow.jobs["package-other"].strategy.matrix.include.matchAll(
+      /'([\[{].*?)'/g,
+    ),
+  ].map((match) => JSON.parse(match[1]));
+  assert.deepEqual(
+    packageMatrices.map((matrix) => matrix.map((item) => item.target)),
+    [["darwin-arm64"], ["darwin-arm64", "linux-arm64"]],
+  );
+  assert.deepEqual(workflow.jobs["package-linux-x64"].strategy.matrix.include, [
+    { target: "linux-x64", os: "ubuntu-24.04" },
+  ]);
+  const installMatrices = [
+    ...workflow.jobs["install-lifecycle"].strategy.matrix.include.matchAll(
+      /'([\[{].*?)'/g,
+    ),
+  ].map((match) => JSON.parse(match[1]));
+  assert.deepEqual(
+    installMatrices.map((matrix) => matrix.map((item) => item.target)),
+    [
       ["darwin-arm64"],
-    );
-    assert.deepEqual(
-      matrices[1].map((item) => item.target),
-      name === "package" ? ["linux-x64"] : ["linux-x64", "linux-x64"],
-    );
-    assert.equal(matrices[2].length, name === "package" ? 3 : 5);
-  }
-  for (const name of ["package", "install-lifecycle", "stress"]) {
+      ["linux-x64", "linux-x64"],
+      ["linux-x64", "linux-arm64", "linux-x64", "linux-arm64", "darwin-arm64"],
+    ],
+  );
+  for (const name of [
+    "package-other",
+    "package-linux-x64",
+    "install-lifecycle",
+    "stress",
+    "upgrade-driver",
+    "package-gate-other",
+    "package-gate-linux-x64",
+  ]) {
     const job = workflow.jobs[name];
     assert.match(job.if, /always\(\) && !cancelled\(\)/);
     assert.equal(
@@ -1162,8 +1409,22 @@ test("manual native qualification preserves immutable inputs and cannot publish"
       "${{ inputs.candidate-revision || github.sha }}",
     );
   }
-  const step = workflow.jobs.package.steps.find(
+  const step = workflow.jobs["package-other"].steps.find(
     (step) => step.id === "candidate",
+  );
+  const coverageSteps = workflow.jobs["coverage-shards"].steps;
+  assert.deepEqual(
+    coverageSteps.find((step) => step.id === "candidate"),
+    step,
+  );
+  assert.ok(
+    coverageSteps.indexOf(
+      coverageSteps.find((step) => step.id === "candidate"),
+    ) <
+      coverageSteps.findIndex(
+        (step) =>
+          step.uses === "./.github/actions/prepare-container-fixture-images",
+      ),
   );
   const check = new (Object.getPrototypeOf(async function () {}).constructor)(
     "github",
@@ -1357,7 +1618,7 @@ test("native ARM fixture provenance binds the exact source, tree and workflow", 
     ).run,
   );
   const consumer = extract(
-    release.jobs.package.steps.find(
+    release.jobs["package-other"].steps.find(
       (step) =>
         step.name ===
         "Verify reused native fixture graphs against candidate sources",
@@ -1454,6 +1715,400 @@ test("native ARM fixture provenance binds the exact source, tree and workflow", 
     await symlink(join(root, "other"), path);
     await writeFile(join(root, "other"), JSON.stringify(valid));
     await assert.rejects(run(consumer));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("release coverage partitions start independently and publish waits for their merged result", async () => {
+  const { jobs } = await parseWorkflow(releaseWorkflowPath);
+  const shards = jobs["coverage-shards"];
+  assert.deepEqual(shards.strategy.matrix.shard, [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(shards.needs, ["failfast", "fixture-images"]);
+  assert.equal(jobs.coverage.needs, "coverage-shards");
+  assert.deepEqual(
+    jobs["package-linux-x64"].steps,
+    jobs["package-other"].steps,
+  );
+  assert.deepEqual(jobs.package.needs, [
+    "failfast",
+    "package-linux-x64",
+    "package-other",
+  ]);
+  for (const name of ["install-lifecycle", "stress", "assemble"])
+    assert.ok(jobs[name].needs.includes("package"));
+  assert.ok(jobs.publish.needs.includes("coverage"));
+  assert.match(
+    jobs.coverage.steps.find((step) => step.run?.includes("coverage.sh merge"))
+      .run,
+    /coverage-inputs\/\*\/run-\*/,
+  );
+  assert.ok(
+    jobs["package-other"].if.includes("inputs.target == 'darwin-arm64'"),
+  );
+  assert.ok(
+    jobs["package-linux-x64"].if.includes("inputs.target == 'linux-x64'"),
+  );
+});
+
+test("package uploads unblock qualification while native gates still block assembly", async () => {
+  const { jobs } = await parseWorkflow(releaseWorkflowPath);
+  const packages = jobs["package-other"].steps;
+  assert.equal(packages.at(-1).with.name, "release-${{ matrix.target }}");
+  assert.doesNotMatch(
+    JSON.stringify(packages),
+    /install-upgrade-fixture|gate.py single-binary|run-e2e/,
+  );
+  assert.equal(jobs["upgrade-driver"].needs, "failfast");
+  assert.deepEqual(jobs["install-lifecycle"].needs, [
+    "failfast",
+    "package",
+    "upgrade-driver",
+  ]);
+  assert.match(
+    jobs["install-lifecycle"].if,
+    /needs.upgrade-driver.result == 'success'/,
+  );
+  assert.deepEqual(jobs.stress.needs, ["failfast", "package"]);
+  for (const suffix of ["other", "linux-x64"]) {
+    const name = `package-gate-${suffix}`;
+    const gate = jobs[name];
+    assert.equal(gate.needs, `package-${suffix}`);
+    assert.ok(jobs.assemble.needs.includes(name));
+    assert.deepEqual(gate.strategy, jobs[`package-${suffix}`].strategy);
+    assert.equal(
+      gate.steps.find((step) => step.uses === "actions/download-artifact@v8")
+        .with.name,
+      "release-${{ matrix.target }}",
+    );
+    assert.equal(
+      gate.steps.find(
+        (step) => step.with?.name === "package-gate-${{ matrix.target }}",
+      ).if,
+      "always()",
+    );
+    // bun run build needs the fixture input; a dispatch verifies its run first.
+    const names = gate.steps.map((step) => step.name ?? step.uses);
+    assert.ok(
+      names.indexOf("Verify candidate fixture provenance") <
+        names.indexOf("./.github/actions/prepare-container-fixture-images"),
+    );
+    assert.equal(
+      gate.steps.find(
+        (step) =>
+          step.uses === "./.github/actions/prepare-container-fixture-images",
+      ).with["run-id"],
+      "${{ inputs.fixture-run-id }}",
+    );
+    assert.ok(
+      gate.steps.some((step) =>
+        step.run?.includes("./test/gate.py single-binary --jobs 1"),
+      ),
+    );
+    assert.equal(
+      gate.steps.find((step) =>
+        step.name?.startsWith("Exercise the packaged Dashboard"),
+      ).if,
+      "matrix.target == 'linux-arm64'",
+    );
+  }
+  for (const name of ["package", "coverage", "install-lifecycle", "stress"])
+    assert.ok(jobs.assemble.needs.includes(name));
+  assert.ok(jobs.publish.needs.includes("assemble"));
+  assert.match(
+    jobs.coverage.steps.find((step) => step.run?.includes("coverage.sh merge"))
+      .run,
+    /for shard in 1 2 3 4 5 6; do/,
+  );
+
+  // Evaluate the actual dispatch conditions with failfast and the unused producer skipped.
+  function evaluate(expression, event, target, needs) {
+    const source = expression
+      .replace(/^\$\{\{\s*|\s*\}\}$/g, "")
+      .replace(
+        /\bneeds\.([\w-]+)/g,
+        (_, name) => `needs[${JSON.stringify(name)}]`,
+      );
+    return new Function(
+      "github",
+      "inputs",
+      "needs",
+      "always",
+      "cancelled",
+      "fromJSON",
+      `return (${source});`,
+    )(
+      { event_name: event },
+      { target },
+      needs,
+      () => true,
+      () => false,
+      JSON.parse,
+    );
+  }
+  for (const [event, target, expected] of [
+    ["push", "", ["darwin-arm64", "linux-arm64", "linux-x64"]],
+    ["workflow_dispatch", "linux-x64", ["linux-x64"]],
+    ["workflow_dispatch", "darwin-arm64", ["darwin-arm64"]],
+  ]) {
+    const dispatch = event === "workflow_dispatch";
+    const needs = {
+      failfast: { result: dispatch ? "skipped" : "success" },
+      "fixture-images": { result: dispatch ? "skipped" : "success" },
+      "package-other": {
+        result: dispatch && target === "linux-x64" ? "skipped" : "success",
+      },
+      "package-linux-x64": {
+        result: dispatch && target === "darwin-arm64" ? "skipped" : "success",
+      },
+      package: { result: "success" },
+      "upgrade-driver": { result: "success" },
+    };
+    const activeTargets = [];
+    for (const name of ["package-other", "package-linux-x64"]) {
+      const job = jobs[name];
+      const active = evaluate(job.if, event, target, needs);
+      assert.equal(active, needs[name].result === "success");
+      if (active) {
+        const matrix =
+          typeof job.strategy.matrix.include === "string"
+            ? evaluate(job.strategy.matrix.include, event, target, needs)
+            : job.strategy.matrix.include;
+        activeTargets.push(...matrix.map((item) => item.target));
+      }
+      assert.equal(
+        evaluate(
+          jobs[name.replace("package-", "package-gate-")].if,
+          event,
+          target,
+          needs,
+        ),
+        active,
+      );
+    }
+    assert.deepEqual(activeTargets.sort(), expected);
+    assert.deepEqual(
+      evaluate(
+        jobs["upgrade-driver"].strategy.matrix.include,
+        event,
+        target,
+        needs,
+      )
+        .map((item) => item.target)
+        .sort(),
+      expected,
+    );
+    for (const name of ["package", "upgrade-driver", "install-lifecycle"])
+      assert.equal(evaluate(jobs[name].if, event, target, needs), true);
+    for (const name of ["stress", "coverage-shards"])
+      assert.equal(
+        evaluate(jobs[name].if, event, target, needs),
+        target !== "darwin-arm64",
+      );
+    needs["upgrade-driver"].result = "failure";
+    assert.equal(
+      evaluate(jobs["install-lifecycle"].if, event, target, needs),
+      false,
+    );
+  }
+});
+
+/** Build a minimal ELF64 with DT_NEEDED and one `.gnu.version_r` entry per library. */
+function syntheticElf(needed, requirements) {
+  const strings = [
+    "",
+    ...needed,
+    ...requirements.flatMap(([file, names]) => [file, ...names]),
+  ];
+  const offsets = new Map();
+  let strtab = Buffer.alloc(0);
+  for (const value of strings) {
+    if (offsets.has(value)) continue;
+    offsets.set(value, strtab.length);
+    strtab = Buffer.concat([strtab, Buffer.from(`${value}\0`, "latin1")]);
+  }
+  const dynamic = Buffer.alloc((needed.length + 1) * 16);
+  needed.forEach((library, index) => {
+    dynamic.writeBigInt64LE(1n, index * 16);
+    dynamic.writeBigUInt64LE(BigInt(offsets.get(library)), index * 16 + 8);
+  });
+  const verneed = [];
+  requirements.forEach(([file, names], index) => {
+    const need = Buffer.alloc(16 + names.length * 16);
+    need.writeUInt16LE(1, 0);
+    need.writeUInt16LE(names.length, 2);
+    need.writeUInt32LE(offsets.get(file), 4);
+    need.writeUInt32LE(16, 8);
+    need.writeUInt32LE(index + 1 < requirements.length ? need.length : 0, 12);
+    names.forEach((name, position) => {
+      const aux = 16 + position * 16;
+      need.writeUInt32LE(offsets.get(name), aux + 8);
+      need.writeUInt32LE(position + 1 < names.length ? 16 : 0, aux + 12);
+    });
+    verneed.push(need);
+  });
+  const versionR = Buffer.concat(verneed);
+  const header = Buffer.alloc(64);
+  header.writeUInt32BE(0x7f454c46, 0);
+  header[4] = 2;
+  header[5] = 1;
+  const bodies = [strtab, dynamic, versionR];
+  const bodyOffsets = [];
+  let cursor = 64;
+  for (const body of bodies) {
+    bodyOffsets.push(cursor);
+    cursor += body.length;
+  }
+  header.writeBigUInt64LE(BigInt(cursor), 0x28);
+  header.writeUInt16LE(64, 0x3a);
+  header.writeUInt16LE(4, 0x3c);
+  const sections = Buffer.alloc(4 * 64);
+  const section = (index, type, body, link, info) => {
+    const base = index * 64;
+    sections.writeUInt32LE(type, base + 4);
+    sections.writeBigUInt64LE(BigInt(bodyOffsets[body]), base + 0x18);
+    sections.writeBigUInt64LE(BigInt(bodies[body].length), base + 0x20);
+    sections.writeUInt32LE(link, base + 0x28);
+    sections.writeUInt32LE(info, base + 0x2c);
+  };
+  section(1, 3, 0, 0, 0);
+  section(2, 6, 1, 1, 0);
+  section(3, 0x6ffffffe, 2, 1, requirements.length);
+  return Buffer.concat([header, ...bodies, sections]);
+}
+
+test("Linux release binaries stay within the glibc baseline without a dynamic C++ runtime", () => {
+  assert.equal(LINUX_GLIBC_BASELINE, "2.34");
+  const ok = syntheticElf(
+    ["libc.so.6", "libm.so.6"],
+    [
+      ["libc.so.6", ["GLIBC_2.2.5", "GLIBC_2.34", "GLIBC_PRIVATE"]],
+      ["libm.so.6", ["GLIBC_2.29"]],
+    ],
+  );
+  assert.deepEqual(elfLinkage(ok).needed, ["libc.so.6", "libm.so.6"]);
+  assert.deepEqual(elfLinkage(ok).versions.get("libm.so.6"), ["GLIBC_2.29"]);
+  assert.equal(checkGlibcBaseline(ok, "ocd"), "2.34");
+  assert.throws(
+    () =>
+      checkGlibcBaseline(
+        syntheticElf(["libc.so.6"], [["libc.so.6", ["GLIBC_2.38"]]]),
+        "ocd",
+      ),
+    /requires GLIBC_2.38, above the GLIBC_2.34/,
+  );
+  assert.throws(
+    () =>
+      checkGlibcBaseline(
+        syntheticElf(["libc.so.6"], [["libstdc++.so.6", ["GLIBCXX_3.4.31"]]]),
+        "workerd",
+      ),
+    /system C\+\+ runtime GLIBCXX_3.4.31/,
+  );
+  assert.throws(
+    () => checkGlibcBaseline(syntheticElf(["libstdc++.so.6"], []), "ocd"),
+    /links libstdc\+\+ dynamically/,
+  );
+  assert.throws(() => elfLinkage(Buffer.from("#!/bin/sh\n")), /ELF64/);
+});
+
+test("Linux packaging links against the glibc baseline with one pinned zig toolchain", async () => {
+  const packaging = await readFile(
+    new URL("../scripts/package-release.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(packaging, /`\$\{target\}\.\$\{LINUX_GLIBC_BASELINE\}`/);
+  assert.match(packaging, /checkGlibcBaseline\(bytes, "ocd"\)/);
+  const setup = await readFile(
+    new URL(
+      "../.github/actions/setup-open-compute/action.yml",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const dryRun = await readFile(localDryRunDockerfilePath, "utf8");
+  const workflow = await readFile(releaseWorkflowPath, "utf8");
+  assert.match(workflow, /rust-cache-key: package\n.*\n\s+zig: "true"/);
+  for (const source of [setup, dryRun]) {
+    assert.deepEqual(
+      [...new Set(source.match(/ziglang\.org\/download\/[0-9.]+\//g))],
+      ["ziglang.org/download/0.14.1/"],
+    );
+    assert.deepEqual(
+      [
+        ...new Set(
+          source.match(/cargo-zigbuild\/releases\/download\/v[0-9.]+\//g),
+        ),
+      ],
+      ["cargo-zigbuild/releases/download/v0.24.1/"],
+    );
+  }
+});
+
+test("installer refuses a host below the Linux glibc baseline before downloading the binary", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oc-install-glibc-test-"));
+  const commands = join(root, "commands");
+  await mkdir(commands);
+  await writeTargetCommands(commands);
+  await writeTestCommand(
+    commands,
+    "getconf",
+    '#!/bin/sh\n[ "$1" = "GNU_LIBC_VERSION" ] || exit 2\n[ -n "$OPEN_COMPUTE_TEST_GLIBC" ] || exit 1\nprintf \'glibc %s\\n\' "$OPEN_COMPUTE_TEST_GLIBC"\n',
+  );
+  const target = "linux-x64";
+  const asset = `ocd-v1.2.3-${target}`;
+  const release = join(root, "releases/v1.2.3");
+  const binary = Buffer.from(
+    '#!/bin/sh\n[ "$1" = "--version" ] || exit 2\nprintf \'ocd 1.2.3\\n\'\n',
+  );
+  const manifest = Buffer.from(
+    `${JSON.stringify(
+      {
+        version: "1.2.3",
+        tag: "v1.2.3",
+        artifacts: [
+          { target: "darwin-arm64" },
+          { target, filename: asset, glibc: "2.34" },
+        ],
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  await mkdir(release, { recursive: true });
+  await writeFile(join(release, "release.json"), manifest);
+  await writeFile(
+    join(release, "SHA256SUMS"),
+    `${sha256(manifest)}  release.json\n${sha256(binary)}  ${asset}\n`,
+  );
+  const install = (home, glibc) =>
+    execFileAsync("/bin/sh", [installerPath], {
+      env: {
+        ...process.env,
+        HOME: home,
+        OPEN_COMPUTE_RELEASE_DOWNLOAD_BASE: `file://${join(root, "releases")}`,
+        OPEN_COMPUTE_RELEASE_TAG: "v1.2.3",
+        OPEN_COMPUTE_TEST_ARCH: "x86_64",
+        OPEN_COMPUTE_TEST_OS: "Linux",
+        OPEN_COMPUTE_TEST_UID: "1000",
+        OPEN_COMPUTE_TEST_GLIBC: glibc,
+        SHELL: "/bin/sh",
+        PATH: `${commands}:${process.env.PATH ?? ""}`,
+      },
+    });
+  try {
+    // The binary asset is absent, so reaching the download would fail differently.
+    await assert.rejects(
+      install(join(root, "old-home"), "2.28"),
+      /requires glibc 2\.34 or newer; this host has glibc 2\.28/,
+    );
+    await assert.rejects(
+      install(join(root, "musl-home"), ""),
+      /does not report a glibc version/,
+    );
+    await writeFile(join(release, asset), binary, { mode: 0o755 });
+    const result = await install(join(root, "new-home"), "2.34");
+    assert.match(result.stderr, /installed 1\.2\.3/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

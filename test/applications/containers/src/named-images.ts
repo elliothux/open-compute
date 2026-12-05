@@ -58,7 +58,37 @@ interface NamedDiagnostic {
   };
 }
 
-export class NamedImageContainer extends DurableObject {
+async function basicNetworkProbe(native: NativeContainer) {
+  const process = await native.exec([
+    "python3",
+    "-c",
+    [
+      "import http.client,json",
+      "def probe(host):",
+      " connection = http.client.HTTPConnection('203.0.113.1',80,timeout=5)",
+      " try:",
+      "  connection.request('GET','/basic-egress',headers={'Host':host,'Connection':'close'})",
+      "  response = connection.getresponse()",
+      "  assert response.status == 200",
+      "  return response.read(64).decode()",
+      " except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError, ConnectionRefusedError):",
+      "  return 'denied'",
+      " finally:",
+      "  connection.close()",
+      "print(json.dumps([probe('p23-specific.invalid'),probe('p23-unmatched.invalid')]))",
+    ].join("\n"),
+  ]);
+  const output = await process.output();
+  if (output.exitCode !== 0 || output.stderr.byteLength !== 0)
+    throw new Error("Basic networking probe failed");
+  return JSON.parse(new TextDecoder().decode(output.stdout));
+}
+
+interface NamedImageEnv {
+  OBJECTS: DurableObjectNamespace;
+}
+
+export class NamedImageContainer extends DurableObject<NamedImageEnv> {
   async fetch(request: Request): Promise<Response> {
     const diagnostic: NamedDiagnostic = { phase: "named-handler-enter" };
     try {
@@ -86,6 +116,10 @@ export class NamedImageContainer extends DurableObject {
       throw new Error("native container attachment is required");
     const url = new URL(request.url);
     const path = url.pathname;
+    if (path === "/named/basic-network") {
+      diagnostic.phase = "named-basic-network";
+      return Response.json(await basicNetworkProbe(native));
+    }
     diagnostic.phase = "named-images";
     const images = native.images;
     const base = images.base;
@@ -200,20 +234,30 @@ export class NamedImageContainer extends DurableObject {
       if (image === undefined) throw new Error("named image is required");
       if (path === "/named/start") {
         const instance = url.searchParams.get("instance");
-        if (instance !== null && instance !== "lite")
+        if (instance !== null && instance !== "lite" && instance !== "basic")
           return new Response("invalid instance", { status: 400 });
-        native.start({
-          image,
-          enableInternet: false,
-          labels: options.labels,
-          ...(instance === "lite"
-            ? { instance: "lite" }
-            : alias === "alternate"
-              ? {
-                  instance: { vcpu: 0.03125, memoryMib: 128, diskMb: 1000 },
-                }
-              : {}),
-        });
+        if (instance === "basic") {
+          if (url.searchParams.get("intercept") === "1")
+            await native.interceptOutboundHttp(
+              "p23-specific.invalid",
+              this.env.OBJECTS.getByName("network-http-specific"),
+            );
+          native.start({ image, instance: "basic", labels: options.labels });
+          this.ctx.waitUntil(native.monitor().catch(() => undefined));
+        } else {
+          native.start({
+            image,
+            enableInternet: false,
+            labels: options.labels,
+            ...(instance === "lite"
+              ? { instance: "lite" }
+              : alias === "alternate"
+                ? {
+                    instance: { vcpu: 0.03125, memoryMib: 128, diskMb: 1000 },
+                  }
+                : {}),
+          });
+        }
       } else native.start({ ...options, image });
     }
     diagnostic.phase = "named-readiness";

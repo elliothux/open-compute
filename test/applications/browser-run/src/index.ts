@@ -46,7 +46,10 @@ export default {
       return Response.json(await puppeteer.sessions(env.BROWSER));
     }
     if (url.pathname === "/content") {
-      return env.BROWSER.quickAction("content", { html: "<p>rendered</p>" });
+      return env.BROWSER.quickAction("content", {
+        html: "<p>rendered</p>",
+        gotoOptions: { waitUntil: ["domcontentloaded", "networkidle0"] },
+      });
     }
     const html =
       '<html><title>Actions</title><body><h1>rendered</h1><a href="https://example.com/linked">link</a><button>Submit</button></body></html>';

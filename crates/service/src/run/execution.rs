@@ -97,9 +97,6 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         images,
         browser,
         document_parser,
-        generation_auth,
-        binding_generation_auth,
-        observability_generation_auth,
         runtime_source_listener,
         runtime_source_addr,
         binding_backend_listener,
@@ -131,7 +128,6 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         maintenance_do_lifecycle,
         binding_executor,
         binding_ai_search,
-        dashboard_dispatch,
         generation_startup_id,
         dashboard_auth,
         state,
@@ -142,7 +138,15 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
 
     let state = state
         .with_local_origin_addr(public_addr)
-        .with_control_origin_addr(admin_addr.unwrap_or(public_addr));
+        .with_control_origin_addr(admin_addr.unwrap_or(public_addr))
+        .with_external_ingress(
+            loaded
+                .config
+                .external_ingress
+                .as_ref()
+                .map_or_default(|external| external.hostnames.clone()),
+            opts.external_ingress_bound.clone(),
+        );
     record(&opts, "listen");
     #[cfg(any(test, feature = "test-support"))]
     if let Err(err) = fail_after(&opts, FailAfter::Listen, &metrics, StartStage::Listen) {
@@ -190,6 +194,7 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         control_descriptor.clone(),
         shutdown_tx.clone(),
         dashboard_auth,
+        loaded.config.dashboard.enabled,
     )?;
     let state = match (&loaded.config.public_gateway, &opts.gateway_pids) {
         (Some(_), Some((child_pid, qualified_pid))) => {
@@ -312,9 +317,6 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         images,
         browser,
         document_parser,
-        generation_auth,
-        binding_generation_auth,
-        observability_generation_auth,
         runtime_source_listener,
         runtime_source_addr,
         binding_backend_listener,
@@ -339,7 +341,6 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         d1_backend,
         binding_executor,
         binding_ai_search,
-        dashboard_dispatch,
         state,
         instance_id,
         shared_routes,
@@ -360,7 +361,7 @@ mod container_maintenance_tests {
     use super::*;
 
     fn test_transport() -> WorkerdTransport {
-        WorkerdTransport::new(GenerationAuthRegistry::new(), Arc::new(Mutex::new(None)))
+        WorkerdTransport::new(Arc::new(Mutex::new(None)))
     }
 
     #[tokio::test]

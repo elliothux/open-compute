@@ -1,4 +1,5 @@
 use super::*;
+use crate::workers_http::v4::json::json_merge_patch_body;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -162,7 +163,7 @@ pub(in crate::workers_http::v4) async fn patch_secrets_bulk(
         Ok(value) => value,
         Err(response) => return response.into_response(),
     };
-    let body = match json_body::<SecretBulkPatch>(request).await {
+    let body = match json_merge_patch_body::<SecretBulkPatch>(request).await {
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };

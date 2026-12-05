@@ -8,7 +8,6 @@ use open_compute_core::{
     DURABLE_OBJECT_ID_BYTES, DURABLE_OBJECT_NAMESPACE_PREFIX_BYTES, DeterministicSchedulerClock,
     VersionId, durable_object_namespace_prefix,
 };
-use open_compute_runtime::GenerationAuthRegistry;
 use open_compute_storage::queues::QueueConfig;
 use open_compute_storage::scheduler::{
     AlarmProjection, ClaimedQueueBatch, ClaimedQueueMessage, QueueCompletionAction,
@@ -80,8 +79,7 @@ async fn kernel_run_claims_releases_and_shuts_down_without_polling() {
 
     let clock = Arc::new(DeterministicSchedulerClock::new(10));
     let fault_count = Arc::new(AtomicUsize::new(0));
-    let transport =
-        WorkerdTransport::new(GenerationAuthRegistry::new(), Arc::new(Mutex::new(None)));
+    let transport = WorkerdTransport::new(Arc::new(Mutex::new(None)));
     let scheduler = Arc::new(
         SchedulerService::new(
             store.clone(),
@@ -151,7 +149,7 @@ async fn kernel_run_reports_disabled_and_globally_paused_pools() {
         let scheduler = Arc::new(SchedulerService::new(
             store,
             storage,
-            WorkerdTransport::new(GenerationAuthRegistry::new(), Arc::new(Mutex::new(None))),
+            WorkerdTransport::new(Arc::new(Mutex::new(None))),
             config,
             open_compute_core::WorkflowsConfig::default(),
             Arc::new(DeterministicSchedulerClock::new(10)),
@@ -245,6 +243,8 @@ fn queue_disposition_precedence_and_membership_are_exact() {
     let first = open_compute_core::QueueMessageId::generate();
     let second = open_compute_core::QueueMessageId::generate();
     let batch = ClaimedQueueBatch {
+        max_retries: 3,
+        dead_letter_queue: None,
         id: open_compute_core::QueueBatchId::generate(),
         instance_id: InstanceId::generate(),
         queue_id: QueueId::generate(),
@@ -255,8 +255,7 @@ fn queue_disposition_precedence_and_membership_are_exact() {
         execution_generation: 1,
         entrypoint: None,
         retry_delay_seconds: 5,
-        claim_token: [7; 32],
-        claim_until_ms: 1_000,
+
         messages: [first, second]
             .into_iter()
             .map(|id| ClaimedQueueMessage {
@@ -419,8 +418,7 @@ async fn queue_retention_adapter_observes_pause_metrics_and_successful_sweeps() 
     let clock = Arc::new(DeterministicSchedulerClock::new(60_001));
     let metrics =
         Arc::new(MetricsRegistry::new(&MetricsConfig::default(), "test", "workerd").unwrap());
-    let transport =
-        WorkerdTransport::new(GenerationAuthRegistry::new(), Arc::new(Mutex::new(None)));
+    let transport = WorkerdTransport::new(Arc::new(Mutex::new(None)));
     let scheduler = Arc::new(
         SchedulerService::new(
             store.clone(),
@@ -501,6 +499,84 @@ async fn queue_retention_adapter_observes_pause_metrics_and_successful_sweeps() 
     assert_eq!(
         scheduler.queue_pool_state(),
         SchedulerPoolState::CircuitOpen
+    );
+    shutdown.send(true).unwrap();
+    kernel.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_alarm_repair_scan_stops_while_paused_and_resumes() {
+    let live = crate::do_lifecycle::tests::live_object_fixture().await;
+    let scheduler_path = live.storage.data_dir().ensure_scheduler_db().unwrap();
+    let store = Arc::new(
+        SchedulerStore::open(
+            &scheduler_path,
+            100,
+            10,
+            live.storage.identity().instance_id,
+        )
+        .unwrap(),
+    );
+    store
+        .begin_alarm_repair(
+            live.namespace,
+            live.object,
+            live.dispatch_generation,
+            "ef992bf4-463c-483f-a3d5-e92e7db067c3",
+        )
+        .unwrap();
+    let clock = Arc::new(DeterministicSchedulerClock::new(10));
+    let config = SchedulerConfig::default();
+    let interval = Duration::from_millis(config.repair_interval_ms);
+    let scheduler = Arc::new(SchedulerService::new(
+        store,
+        live.storage.clone(),
+        WorkerdTransport::new(Arc::new(Mutex::new(None))),
+        config,
+        open_compute_core::WorkflowsConfig::default(),
+        clock.clone(),
+    ));
+    // The scan advances this cursor past every object it sends to the transport.
+    let scanned = || scheduler.repair_cursor.lock().unwrap().is_some();
+    let idle = || async {
+        for _ in 0..1_000 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while clock.pending_timer_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    scheduler.pause();
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let kernel = tokio::spawn(scheduler.clone().run(shutdown_rx));
+    idle().await;
+    assert!(!scanned());
+    clock.advance_monotonic(interval);
+    idle().await;
+    assert!(!scanned());
+
+    scheduler.resume();
+    scheduler.pause_kind(SchedulerKind::Alarm).unwrap();
+    clock.advance_monotonic(interval);
+    idle().await;
+    assert!(!scanned());
+
+    scheduler.resume_kind(SchedulerKind::Alarm).unwrap();
+    clock.advance_monotonic(interval);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !scanned() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *scheduler.repair_cursor.lock().unwrap(),
+        Some((live.namespace, live.object, live.dispatch_generation))
     );
     shutdown.send(true).unwrap();
     kernel.await.unwrap().unwrap();

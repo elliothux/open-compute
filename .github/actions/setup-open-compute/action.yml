@@ -14,18 +14,30 @@ inputs:
     description: Install Node.js (bun install cache is a separate step)
     required: false
     default: "true"
+  sccache:
+    description: Cache Rust compilation in GitHub Actions (CI only)
+    required: false
+    default: "false"
+  rust-cache-key:
+    description: Cache compiled third-party crates under this build-kind key (empty disables)
+    required: false
+    default: ""
+  rust-cache-target:
+    description: Cargo target directory that rust-cache saves, relative to the workspace
+    required: false
+    default: target
   llvm-cov:
     description: Install cargo-llvm-cov
+    required: false
+    default: "false"
+  zig:
+    description: Install pinned zig and cargo-zigbuild for Linux release packaging
     required: false
     default: "false"
   browser-fixture:
     description: Explicitly download and prepare the pinned chrome-headless-shell test input
     required: false
     default: "false"
-  rust-cache-backend:
-    description: mbx backend; local avoids restoring a different target build profile
-    required: false
-    default: github
 
 runs:
   using: composite
@@ -83,10 +95,20 @@ runs:
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@master
       with:
-        toolchain: 1.98.0
+        toolchain: 1.100.1
         components: ${{ inputs.rust-components }}
 
+    # Restores dependency artifacts and registry downloads; workspace crates still rebuild.
+    - name: Cache compiled Rust dependencies
+      if: ${{ inputs.rust-cache-key != '' }}
+      uses: Swatinem/rust-cache@v2.9.3
+      with:
+        shared-key: ${{ inputs.rust-cache-key }}-${{ runner.os }}-${{ runner.arch }}
+        workspaces: ". -> ${{ inputs.rust-cache-target }}"
+        cache-bin: "false"
+
     - name: Cache Cargo downloads
+      if: ${{ inputs.rust-cache-key == '' }}
       uses: actions/cache@v6
       with:
         path: |
@@ -97,35 +119,61 @@ runs:
         restore-keys: |
           ${{ runner.os }}-cargo-downloads-
 
+    - name: Set up compiler cache
+      if: ${{ inputs.sccache == 'true' }}
+      uses: mozilla-actions/sccache-action@v0.0.11
+      with:
+        version: v0.16.0
+
+    - name: Enable compiler cache
+      if: ${{ inputs.sccache == 'true' }}
+      shell: bash
+      run: |
+        echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+        echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+        echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+        # Start with cache credentials before the Broker clears the Gate environment.
+        SCCACHE_GHA_ENABLED=true SCCACHE_IDLE_TIMEOUT=0 sccache --start-server
+
     - name: Install cargo-llvm-cov
       if: ${{ inputs.llvm-cov == 'true' }}
       uses: taiki-e/install-action@cargo-llvm-cov
 
-    - name: Install mbx and restore Rust build cache
-      uses: jdx/mr-boxington-action@v1
-      env:
-        MBX_BUILD_SCRIPT_EXECUTION: "0"
-        MBX_TARGET_VIEWS: "0"
-        MBX_RESTORE_HARDLINK: "0"
-        MBX_GC_AUTO: "false"
-      with:
-        version: 1.22.0
-        backend: ${{ inputs.llvm-cov == 'true' && 'local' || inputs.rust-cache-backend }}
-        github-cache-mode: target
-        cache-links: "false"
-        cache-key-suffix: ${{ github.job }}-${{ matrix.suite || 'build' }}
-
-    - name: Configure global mbx build policy
+    # package-release.ts links Linux ocd against the glibc baseline with
+    # `cargo zigbuild`; both tools are build-time only.
+    - name: Install pinned zig and cargo-zigbuild
+      if: ${{ inputs.zig == 'true' && runner.os == 'Linux' }}
       shell: bash
       run: |
-        mbx settings set build_script_execution false
-        mbx settings set target.views false
-        mbx settings set restore_hardlink false
-        mbx settings set gc.auto false
-        mbx settings set gc.max_total_size 8GiB
-        mbx settings set gc.min_free_size 4GiB
-        echo "TMPDIR=/tmp" >> "$GITHUB_ENV"
-        echo "MBX_GC_AUTO=false" >> "$GITHUB_ENV"
+        set -euo pipefail
+        case "$(uname -m)" in
+          x86_64)
+            zig=x86_64-linux zig_sha256=24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c
+            zigbuild=x86_64-unknown-linux-gnu zigbuild_sha256=32581c8e13f27a807bb244aaaac870522f5b51263c766cf77b1a99771ce9fa5c ;;
+          aarch64)
+            zig=aarch64-linux zig_sha256=f7a654acc967864f7a050ddacfaa778c7504a0eca8d2b678839c21eea47c992b
+            zigbuild=aarch64-unknown-linux-gnu zigbuild_sha256=70bb4c9cc71a6d16211b9079996e3cd588671053312adeff4d043499ed887601 ;;
+          *) echo 'zig is pinned only for Linux x86_64 and aarch64' >&2; exit 1 ;;
+        esac
+        tools="$RUNNER_TEMP/open-compute-zig"
+        mkdir -p "$tools/bin"
+        curl --fail --location --output "$tools/zig.tar.xz" \
+          "https://ziglang.org/download/0.14.1/zig-$zig-0.14.1.tar.xz"
+        printf '%s  %s\n' "$zig_sha256" "$tools/zig.tar.xz" | shasum -a 256 --check
+        curl --fail --location --output "$tools/cargo-zigbuild.tar.xz" \
+          "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/cargo-zigbuild-$zigbuild.tar.xz"
+        printf '%s  %s\n' "$zigbuild_sha256" "$tools/cargo-zigbuild.tar.xz" | shasum -a 256 --check
+        tar -xJf "$tools/zig.tar.xz" -C "$tools"
+        tar -xJf "$tools/cargo-zigbuild.tar.xz" -C "$tools/bin" --strip-components=1 \
+          "cargo-zigbuild-$zigbuild/cargo-zigbuild"
+        ln -s "../zig-$zig-0.14.1/zig" "$tools/bin/zig"
+        echo "$tools/bin" >> "$GITHUB_PATH"
+        test "$("$tools/bin/zig" version)" = 0.14.1
+        test "$("$tools/bin/cargo-zigbuild" --version)" = 'cargo-zigbuild 0.24.1'
+
+    - name: Use local temporary storage
+      shell: bash
+      run: echo "TMPDIR=/tmp" >> "$GITHUB_ENV"
 
     - name: Download and verify pinned runtime inputs
       shell: bash

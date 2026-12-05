@@ -14,6 +14,8 @@ ocd logs --follow
 ocd restart
 ```
 
+`ocd logs` prints the last 100 daemon log lines, and `--follow` keeps streaming new lines. On Linux it reads the systemd journal of the scope's unit. On macOS, launchd writes daemon output to `ocd.log` in the scope root (`~/.open-compute` or `/var/lib/open-compute`); rotation is not configured yet.
+
 `ocd status` reports the selected user or system daemon's liveness. `ocd instances` reads live instance states from its control socket; when the daemon is offline, it lists explicit manifest entries as stopped. A held scope lock with an unavailable control socket is an error, not a stopped result.
 
 Use `ocd instance start|stop|restart <id-or-name>` to change one registered instance without changing its `autostart` intent. `status` and `instances` select only the current user or explicit `--system` scope; they do not accept `--instance` or `--config`.
@@ -47,7 +49,7 @@ ocd upgrade --dry-run
 ocd upgrade
 ```
 
-Upgrade downloads and verifies the target, then asks that staged target binary to validate every active registered config and migrate a read-only SQLite snapshot before replacing the installed binary. It retains digest-bound binary and receipt backups until restart/readiness succeeds; a normal restart failure restores the prior release. If interruption leaves a backup, later upgrade attempts fail closed until the operator runs `ocd upgrade --restore`.
+Upgrade downloads and verifies the target, then asks that staged target binary to validate every active registered config and migrate a read-only SQLite snapshot before replacing the installed binary. It retains binary and receipt backups until restart/readiness succeeds; a normal restart failure restores the prior release. If interruption leaves a backup, later upgrade attempts fail closed until the operator runs `ocd upgrade --restore`.
 
 Upgrade and uninstall operate on every explicit registration in the selected daemon scope. A missing or invalid registered config makes `ocd.toml` invalid and fails closed before binary mutation because the manifest intentionally contains no duplicate identity or data fallback. `ocd uninstall` removes the receipt-owned program after unregistering those instances and preserves config and data unless purge is explicit.
 

@@ -1,18 +1,25 @@
 # Cloudflare 上游刷新
 
 状态：**已实现（P16，2026-09-14）**。P20 将当前入口替换为 cf。本页定义 OpenAPI schema、官方 TypeScript SDK 与 cf 的长期更新合同。发现
-（scanner：`test/upstream-review/scanner.ts`，分类 fixture：`test/upstream-review/scanner.test.mjs`）与 scheduled
-workflow（`.github/workflows/cloudflare-upstream-review.yml`，周一 06:23 UTC + `workflow_dispatch`）已接入；ready 候选的
+（scanner：`test/upstream-review/scanner.ts`，分类 fixture：`test/upstream-review/scanner.test.mjs`）与手动
+workflow（`.github/workflows/cloudflare-upstream-review.yml`，`workflow_dispatch`）已接入；ready 候选的
 frozen-identity Draft PR 由 `draft-pr` job 通过 `test/upstream-review/apply-candidate.ts` 机械再生。历史扫描
 （2026-09-14）判定为 `blocked`：schema HEAD 前进但官方 SDK 7.2.0 未发布对应字段（AI Search `use_ocr`、
 Queue create `jurisdiction`），当时 Wrangler 需要协调评审。2026-09-25 经 three-way closure 接受 OpenAPI
 `780de88d0324b007c907a1782259b1a0e5e87c7d`、SDK `7.2.0` 与 Wrangler `4.143.0`；selected operation、生成 SDK 与固定
 Wrangler 证据同步更新。这些是旧 producer 的历史输入，不是当前 cf 组合的验收；P20 已将 CLI pin、scanner、
 fixtures 与刷新 workflow 切换为 cf。历史只读 scan 已发现更新的 OpenAPI `01a855ec4bd180a1173f1b4587ef0fd0ca9f55e6` 改动四个 AI Search item operation，而 stable SDK
-仍未表达这些变化，因此下一候选继续 `blocked`，formal pin 不移动。当前已接受的版本与支持面仍由
+仍未表达这些变化，因此当时的候选继续 `blocked`。2026-11-08 经 three-way closure 接受 OpenAPI
+`1e7d44922a8a0174a7e68f81c9ff5709cd8c6db7`、SDK `7.3.0` 与 cf `1.0.0-beta.21`
+（[#139](https://github.com/elliothux/open-compute/issues/139)）；合同变化见
+[Cloudflare 兼容矩阵](cloudflare-compatibility.md)。当前已接受的版本与支持面仍由
 [`cloudflare-openapi.lock.json`](../../openapi/upstream/cloudflare-openapi.lock.json)、
 [`cloudflare-subset-manifest.json`](../../openapi/cloudflare-subset-manifest.json) 和
 [Cloudflare 兼容矩阵](cloudflare-compatibility.md)共同定义。
+
+Vendor `/open-compute/**` HTTP schemas derive from the Rust request and response models with `schemars`.
+The existing `p6-contract.mjs` generator exports the shared DTO definitions through a runtime-independent Cargo tool; the SDK generator produces the SDK and Dashboard types from that OpenAPI fragment.
+Cloudflare-compatible shapes and their coverage checks retain the pinned upstream inputs.
 
 ## 目标与更新单位
 
@@ -23,13 +30,14 @@ fixtures 与刷新 workflow 切换为 cf。历史只读 scan 已发现更新的 
 - npm stable dist-tag 指向的 `cf` 版本、tarball integrity/shasum、官方 `cf/config` Worker schema 与 CLI identity。
 
 “最新”表示经过验证的最新相容组合，不等于三个独立 moving latest 的机械拼接。schema 先出现而已发布 SDK 尚未表达的字段不是可接受
-组合；定时运行要求持续发现、分类和留证，不要求每次运行都移动正式 pin。OpenAPI dialect、Cloudflare API version、schema revision、
+组合；手动运行发现、分类和留证，不要求每次运行都移动正式 pin。OpenAPI dialect、Cloudflare API version、schema revision、
 SDK package version 和 cf package version 是不同身份，不能把其中一个的变化代替其它输入的复核。
 
-## 调度与只读发现
+## 手动运行与只读发现
 
-`.github/workflows/cloudflare-upstream-review.yml` 每周一在非整点运行，并支持 `workflow_dispatch`。scheduled workflow 只从默认分支
-执行已提交的仓库内 scanner，以当前 lock 为基线解析三个上游的 stable/HEAD 身份。
+通过 `workflow_dispatch` 手动运行 `.github/workflows/cloudflare-upstream-review.yml`，执行已提交的仓库内 scanner，以当前 lock 为基线解析三个上游的 stable/HEAD 身份。
+本地评审可用 `--openapi-revision <40 位 commit>`、`--cloudflare <version>`、`--cf <version>` 固定精确候选。已安装的
+`node_modules/cf` 版本等于候选时，scanner 用它的依赖图读取 `cf/config` schema；否则只读 tarball，schema 无法加载时报告 `blocked`。
 
 发现 job 默认只有 `contents: read`。它只能把下载内容写入 `.temp/upstream-review/`，静态检查 schema 和 npm tarball；不得运行
 upstream package lifecycle script、生成代码、执行下载且尚未安装/验证依赖图的 cf CLI，或持有 npm、GitHub Release、environment、deployment 与 OIDC
@@ -38,7 +46,8 @@ publish credential。常规构建和 `ocd` 启动继续完全离线，不调用�
 scanner 输出 machine-readable `upstream-review.json` 与人类可读摘要，至少包含：
 
 - 当前和候选的 immutable identities 与获取时间；
-- selected OpenAPI operation 的新增、删除和语义变化；
+- selected OpenAPI operation 的新增、删除和语义变化。scanner 按“方法 + 参数名归一化后的路径”匹配，唯一匹配的只改路径参数名的
+  operation 记入 `renamedOperations` 并计为 changed，不计为删除；多个候选归一化后相同时仍按删除处理；
 - official SDK resource/method/type closure 的增删改和无法唯一映射项；
 - cf config schema、binding 与命令面的变化；
 - 受影响的 capability、deviation、fixture、实现 owner 与资格 Gate；
@@ -77,6 +86,21 @@ HEAD；上游再次变化时由下一次 scanner 明确刷新 candidate，而不
 普通 reporting job 只有 `issues: write`；创建 Draft PR 的独立 job 按需增加最小 `contents: write` 与 `pull-requests: write`，不能获得
 release/package/environment 权限。branch、commit 与 PR 内容必须可追溯到 report 中的 frozen identities。
 
+## 2026-12-03 候选的产品边界
+
+本次刷新固定 OpenAPI `6ec8f104045b1c32c5f2e58975fb32f274d403a6`、SDK `7.5.0` 和 cf `1.0.0-rc.7`。
+现有请求格式继续有效。候选增加的可选能力不计入本次支持面。
+
+| 候选选项                                                      | open-compute 当前行为                                                                                                        |
+| ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| D1 list 的 `fields` 与 export 的 `dump_options.compatibility` | D1 拒绝投影参数 `fields`。D1 也拒绝 `compatibility`，包括 `sqlite3_cli_only`。                                               |
+| Workflow update 的 `jurisdiction`                             | Workflow 拒绝 `eu`、`fedramp` 和 `us`。                                                                                      |
+| Worker version get 的 `include=modules,sourcemaps`            | Workers 继续接受 `include=modules`。Workers 拒绝新增的组合值。                                                               |
+| Worker script settings 的 `observability.agents`              | Workers 拒绝这个字段。                                                                                                       |
+| AI Search 实例的 `type: "d1"` 和 `source_params.d1`           | AI Search 拒绝 D1 数据源。创建请求中的 `source_params.d1` 按上游 schema 要求 `query`。Dashboard 只显示服务返回的数据源类型。 |
+
+cf 和 SDK 的端到端 Gate 仍须验证实际使用的请求。只有现有默认请求与候选客户端不相容时，才在本次刷新中调整实现。
+
 ## 验收顺序
 
 每个候选先完成便宜、确定的检查，再进入完整资格：
@@ -103,4 +127,4 @@ unknown 降级成 compatible。PR 合并后关闭当前 tracking cycle，下一�
 scanner、classification fixture 与 workflow 本身属于普通 CI 检查范围。上游布局、npm metadata 或 schema 格式变化导致 scanner 无法继续时，
 必须显式失败并更新 issue，不能把“没有结果”解释为“没有更新”。
 
-P20 当前内部 CI 固定 `cf@1.0.0-beta.12`；用户版本不受该准确 pin 限制。scanner 若无法加载候选的准确 `cf/config` 依赖图，必须报告 blocked，不能用已安装旧 schema 代替。安装并资格验证该候选后才能刷新正式组合。
+P20 当前内部 CI 固定 `cf@1.0.0-rc.7`；用户版本不受该准确 pin 限制。scanner 若无法加载候选的准确 `cf/config` 依赖图，必须报告 blocked，不能用已安装旧 schema 代替。安装并资格验证该候选后才能刷新正式组合。
