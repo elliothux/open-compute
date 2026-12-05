@@ -1,0 +1,4 @@
+interface:
+  display_name: "Upstream Maintenance"
+  short_description: "Review upstream candidates and select scoped upgrades"
+  default_prompt: "Use $upstream-maintenance to report selectable upstream upgrades and identify fork patches that upstream now covers."

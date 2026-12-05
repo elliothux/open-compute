@@ -1,6 +1,6 @@
 # P24：外部反向代理下的 Worker 自定义域名
 
-状态：**implemented locally**（2026-11-08）。关联需求：[#148](https://github.com/elliothux/open-compute/issues/148)。
+原实现于 2026-11-08 提交，11 月 22 日合入主线，随后通过 Firefox 浏览器验收。[#148](https://github.com/elliothux/open-compute/issues/148) · [合入与验收记录](i200-201-d1-migrations-workerd-memory.md)
 
 ## 用户结果
 

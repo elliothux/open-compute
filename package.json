@@ -53,7 +53,6 @@
     "typescript": "catalog:",
     "vite": "catalog:"
   },
-  "packageManager": "bun@1.3.14",
   "catalog": {
     "@astrojs/react": "6.0.5",
     "@astrojs/starlight": "0.42.0",
