@@ -135,9 +135,25 @@ class Qualification:
         self.worker_host = None
         if worker:
             metadata = {"main_module": "index.js", "compatibility_date": "2026-09-08",
-                        "bindings": [{"type": "kv_namespace", "name": "DATA", "namespace_id": namespace}]}
+                        "bindings": [
+                            {"type": "kv_namespace", "name": "DATA", "namespace_id": namespace},
+                            {"type": "durable_object_namespace", "name": "STATE", "class_name": "State"},
+                        ],
+                        "migrations": {"new_tag": "v1", "steps": [{"new_sqlite_classes": ["State"]}]}}
             boundary = "installation-boundary"
-            source = 'export default {async fetch(request,env){return new Response(await env.DATA.get("state"));}}'
+            source = '''
+import { DurableObject } from "cloudflare:workers";
+export class State extends DurableObject {
+  async fetch(request) {
+    if (new URL(request.url).pathname === "/seed") this.ctx.storage.kv.put("state", "41");
+    return new Response(this.ctx.storage.kv.get("state") ?? "empty");
+  }
+}
+export default { async fetch(request, env) {
+  if (new URL(request.url).pathname === "/") return new Response(await env.DATA.get("state"));
+  return env.STATE.get(env.STATE.idFromName("installation")).fetch(request);
+} };
+'''
             multipart = (f'--{boundary}\r\nContent-Disposition: form-data; name="metadata"\r\n'
                          f'Content-Type: application/json\r\n\r\n{json.dumps(metadata)}\r\n'
                          f'--{boundary}\r\nContent-Disposition: form-data; name="index.js"; filename="index.js"\r\n'
@@ -145,6 +161,7 @@ class Qualification:
             self.api(prefix + "/workers/scripts/installation-worker", "PUT", multipart,
                      "multipart/form-data; boundary=" + boundary)
             self.worker_host = f"installation-worker.{account}.localhost"
+            assert self.api("/seed", host=self.worker_host) == b"41"
         self.verify_data()
 
     def d1_query(self, sql):
@@ -156,6 +173,7 @@ class Qualification:
         assert self.api(self.value_path) == b"installation-state"
         if self.worker_host is not None:
             assert self.api("/", host=self.worker_host) == b"installation-state"
+            assert self.api("/state", host=self.worker_host) == b"41"
         assert self.api(self.d1_path)["uuid"] == self.d1_uuid
         assert self.d1_query(f"SELECT * FROM {self.d1_table} ORDER BY id") == [
             {"id": 1, self.d1_column: "alpha"},

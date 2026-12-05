@@ -45,6 +45,19 @@ struct DurableObjectFormatMarker {
     workerd_version: String,
 }
 
+impl DurableObjectFormatMarker {
+    fn accepts(&self, expected: &Self) -> bool {
+        self.schema_version == expected.schema_version
+            && self.instance_id == expected.instance_id
+            && self.unique_key == expected.unique_key
+            && (self.workerd_version == expected.workerd_version
+                // R27 can reopen format-1 SQLite state from the 0.4.0 release.
+                // Retain the original marker so the previous binary can still read it.
+                || (self.workerd_version == "workerd 2026-09-30"
+                    && expected.workerd_version == "workerd 2026-12-01"))
+    }
+}
+
 /// Inspect an existing native Durable Object storage boundary without creating or mutating it.
 pub fn inspect_durable_object_storage(
     data_root: &Path,
@@ -75,7 +88,7 @@ pub fn inspect_durable_object_storage(
         unique_key: DURABLE_OBJECT_UNIQUE_KEY.to_owned(),
         workerd_version: workerd_version.to_owned(),
     };
-    if actual != expected {
+    if !actual.accepts(&expected) {
         return Err(do_storage_unavailable());
     }
     Ok(workerd)
@@ -334,7 +347,7 @@ impl DataDir {
             let bytes = read_durable_object_marker(&marker)?;
             let actual: DurableObjectFormatMarker =
                 serde_json::from_slice(&bytes).map_err(|_| do_storage_unavailable())?;
-            if actual != expected {
+            if !actual.accepts(&expected) {
                 return Err(do_storage_unavailable());
             }
         } else {

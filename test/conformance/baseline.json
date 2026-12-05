@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "sourceDigest": "9c52f448d76c381b5b33d69f9c9a501e6d47e3c391d4eeba66129f9adb6853b3",
+  "sourceDigest": "20954a47d58004af9107854028455a7f9d10b8e064ff8b9cadd4220ef3decc94",
   "sourceDigestScope": "tracked production, test, toolchain, manifest, and embedded runbook inputs; excludes rule files, .agents/**, .claude/**, other docs, generated Python caches, and test/conformance/baseline.json",
   "workerdLockSha256": "f9deb5f10814217311b36d174499c66fe2001b643c524aaa0bde0fab91915552",
   "workerd": {

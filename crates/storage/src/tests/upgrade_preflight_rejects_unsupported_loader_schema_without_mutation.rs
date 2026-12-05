@@ -40,13 +40,14 @@ fn upgrade_preflight_rejects_unsupported_loader_schema_without_mutation() {
         .unwrap();
     let path = root.join("control.sqlite");
     crate::control_db::ControlDb::preflight_migrations(&path, 5_000, &SystemClock).unwrap();
+    let previous_release_schema = 2;
     storage
         .db()
         .with_connection_mut(|connection| {
             connection
                 .execute(
-                    "UPDATE worker_versions SET loader_schema_version=1 WHERE id=?1",
-                    [version],
+                    "UPDATE worker_versions SET loader_schema_version=?2 WHERE id=?1",
+                    rusqlite::params![version, previous_release_schema],
                 )
                 .unwrap();
             Ok(())
@@ -72,6 +73,6 @@ fn upgrade_preflight_rejects_unsupported_loader_schema_without_mutation() {
                 |row| row.get::<_, i64>(0)
             )
             .unwrap(),
-        1
+        previous_release_schema
     );
 }
