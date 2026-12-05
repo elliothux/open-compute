@@ -1004,3 +1004,80 @@ fn daemon_listener_config_is_independent_of_instance_credentials() {
             .is_err()
     );
 }
+
+#[test]
+fn product_and_storage_validation_reports_the_conflicting_policy() {
+    type Case = (
+        &'static str,
+        fn(&mut PlatformConfig),
+        ErrorCode,
+        &'static str,
+    );
+    let cases: &[Case] = &[
+        (
+            "observability queue capacity",
+            |c| c.observability.ingest_queue_events = c.observability.ingest_batch_events - 1,
+            ErrorCode::LimitInvalid,
+            "observability policy exceeds the bounded Day 1 contract",
+        ),
+        (
+            "observability query window",
+            |c| c.observability.query_max_timeframe_ms = c.observability.retention_ms + 1,
+            ErrorCode::LimitInvalid,
+            "observability policy exceeds the bounded Day 1 contract",
+        ),
+        (
+            "observability tail TTL",
+            |c| c.observability.tail_session_ttl_ms = 9_999,
+            ErrorCode::LimitInvalid,
+            "observability policy exceeds the bounded Day 1 contract",
+        ),
+        (
+            "observability origin syntax",
+            |c| c.observability.external_control_origin = "/control".into(),
+            ErrorCode::ConfigInvalid,
+            "observability.external_control_origin must be an absolute HTTP(S) origin",
+        ),
+        (
+            "observability origin path",
+            |c| c.observability.external_control_origin.push_str("/control"),
+            ErrorCode::ConfigInvalid,
+            "observability.external_control_origin must be an HTTP(S) origin without credentials or a path",
+        ),
+        (
+            "artifact origin syntax",
+            |c| c.artifacts.public_origin = "/artifacts".into(),
+            ErrorCode::ConfigInvalid,
+            "artifacts.public_origin must be an absolute HTTP(S) origin",
+        ),
+        (
+            "local storage reserve ordering",
+            |c| {
+                if let ObjectStorageConfig::Local(local) = &mut c.object_storage {
+                    local.free_space_hard_bytes = local.free_space_soft_bytes + 1;
+                }
+            },
+            ErrorCode::LimitInvalid,
+            "storage.free_space_hard_bytes must be <= storage.free_space_soft_bytes",
+        ),
+        (
+            "local storage derived root",
+            |c| c.data.path.push("moved"),
+            ErrorCode::PathInvalid,
+            "local object root must be data.path/objects",
+        ),
+        (
+            "local storage master key overlap",
+            |c| c.data.master_key_file = c.data.path.join("objects/master.key"),
+            ErrorCode::PathInvalid,
+            "local object root overlaps the master key path",
+        ),
+    ];
+    let valid = parse_ok("");
+    for &(field, mutate, code, message) in cases {
+        let mut config = valid.clone();
+        mutate(&mut config);
+        let error = config.validate().expect_err(field);
+        assert_eq!((error.code(), error.message()), (code, message), "{field}");
+    }
+}

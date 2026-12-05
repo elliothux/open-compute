@@ -31,3 +31,5 @@ mod startup_reconciles_committed_completion_and_provider_backed_initiating;
 mod multipart_create_response_loss_is_durable_and_restart_cleanup_is_scoped;
 
 mod startup_reconciliation_pairs_every_unknown_create_without_guessing_provider_identity;
+
+mod multipart_recovery_regressions;

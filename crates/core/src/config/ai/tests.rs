@@ -487,3 +487,155 @@ fn profile_changes_are_frozen_and_old_provider_shape_is_rejected() {
     "#;
     assert!(toml::from_str::<AiConfig>(old).is_err());
 }
+
+#[test]
+fn catalog_validation_reports_invalid_bindings_and_limits() {
+    type Case = (fn(&mut AiConfig), ErrorCode, &'static str);
+    let cases: &[Case] = &[
+        (
+            |c| c.default_generation_model = Some("fixture/missing".into()),
+            ErrorCode::ConfigInvalid,
+            "ai.default_generation_model does not name a configured generation model",
+        ),
+        (
+            |c| c.default_vlm_model = Some("fixture/missing".into()),
+            ErrorCode::ConfigInvalid,
+            "ai.default_vlm_model does not name a configured VLM model",
+        ),
+        (
+            |c| c.embedding_models.get_mut(ALIAS).unwrap().backend = "fixture-chat".into(),
+            ErrorCode::ConfigInvalid,
+            "AI embedding model references an incompatible backend",
+        ),
+        (
+            |c| c.embedding_models.get_mut(ALIAS).unwrap().profile = "fixture/missing".into(),
+            ErrorCode::ConfigInvalid,
+            "embedding profile is not in the operator catalog",
+        ),
+        (
+            |c| c.embedding_models.get_mut(ALIAS).unwrap().remote_model = "model ".into(),
+            ErrorCode::ConfigInvalid,
+            "AI model catalog text is invalid",
+        ),
+        (
+            |c| {
+                let model = c.embedding_models.remove(ALIAS).unwrap();
+                c.embedding_models.insert("missing-slash".into(), model);
+            },
+            ErrorCode::ConfigInvalid,
+            "AI model or profile alias is invalid",
+        ),
+        (
+            |c| c.max_vlm_in_flight = 17,
+            ErrorCode::LimitInvalid,
+            "AI provider limits are outside the hard platform bounds",
+        ),
+        (
+            |c| c.query_timeout_ms = c.provider_timeout_ms + 1,
+            ErrorCode::LimitInvalid,
+            "ai.query_timeout_ms must not exceed ai.provider_timeout_ms",
+        ),
+        (
+            |c| {
+                c.backends.get_mut("fixture-embeddings").unwrap().auth = AiAuthConfig::Header {
+                    name: "AUTHORIZATION".into(),
+                    secret: secret(),
+                };
+            },
+            ErrorCode::ConfigInvalid,
+            "AI backend header contract is invalid",
+        ),
+        (
+            |c| {
+                c.backends.get_mut("fixture-embeddings").unwrap().headers = (0..17)
+                    .map(|i| (format!("X-Tag-{i}"), "tag".into()))
+                    .collect();
+            },
+            ErrorCode::ConfigInvalid,
+            "AI backend header contract is invalid",
+        ),
+        (
+            |c| {
+                c.backends.get_mut("fixture-embeddings").unwrap().headers = ["X-First", "X-Second"]
+                    .map(|name| (name.into(), "x".repeat(4096)))
+                    .into();
+            },
+            ErrorCode::ConfigInvalid,
+            "AI backend header contract is invalid",
+        ),
+    ];
+    let mut valid = configured();
+    add_vlm(&mut valid);
+    valid.validate().unwrap();
+    for &(mutate, code, message) in cases {
+        let mut config = valid.clone();
+        mutate(&mut config);
+        let error = config.validate().expect_err(message);
+        assert_eq!((error.code(), error.message()), (code, message));
+    }
+}
+
+#[test]
+fn embedding_resolution_reports_missing_default_and_unknown_alias() {
+    let valid = configured();
+    let mut no_default = valid.clone();
+    no_default.default_embedding_model = None;
+    for (config, alias, message) in [
+        (
+            &no_default,
+            None,
+            "AI Search requires an explicit or operator-default embedding model",
+        ),
+        (
+            &valid,
+            Some("fixture/missing"),
+            "embedding model alias is not in the operator catalog",
+        ),
+    ] {
+        let error = config.resolve_embedding_model(alias).unwrap_err();
+        assert_eq!(
+            (error.code(), error.message()),
+            (ErrorCode::ConfigInvalid, message)
+        );
+    }
+}
+
+#[test]
+fn source_provider_credential_paths_report_invalid_configuration() {
+    let mut valid = configured();
+    valid.source_providers.insert(
+        "files".into(),
+        AiSourceProviderConfig {
+            endpoint: "http://127.0.0.1:8090/provider".into(),
+            source: "files".into(),
+            credential: SecretReference {
+                env: None,
+                file: Some("/etc/open-compute/keys/source".into()),
+            },
+            max_source_bytes: 1024,
+        },
+    );
+    valid.validate().unwrap();
+    for (path, message) in [
+        ("", "configured filesystem path is invalid"),
+        (
+            "/../keys/source",
+            "configured filesystem path escapes the filesystem root",
+        ),
+    ] {
+        let mut config = valid.clone();
+        config
+            .source_providers
+            .get_mut("files")
+            .unwrap()
+            .credential
+            .file = Some(path.into());
+        let error = config
+            .resolve_paths(Path::new("/etc/open-compute"))
+            .unwrap_err();
+        assert_eq!(
+            (error.code(), error.message()),
+            (ErrorCode::PathInvalid, message)
+        );
+    }
+}

@@ -541,3 +541,6 @@ fn search_call(instance: Option<&str>, payload: Value) -> JsonCall {
 mod keyword_search_covers_filters_context_metadata_and_rejection_paths;
 
 mod namespace_behavior_covers_list_federation_updates_stats_and_empty_delete;
+
+mod maintenance_regressions;
+mod official_stats_regressions;

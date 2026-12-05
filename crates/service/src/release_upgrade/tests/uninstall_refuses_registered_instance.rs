@@ -167,3 +167,114 @@ async fn uninstall_preserves_and_reports_state_when_stopped_config_is_missing() 
     assert!(binary_path.exists() && receipt_path.exists());
     assert!(out.is_empty());
 }
+
+#[test]
+fn uninstall_dry_run_preserves_active_scope_and_owned_files() {
+    let temp = TempDir::new().unwrap();
+    let (binary, receipt, current) = write_upgradeable_pair(&temp, "0.1.0");
+    let original_receipt = fs::read(&receipt).unwrap();
+    let config = write_loadable_config(temp.path());
+    let original_config = fs::read(&config).unwrap();
+    let data = config.parent().unwrap().join("data/control.sqlite");
+    let original_data = fs::read(&data).unwrap();
+    let registry =
+        InstanceRegistry::with_roots(temp.path().join("system"), temp.path().join("user"));
+    let scope = ServiceScope::User;
+    let record = registry
+        .register(&config, scope, SystemTime::now())
+        .unwrap();
+    let manager = FakeServiceManager::default();
+    manager.install(scope, None, &binary).unwrap();
+    manager.start(scope).unwrap();
+
+    for (purge, expected_plan) in [
+        (false, "UNINSTALL_RETAIN"),
+        (true, "PURGE_DRY_RUN_OK instances=1"),
+    ] {
+        let mut out = Vec::new();
+        run_uninstall(
+            &receipt,
+            &binary,
+            &registry,
+            &manager,
+            scope,
+            UninstallOptions {
+                purge,
+                dry_run: true,
+                ..UninstallOptions::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.starts_with("UNINSTALL_PLAN "));
+        assert!(output.contains(expected_plan));
+        assert!(output.ends_with("UNINSTALL_DRY_RUN_OK\n"));
+        assert_eq!(fs::read(&binary).unwrap(), current);
+        assert_eq!(fs::read(&receipt).unwrap(), original_receipt);
+        assert_eq!(fs::read(&config).unwrap(), original_config);
+        assert_eq!(fs::read(&data).unwrap(), original_data);
+        assert_eq!(
+            registry.list_scope(scope).unwrap().as_slice(),
+            std::slice::from_ref(&record),
+        );
+        assert_eq!(manager.started(), vec![scope]);
+        assert_eq!(manager.installed(), vec![scope]);
+    }
+}
+
+#[test]
+fn uninstall_retains_receipt_until_executable_is_removed_or_absent() {
+    let temp = TempDir::new().unwrap();
+    let (binary, receipt, _) = write_upgradeable_pair(&temp, "0.1.0");
+    let original_receipt = fs::read(&receipt).unwrap();
+    let registry =
+        InstanceRegistry::with_roots(temp.path().join("system"), temp.path().join("user"));
+    let manager = FakeServiceManager::default();
+    let scope = ServiceScope::User;
+
+    fs::remove_file(&binary).unwrap();
+    fs::create_dir(&binary).unwrap();
+    let sentinel = binary.join("keep");
+    fs::write(&sentinel, b"unowned").unwrap();
+    let mut out = Vec::new();
+    let error = run_uninstall(
+        &receipt,
+        &binary,
+        &registry,
+        &manager,
+        scope,
+        UninstallOptions::default(),
+        &mut out,
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::PathInvalid);
+    assert!(
+        error
+            .message()
+            .contains("failed to remove the installed ocd binary")
+    );
+    assert!(!String::from_utf8(out).unwrap().contains("UNINSTALL_OK"));
+    assert_eq!(fs::read(&receipt).unwrap(), original_receipt);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"unowned");
+
+    fs::remove_file(&sentinel).unwrap();
+    fs::remove_dir(&binary).unwrap();
+    manager.install(scope, None, &binary).unwrap();
+    manager.start(scope).unwrap();
+    let mut out = Vec::new();
+    run_uninstall(
+        &receipt,
+        &binary,
+        &registry,
+        &manager,
+        scope,
+        UninstallOptions::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert!(String::from_utf8(out).unwrap().contains("UNINSTALL_OK"));
+    assert!(!receipt.exists());
+    assert!(manager.started().is_empty());
+    assert!(manager.installed().is_empty());
+}
