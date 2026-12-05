@@ -379,14 +379,6 @@ fn configure_crash_recovery(config: &std::path::Path) {
         .open(config)
         .unwrap();
     writeln!(file, "\n[scheduler]\nclaim_lease_ms=6000\ndispatch_timeout_ms=5000\nlease_guard_ms=1000\nshutdown_drain_ms=2000").unwrap();
-    // This Gate validates crash recovery, not the independent disk-pressure path.
-    // Keep it isolated from unrelated host-volume utilization while retaining a
-    // fail-closed stop-writes threshold inside the supported hard bounds.
-    writeln!(
-        file,
-        "\n[durable_objects]\ndisk_degraded_free_bytes=2\ndisk_stop_writes_free_bytes=1"
-    )
-    .unwrap();
     // Restart with the same product policy that froze resource authority during setup.
     for (section, policy) in [
         (

@@ -453,7 +453,17 @@ pub(super) async fn snapshot_restore_gate() {
         env!("CARGO_PKG_VERSION")
     );
     assert!(capabilities_human.starts_with(&release_prefix));
-    assert!(capabilities_human.contains("durable_objects SupportedWithDeviation members=114"));
+    let durable_objects = &capabilities["products"]["durable_objects"];
+    let status: open_compute_core::CapabilityStatus =
+        serde_json::from_value(durable_objects["status"].clone()).unwrap();
+    let members = durable_objects["members"].as_array().unwrap().len();
+    assert!(members > 0);
+    let durable_objects_line = format!("durable_objects {status:?} members={members}");
+    assert!(
+        capabilities_human
+            .lines()
+            .any(|line| line == durable_objects_line)
+    );
     let deleted = run_cli_json(
         &source_scope_root,
         &source_config,

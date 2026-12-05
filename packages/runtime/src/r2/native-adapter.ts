@@ -13,6 +13,7 @@ import { assertKey, normalizeRange } from "./validation.js";
 const encoder = new TextEncoder();
 const INVALID = "R2_INVALID_OPTIONS";
 const MAX_METADATA_BYTES = 1024 * 1024;
+const MAX_REJECTED_BODY_BYTES = 1024 * 1024;
 
 function text(value: unknown): string {
   if (typeof value !== "string") throw new TypeError(INVALID);
@@ -318,7 +319,25 @@ export async function nativeR2Fetch(
       input.storageClass !== undefined &&
       !["Standard", "InfrequentAccess"].includes(text(input.storageClass))
     ) {
-      await cancel?.().catch(() => {});
+      // workerd finishes the PUT before reading its response. Canceling a small
+      // unread body here would hide the structured R2 error behind an I/O error.
+      if (body) {
+        const reader = body.getReader();
+        let discarded = 0;
+        try {
+          while (true) {
+            const next = await reader.read();
+            if (next.done) break;
+            discarded += next.value.byteLength;
+            if (discarded > MAX_REJECTED_BODY_BYTES) {
+              await reader.cancel();
+              break;
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      }
       return failure(
         "We encountered an internal error. Please try again.",
         500,

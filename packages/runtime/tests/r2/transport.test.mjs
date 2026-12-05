@@ -127,11 +127,23 @@ test("native R2 accepts empty ranges and native surrogate bytes and reports stor
         `"${storageClass === undefined ? "" : ',"storageClass":"Banana"'}}`,
       ),
     ]);
+    let cancelled = false;
+    const chunks = [prefix, Buffer.from("value")];
     const response = await nativeR2Fetch(
       new Request("https://fake-host/", {
         method: "PUT",
         headers: { "cf-r2-metadata-size": String(prefix.length) },
-        body: Buffer.concat([prefix, Buffer.from("value")]),
+        duplex: "half",
+        body: new ReadableStream({
+          pull(controller) {
+            const chunk = chunks.shift();
+            if (chunk) controller.enqueue(chunk);
+            else controller.close();
+          },
+          cancel() {
+            cancelled = true;
+          },
+        }),
       }),
       bucket,
     );
@@ -143,6 +155,7 @@ test("native R2 accepts empty ranges and native surrogate bytes and reports stor
         body: "value",
       });
     } else {
+      assert.equal(cancelled, false);
       assert.equal(response.status, 500);
       assert.equal(
         JSON.parse(response.headers.get("cf-r2-error")).message,
