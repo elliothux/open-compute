@@ -1245,6 +1245,11 @@ fn v18_system_dashboard_is_removed_without_changing_tenant_data() {
         .unwrap();
     let mut tenant = None;
     for ownership in ["system", "tenant"] {
+        let loader_schema_version = if ownership == "system" {
+            2
+        } else {
+            crate::worker_repository::LOADER_SCHEMA_VERSION
+        };
         let worker = open_compute_core::WorkerId::generate();
         let version = open_compute_core::VersionId::generate();
         let deployment = open_compute_core::DeploymentId::generate();
@@ -1266,9 +1271,9 @@ fn v18_system_dashboard_is_removed_without_changing_tenant_data() {
                 "INSERT INTO worker_versions
              (id, worker_id, version_number, content_kind, state, worker_code_sha256,
               loader_schema_version, compatibility_date, compatibility_flags_json, created_at_ms)
-             VALUES(?1, ?2, 1, 'assets_only', 'staging', zeroblob(32), 2,
+             VALUES(?1, ?2, 1, 'assets_only', 'staging', zeroblob(32), ?3,
                     '2026-10-01', X'5B5D', 1)",
-                params![version, worker],
+                params![version, worker, loader_schema_version],
             )
             .unwrap();
         connection.execute(
