@@ -69,14 +69,29 @@ def sign(binary, identity, profile, directory, encoded_certificate, password):
             security_stdin("create-keychain", "-p", keychain_password, str(keychain))
             security_stdin("set-keychain-settings", "-lut", "600", str(keychain))
             security_stdin("unlock-keychain", "-p", keychain_password, str(keychain))
+            # A PKCS#12 export may contain only the leaf and private key.
+            issuer = directory / "DeveloperIDG2CA.cer"
+            run("/usr/bin/curl", "--fail", "--silent", "--show-error", "--proto", "=https",
+                "--output", str(issuer),
+                "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer")
+            require(sha256(issuer) == "f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a",
+                    "Apple Developer ID G2 intermediate fingerprint mismatch")
+            run("/usr/bin/security", "add-certificates", "-k", str(keychain), str(issuer))
             security_stdin("import", str(certificate), "-k", str(keychain),
                            "-P", password, "-T", "/usr/bin/codesign")
             security_stdin("set-key-partition-list", "-S", "apple-tool:,apple:,codesign:",
                            "-s", "-k", keychain_password, str(keychain))
+            identities = run("/usr/bin/security", "find-identity", "-v", "-p", "codesigning",
+                             str(keychain)).stdout
+            require(identities.count(f'"{identity}"') == 1,
+                    "The temporary keychain has no unique trusted Developer ID identity")
             args = ("--keychain", str(keychain))
         binary.chmod(0o700)
-        run("/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp",
-            "--identifier", "dev.open-compute.ocd", "--sign", identity, *args, str(binary))
+        try:
+            run("/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp",
+                "--identifier", "dev.open-compute.ocd", "--sign", identity, *args, str(binary))
+        except subprocess.CalledProcessError as error:
+            raise SystemExit(f"codesign: {error.stderr.strip()}") from None
     finally:
         if keychain.exists():
             run("/usr/bin/security", "delete-keychain", str(keychain))

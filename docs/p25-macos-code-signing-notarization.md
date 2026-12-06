@@ -116,7 +116,7 @@ P12/P8 原始文件不提交到 Git、不进入 Actions cache/artifact、不写�
 每个 job 创建一个随机名、随机密码的临时 keychain：
 
 1. `security create-keychain`、限定 unlock timeout 并解锁；
-2. 用精确 P12 password 导入 certificate/private key，只授权 `/usr/bin/codesign`；
+2. 校验并导入 Apple Developer ID G2 中间证书。导入 P12，只授权 `/usr/bin/codesign` 使用私钥。
 3. 设置 `apple-tool:,apple:,codesign:` partition list；
 4. 枚举 code-signing identities，要求精确 identity 唯一存在；
 5. 校验 certificate 类型、Team ID、fingerprint、有效期和 private-key presence；
