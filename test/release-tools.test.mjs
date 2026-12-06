@@ -86,6 +86,30 @@ async function parseWorkflow(path) {
   return JSON.parse(stdout);
 }
 
+test("the macOS signing dry run cannot trigger a public release", async () => {
+  const workflow = await parseWorkflow(
+    fileURLToPath(
+      new URL(
+        "../.github/workflows/macos-signing-dry-run.yml",
+        import.meta.url,
+      ),
+    ),
+  );
+  const release = await parseWorkflow(releaseWorkflowPath);
+  const [tag] = workflow.on.push.tags;
+  assert.deepEqual(workflow.on, { push: { tags: ["v0.0.0-p25-dry-run.*"] } });
+  assert.ok(release.on.push.tags.includes(`!${tag}`));
+  assert.deepEqual(workflow.permissions, { contents: "read", actions: "read" });
+  assert.deepEqual(
+    Object.entries(workflow.jobs)
+      .filter(([, job]) => job.environment)
+      .map(([name, job]) => [name, job.environment]),
+    [["sign-macos", "apple-signing"]],
+  );
+  assert.equal(workflow.jobs.verify.needs, "sign-macos");
+  assert.doesNotMatch(JSON.stringify(workflow.jobs.verify), /\bsecrets\./);
+});
+
 test("CI and release workflow YAML, dependencies and Bash commands remain valid without schedules", async () => {
   for (const name of await readdir(
     new URL("../.github/workflows/", import.meta.url),

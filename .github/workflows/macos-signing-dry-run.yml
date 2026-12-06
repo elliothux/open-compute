@@ -1,0 +1,127 @@
+name: macOS signing dry run
+
+on:
+  push:
+    tags:
+      - "v0.0.0-p25-dry-run.*"
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  fixture-images:
+    uses: ./.github/workflows/container-images.yml
+
+  package:
+    needs: fixture-images
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          lfs: true
+          persist-credentials: false
+      - uses: ./.github/actions/setup-open-compute
+        with:
+          sccache: "true"
+          rust-cache-key: package
+          rust-cache-target: .temp/release-target
+      - uses: ./.github/actions/prepare-container-fixture-images
+      - name: Package the native release candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/candidate"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/.temp/release-target"
+          ./scripts/package-release.sh --dest "$RUNNER_TEMP/candidate/ocd" \
+            --archive "$OPEN_COMPUTE_BUILD_WORKERD_ARCHIVE" > "$RUNNER_TEMP/candidate/package.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-candidate
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  sign-macos:
+    needs: package
+    runs-on: macos-15
+    timeout-minutes: 50
+    environment: apple-signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macos-candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Show Apple toolchain versions
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun notarytool --version
+      - name: Sign and notarize the macOS release candidate
+        shell: bash
+        env:
+          APPLE_SIGNING_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_SIGNING_CERTIFICATE_P12_BASE64 }}
+          APPLE_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_SIGNING_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_API_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_API_KEY_P8_BASE64 }}
+          APPLE_DEVELOPER_TEAM_ID: ${{ vars.APPLE_DEVELOPER_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_SIGNING_CERTIFICATE_SHA256: ${{ vars.APPLE_SIGNING_CERTIFICATE_SHA256 }}
+          APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_KEY_KIND: ${{ vars.APPLE_NOTARY_KEY_KIND }}
+          APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/signed"
+          cp "$RUNNER_TEMP/candidate/ocd" "$RUNNER_TEMP/signed/ocd"
+          python3 scripts/sign-macos-release.py "$RUNNER_TEMP/signed/ocd" \
+            "$RUNNER_TEMP/candidate/package.json" "$RUNNER_TEMP/signed/signing.json"
+          cd "$RUNNER_TEMP/signed"
+          shasum -a 256 ocd > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-signed
+          path: ${{ runner.temp }}/signed/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  verify:
+    needs: sign-macos
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          lfs: true
+          persist-credentials: false
+      - uses: ./.github/actions/setup-open-compute
+        with:
+          sccache: "true"
+          rust-cache-key: package-gate
+      - uses: ./.github/actions/prepare-container-fixture-images
+      - name: Prepare the packaged-binary test inputs
+        run: bun run build && cargo fetch --locked
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macos-signed
+          path: ${{ runner.temp }}/signed
+      - name: Verify signed bytes after artifact upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          signed="$RUNNER_TEMP/signed/ocd"
+          (cd "$RUNNER_TEMP/signed" && shasum -a 256 --check SHA256SUMS)
+          chmod +x "$signed"
+          codesign --verify --strict --verbose=4 --check-notarization -R=notarized "$signed"
+          bun scripts/verify-release-executable.ts "$signed" "$(git rev-parse HEAD)"
+          OPEN_COMPUTE_TEST_OCD="$signed" OPEN_COMPUTE_PACKAGE_GATE_USER_ROOT=1 \
+            ./test/gate.py single-binary --jobs 1

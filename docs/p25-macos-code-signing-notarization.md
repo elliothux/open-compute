@@ -1,10 +1,22 @@
 # P25：macOS Developer ID 签名与 Apple 公证
 
-状态：Day 1 发行合同与 CI 方案完成；待配置 Apple/GitHub 凭据、实施和真实 tag 验收。
+状态：macOS 签名演练已接入 CI。正式发布和恢复流程的签名门槛待接入。
 
 P25 为正式 `darwin-arm64` 单文件 `ocd` 接入 Apple Developer ID 签名与 Notary Service 公证。目标是让从
 GitHub Releases 下载的官方 macOS 产物通过 Gatekeeper，同时保持现有单 executable、不可变 release、固定 workerd、
 发布前完整资格和最小 CI 权限模型。
+
+## 签名演练
+
+本地使用正式打包脚本生成 Darwin ARM64 二进制和 package report。将二进制复制到工作目录，再用钥匙串签名身份和
+`notarytool` profile 调用 `scripts/sign-macos-release.py --help` 所示命令。
+
+推送 `v0.0.0-p25-dry-run.*` 标签会启动 [macOS signing dry run](../.github/workflows/macos-signing-dry-run.yml)。
+CI 构建正式格式的 macOS 二进制，用 `apple-signing` 中的凭据签名并公证。另一台 runner 下载签名产物，校验 SHA-256、
+Apple 公证和单文件 Gate。演练结果保存在 Actions，正式 GitHub Release 和 npm 发布流程保持独立。
+
+裸 Mach-O 用 `codesign --verify --strict --check-notarization -R=notarized` 检查在线公证票据。首次下载后运行的检查应在启用 Gatekeeper 的
+Mac 上对带隔离属性的副本执行。
 
 ## 1. 范围与结论
 
@@ -17,7 +29,7 @@ P25 Day 1 目标：
 - 对签名后的精确公开字节重新执行单二进制验证和 Gatekeeper assessment；
 - 由最终二进制的 Developer ID signature、Apple ticket 和内部 signing report 共同记录可审计身份，不记录 credential；
 - 把 P12 私钥和 Notary API 私钥限制在受保护的 macOS signing job；
-- 保持三个公开 executable、`release.json` 和 `SHA256SUMS` 共五个 asset，不发布临时 ZIP、P12、P8 或
+- 保持三个公开 executable、`release.json`、`SHA256SUMS` 和两份测试报告，共七个 asset，不发布临时 ZIP、P12、P8 或
   signing report；
 - 保持 production startup 离线，不在启动、安装或升级路径联系 Apple Notary Service。
 
@@ -97,7 +109,7 @@ P25 选择 App Store Connect API Key，不实现 Apple ID + app-specific passwor
 格式错误一律在上传前拒绝。这是当前 Apple authentication contract，不是旧 open-compute 兼容分支。
 
 P12/P8 原始文件不提交到 Git、不进入 Actions cache/artifact、不写日志。GitHub secret 只在 signing step 映射到环境；脚本
-先设 `umask 077`，再解码到 `$RUNNER_TEMP` 中的精确文件。禁止 `set -x`、shell trace 和把 secret 放入 argv 之外的诊断输出。
+先设 `umask 077`，再解码到 `$RUNNER_TEMP` 中的精确文件。禁止 `set -x` 和 shell trace。脚本通过标准输入将密码传给 `security`，避免密码进入命令参数或诊断输出。
 
 ### 3.2 临时 Keychain
 
@@ -128,7 +140,7 @@ Environment secret/variable；不在 workflow 中同时尝试新旧 certificate�
 5. 从签名结果读取 Team ID、Authority、CDHash、runtime flag 和 timestamp，逐项与固定配置核对；
 6. 用 `/usr/bin/ditto -c -k --keepParent` 创建只包含该二进制的一次性 ZIP；
 7. 用 `notarytool submit` 上传，立即保留 submission ID，并在 bounded deadline 内等待最终状态；
-8. 只接受 `Accepted`，随后用 `spctl --assess --type execute` 验证 Gatekeeper；
+8. 只接受 `Accepted`，随后用 `codesign --verify --strict --check-notarization -R=notarized` 检查裸 Mach-O 的公证票据；
 9. 对签名后的二进制运行 `OPEN_COMPUTE_TEST_OCD=... ./test/gate.py single-binary --jobs 1`；
 10. 生成只描述签名后最终 bytes 的 macOS package report，上传为独立 final artifact；
 11. 删除临时 ZIP、credential files 与 keychain。
@@ -150,8 +162,7 @@ Apple Notary Service 不接受裸 executable 作为提交容器，因此 CI 创�
 package，不能把 ticket staple 到当前裸 executable 或一次性 ZIP。因此 P25 的 Gatekeeper 验证使用 Apple 在线 ticket；
 默认 GitHub 安装流程本来就需要联网下载 release。`ocd` 启动后仍不联系 Apple，production offline contract 不变。
 
-完全离线的首次 Gatekeeper admission 不属于 P25 当前范围。若将来要求在从未访问 Apple 的隔离 Mac 上完成首次安装，应另行
-评估发布 stapled PKG/DMG；这会改变“五个 asset、无 installer”的正式发行合同，不能在 P25 中偷偷增加第六个 artifact。
+如果首次安装需要完全离线，应单独评估带公证票据的 PKG 或 DMG。增加安装包会改变现有七个发行文件的约定。
 
 公证脚本必须：
 
@@ -216,7 +227,7 @@ Developer ID identity 可从 exact binary 验证。
 | `release.json` / `SHA256SUMS`   | `assemble`   | `publish`            | 是                       |
 
 `assemble` 不再用会同时匹配 candidate/final 的宽泛 artifact glob；它显式下载一个 signed darwin artifact 和两个 Linux final
-artifact，并继续拒绝多余、缺失、同名或 digest 不符的输入。`publish` 仍只在五个 public assets 上传后逐字节回读验证，再把
+artifact，并继续拒绝多余、缺失、同名或 digest 不符的输入。`publish` 仍只在七个 public assets 上传后逐字节回读验证，再把
 Draft 变为 latest release。
 
 ## 8. 验收
@@ -236,10 +247,10 @@ Draft 变为 latest release。
 
 - 精确 certificate Team ID/fingerprint，Hardened Runtime 与 secure timestamp 验证通过；
 - Notary submission 对精确 ZIP 返回 `Accepted`；
-- `codesign --verify --strict` 与 `spctl --assess --type execute` 成功；
+- `codesign --verify --strict --check-notarization -R=notarized` 成功；
 - 签名后的单二进制 Gate 通过，包括离线物化固定 workerd、启动、ready、restart、stop 与损坏拒绝；
 - 文档解析 self-spawn、launchd setup/service lifecycle 和普通 CLI smoke 在签名产物上通过；
-- 临时副本翻转一个受签名覆盖的 byte 后 `codesign`/`spctl` 拒绝，原 final artifact 未被修改；
+- 临时副本翻转一个受签名覆盖的 byte 后 `codesign` 拒绝，原 final artifact 未被修改；
 - Draft 上传后回读 bytes、`release.json` 和 `SHA256SUMS` 与 signing job final bytes 完全一致；
 - job 结束后没有残留 keychain、P12、P8、notary ZIP、workerd/parser process 或 listener；
 - GitHub Actions artifact/log 搜索不含 P12/P8 内容、password 或其他 credential。
