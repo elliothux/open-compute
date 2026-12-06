@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import subprocess
 import tempfile
 import uuid
@@ -58,9 +59,12 @@ def notary_args(profile, directory, encoded_key):
 
 def sign(binary, identity, profile, directory, encoded_certificate, password):
     keychain = directory / "signing.keychain-db"
-    args = ()
+    selector = identity
+    original_search = None
     try:
         if not profile:
+            original_search = shlex.split(
+                run("/usr/bin/security", "list-keychains", "-d", "user").stdout)
             keychain_password = secrets.token_hex(32)
             require(re.fullmatch(r"[A-Za-z0-9_-]{24,128}", password), "Invalid CI export password")
             certificate = directory / "signing.p12"
@@ -83,18 +87,25 @@ def sign(binary, identity, profile, directory, encoded_certificate, password):
                            "-s", "-k", keychain_password, str(keychain))
             identities = run("/usr/bin/security", "find-identity", "-v", "-p", "codesigning",
                              str(keychain)).stdout
-            require(identities.count(f'"{identity}"') == 1,
+            matching = re.findall(r'(?m)^\s*\d+\) ([A-Fa-f0-9]{40}) "' +
+                                  re.escape(identity) + r'"\s*$', identities)
+            require(len(matching) == 1,
                     "The temporary keychain has no unique trusted Developer ID identity")
-            args = ("--keychain", str(keychain))
+            selector = matching[0]
+            run("/usr/bin/security", "list-keychains", "-d", "user", "-s", str(keychain))
         binary.chmod(0o700)
         try:
             run("/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp",
-                "--identifier", "dev.open-compute.ocd", "--sign", identity, *args, str(binary))
+                "--identifier", "dev.open-compute.ocd", "--sign", selector, str(binary))
         except subprocess.CalledProcessError as error:
             raise SystemExit(f"codesign: {error.stderr.strip()}") from None
     finally:
         if keychain.exists():
-            run("/usr/bin/security", "delete-keychain", str(keychain))
+            try:
+                run("/usr/bin/security", "delete-keychain", str(keychain))
+            finally:
+                if original_search is not None:
+                    run("/usr/bin/security", "list-keychains", "-d", "user", "-s", *original_search)
 
 
 def notarize(binary, report_path, args, directory):

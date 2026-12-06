@@ -118,9 +118,9 @@ P12/P8 原始文件不提交到 Git、不进入 Actions cache/artifact、不写�
 1. `security create-keychain`、限定 unlock timeout 并解锁；
 2. 校验并导入 Apple Developer ID G2 中间证书。导入 P12，只授权 `/usr/bin/codesign` 使用私钥。
 3. 设置 `apple-tool:,apple:,codesign:` partition list；
-4. 枚举 code-signing identities，要求精确 identity 唯一存在；
-5. 校验 certificate 类型、Team ID、fingerprint、有效期和 private-key presence；
-6. job `trap` 无条件删除临时 keychain、P12、P8 和一次性 ZIP。
+4. 确认签名身份唯一，并以其证书指纹选择签名身份。
+5. 将钥匙串搜索列表指向临时钥匙串。签名后校验 Team ID、证书指纹和时间戳。
+6. 签名结束后恢复钥匙串搜索列表，并删除临时钥匙串、P12、P8 和 ZIP。
 
 不能导入 runner login keychain，不能使用 `codesign --sign -`、ad-hoc fallback 或模糊名称选择。certificate 轮换直接替换
 Environment secret/variable；不在 workflow 中同时尝试新旧 certificate。既有 release 的签名身份由其公开 bytes 和
