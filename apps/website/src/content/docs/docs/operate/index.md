@@ -44,6 +44,8 @@ Read [platform configuration](/docs/ocd/configuration/) before exposing listener
 
 Backups are offline, authenticated full-platform snapshots. Stop the instance, create and verify a snapshot, and rehearse restore into a fresh data directory. See [Backup and retention](/docs/ocd/backup/) and the [incident handbook](/docs/ocd/incidents/).
 
+If you upgrade from v0.4.0 to v0.4.1, check for old percentage settings before running the upgrade commands. See [Durable Object disk reserves](/docs/ocd/configuration/#durable-object-disk-reserves).
+
 ```sh
 ocd upgrade --dry-run
 ocd upgrade

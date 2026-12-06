@@ -265,7 +265,9 @@ Browser Run 不默认启用，backend 与容量字段见 [Browser Run](/zh/docs/
 
 #### 从 v0.4.0 升级
 
-v0.4.0 的 `setup` 即使生成默认实例配置，也会写入 `disk_stop_writes_percent` 和 `disk_high_watermark_percent`。运行 `ocd upgrade` 前，从实例实际使用的 `compute.toml` 中移除这两个字段。省略两项后，v0.4.0 仍使用 95% 的停止阈值和 85% 的降级阈值，升级后则使用 2 GiB 的停止预留和 10 GiB 的降级预留。
+运行 `ocd upgrade` 前，检查每个实例实际使用的 `compute.toml` 中的 `[durable_objects]`。如果存在 `disk_high_watermark_percent` 或 `disk_stop_writes_percent`，移除找到的字段。如果两个字段都没有，跳过这项修改。
+
+v0.4.0 的 `ocd setup` 使用默认配置时，也会写入这两个字段。省略字段后，v0.4.0 仍在磁盘使用率达到 85% 时降级，在达到 95% 时停止创建新对象。升级后，服务使用上表中的可用空间预留值。
 
 如果使用自定义阈值，请显式选择以字节计的新预留值。切换到新版二进制后，设置 `disk_stop_writes_free_bytes` 和 `disk_degraded_free_bytes`，再运行 `config check`。升级时不会自动换算百分比。
 

@@ -265,7 +265,9 @@ Existing objects can still resolve subject to the usual storage admission rules.
 
 #### Upgrade from v0.4.0
 
-The v0.4.0 `setup` command writes `disk_stop_writes_percent` and `disk_high_watermark_percent` even in the default instance configuration. Before running `ocd upgrade`, remove both keys from the instance's actual `compute.toml`. With both keys omitted, v0.4.0 keeps its 95% stop and 85% degraded defaults, and the upgraded version uses its 2 GiB stop and 10 GiB degraded reserves.
+Before running `ocd upgrade`, check `[durable_objects]` in each instance's active `compute.toml`. If `disk_high_watermark_percent` or `disk_stop_writes_percent` appears, remove each key you find. If both keys are absent, skip this change.
+
+The v0.4.0 `ocd setup` command writes both keys even when you keep the default configuration. With the keys absent, v0.4.0 still degrades at 85% disk use and stops new object creation at 95%. The upgraded version uses the free-space reserves in the table above.
 
 If you use custom thresholds, choose the new reserves explicitly in bytes. After switching to the new binary, set `disk_stop_writes_free_bytes` and `disk_degraded_free_bytes` and run `config check`. The upgrade does not convert percentages automatically.
 

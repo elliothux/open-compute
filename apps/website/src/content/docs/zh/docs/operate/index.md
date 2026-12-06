@@ -44,6 +44,8 @@ secret 必须引用环境变量或 owner-only 文件，不能内联。Local obje
 
 备份是离线、经过认证的全平台 snapshot。停止实例后创建并验证 snapshot，并在全新 data directory 中演练恢复。参见[备份与保留](/zh/docs/ocd/backup/)和[故障手册](/zh/docs/ocd/incidents/)。
 
+如果从 v0.4.0 升级到 v0.4.1，运行升级命令前先检查旧的百分比字段。参见 [Durable Object 磁盘预留空间](/zh/docs/ocd/configuration/#durable-object-磁盘预留空间)。
+
 ```sh
 ocd upgrade --dry-run
 ocd upgrade
