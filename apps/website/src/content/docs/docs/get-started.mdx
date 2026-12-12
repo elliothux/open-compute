@@ -130,7 +130,16 @@ ocd cf deploy --prebuilt --mode production
 
 `cf dev` uses official local simulations. Deployment uses the selected open-compute instance. Inspect logs through Dashboard Live Tail; cf currently has no equivalent terminal streaming command.
 
-Migrate an existing Wrangler project explicitly with `cf migrate ./wrangler.jsonc --bundler vite`, finish its TODOs, and configure Vite. `ocd` only diagnoses old configuration files and never runs migration automatically.
+For **stable cf 1.0**, preview an existing Wrangler project before migrating:
+
+```sh
+cf migrate --wrangler-config ./wrangler.jsonc --dry-run
+cf migrate --wrangler-config ./wrangler.jsonc
+```
+
+For a plain Worker using Vite, declare `@cloudflare/vite-plugin` in the project's dependencies before migrating so cf detects Vite. Review the generated configuration and finish any TODOs. The stable CLI requires Node.js 22.23+, 24.22+, or 26.12+ within those major versions. See [Cloudflare's migration guide](https://developers.cloudflare.com/cf/wrangler/migrate/).
+
+If you are using the release candidate pinned above, its syntax is `cf migrate ./wrangler.jsonc --bundler vite` instead. `ocd` only diagnoses old configuration files; it never runs migration automatically.
 
 Continue with [Develop](/docs/develop/), [Operate](/docs/operate/), and [Products](/docs/products/).
 
