@@ -130,7 +130,16 @@ ocd cf deploy --prebuilt --mode production
 
 `cf dev` 使用官方本地模拟资源，部署连接所选 open-compute 实例。日志使用 Dashboard Live Tail；cf 目前没有等价的终端流式命令。
 
-旧 Wrangler 项目需显式执行 `cf migrate ./wrangler.jsonc --bundler vite`，完成 TODO 并配置 Vite。`ocd` 只诊断旧配置文件，不自动迁移。
+使用 **cf 1.0 正式版**迁移旧 Wrangler 项目时，先预览，再执行：
+
+```sh
+cf migrate --wrangler-config ./wrangler.jsonc --dry-run
+cf migrate --wrangler-config ./wrangler.jsonc
+```
+
+对于使用 Vite 的普通 Worker，迁移前先在项目依赖中声明 `@cloudflare/vite-plugin`，让 cf 识别 Vite。迁移后检查生成的配置并完成 TODO。正式版 CLI 要求 Node.js 22.23+、24.22+ 或 26.12+（限对应主版本）。详见 [Cloudflare 迁移指南](https://developers.cloudflare.com/cf/wrangler/migrate/)。
+
+如果使用上文固定的候选版，则使用 `cf migrate ./wrangler.jsonc --bundler vite`。`ocd` 只诊断旧配置文件，不会自动迁移。
 
 下一步：[开发](/zh/docs/develop/)、[运维](/zh/docs/operate/)和[产品](/zh/docs/products/)。
 

@@ -3,7 +3,7 @@ title: "开发应用"
 description: "官方 cf、应用构建、目标选择与 CI。"
 ---
 
-每个应用使用 `cloudflare.config.ts`、官方 Vite 插件 v2 和本地 cf。Bun 管理依赖，Node.js 22.18+ 执行 cf。类型生成与构建见[入门](/zh/docs/get-started/)。
+每个应用使用 `cloudflare.config.ts`、官方 Vite 插件 v2 和本地 cf。Bun 管理依赖，执行 cf 所需的 Node.js 版本取决于 cf 版本。类型生成与构建见[入门](/zh/docs/get-started/)。
 
 ```sh
 bun install --frozen-lockfile
@@ -26,7 +26,7 @@ target 与 mode 独立；launcher 不把 target 名称当作 mode，不替用户
 ocd cf --project /srv/workers/billing --target production deploy --prebuilt --mode production
 ```
 
-先显式执行官方 `cf migrate ./wrangler.jsonc --bundler vite` 迁移旧项目，完成 TODO 并安装构建插件。没有新配置时，wrapper 在读取凭据或联系目标前报错；help、资源命令和有效 prebuilt 路径不受旧文件影响。
+旧 Wrangler 项目请按 [对应 cf 版本的迁移命令](/zh/docs/get-started/) 操作，再完成 TODO 和构建插件配置。没有新配置时，wrapper 在读取凭据或联系目标前报错；help、资源命令和有效 prebuilt 路径不受旧文件影响。
 
 日志使用 Dashboard Live Tail；cf 暂无等价终端流式入口。资源与 secrets 使用官方命令，运行 `cf cli search` 和命令 help 确认参数。不可把 secret 值放进 argv、日志或仓库。
 
