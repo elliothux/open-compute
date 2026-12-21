@@ -3,7 +3,7 @@ title: "Develop applications"
 description: "Official cf, application builds, target selection, and CI."
 ---
 
-Each application uses `cloudflare.config.ts`, the official Vite plugin v2, and project-local cf. Bun manages dependencies; Node.js 22.18+ runs cf. See [Get started](/docs/get-started/) for type generation and build configuration.
+Each application uses `cloudflare.config.ts`, the official Vite plugin v2, and project-local cf. Bun manages dependencies; The Node.js requirement depends on the cf version. See [Get started](/docs/get-started/) for type generation and build configuration.
 
 ```sh
 bun install --frozen-lockfile
@@ -26,7 +26,7 @@ Target and mode are independent. The launcher does not derive mode from the targ
 ocd cf --project /srv/workers/billing --target production deploy --prebuilt --mode production
 ```
 
-Migrate old projects explicitly with `cf migrate ./wrangler.jsonc --bundler vite`, complete the TODOs, and configure the builder. Without new configuration, the wrapper rejects project operations before reading credentials or contacting the target. Help, resource commands, and valid prebuilt paths remain usable.
+Follow the [migration commands for your cf version](/docs/get-started/) for old Wrangler projects, then complete the TODOs and configure the builder. Without new configuration, the wrapper rejects project operations before reading credentials or contacting the target. Help, resource commands, and valid prebuilt paths remain usable.
 
 Use Dashboard Live Tail for logs; cf currently has no equivalent terminal streaming command. Manage resources and secrets with official commands; discover parameters through `cf cli search` and command help. Keep secret values out of argv, logs, and the repository.
 
