@@ -10,7 +10,7 @@ publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 tokio = { workspace = true, features = ["net"] }
-windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_ToolHelp"] }
+windows-sys = { workspace = true, features = ["Win32_System_Console", "Win32_System_Diagnostics_ToolHelp"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 tempfile.workspace = true

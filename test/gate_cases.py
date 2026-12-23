@@ -137,7 +137,11 @@ TIMING = {
         'frameworks::p21_python_flask_framework_http_smoke',
         'frameworks::p21_python_fastapi_framework_http_smoke',
     ),
-    'daemon': ('p0_1_process_gate', 'round_drop_recovers_orphan_without_platform_handle'),
+    'daemon': (
+        'p0_1_process_gate',
+        'portable_daemon_isolation',
+        'round_drop_recovers_orphan_without_platform_handle',
+    ),
     # Cohesive real-runtime matrices also own concurrent requests, stream cleanup,
     # generation changes or drain assertions. Do not demote the entire matrix.
     'workers': (
@@ -222,6 +226,8 @@ TIMING = {
     ),
     'single-binary': (
         'one_daemon_starts_two_isolated_instance_children',
+        'portable::portable_fault_matrix_and_lifecycle_boundaries',
+        'portable::portable_isolated_concurrency_products_and_reopen',
         'single_file_first_start_restart_orphan_recovery_and_corruption_failure',
     ),
 }
@@ -250,6 +256,8 @@ PLATFORM_TIMING = {
         ),
         'single-binary': (
             'one_daemon_starts_two_isolated_instance_children',
+            'portable::portable_fault_matrix_and_lifecycle_boundaries',
+            'portable::portable_isolated_concurrency_products_and_reopen',
             'single_file_first_start_restart_orphan_recovery_and_corruption_failure',
         ),
     },

@@ -90,6 +90,29 @@ pub fn execute<'a>(
 ) -> std::pin::Pin<Box<dyn Future<Output = ExitCode> + 'a>> {
     Box::pin(async move {
         let result = async {
+            if let Command::Portable {
+                data_dir,
+                listen,
+                lifetime_stdin,
+            } = cli.command
+            {
+                if cli.system || cli.instance.is_some() || cli.config.is_some() {
+                    return Err(PlatformError::new(
+                        ErrorCode::ConfigInvalid,
+                        "`ocd portable` does not accept --system, --instance, or --config",
+                    ));
+                }
+                Box::pin(crate::run::portable::run_portable(
+                    crate::run::portable::PortableArgs {
+                        data_dir,
+                        listen,
+                        lifetime_stdin,
+                    },
+                    stdout,
+                ))
+                .await?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let startup_cwd = std::env::current_dir().map_err(|_| {
                 PlatformError::new(
                     ErrorCode::ConfigPathInvalid,

@@ -135,6 +135,17 @@ async fn open_storage(initial: InitialPlatform) -> Result<StoredPlatform, Platfo
             );
         }
     };
+    if let Some(expected) = initial.opts.expected_instance_id
+        && storage.identity().instance_id != expected
+    {
+        return storage_failure(
+            &initial.metrics,
+            PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "storage instance identity does not match portable metadata",
+            ),
+        );
+    }
     let observability = open_observability(&initial, &storage)?;
     let local_extensions = Arc::new(LocalExtensionRegistry::load(
         &initial.loaded.config.extensions,
@@ -538,20 +549,25 @@ struct PreparedCache {
 
 async fn bind_private_runtime(base: PreparedCache) -> Result<PreparedPlatform, PlatformError> {
     let platform = &base.base.base.base;
-    let scope = platform
-        .opts
-        .scope
-        .ok_or_else(|| PlatformError::new(ErrorCode::ConfigInvalid, "OCD scope is missing"))?;
-    let run_root = platform
-        .opts
-        .instance_registry
-        .as_ref()
-        .map(|registry| registry.root_for(scope).join("run"));
-    let sockets = crate::instance_control::runtime_dir_for(
-        scope,
-        &platform.storage.identity().instance_id,
-        run_root.as_deref(),
-    )?;
+    let sockets = if let Some(dir) = &platform.opts.runtime_sockets_dir {
+        open_compute_storage::fs::ensure_dir_secure(dir)?;
+        dir.clone()
+    } else {
+        let scope = platform
+            .opts
+            .scope
+            .ok_or_else(|| PlatformError::new(ErrorCode::ConfigInvalid, "OCD scope is missing"))?;
+        let run_root = platform
+            .opts
+            .instance_registry
+            .as_ref()
+            .map(|registry| registry.root_for(scope).join("run"));
+        crate::instance_control::runtime_dir_for(
+            scope,
+            &platform.storage.identity().instance_id,
+            run_root.as_deref(),
+        )?
+    };
     #[cfg(unix)]
     let (
         runtime_source_listener,

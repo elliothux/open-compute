@@ -32,6 +32,18 @@ pub enum Command {
     },
     /// Start the platform process in the foreground.
     Run,
+    /// Run one standalone foreground instance backed by an isolated private root.
+    Portable {
+        /// Absolute path to the private instance root directory.
+        #[arg(long, conflicts_with_all = ["config", "instance", "system"])]
+        data_dir: PathBuf,
+        /// Loopback bind address (`127.0.0.1:<port>` or `[::1]:<port>`).
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: String,
+        /// Shut down gracefully when the exclusive stdin pipe closes (EOF).
+        #[arg(long, default_value_t = false)]
+        lifetime_stdin: bool,
+    },
     /// Start the one managed daemon service in the selected scope.
     Start,
     /// Stop the one managed daemon service in the selected scope.

@@ -32,6 +32,8 @@ mod evidence;
 mod external_ingress;
 #[path = "single_binary/package_scope.rs"]
 mod package_scope;
+#[path = "single_binary/portable.rs"]
+mod portable;
 #[path = "single_binary/provider_ack.rs"]
 mod provider_ack;
 use daemon_lifecycle::{assert_delta_instance_setup, assert_raw_remove_denied};

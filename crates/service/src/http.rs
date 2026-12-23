@@ -655,6 +655,40 @@ pub async fn serve_until(
     .map_err(|_| PlatformError::new(ErrorCode::ConfigInvalid, "health listener failed"))
 }
 
+/// Serve a router until `shutdown` resolves, then force-exit waiting once `drain_timeout` elapses.
+pub async fn serve_until_bounded(
+    listener: TcpListener,
+    router: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    drain_timeout: std::time::Duration,
+) -> Result<(), PlatformError> {
+    let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut server = tokio::spawn(async move {
+        axum::serve(
+            nodelay_listener(listener),
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = graceful_rx.await;
+        })
+        .await
+        .map_err(|_| PlatformError::new(ErrorCode::ConfigInvalid, "health listener failed"))
+    });
+    shutdown.await;
+    let _ = graceful_tx.send(());
+    if let Ok(result) = tokio::time::timeout(drain_timeout, &mut server).await {
+        return result.unwrap_or_else(|_| {
+            Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "health listener failed",
+            ))
+        });
+    }
+    server.abort();
+    let _ = server.await;
+    Ok(())
+}
+
 /// Private, mode-0600 Unix socket owned by the active platform process.
 #[cfg(unix)]
 pub struct PrivateUnixListener {

@@ -20,9 +20,10 @@ mod windows_impl {
         NamedPipeClient, NamedPipeServer, PipeMode, ServerOptions,
     };
     use windows_sys::Win32::Foundation::{
-        DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
-        ERROR_NO_MORE_FILES, ERROR_PIPE_CONNECTED, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE,
-        INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+        DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_BROKEN_PIPE, ERROR_INVALID_PARAMETER,
+        ERROR_IO_PENDING, ERROR_NO_MORE_FILES, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED,
+        ERROR_PIPE_CONNECTED, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        LocalFree, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Networking::WinSock::{
         SO_EXCLUSIVEADDRUSE, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, setsockopt,
@@ -38,21 +39,24 @@ mod windows_impl {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_TYPE_PIPE,
-        GetFileType, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+        GetFileType, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION,
         SECURITY_SQOS_PRESENT,
     };
+    use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
-    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::IO::{
+        CancelIoEx, CancelSynchronousIo, GetOverlappedResult, OVERLAPPED,
+    };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId,
         ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken,
-        OpenThread, OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread,
-        SuspendThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
+        CreateEventW, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, OpenProcess,
+        OpenProcessToken, OpenThread, OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME, THREAD_TERMINATE, WaitForSingleObject,
     };
 
     const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
@@ -694,14 +698,205 @@ mod windows_impl {
     pub fn resume_process(pid: u32) -> io::Result<()> {
         for_each_thread_suspend_op(pid, false)
     }
+
+    fn require_non_console_pipe_handle(raw: HANDLE) -> io::Result<()> {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "standard input handle is unavailable",
+            ));
+        }
+        // SAFETY: `raw` is a live handle queried only for file type and console mode.
+        #[allow(unsafe_code)]
+        let file_type = unsafe { GetFileType(raw) };
+        if file_type != FILE_TYPE_PIPE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "lifetime-stdin requires a pipe handle",
+            ));
+        }
+        let mut mode: u32 = 0;
+        // SAFETY: `raw` is valid and `mode` is initialized writable storage.
+        #[allow(unsafe_code)]
+        let is_console = unsafe { GetConsoleMode(raw, &mut mode) != FALSE };
+        if is_console {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "lifetime-stdin rejects console handles",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates that `STD_INPUT_HANDLE` is a non-console pipe and duplicates it
+    /// into a non-inheritable [`OwnedHandle`].
+    pub fn dup_stdin_pipe_noninheritable() -> io::Result<OwnedHandle> {
+        // SAFETY: `GetStdHandle` returns a borrowed process standard handle or
+        // null/`INVALID_HANDLE_VALUE`, never transferring ownership.
+        #[allow(unsafe_code)]
+        let stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        require_non_console_pipe_handle(stdin)?;
+        let mut dup: HANDLE = null_mut();
+        // SAFETY: `GetCurrentProcess()` is a pseudo-handle; `stdin` was verified
+        // non-null/valid above; `bInheritHandle = FALSE` prevents inheritance.
+        #[allow(unsafe_code)]
+        let ok = unsafe {
+            let self_proc = GetCurrentProcess();
+            DuplicateHandle(
+                self_proc,
+                stdin,
+                self_proc,
+                &mut dup,
+                0,
+                FALSE,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if ok == FALSE {
+            return Err(io::Error::last_os_error());
+        }
+        owned_handle(dup)
+    }
+
+    /// Cancelable watcher that drains a pipe handle until EOF and invokes a callback.
+    ///
+    /// Dropping the watcher cancels the blocking `ReadFile` via `CancelSynchronousIo`
+    /// and joins the watcher thread so shutdown never hangs on an open writer.
+    pub struct PipeEofWatcher {
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread_handle: Option<OwnedHandle>,
+        pipe_raw: usize,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl PipeEofWatcher {
+        /// Starts draining `handle` on a dedicated OS thread until EOF or drop.
+        pub fn spawn(
+            handle: OwnedHandle,
+            on_eof: impl FnOnce() + Send + 'static,
+        ) -> io::Result<Self> {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, mpsc};
+
+            require_non_console_pipe_handle(handle.as_raw_handle())?;
+            let pipe_raw = handle.as_raw_handle() as usize;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicBool::new(false));
+            let (tid_tx, tid_rx) = mpsc::sync_channel::<u32>(1);
+            let thread_cancelled = Arc::clone(&cancelled);
+            let thread_done = Arc::clone(&done);
+            let join = std::thread::Builder::new()
+                .name("oc-stdin-eof".into())
+                .spawn(move || {
+                    // SAFETY: returns the calling thread's numeric identifier.
+                    #[allow(unsafe_code)]
+                    let tid = unsafe { GetCurrentThreadId() };
+                    let _ = tid_tx.send(tid);
+                    let mut buf = [0_u8; 256];
+                    let mut reached_eof = false;
+                    while !thread_cancelled.load(Ordering::Acquire) {
+                        let mut read_bytes: u32 = 0;
+                        // SAFETY: `handle` stays owned by this thread until exit;
+                        // `buf` and `read_bytes` are valid writable stack storage.
+                        #[allow(unsafe_code)]
+                        let ok = unsafe {
+                            ReadFile(
+                                handle.as_raw_handle(),
+                                buf.as_mut_ptr(),
+                                buf.len() as u32,
+                                &mut read_bytes,
+                                null_mut(),
+                            )
+                        };
+                        if ok != FALSE {
+                            if read_bytes == 0 {
+                                reached_eof = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        let err = io::Error::last_os_error();
+                        match err.raw_os_error().map(|code| code as u32) {
+                            Some(ERROR_BROKEN_PIPE) => {
+                                reached_eof = true;
+                                break;
+                            }
+                            Some(ERROR_OPERATION_ABORTED) => break,
+                            _ => {
+                                reached_eof = true;
+                                break;
+                            }
+                        }
+                    }
+                    thread_done.store(true, Ordering::Release);
+                    if reached_eof && !thread_cancelled.load(Ordering::Acquire) {
+                        on_eof();
+                    }
+                })?;
+            let tid = tid_rx.recv().map_err(|_| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "stdin watcher exited early")
+            })?;
+            // SAFETY: `tid` belongs to the thread just spawned in this process.
+            #[allow(unsafe_code)]
+            let raw_thread = unsafe { OpenThread(THREAD_TERMINATE, FALSE, tid) };
+            let thread_handle = owned_handle(raw_thread).ok();
+            Ok(Self {
+                cancelled,
+                done,
+                thread_handle,
+                pipe_raw,
+                join: Some(join),
+            })
+        }
+    }
+
+    impl Drop for PipeEofWatcher {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering;
+
+            self.cancelled.store(true, Ordering::Release);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !self.done.load(Ordering::Acquire) {
+                if let Some(thread) = &self.thread_handle {
+                    // SAFETY: `thread` is an owned handle to the watcher thread with
+                    // `THREAD_TERMINATE` rights.
+                    #[allow(unsafe_code)]
+                    let ok = unsafe { CancelSynchronousIo(thread.as_raw_handle()) };
+                    if ok != FALSE {
+                        break;
+                    }
+                    let code = io::Error::last_os_error().raw_os_error().map(|c| c as u32);
+                    if code != Some(ERROR_NOT_FOUND) {
+                        break;
+                    }
+                } else {
+                    // SAFETY: handle remains owned by the watcher thread while `done` is false.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        CancelIoEx(self.pipe_raw as HANDLE, null_mut());
+                    }
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use windows_impl::{
-    adopt_overlapped_pipe_client, create_async_parent_sync_child_pipe_pair,
+    PipeEofWatcher, adopt_overlapped_pipe_client, create_async_parent_sync_child_pipe_pair,
     create_tokio_named_pipe_server_with_sddl, create_unregistered_overlapped_pipe_pair,
-    duplicate_handle_into_process, pipe_client_is_builtin_admin, pipe_client_user_sid,
-    pipe_server_user_sid, resume_process, set_exclusive_addr_use, suspend_process,
+    dup_stdin_pipe_noninheritable, duplicate_handle_into_process, pipe_client_is_builtin_admin,
+    pipe_client_user_sid, pipe_server_user_sid, resume_process, set_exclusive_addr_use,
+    suspend_process,
 };
 
 #[cfg(windows)]
@@ -875,5 +1070,77 @@ mod tests {
         let mut child = guard.0.take().unwrap();
         child.kill().expect("kill child process");
         let _ = child.wait().expect("wait child process");
+    }
+
+    fn test_sync_pipe() -> (OwnedHandle, OwnedHandle) {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::{FALSE, HANDLE};
+        use windows_sys::Win32::System::Pipes::CreatePipe;
+
+        let mut read_raw: HANDLE = null_mut();
+        let mut write_raw: HANDLE = null_mut();
+        // SAFETY: `read_raw` and `write_raw` are valid writable out-pointers;
+        // null security attributes create non-inheritable anonymous pipe handles.
+        #[allow(unsafe_code)]
+        let ok = unsafe { CreatePipe(&mut read_raw, &mut write_raw, null(), 0) };
+        assert_ne!(
+            ok,
+            FALSE,
+            "CreatePipe failed: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: `CreatePipe` succeeded and transferred unique ownership of both handles.
+        #[allow(unsafe_code)]
+        unsafe {
+            (
+                OwnedHandle::from_raw_handle(read_raw),
+                OwnedHandle::from_raw_handle(write_raw),
+            )
+        }
+    }
+
+    #[test]
+    fn pipe_eof_watcher_detects_eof_and_cancels_cleanly() {
+        use std::io::Write;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        // 1. Rejects non-pipe handles (regular file).
+        let file = tempfile::tempfile().unwrap();
+        let file_handle: OwnedHandle = file.into();
+        let err = match PipeEofWatcher::spawn(file_handle, || {}) {
+            Ok(_) => panic!("expected regular file to be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // 2. Drains bytes and fires callback on writer close.
+        let (read_end, write_end) = test_sync_pipe();
+        let (tx, rx) = mpsc::channel();
+        let watcher = PipeEofWatcher::spawn(read_end, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        let mut writer = std::fs::File::from(write_end);
+        writer.write_all(b"ignored-bytes").unwrap();
+        writer.flush().unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(80)).is_err());
+        drop(writer);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(watcher);
+
+        // 3. Cancels cleanly on drop while writer stays open.
+        let (read_end2, write_end2) = test_sync_pipe();
+        let (tx2, rx2) = mpsc::channel();
+        let watcher2 = PipeEofWatcher::spawn(read_end2, move || {
+            let _ = tx2.send(());
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let started = Instant::now();
+        drop(watcher2);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(rx2.try_recv().is_err());
+        drop(write_end2);
     }
 }

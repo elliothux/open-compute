@@ -5,9 +5,7 @@ use crate::instance_ops::wait_scoped_daemon_state;
 use crate::instance_registry::{InstanceRegistry, ServiceScope};
 use crate::service_manager::ServiceManager;
 use open_compute_core::clock::SystemClock;
-use open_compute_core::config::{
-    DashboardConfig, ObjectStorageConfig, PlatformConfig, SecretReference,
-};
+use open_compute_core::config::{ObjectStorageConfig, PlatformConfig, SecretReference};
 use open_compute_core::{DaemonServerConfig, ErrorCode, PlatformError};
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::fs::ensure_dir_secure;
@@ -600,8 +598,9 @@ fn create_staging_dir(path: &Path) -> std::io::Result<()> {
 mod filesystem;
 mod instance;
 
+pub(crate) use filesystem::generate_distinct_tokens;
 use filesystem::*;
-pub(crate) use instance::create_instance;
+pub(crate) use instance::{LocalInstanceConfigPaths, build_local_instance_config, create_instance};
 
 #[cfg(all(test, unix))]
 #[path = "setup_tests.rs"]

@@ -88,6 +88,13 @@ async fn round_drop_recovers_orphan_without_platform_handle() {
     round_drop_recovers_orphan_without_platform_handle::run().await;
 }
 
+mod portable_daemon_isolation;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn portable_daemon_isolation() {
+    portable_daemon_isolation::run().await;
+}
+
 mod round_flow;
 use round_flow::*;
 mod lifecycle;

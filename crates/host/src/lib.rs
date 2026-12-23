@@ -36,9 +36,9 @@ pub use fs::{extended_io_path, is_private_service_permissions, set_service_accou
 pub use ipc::create_owner_private_async_sync_pipe_pair;
 #[cfg(windows)]
 pub use open_compute_win32_ipc::{
-    adopt_overlapped_pipe_client, create_unregistered_overlapped_pipe_pair,
-    duplicate_handle_into_process, pipe_client_is_builtin_admin, pipe_client_user_sid,
-    pipe_server_user_sid, set_exclusive_addr_use,
+    PipeEofWatcher, adopt_overlapped_pipe_client, create_unregistered_overlapped_pipe_pair,
+    dup_stdin_pipe_noninheritable, duplicate_handle_into_process, pipe_client_is_builtin_admin,
+    pipe_client_user_sid, pipe_server_user_sid, set_exclusive_addr_use,
 };
 #[cfg(windows)]
 pub use win_custody::{current_user_sid_string as current_user_sid, is_elevated};

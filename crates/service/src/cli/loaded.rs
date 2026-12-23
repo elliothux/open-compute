@@ -271,6 +271,7 @@ pub(super) async fn run_loaded(
         | Command::Docs { .. }
         | Command::Capabilities { .. }
         | Command::Run
+        | Command::Portable { .. }
         | Command::Instances { .. }
         | Command::Start
         | Command::Stop

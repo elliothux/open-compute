@@ -9,6 +9,7 @@ pub(super) async fn wait_instance_and_servers(
     browser: Option<Arc<crate::browser::BrowserService>>,
     mut daemon_shutdown: watch::Receiver<bool>,
     mut instance_shutdown: watch::Receiver<bool>,
+    mut fatal_rx: Option<tokio::sync::oneshot::Receiver<PlatformError>>,
     route_lease: http::RouteLease,
     shutdown_tx: watch::Sender<bool>,
     scheduler_shutdown_tx: watch::Sender<bool>,
@@ -16,7 +17,7 @@ pub(super) async fn wait_instance_and_servers(
     binding_backend_task: tokio::task::JoinHandle<Result<(), PlatformError>>,
     observability_backend_task: tokio::task::JoinHandle<Result<(), PlatformError>>,
     host_extension_broker_task: tokio::task::JoinHandle<Result<(), PlatformError>>,
-    control_task: tokio::task::JoinHandle<Result<(), PlatformError>>,
+    control_task: Option<tokio::task::JoinHandle<Result<(), PlatformError>>>,
     maintenance_task: tokio::task::JoinHandle<Result<(), PlatformError>>,
     scheduler_task: Option<tokio::task::JoinHandle<Result<(), PlatformError>>>,
 ) -> Option<PlatformError> {
@@ -36,11 +37,29 @@ pub(super) async fn wait_instance_and_servers(
             biased;
             _ = daemon_shutdown.changed() => break 'wait,
             _ = instance_shutdown.changed() => break 'wait,
+            fatal = async {
+                match fatal_rx.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok(error) = fatal {
+                    listener_error = Some(error);
+                    break 'wait;
+                }
+                fatal_rx = None;
+                continue 'wait;
+            }
             res = &mut runtime_source_task => res,
             res = &mut binding_backend_task => res,
             res = &mut observability_backend_task => res,
             res = &mut host_extension_broker_task => res,
-            res = &mut control_task => res,
+            res = async {
+                match control_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => res,
             res = &mut maintenance_task => res,
             res = async {
                 match scheduler_task.as_mut() {
@@ -77,8 +96,10 @@ pub(super) async fn wait_instance_and_servers(
     }
     supervisor.begin_drain();
     let _ = shutdown_tx.send(true);
-    if !control_task.is_finished() {
-        let _ = control_task.await;
+    if let Some(task) = control_task
+        && !task.is_finished()
+    {
+        let _ = task.await;
     }
     supervisor.shutdown().await;
     if !runtime_source_task.is_finished() {

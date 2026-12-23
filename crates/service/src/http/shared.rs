@@ -64,6 +64,14 @@ impl SharedRoutes {
         self.dashboard_auth.clone()
     }
 
+    pub(crate) fn is_instance_ready(&self, instance_id: &InstanceId) -> bool {
+        self.inner.read().ok().is_some_and(|entries| {
+            entries
+                .get(instance_id)
+                .is_some_and(|entry| entry.health.readiness().is_ready())
+        })
+    }
+
     pub(crate) fn insert(
         &self,
         instance_id: InstanceId,
@@ -433,6 +441,25 @@ impl SharedRoutes {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 };
                 Some((id, false))
+            } else if admin_allowed
+                && matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+                && matches!(
+                    request.uri().path(),
+                    "/client/v4/accounts"
+                        | "/client/v4/memberships"
+                        | "/client/v4/user"
+                        | "/client/v4/user/tokens/verify"
+                        | "/client/v4/open-compute/capabilities"
+                )
+            {
+                let Ok(entries) = self.inner.read() else {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                };
+                if entries.len() == 1 {
+                    entries.keys().next().copied().map(|id| (id, false))
+                } else {
+                    None
+                }
             } else {
                 None
             }

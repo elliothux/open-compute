@@ -77,6 +77,7 @@ pub(crate) use daemon_lock::DaemonLock;
 mod execution;
 mod gateway;
 mod maintenance;
+pub(crate) mod portable;
 mod startup;
 mod wait;
 pub(crate) use cache_clean::clean_global_cache;
@@ -150,6 +151,8 @@ struct RunInner {
     shared_package: Option<open_compute_runtime::RuntimePackage>,
     artifact_requests: Option<Arc<Semaphore>>,
     scope: Option<ServiceScope>,
+    runtime_sockets_dir: Option<std::path::PathBuf>,
+    expected_instance_id: Option<InstanceId>,
     shutdown: Option<watch::Receiver<bool>>,
     external_shutdown: Option<watch::Receiver<bool>>,
     daemon_api: Option<daemon_control::DaemonApi>,
@@ -167,7 +170,6 @@ struct RunInner {
     stages: Arc<Mutex<Vec<&'static str>>>,
     #[cfg(any(test, feature = "test-support"))]
     last_public_addr: Arc<Mutex<Option<SocketAddr>>>,
-    #[cfg(any(test, feature = "test-support"))]
     stop_on_instance_error: bool,
     instance_registry: Option<InstanceRegistry>,
 }
@@ -437,10 +439,7 @@ async fn run_until_signal(
             .await
         });
     }
-    #[cfg(any(test, feature = "test-support"))]
     let stop_on_instance_error = opts.stop_on_instance_error;
-    #[cfg(not(any(test, feature = "test-support")))]
-    let stop_on_instance_error = false;
     let mut instances = tokio::task::JoinSet::new();
     let mut active = HashMap::<InstanceId, watch::Sender<bool>>::new();
     let mut instance_shutdowns = Vec::new();

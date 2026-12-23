@@ -64,10 +64,10 @@ pub(super) struct BoundPlatform {
     pub(super) shutdown_rx: watch::Receiver<bool>,
     pub(super) scheduler_shutdown_tx: watch::Sender<bool>,
     pub(super) scheduler_shutdown_rx: watch::Receiver<bool>,
-    pub(super) control_descriptor: crate::instance_control::GenerationDescriptor,
+    pub(super) control_descriptor: Option<crate::instance_control::GenerationDescriptor>,
     pub(super) control_update_tx:
-        mpsc::UnboundedSender<crate::instance_control::GenerationDescriptor>,
-    pub(super) control_task: tokio::task::JoinHandle<Result<(), PlatformError>>,
+        Option<mpsc::UnboundedSender<crate::instance_control::GenerationDescriptor>>,
+    pub(super) control_task: Option<tokio::task::JoinHandle<Result<(), PlatformError>>>,
     pub(super) maintenance_task: tokio::task::JoinHandle<Result<(), PlatformError>>,
 }
 
@@ -302,6 +302,12 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         scheduler_service.run(scheduler_shutdown_rx).await
     }));
 
+    let (fatal_tx, fatal_rx) = if opts.stop_on_instance_error {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let supervisor_watch = spawn_supervisor_watch(SupervisorWatch {
         receiver: supervisor.subscribe(),
         health: health.clone(),
@@ -316,6 +322,7 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         supervisor: supervisor.clone(),
         control_update_tx,
         daemon_status,
+        fatal_tx,
     });
 
     let run_err = wait_instance_and_servers(
@@ -325,6 +332,7 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         browser,
         daemon_shutdown,
         shutdown_rx,
+        fatal_rx,
         route_lease,
         shutdown_tx,
         scheduler_shutdown_tx,
@@ -355,11 +363,12 @@ struct SupervisorWatch {
     version_pins: VersionPins,
     images: Arc<ImageBindingService>,
     browser: Option<Arc<crate::browser::BrowserService>>,
-    descriptor: crate::instance_control::GenerationDescriptor,
+    descriptor: Option<crate::instance_control::GenerationDescriptor>,
     diagnostics_root: std::path::PathBuf,
     supervisor: Arc<WorkerdSupervisor>,
-    control_update_tx: mpsc::UnboundedSender<crate::instance_control::GenerationDescriptor>,
+    control_update_tx: Option<mpsc::UnboundedSender<crate::instance_control::GenerationDescriptor>>,
     daemon_status: Option<(daemon_control::DaemonApi, InstanceId)>,
+    fatal_tx: Option<tokio::sync::oneshot::Sender<PlatformError>>,
 }
 
 fn spawn_supervisor_watch(mut watch: SupervisorWatch) -> tokio::task::JoinHandle<()> {
@@ -471,20 +480,30 @@ fn spawn_supervisor_watch(mut watch: SupervisorWatch) -> tokio::task::JoinHandle
                     _ => {}
                 }
             }
-            let mut descriptor = watch.descriptor.clone();
-            descriptor.readiness = match snapshot.state {
-                SupervisorState::Running => "ready",
-                SupervisorState::BackingOff => "degraded",
-                SupervisorState::Failed => "failed",
-                _ => "starting",
+            if let (Some(base), Some(tx)) = (&watch.descriptor, &watch.control_update_tx) {
+                let mut descriptor = base.clone();
+                descriptor.readiness = match snapshot.state {
+                    SupervisorState::Running => "ready",
+                    SupervisorState::BackingOff => "degraded",
+                    SupervisorState::Failed => "failed",
+                    _ => "starting",
+                }
+                .to_owned();
+                descriptor.published_at = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+                    .unwrap_or(u64::MAX);
+                let _ = tx.send(descriptor);
             }
-            .to_owned();
-            descriptor.published_at = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .ok()
-                .and_then(|duration| u64::try_from(duration.as_millis()).ok())
-                .unwrap_or(u64::MAX);
-            let _ = watch.control_update_tx.send(descriptor);
+            if snapshot.state == SupervisorState::Failed
+                && let Some(tx) = watch.fatal_tx.take()
+            {
+                let _ = tx.send(PlatformError::new(
+                    ErrorCode::RuntimeUnavailable,
+                    "runtime supervisor failed after exhausting retries",
+                ));
+            }
             if watch.receiver.changed().await.is_err() {
                 break;
             }
