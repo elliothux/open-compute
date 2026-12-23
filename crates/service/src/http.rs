@@ -29,7 +29,9 @@ use open_compute_core::{ErrorCode, OperationClass, PlatformError, RequestId, Sec
 use open_compute_storage::PlatformStorage;
 use std::collections::BTreeMap;
 use std::future::Future;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -567,13 +569,52 @@ fn bound_method(method: &Method) -> &'static str {
 
 /// Bind a TCP listener on `addr`.
 pub async fn bind(addr: std::net::SocketAddr) -> Result<TcpListener, PlatformError> {
-    TcpListener::bind(addr).await.map_err(|error| {
+    #[cfg(windows)]
+    let listener = {
+        use std::os::windows::io::AsSocket as _;
+        let socket = if addr.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()
+        } else {
+            tokio::net::TcpSocket::new_v6()
+        }
+        .map_err(|error| {
+            tracing::error!(%addr, %error, "failed to create shared listener socket");
+            PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "failed to bind shared HTTP listener",
+            )
+        })?;
+        open_compute_host::set_exclusive_addr_use(socket.as_socket()).map_err(|error| {
+            tracing::error!(%addr, %error, "failed to set SO_EXCLUSIVEADDRUSE on shared listener");
+            PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "failed to bind shared HTTP listener",
+            )
+        })?;
+        socket.bind(addr).map_err(|error| {
+            tracing::error!(%addr, %error, "failed to bind shared listener");
+            PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "failed to bind shared HTTP listener",
+            )
+        })?;
+        socket.listen(1024).map_err(|error| {
+            tracing::error!(%addr, %error, "failed to listen on shared listener");
+            PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "failed to bind shared HTTP listener",
+            )
+        })?
+    };
+    #[cfg(not(windows))]
+    let listener = TcpListener::bind(addr).await.map_err(|error| {
         tracing::error!(%addr, %error, "failed to bind shared listener");
         PlatformError::new(
             ErrorCode::ConfigInvalid,
             "failed to bind shared HTTP listener",
         )
-    })
+    })?;
+    Ok(listener)
 }
 
 /// Disable Nagle (`TCP_NODELAY`) on an accepted TCP socket.
@@ -615,11 +656,13 @@ pub async fn serve_until(
 }
 
 /// Private, mode-0600 Unix socket owned by the active platform process.
+#[cfg(unix)]
 pub struct PrivateUnixListener {
     listener: Option<tokio::net::UnixListener>,
     path: PathBuf,
 }
 
+#[cfg(unix)]
 impl PrivateUnixListener {
     pub fn bind(path: PathBuf) -> Result<Self, PlatformError> {
         if !crate::instance_control::unix_socket_path_is_valid(&path) {
@@ -676,11 +719,13 @@ impl PrivateUnixListener {
     }
 }
 
+#[cfg(unix)]
 struct TrustedCaddyListener {
     listener: tokio::net::UnixListener,
     caddy_pid: Arc<AtomicI32>,
 }
 
+#[cfg(unix)]
 impl axum::serve::Listener for TrustedCaddyListener {
     type Io = tokio::net::UnixStream;
     type Addr = tokio::net::unix::SocketAddr;
@@ -709,9 +754,254 @@ impl axum::serve::Listener for TrustedCaddyListener {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PrivateUnixListener {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Private local listener carrying internal daemon <-> workerd traffic.
+#[cfg(unix)]
+pub type InternalListener = PrivateUnixListener;
+/// Private local listener carrying internal daemon <-> workerd traffic.
+#[cfg(windows)]
+pub type InternalListener = LoopbackMtlsListener;
+
+/// Ephemeral loopback HTTPS listener enforcing per-generation mTLS client certs.
+#[cfg(windows)]
+pub struct LoopbackMtlsListener {
+    listener: TcpListener,
+    addr: std::net::SocketAddr,
+    tls_acceptor: tokio_rustls::TlsAcceptor,
+}
+
+#[cfg(windows)]
+impl LoopbackMtlsListener {
+    /// Bind `127.0.0.1:0` with `SO_EXCLUSIVEADDRUSE` and require mTLS client certs.
+    pub fn bind(tls_server_config: Arc<rustls::ServerConfig>) -> Result<Self, PlatformError> {
+        use std::os::windows::io::AsSocket as _;
+        let socket = tokio::net::TcpSocket::new_v4().map_err(|_| private_socket_error())?;
+        open_compute_host::set_exclusive_addr_use(socket.as_socket())
+            .map_err(|_| private_socket_error())?;
+        let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        socket.bind(loopback).map_err(|_| private_socket_error())?;
+        let listener = socket.listen(256).map_err(|_| private_socket_error())?;
+        let addr = listener.local_addr().map_err(|_| private_socket_error())?;
+        Ok(Self {
+            listener,
+            addr,
+            tls_acceptor: tokio_rustls::TlsAcceptor::from(tls_server_config),
+        })
+    }
+
+    /// Actual bound loopback socket address (never port 0).
+    #[must_use]
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.addr
+    }
+
+    /// Serve an Axum router over HTTP/1.1 + mTLS until `shutdown` resolves.
+    pub async fn serve(
+        self,
+        router: Router,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), PlatformError> {
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let mut shutdown = std::pin::pin!(shutdown);
+        let mut tasks = tokio::task::JoinSet::new();
+        let builder = hyper::server::conn::http1::Builder::new();
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                accepted = self.listener.accept() => {
+                    match accepted {
+                        Ok((mut stream, _)) => {
+                            disable_nagle(&mut stream);
+                            let acceptor = self.tls_acceptor.clone();
+                            let service = hyper_util::service::TowerToHyperService::new(router.clone());
+                            let builder = builder.clone();
+                            let mut conn_stop = stop_rx.clone();
+                            tasks.spawn(async move {
+                                let Ok(Ok(tls)) = tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
+                                    acceptor.accept(stream),
+                                ).await else {
+                                    return;
+                                };
+                                let io = hyper_util::rt::TokioIo::new(tls);
+                                let conn = builder.serve_connection(io, service).with_upgrades();
+                                tokio::pin!(conn);
+                                tokio::select! {
+                                    _ = conn.as_mut() => {}
+                                    _ = conn_stop.changed() => {
+                                        conn.as_mut().graceful_shutdown();
+                                        let _ = tokio::time::timeout(
+                                            std::time::Duration::from_secs(2),
+                                            conn,
+                                        ).await;
+                                    }
+                                }
+                            });
+                        }
+                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+                    }
+                }
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            }
+        }
+        let _ = stop_tx.send(true);
+        drop(stop_rx);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        Ok(())
+    }
+}
+
+/// Private Windows named-pipe upstream listener for the managed Caddy gateway.
+#[cfg(windows)]
+pub struct PrivateGatewayPipeListener {
+    listener: open_compute_host::LocalPipeListener,
+    pipe_name: String,
+}
+
+#[cfg(windows)]
+impl PrivateGatewayPipeListener {
+    /// Bind an owner-private local named pipe for Caddy reverse-proxy upstream traffic.
+    pub fn bind(pipe_name: &str) -> Result<Self, PlatformError> {
+        let listener = open_compute_host::LocalPipeListener::bind(pipe_name, 64)
+            .map_err(|_| private_socket_error())?;
+        Ok(Self {
+            listener,
+            pipe_name: pipe_name.to_owned(),
+        })
+    }
+
+    /// Named-pipe endpoint string (`\\.\pipe\...`).
+    #[must_use]
+    pub fn pipe_name(&self) -> &str {
+        &self.pipe_name
+    }
+
+    pub(crate) async fn serve_gateway(
+        mut self,
+        router: Router,
+        _caddy_pid: Arc<AtomicI32>,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), PlatformError> {
+        let expected_sid =
+            open_compute_host::current_user_sid().map_err(|_| private_socket_error())?;
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let mut shutdown = std::pin::pin!(shutdown);
+        let mut tasks = tokio::task::JoinSet::new();
+        let builder = hyper::server::conn::http1::Builder::new();
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                accepted = self.listener.accept() => {
+                    match accepted {
+                        Ok(stream) => {
+                            let expected_sid = expected_sid.clone();
+                            let service = hyper_util::service::TowerToHyperService::new(router.clone());
+                            let builder = builder.clone();
+                            let mut conn_stop = stop_rx.clone();
+                            tasks.spawn(async move {
+                                // Enforce caller SID on the first read (Win32 ImpersonateNamedPipeClient
+                                // requires at least 1 byte read before peer_sid succeeds).
+                                let checked = SidCheckedIo {
+                                    inner: stream,
+                                    expected_sid,
+                                    verified: false,
+                                };
+                                let io = hyper_util::rt::TokioIo::new(checked);
+                                let conn = builder.serve_connection(io, service).with_upgrades();
+                                tokio::pin!(conn);
+                                tokio::select! {
+                                    _ = conn.as_mut() => {}
+                                    _ = conn_stop.changed() => {
+                                        conn.as_mut().graceful_shutdown();
+                                        let _ = tokio::time::timeout(
+                                            std::time::Duration::from_secs(2),
+                                            conn,
+                                        ).await;
+                                    }
+                                }
+                            });
+                        }
+                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+                    }
+                }
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            }
+        }
+        self.listener.close();
+        let _ = stop_tx.send(true);
+        drop(stop_rx);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+struct SidCheckedIo {
+    inner: open_compute_host::LocalPipeStream,
+    expected_sid: String,
+    verified: bool,
+}
+
+#[cfg(windows)]
+impl tokio::io::AsyncRead for SidCheckedIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if !self.verified
+            && let std::task::Poll::Ready(Ok(())) = &poll
+            && buf.filled().len() > before
+        {
+            let sid = self.inner.peer_sid()?;
+            if sid != self.expected_sid && sid != "S-1-5-18" && sid != "S-1-5-32-544" {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "gateway upstream peer SID is not authorized",
+                )));
+            }
+            self.verified = true;
+        }
+        poll
+    }
+}
+
+#[cfg(windows)]
+impl tokio::io::AsyncWrite for SidCheckedIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -733,6 +1023,6 @@ impl HttpState {
 /// Empty body type alias used by tests.
 pub type EmptyBody = Body;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "http_tests.rs"]
 mod coverage_tests;

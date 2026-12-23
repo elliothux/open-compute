@@ -10,7 +10,7 @@ async fn retained_restore_rechecks_version_authority_at_the_commit_fence() {
     let evidence = recovery::Evidence(Some(
         tempfile::Builder::new()
             .prefix("publication-")
-            .tempdir_in(fs::canonicalize(base).unwrap())
+            .tempdir_in(std::path::absolute(base).unwrap())
             .unwrap(),
     ));
     let config = storage_config(&evidence.0.as_ref().unwrap().path().join("data"));
@@ -139,7 +139,7 @@ async fn concurrent_prepared_uploads_keep_one_sql_identity_and_collect_only_the_
     let evidence = recovery::Evidence(Some(
         tempfile::Builder::new()
             .prefix("concurrent-")
-            .tempdir_in(fs::canonicalize(base).unwrap())
+            .tempdir_in(std::path::absolute(base).unwrap())
             .unwrap(),
     ));
     let config = storage_config(&evidence.0.as_ref().unwrap().path().join("data"));
@@ -239,7 +239,7 @@ async fn retained_restore_does_not_accept_or_repair_changed_prepared_authority()
     let evidence = recovery::Evidence(Some(
         tempfile::Builder::new()
             .prefix("corrupt-publication-")
-            .tempdir_in(fs::canonicalize(base).unwrap())
+            .tempdir_in(std::path::absolute(base).unwrap())
             .unwrap(),
     ));
     let config = storage_config(&evidence.0.as_ref().unwrap().path().join("data"));

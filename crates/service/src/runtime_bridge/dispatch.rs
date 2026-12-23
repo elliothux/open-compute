@@ -119,7 +119,7 @@ impl WorkerdTransport {
         *internal.headers_mut() = headers;
         let mut response = match tokio::time::timeout(
             RESPONSE_HEADER_TIMEOUT,
-            self.request(&endpoint.socket_path, internal),
+            self.request_endpoint(&endpoint.ingress, internal),
         )
         .await
         {

@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -41,7 +42,7 @@ pub use host_extensions::HostExtensionBrokerRegistry;
 pub use logs::set_reader_fail_point;
 #[cfg(any(test, feature = "test-support"))]
 pub use owner::{take_owner_wait_count, take_reader_join_errors};
-pub use probe::{READY_PATH, probe_ready};
+pub use probe::{READY_PATH, probe_ready, probe_ready_endpoint};
 pub use python_preparation::{PythonPreparationOptions, PythonPreparationProcess};
 pub use spawn::serve_argv;
 #[cfg(any(test, feature = "test-support"))]
@@ -49,7 +50,7 @@ pub use spawn::{
     blocking_spawn_is_waiting, clear_blocking_spawn_hold, hold_blocking_spawn, last_spawned_pid,
     release_blocking_spawn, set_spawn_fail_point,
 };
-pub use state::{SanitizedExit, SupervisorSnapshot, SupervisorState};
+pub use state::{IngressEndpoint, SanitizedExit, SupervisorSnapshot, SupervisorState};
 pub use watchdog::{LIVE_PATH, RuntimeFailureEvidence, WatchdogConfig};
 
 /// Bounded redacted child diagnostics. Not part of ordinary snapshot/status/Debug.
@@ -67,11 +68,20 @@ pub struct ProcessDiagnostics {
     pub reader_failed: bool,
 }
 
-/// Unix address injected into one named workerd external service.
+/// Private address injected into one named workerd external service.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExternalServiceAddress {
     name: String,
-    address: PathBuf,
+    endpoint: ExternalServiceEndpoint,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ExternalServiceEndpoint {
+    Unix(PathBuf),
+    LoopbackHttps {
+        address: std::net::SocketAddr,
+        certificate_host: String,
+    },
 }
 
 /// Absolute local directory mapped to one named workerd disk service.
@@ -101,6 +111,8 @@ impl DirectoryServicePath {
             return Err(directory_invalid());
         }
         let canonical = std::fs::canonicalize(path).map_err(|_| directory_invalid())?;
+        #[cfg(windows)]
+        let canonical = crate::fsutil::normalize_disk_path(&canonical);
         if canonical.to_str().is_none() {
             return Err(directory_invalid());
         }
@@ -118,8 +130,66 @@ impl ExternalServiceAddress {
         crate::digest::validate_socket_path(address)?;
         Ok(Self {
             name: name.to_owned(),
-            address: address.to_owned(),
+            endpoint: ExternalServiceEndpoint::Unix(address.to_owned()),
         })
+    }
+
+    /// Validate a service name, loopback socket address, and expected certificate DNS SAN.
+    pub fn loopback_https(
+        name: &str,
+        address: std::net::SocketAddr,
+        certificate_host: &str,
+    ) -> Result<Self, PlatformError> {
+        validate_service_name(name)?;
+        if !address.ip().is_loopback() || address.port() == 0 {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "external service address must be a nonzero loopback IP:port",
+            ));
+        }
+        if certificate_host.is_empty()
+            || certificate_host.len() > 253
+            || !certificate_host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "external service certificate host is invalid",
+            ));
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            endpoint: ExternalServiceEndpoint::LoopbackHttps {
+                address,
+                certificate_host: certificate_host.to_owned(),
+            },
+        })
+    }
+
+    /// Service name in the workerd configuration.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn unix_path(&self) -> Option<&Path> {
+        match &self.endpoint {
+            ExternalServiceEndpoint::Unix(path) => Some(path.as_path()),
+            ExternalServiceEndpoint::LoopbackHttps { .. } => None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn loopback_https_parts(&self) -> Option<(&str, std::net::SocketAddr, &str)> {
+        match &self.endpoint {
+            ExternalServiceEndpoint::LoopbackHttps {
+                address,
+                certificate_host,
+            } => Some((&self.name, *address, certificate_host)),
+            ExternalServiceEndpoint::Unix(_) => None,
+        }
     }
 }
 
@@ -348,6 +418,8 @@ pub struct WorkerdSupervisor {
     task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     owners: OwnerRegistry,
     diagnostics: Arc<std::sync::Mutex<Option<ProcessDiagnostics>>>,
+    #[cfg(windows)]
+    active_mtls: Arc<std::sync::Mutex<Option<Arc<crate::mtls::GenerationMtls>>>>,
     #[cfg(any(test, feature = "test-support"))]
     watchdog: Arc<std::sync::RwLock<WatchdogConfig>>,
 }
@@ -419,6 +491,8 @@ impl WorkerdSupervisor {
         let jitter: Arc<dyn JitterRng> = opts.jitter;
         let owners = OwnerRegistry::default();
         let diagnostics = Arc::new(std::sync::Mutex::new(None));
+        #[cfg(windows)]
+        let active_mtls = Arc::new(std::sync::Mutex::new(None));
         #[cfg(any(test, feature = "test-support"))]
         let watchdog = Arc::new(std::sync::RwLock::new(WatchdogConfig::default()));
         #[cfg(not(any(test, feature = "test-support")))]
@@ -452,6 +526,10 @@ impl WorkerdSupervisor {
             probe_flight: None,
             probe_failures: 0,
             next_periodic_probe_at: None,
+            #[cfg(windows)]
+            active_mtls: active_mtls.clone(),
+            #[cfg(windows)]
+            preset_mtls: None,
         };
         let task = tokio::spawn(actor.run());
         Self {
@@ -460,9 +538,88 @@ impl WorkerdSupervisor {
             task: std::sync::Mutex::new(Some(task)),
             owners,
             diagnostics,
+            #[cfg(windows)]
+            active_mtls,
             #[cfg(any(test, feature = "test-support"))]
             watchdog,
         }
+    }
+
+    /// Create a supervisor using a caller-supplied ephemeral mTLS bundle for its generation.
+    #[cfg(windows)]
+    pub fn new_with_mtls<C, K, J>(
+        opts: WorkerdSupervisorOptions<C, K, J>,
+        external_services: Vec<ExternalServiceAddress>,
+        directory_services: Vec<DirectoryServicePath>,
+        host_extension_broker: Option<HostExtensionBrokerRegistry>,
+        mtls: Arc<crate::mtls::GenerationMtls>,
+    ) -> Self
+    where
+        C: ConfigCompiler,
+        K: Clock + 'static,
+        J: JitterRng + 'static,
+    {
+        let now = opts.clock.now();
+        let snap = SupervisorSnapshot::initial(now, opts.runtime.binary_sha256().to_owned());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (watch_tx, watch_rx) = watch::channel(snap.clone());
+        let owners = OwnerRegistry::default();
+        let diagnostics = Arc::new(std::sync::Mutex::new(None));
+        let active_mtls = Arc::new(std::sync::Mutex::new(Some(mtls.clone())));
+        let watchdog = Arc::new(std::sync::RwLock::new(WatchdogConfig::default()));
+        let actor = Actor {
+            cmd_tx: cmd_tx.clone(),
+            runtime: opts.runtime,
+            compiler: Arc::new(opts.compiler) as Arc<dyn ConfigCompiler>,
+            owners: owners.clone(),
+            config: opts.config,
+            clock: opts.clock,
+            jitter: opts.jitter,
+            cmd_rx,
+            watch_tx,
+            snap,
+            child: None,
+            in_flight: None,
+            budget: RestartBudget::new(),
+            consecutive_failures: 0,
+            shutting_down: false,
+            pending_shutdown_acks: Vec::new(),
+            diagnostics: diagnostics.clone(),
+            last_report: None,
+            lease_path: opts.lease_path,
+            host_extension_broker,
+            lease_active: false,
+            recovery_failed: false,
+            external_services: Arc::from(external_services),
+            directory_services: Arc::from(directory_services),
+            watchdog: watchdog.clone(),
+            probe_flight: None,
+            probe_failures: 0,
+            next_periodic_probe_at: None,
+            active_mtls: active_mtls.clone(),
+            preset_mtls: Some(mtls),
+        };
+        let task = tokio::spawn(actor.run());
+        Self {
+            tx: cmd_tx,
+            rx: watch_rx,
+            task: std::sync::Mutex::new(Some(task)),
+            owners,
+            diagnostics,
+            active_mtls,
+            #[cfg(any(test, feature = "test-support"))]
+            watchdog,
+        }
+    }
+
+    /// Current generation's ephemeral mTLS identity bundle on Windows.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn current_mtls(&self) -> Option<Arc<crate::mtls::GenerationMtls>> {
+        self.active_mtls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Start the runtime if stopped.

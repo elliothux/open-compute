@@ -328,6 +328,7 @@ fn send(root: &Path, request: &ControlRequest) -> Result<(), PlatformError> {
         Some("CONFIG_PATH_INVALID") => ErrorCode::ConfigPathInvalid,
         Some("CONFIG_INVALID") => ErrorCode::ConfigInvalid,
         Some("PATH_INVALID") => ErrorCode::PathInvalid,
+        Some("MIGRATION_FAILED") => ErrorCode::MigrationFailed,
         _ => ErrorCode::RuntimeUnavailable,
     };
     Err(PlatformError::new(
@@ -382,6 +383,7 @@ async fn wait_state(
 #[cfg(test)]
 mod prompt_tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
@@ -414,7 +416,10 @@ mod prompt_tests {
         std::fs::create_dir(&root).unwrap();
         let lock_path = root.join("ocd.lock");
         std::fs::write(&lock_path, b"").unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(windows)]
+        let _ = open_compute_host::set_private_file_permissions(&lock_path);
         let lock = InspectLock::try_acquire(&lock_path).unwrap().unwrap();
         assert_eq!(
             read_daemon(&root).err().unwrap().code(),
@@ -464,6 +469,6 @@ mod prompt_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "scoped_tests.rs"]
 mod tests;

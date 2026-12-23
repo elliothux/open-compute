@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -23,34 +23,71 @@ const MAX_COMPILED_BYTES: usize = 16 * 1024 * 1024;
 pub use crate::digest::PlatformReleaseMeta;
 
 pub(crate) fn cleanup_interrupted_compile_state(runtime_dir: &Path) -> Result<(), PlatformError> {
-    let directory = open_dir(runtime_dir)?;
-    let entries = rustix::fs::Dir::read_from(&directory).map_err(|_| {
-        PlatformError::new(
-            ErrorCode::ConfigCompileFailed,
-            "failed to inspect runtime compile staging",
-        )
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|_| {
+    #[cfg(unix)]
+    {
+        let directory = open_dir(runtime_dir)?;
+        let entries = rustix::fs::Dir::read_from(&directory).map_err(|_| {
             PlatformError::new(
                 ErrorCode::ConfigCompileFailed,
                 "failed to inspect runtime compile staging",
             )
         })?;
-        let Ok(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        let path = runtime_dir.join(name);
-        if is_compile_workdir(name) {
-            let _ = open_dir(&path)?;
-            fs::remove_dir_all(&path).map_err(|_| {
+        for entry in entries {
+            let entry = entry.map_err(|_| {
                 PlatformError::new(
                     ErrorCode::ConfigCompileFailed,
-                    "failed to recover interrupted runtime compilation",
+                    "failed to inspect runtime compile staging",
                 )
             })?;
-        } else if is_atomic_partial(name) {
-            remove_file_nofollow(&path)?;
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            let path = runtime_dir.join(name);
+            if is_compile_workdir(name) {
+                let _ = open_dir(&path)?;
+                fs::remove_dir_all(&path).map_err(|_| {
+                    PlatformError::new(
+                        ErrorCode::ConfigCompileFailed,
+                        "failed to recover interrupted runtime compilation",
+                    )
+                })?;
+            } else if is_atomic_partial(name) {
+                remove_file_nofollow(&path)?;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = open_dir(runtime_dir)?;
+        let entries = fs::read_dir(runtime_dir).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::ConfigCompileFailed,
+                "failed to inspect runtime compile staging",
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::ConfigCompileFailed,
+                    "failed to inspect runtime compile staging",
+                )
+            })?;
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            let path = runtime_dir.join(name);
+            if is_compile_workdir(name) {
+                let _ = open_dir(&path)?;
+                fs::remove_dir_all(&path).map_err(|_| {
+                    PlatformError::new(
+                        ErrorCode::ConfigCompileFailed,
+                        "failed to recover interrupted runtime compilation",
+                    )
+                })?;
+            } else if is_atomic_partial(name) {
+                remove_file_nofollow(&path)?;
+            }
         }
     }
     fsync_dir(runtime_dir)
@@ -307,7 +344,7 @@ async fn compile_into(
     request: &CompileRequest<'_>,
 ) -> Result<CompiledConfig, PlatformError> {
     let generated = work_dir.join("config.capnp");
-    write_atomic_new(&generated, rendered.as_bytes(), FILE_MODE)?;
+    write_staged_file(&generated, rendered.as_bytes())?;
     for (rel, bytes) in workers {
         let path = work_dir.join(rel);
         if let Some(parent) = path.parent() {
@@ -318,7 +355,7 @@ async fn compile_into(
                 )
             })?;
         }
-        write_atomic_new(&path, bytes, FILE_MODE)?;
+        write_staged_file(&path, bytes)?;
     }
 
     let partial_guard = WorkDir::create(request.runtime_data_dir, &format!(".partial.{digest}"))?;
@@ -380,6 +417,7 @@ async fn compile_into(
             "workerd compile produced an empty config",
         ));
     }
+    #[cfg(unix)]
     compiled.sync_all().map_err(|_| {
         PlatformError::new(
             ErrorCode::ConfigCompileFailed,
@@ -530,6 +568,29 @@ fn open_and_hash_compiled(path: &Path) -> Result<(File, Vec<u8>, String), Platfo
     Ok((file, bytes, content))
 }
 
+fn write_staged_file(path: &Path, contents: &[u8]) -> Result<(), PlatformError> {
+    // WorkDir is already uniquely named and owner-private, and removed on drop unless the
+    // compile succeeds. Writing directly avoids an extra `.partial.<uuid>` sibling that adds
+    // 45+ chars per worker file and pushes Windows staging paths past MAX_PATH (260 chars).
+    let mut file = open_file(path, true, true)?;
+    file.write_all(contents).map_err(|_| {
+        PlatformError::new(
+            ErrorCode::ConfigCompileFailed,
+            "failed to write compile input",
+        )
+    })?;
+    file.sync_all().map_err(|_| {
+        PlatformError::new(
+            ErrorCode::ConfigCompileFailed,
+            "failed to fsync compile input",
+        )
+    })?;
+    drop(file);
+    #[cfg(unix)]
+    chmod(path, FILE_MODE)?;
+    Ok(())
+}
+
 fn validate_sidecar_for(
     path: &Path,
     expected_digest: &str,
@@ -592,14 +653,14 @@ type AfterRenameHook = Arc<dyn Fn(&Path) + Send + Sync>;
 #[cfg(test)]
 static AFTER_RENAME_HOOK: Mutex<Option<AfterRenameHook>> = Mutex::new(None);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn set_after_config_rename_hook(hook: impl Fn(&Path) + Send + Sync + 'static) {
     *AFTER_RENAME_HOOK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(hook));
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn clear_after_config_rename_hook() {
     *AFTER_RENAME_HOOK
         .lock()
@@ -623,6 +684,53 @@ fn run_after_config_rename_hook(dest: &Path) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "compile_tests.rs"]
 mod coverage_tests;
+
+#[cfg(all(test, windows))]
+mod windows_staging_tests {
+    use super::*;
+
+    /// Verifies both `write_atomic_new` (via extended-length `\\?\` I/O paths) and
+    /// `write_staged_file` succeed and roundtrip exact bytes when the `.partial.<uuid>`
+    /// sibling exceeds Windows `MAX_PATH` (260 chars).
+    #[test]
+    fn write_staged_file_succeeds_when_atomic_partial_would_exceed_windows_max_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let digest = "ab".repeat(32);
+        let work_dir = WorkDir::create(temp.path(), &format!(".compile.{digest}")).unwrap();
+        let target_len = 242usize;
+        let base_dir = work_dir.path().join("dist").join("durable-objects");
+        let file_name = "fetch-admission.js";
+        let current = base_dir.join(file_name).to_string_lossy().len();
+        let pad_len = target_len.saturating_sub(current);
+        let dir = if pad_len > 1 {
+            base_dir.join("p".repeat(pad_len - 1))
+        } else {
+            base_dir
+        };
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join(file_name);
+        let target_str_len = target.to_string_lossy().len();
+        let atomic_partial_len = dir
+            .join(format!(".partial.{}", uuid::Uuid::now_v7()))
+            .to_string_lossy()
+            .len();
+        assert!(
+            target_str_len < 260,
+            "expected target under MAX_PATH: {target_str_len}"
+        );
+        assert!(
+            atomic_partial_len >= 260,
+            "expected atomic partial at/over MAX_PATH: {atomic_partial_len}"
+        );
+
+        let contents = b"export default {};\n";
+        let atomic_target = dir.join("other.js");
+        write_atomic_new(&atomic_target, contents, FILE_MODE).unwrap();
+        assert_eq!(fs::read(&atomic_target).unwrap(), contents);
+        write_staged_file(&target, contents).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), contents);
+    }
+}

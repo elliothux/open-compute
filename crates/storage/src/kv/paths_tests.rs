@@ -1,11 +1,8 @@
 use super::*;
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt as _;
-use std::os::unix::fs::symlink;
 
 fn fixture() -> (tempfile::TempDir, KvPaths, InstanceId, ResourceId) {
     let temp = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(temp.path(), Permissions::from_mode(0o700)).unwrap();
+    fs::chmod(temp.path(), 0o700).unwrap();
     let paths = KvPaths::open(temp.path()).unwrap();
     (temp, paths, InstanceId::generate(), ResourceId::generate())
 }
@@ -119,7 +116,7 @@ fn cleanup_preserves_unknown_names_and_rejects_typed_symlinks() {
         .root()
         .join(STAGING_DIR)
         .join(format!("{resource}.{}", uuid::Uuid::now_v7().hyphenated()));
-    symlink(&target, &candidate).unwrap();
+    fs::create_dir_link_for_test(&target, &candidate);
     assert_eq!(
         paths
             .namespace_staging_candidates(resource)

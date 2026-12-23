@@ -45,6 +45,20 @@ async fn portable_recordings_match_local_ocd() {
             command.env(key, value);
         }
     }
+    #[cfg(windows)]
+    for key in [
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
     let output = tokio::time::timeout(
         Duration::from_secs(1200),
         command

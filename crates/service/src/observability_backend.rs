@@ -7,7 +7,9 @@ use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::post;
-use open_compute_core::{ErrorCode, PlatformError};
+#[cfg(any(unix, test))]
+use open_compute_core::ErrorCode;
+use open_compute_core::PlatformError;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -19,6 +21,7 @@ struct BackendState {
 }
 
 /// Bind the private observability backend to an private Unix socket.
+#[cfg(unix)]
 pub(crate) async fn bind_observability_backend(
     path: &std::path::Path,
 ) -> Result<crate::http::PrivateUnixListener, PlatformError> {
@@ -27,17 +30,24 @@ pub(crate) async fn bind_observability_backend(
 
 /// Serve private platform collector envelopes without public middleware.
 pub(crate) async fn serve_observability_backend(
-    mut listener: crate::http::PrivateUnixListener,
+    #[cfg_attr(windows, allow(unused_mut))] mut listener: crate::http::InternalListener,
     service: Arc<ObservabilityService>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), PlatformError> {
     let router = Router::new()
         .route("/internal/observability/v1/ingest", post(ingest))
         .with_state(BackendState { service });
-    axum::serve(listener.take_listener()?, router.into_make_service())
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|_| unavailable("private observability backend listener failed"))
+    #[cfg(unix)]
+    {
+        axum::serve(listener.take_listener()?, router.into_make_service())
+            .with_graceful_shutdown(shutdown)
+            .await
+            .map_err(|_| unavailable("private observability backend listener failed"))
+    }
+    #[cfg(windows)]
+    {
+        listener.serve(router, shutdown).await
+    }
 }
 
 async fn ingest(State(state): State<BackendState>, request: Request) -> Response {
@@ -69,6 +79,7 @@ async fn ingest(State(state): State<BackendState>, request: Request) -> Response
     }
 }
 
+#[cfg(any(unix, test))]
 fn unavailable(message: &'static str) -> PlatformError {
     PlatformError::new(ErrorCode::RuntimeUnavailable, message)
 }

@@ -62,8 +62,7 @@ external_control_origin = "http://{}"
 }
 
 pub(super) fn write_token(path: &Path, value: &str) {
-    fs::write(path, format!("{value}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    common::write_file_mode(path, format!("{value}\n"), 0o600);
 }
 
 pub(super) fn seed_workflow(storage: &PlatformStorage) {
@@ -146,11 +145,10 @@ pub(super) fn write_config(
 ) {
     write_project_manifest(project);
     if !project.join("node_modules").exists() {
-        std::os::unix::fs::symlink(
-            repo_root().join("node_modules"),
-            project.join("node_modules"),
-        )
-        .unwrap();
+        common::link_dir(
+            &repo_root().join("node_modules"),
+            &project.join("node_modules"),
+        );
     }
     fs::write(project.join("vite.config.ts"), "import {cloudflare} from '@cloudflare/vite-plugin'; export default {plugins:[cloudflare({types:{generate:false}})],build:{rollupOptions:{external:[\"open-compute:worker-loader\",\"open-compute:ai\"]}}};").unwrap();
     fs::write(project.join("cloudflare.config.ts"), "import {defineConfig} from 'cf/config'; import {readFileSync} from 'node:fs'; export default defineConfig(({mode = 'production'}) => JSON.parse(readFileSync(new URL('./cloudflare-input.'+mode+'.json', import.meta.url), 'utf8')));").unwrap();

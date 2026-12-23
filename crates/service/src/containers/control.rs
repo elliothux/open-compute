@@ -3,6 +3,7 @@ use open_compute_artifacts::{ArtifactRef, ContainerImageLimits};
 use open_compute_storage::containers::{
     ContainerApplication, ContainerApplicationMetadataPatch, ContainerImage, ContainerTargetSpec,
 };
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 impl ContainerService {
@@ -287,6 +288,7 @@ impl ContainerService {
                 entries: 100_000,
             };
             let output = tempfile::tempfile_in(temporary).map_err(|_| unavailable())?;
+            #[cfg(unix)]
             output
                 .set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|_| unavailable())?;

@@ -11,7 +11,16 @@ use open_compute_core::{
     CompatibilityFeatureV1, CompatibilityImplicationV1, ErrorCode, PlatformError, Redactor,
     RuntimeCompatibilityV1, SystemWorkerCompatibilityV1,
 };
+#[cfg(unix)]
 use rustix::fs::{Mode, fchmod};
+#[cfg(windows)]
+const WORKERD_FILE_NAME: &str = "workerd.exe";
+#[cfg(unix)]
+const WORKERD_FILE_NAME: &str = "workerd";
+#[cfg(windows)]
+const CADDY_FILE_NAME: &str = "caddy.exe";
+#[cfg(unix)]
+const CADDY_FILE_NAME: &str = "caddy";
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -177,8 +186,16 @@ pub struct RuntimePackage {
 impl RuntimePackage {
     /// Open the packaged Caddy executable.
     pub fn caddy(&self) -> Result<VerifiedLaunchImage, PlatformError> {
-        let file = open_file(&self.root.join("caddy"), false, false)?;
-        Ok(VerifiedLaunchImage::from_verified_file(file))
+        let path = self.root.join(CADDY_FILE_NAME);
+        let file = open_file(&path, false, false)?;
+        #[cfg(unix)]
+        {
+            Ok(VerifiedLaunchImage::from_verified_file(file))
+        }
+        #[cfg(windows)]
+        {
+            Ok(VerifiedLaunchImage::from_verified_file_and_path(file, path))
+        }
     }
 
     /// Absolute embedded lock path used by the static configuration compiler.
@@ -210,7 +227,7 @@ impl RuntimePackage {
         let pyodide_bundle_cache = self.pyodide_bundle_cache_dir();
         crate::verify::verify_runtime_binary_inner(
             embedded_runtime_lock()?.1,
-            &self.root.join("workerd"),
+            &self.root.join(WORKERD_FILE_NAME),
             deadline,
             redactor,
             Some(lease_path),
@@ -243,15 +260,11 @@ pub fn materialize_embedded_runtime(runtime_dir: &Path) -> Result<RuntimePackage
     let mut staging = StagingDir::create(&packages, ".partial-runtime")?;
     unpack_payload(
         payload::ARCHIVE,
-        &staging.path().join("workerd"),
+        &staging.path().join(WORKERD_FILE_NAME),
         MAX_BINARY_BYTES,
-        Mode::RUSR | Mode::XUSR,
+        true,
     )?;
-    write_payload(
-        &staging.path().join("caddy"),
-        payload::CADDY,
-        Mode::RUSR | Mode::XUSR,
-    )?;
+    write_payload(&staging.path().join(CADDY_FILE_NAME), payload::CADDY, true)?;
     let mut directories = BTreeSet::new();
     let pyodide_cache = staging.path().join("pyodide-bundle-cache");
     create_dir_secure(&pyodide_cache)?;
@@ -260,7 +273,7 @@ pub fn materialize_embedded_runtime(runtime_dir: &Path) -> Result<RuntimePackage
         payload::PYODIDE_ARCHIVE,
         &pyodide_cache.join(&lock.pyodide_bundle.file_name),
         MAX_PYODIDE_BUNDLE_BYTES,
-        Mode::RUSR,
+        false,
     )?;
     for (name, bytes) in payload::FILES {
         let path = staging.path().join(name);
@@ -309,29 +322,58 @@ pub fn open_materialized_runtime(runtime_dir: &Path) -> Result<RuntimePackage, P
 }
 
 fn cleanup_partial_packages(packages: &Path) -> Result<(), PlatformError> {
-    let directory = open_dir(packages)?;
-    let entries = rustix::fs::Dir::read_from(&directory)
-        .map_err(|_| invalid("failed to inspect runtime package staging"))?;
-    for (count, entry) in entries.enumerate() {
-        if count > 4096 {
-            return Err(invalid("runtime package directory exceeds its entry bound"));
+    #[cfg(unix)]
+    {
+        let directory = open_dir(packages)?;
+        let entries = rustix::fs::Dir::read_from(&directory)
+            .map_err(|_| invalid("failed to inspect runtime package staging"))?;
+        for (count, entry) in entries.enumerate() {
+            if count > 4096 {
+                return Err(invalid("runtime package directory exceeds its entry bound"));
+            }
+            let entry = entry.map_err(|_| invalid("failed to inspect runtime package staging"))?;
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            let Some(id) = name.strip_prefix(".partial-runtime-") else {
+                continue;
+            };
+            if !uuid::Uuid::parse_str(id).is_ok_and(|id| id.get_version_num() == 7) {
+                return Err(invalid("runtime staging directory has an invalid identity"));
+            }
+            let path = packages.join(name);
+            let _ = open_dir(&path)?;
+            // The exclusive platform lock excludes a live materializer. remove_dir_all never
+            // traverses symlinks, and only this private, UUID-tagged unpublished tree is removed.
+            std::fs::remove_dir_all(&path)
+                .map_err(|_| invalid("failed to recover interrupted runtime materialization"))?;
         }
-        let entry = entry.map_err(|_| invalid("failed to inspect runtime package staging"))?;
-        let Ok(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        let Some(id) = name.strip_prefix(".partial-runtime-") else {
-            continue;
-        };
-        if !uuid::Uuid::parse_str(id).is_ok_and(|id| id.get_version_num() == 7) {
-            return Err(invalid("runtime staging directory has an invalid identity"));
+    }
+    #[cfg(windows)]
+    {
+        let _ = open_dir(packages)?;
+        let entries = std::fs::read_dir(packages)
+            .map_err(|_| invalid("failed to inspect runtime package staging"))?;
+        for (count, entry) in entries.enumerate() {
+            if count > 4096 {
+                return Err(invalid("runtime package directory exceeds its entry bound"));
+            }
+            let entry = entry.map_err(|_| invalid("failed to inspect runtime package staging"))?;
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            let Some(id) = name.strip_prefix(".partial-runtime-") else {
+                continue;
+            };
+            if !uuid::Uuid::parse_str(id).is_ok_and(|id| id.get_version_num() == 7) {
+                return Err(invalid("runtime staging directory has an invalid identity"));
+            }
+            let path = packages.join(name);
+            let _ = open_dir(&path)?;
+            std::fs::remove_dir_all(&path)
+                .map_err(|_| invalid("failed to recover interrupted runtime materialization"))?;
         }
-        let path = packages.join(name);
-        let _ = open_dir(&path)?;
-        // The exclusive platform lock excludes a live materializer. remove_dir_all never
-        // traverses symlinks, and only this private, UUID-tagged unpublished tree is removed.
-        std::fs::remove_dir_all(&path)
-            .map_err(|_| invalid("failed to recover interrupted runtime materialization"))?;
     }
     fsync_dir(packages)
 }
@@ -340,12 +382,14 @@ fn unpack_payload(
     archive: &[u8],
     path: &Path,
     max_bytes: u64,
-    mode: Mode,
+    executable: bool,
 ) -> Result<(), PlatformError> {
     let mut decoder = GzDecoder::new(archive).take(max_bytes + 1);
     let mut file = open_file(path, true, true)?;
     let mut total = 0u64;
     let mut chunk = [0u8; 65536];
+    #[cfg(windows)]
+    let mut header = Vec::new();
     loop {
         let count = decoder
             .read(&mut chunk)
@@ -359,28 +403,86 @@ fn unpack_payload(
                 "embedded payload exceeds its decompressed size bound",
             ));
         }
+        #[cfg(windows)]
+        if executable && header.len() < 4096 {
+            let take = (4096 - header.len()).min(count);
+            header.extend_from_slice(&chunk[..take]);
+        }
         file.write_all(&chunk[..count])
             .map_err(|_| invalid("failed to materialize embedded payload"))?;
     }
-    fchmod(&file, mode).map_err(|_| invalid("failed to secure embedded payload"))?;
+    #[cfg(windows)]
+    if executable {
+        validate_pe_x64(&header)?;
+    }
+    secure_payload_file(&file, path, executable)?;
     file.sync_all()
         .map_err(|_| invalid("failed to sync embedded payload"))?;
     Ok(())
 }
 
-fn write_payload(path: &Path, bytes: &[u8], mode: Mode) -> Result<(), PlatformError> {
+fn write_payload(path: &Path, bytes: &[u8], executable: bool) -> Result<(), PlatformError> {
+    #[cfg(windows)]
+    if executable {
+        validate_pe_x64(bytes)?;
+    }
     let mut file = open_file(path, true, true)?;
     file.write_all(bytes)
         .map_err(|_| invalid("failed to materialize embedded payload"))?;
-    fchmod(&file, mode).map_err(|_| invalid("failed to secure embedded payload"))?;
+    secure_payload_file(&file, path, executable)?;
     file.sync_all()
         .map_err(|_| invalid("failed to sync embedded payload"))
+}
+
+fn secure_payload_file(
+    file: &std::fs::File,
+    path: &Path,
+    executable: bool,
+) -> Result<(), PlatformError> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        let mode = if executable {
+            Mode::RUSR | Mode::XUSR
+        } else {
+            Mode::RUSR
+        };
+        fchmod(file, mode).map_err(|_| invalid("failed to secure embedded payload"))
+    }
+    #[cfg(windows)]
+    {
+        let _ = (file, executable);
+        open_compute_host::set_private_file_permissions(path)
+            .map_err(|_| invalid("failed to secure embedded payload"))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn validate_pe_x64(bytes: &[u8]) -> Result<(), PlatformError> {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return Err(invalid("embedded Windows executable is missing MZ header"));
+    }
+    let pe_offset =
+        u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+    if pe_offset.checked_add(6).is_none_or(|end| end > bytes.len()) {
+        return Err(invalid("embedded Windows executable has invalid PE offset"));
+    }
+    if &bytes[pe_offset..pe_offset + 4] != b"PE\0\0" {
+        return Err(invalid(
+            "embedded Windows executable is missing PE signature",
+        ));
+    }
+    let machine = u16::from_le_bytes([bytes[pe_offset + 4], bytes[pe_offset + 5]]);
+    if machine != 0x8664 {
+        return Err(invalid("embedded Windows executable is not x86-64"));
+    }
+    Ok(())
 }
 
 fn invalid(message: &'static str) -> PlatformError {
     PlatformError::new(ErrorCode::RuntimeInvalid, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "embedded_tests.rs"]
 mod tests;

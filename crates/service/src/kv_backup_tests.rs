@@ -69,7 +69,11 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
     use open_compute_workers::{CreateResourceRequest, KvResourceDriver, ResourceController};
 
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap().join("data");
+    let root = if cfg!(unix) {
+        temp.path().canonicalize().unwrap().join("data")
+    } else {
+        temp.path().join("data")
+    };
     let storage = Arc::new(
         PlatformStorage::bootstrap(
             &DataConfig {

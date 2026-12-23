@@ -8,12 +8,14 @@ use open_compute_storage::fs::ensure_dir_secure;
 use open_compute_storage::inspect::{inspect_control_db, inspect_external_hostnames};
 use serde::{Deserialize, Serialize};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::time::SystemTime;
 
 /// System-scoped OCD directory.
+#[cfg(unix)]
 pub const SYSTEM_REGISTRY_ROOT: &str = "/var/lib/open-compute";
 const MANIFEST_NAME: &str = "ocd.toml";
 const INSTANCES_DIR_NAME: &str = "instances";
@@ -195,10 +197,24 @@ impl InstanceRegistry {
             }
             return Ok(Self::with_roots(root.join("system"), root.join("user")));
         }
-        Ok(Self {
-            system_root: PathBuf::from(SYSTEM_REGISTRY_ROOT),
-            user_root: default_user_ocd_root()?,
-        })
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                system_root: PathBuf::from(SYSTEM_REGISTRY_ROOT),
+                user_root: default_user_ocd_root()?,
+            })
+        }
+        #[cfg(windows)]
+        {
+            let system_root = open_compute_host::system_data_root()
+                .map_err(|_| manifest_invalid("system OCD_DIR environment root is unavailable"))?;
+            let user_root = open_compute_host::user_data_root()
+                .map_err(|_| manifest_invalid("user OCD_DIR environment root is unavailable"))?;
+            Ok(Self {
+                system_root,
+                user_root,
+            })
+        }
     }
 
     /// Test or fixture registry with explicit OCD roots.
@@ -441,8 +457,10 @@ impl InstanceRegistry {
         scope: ServiceScope,
         canonical_config_path: &Path,
     ) -> Result<PathBuf, PlatformError> {
-        let loaded =
-            crate::config_load::load_platform_config_from(canonical_config_path, Path::new("/"))?;
+        let loaded = crate::config_load::load_platform_config_from(
+            canonical_config_path,
+            config_base_dir(canonical_config_path, self.root_for(scope)),
+        )?;
         validate_instance_data_path(self.root_for(scope), &loaded.config.data.path)
     }
 }
@@ -459,8 +477,11 @@ fn load_record(
             "instance configuration path must be absolute",
         ));
     }
-    let loaded = crate::config_load::load_platform_config_from(config_path, Path::new("/"))
-        .map_err(|_| manifest_invalid("registered instance config is unavailable or invalid"))?;
+    let loaded = crate::config_load::load_platform_config_from(
+        config_path,
+        config_base_dir(config_path, ocd_root),
+    )
+    .map_err(|_| manifest_invalid("registered instance config is unavailable or invalid"))?;
     let data_path = validate_instance_data_path(ocd_root, &loaded.config.data.path)?;
     let (_, identity) = inspect_control_db(
         &data_path.join("control.sqlite"),
@@ -530,7 +551,7 @@ fn resolve_registered_config(root: &Path, path: &Path) -> Result<PathBuf, Platfo
     let parent = candidate
         .parent()
         .ok_or_else(|| manifest_invalid("registered config path has no parent"))?;
-    let parent = fs::canonicalize(parent)
+    let parent = crate::config_load::canonicalize_path(parent)
         .map_err(|_| manifest_invalid("registered config parent is unavailable"))?;
     let leaf = candidate
         .file_name()
@@ -541,7 +562,7 @@ fn resolve_registered_config(root: &Path, path: &Path) -> Result<PathBuf, Platfo
 fn validate_unique_records(records: &[InstanceRecord]) -> Result<(), PlatformError> {
     for (index, left) in records.iter().enumerate() {
         for right in &records[index + 1..] {
-            if left.config_path() == right.config_path() {
+            if paths_equal_or_alias(left.config_path(), right.config_path(), false) {
                 return Err(manifest_invalid(
                     "ocd.toml contains the same instance config more than once",
                 ));
@@ -614,9 +635,9 @@ fn validate_unique_records(records: &[InstanceRecord]) -> Result<(), PlatformErr
             }
             let left_data = Path::new(&left.data_path);
             let right_data = Path::new(&right.data_path);
-            if left_data == right_data
-                || left_data.starts_with(right_data)
-                || right_data.starts_with(left_data)
+            if paths_equal_or_alias(left_data, right_data, true)
+                || path_has_prefix(left_data, right_data)
+                || path_has_prefix(right_data, left_data)
             {
                 return Err(manifest_invalid(
                     "registered instance data directories overlap",
@@ -644,15 +665,17 @@ pub fn validate_instance_data_path(
     }
     let normalized_ocd = normalize_real_path(ocd_root)?;
     let normalized_data = normalize_real_path(data_path)?;
-    if normalized_data.starts_with(&normalized_ocd) {
+    if path_has_prefix(&normalized_data, &normalized_ocd) {
         let instances = normalized_ocd.join(INSTANCES_DIR_NAME);
-        if normalized_data == instances || !normalized_data.starts_with(&instances) {
+        if path_equal(&normalized_data, &instances)
+            || !path_has_prefix(&normalized_data, &instances)
+        {
             return Err(PlatformError::new(
                 ErrorCode::PathInvalid,
                 "instance data inside OCD_DIR must be a strict child of OCD_DIR/instances",
             ));
         }
-    } else if normalized_ocd.starts_with(&normalized_data) {
+    } else if path_has_prefix(&normalized_ocd, &normalized_data) {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
             "instance data directory must not contain OCD_DIR",
@@ -689,13 +712,14 @@ pub(crate) fn normalize_real_path(path: &Path) -> Result<PathBuf, PlatformError>
                     continue;
                 }
                 match fs::symlink_metadata(&normalized) {
-                    Ok(metadata) if metadata.file_type().is_symlink() => {
-                        normalized = fs::canonicalize(&normalized).map_err(|_| {
-                            PlatformError::new(
-                                ErrorCode::PathInvalid,
-                                "failed to resolve instance path",
-                            )
-                        })?;
+                    Ok(metadata) if open_compute_host::is_reparse_point(&metadata) => {
+                        normalized =
+                            crate::config_load::canonicalize_path(&normalized).map_err(|_| {
+                                PlatformError::new(
+                                    ErrorCode::PathInvalid,
+                                    "failed to resolve instance path",
+                                )
+                            })?;
                     }
                     Ok(_) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing = true,
@@ -723,15 +747,84 @@ fn ensure_ocd_root(root: &Path) -> Result<(), PlatformError> {
     ensure_dir_secure(root).map_err(|_| manifest_invalid("failed to secure OCD_DIR"))?;
     fs::create_dir_all(root.join(INSTANCES_DIR_NAME))
         .map_err(|_| manifest_invalid("failed to create OCD_DIR/instances"))?;
-    fs::set_permissions(
-        root.join(INSTANCES_DIR_NAME),
-        fs::Permissions::from_mode(0o700),
-    )
-    .map_err(|_| manifest_invalid("failed to secure OCD_DIR/instances"))
+    set_private_dir_perms(&root.join(INSTANCES_DIR_NAME))
+        .map_err(|_| manifest_invalid("failed to secure OCD_DIR/instances"))
+}
+
+fn set_private_dir_perms(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(windows)]
+    {
+        open_compute_host::set_private_dir_permissions(path)
+    }
+}
+
+fn config_base_dir<'a>(config_path: &'a Path, fallback: &'a Path) -> &'a Path {
+    #[cfg(unix)]
+    {
+        let _ = (config_path, fallback);
+        Path::new("/")
+    }
+    #[cfg(windows)]
+    {
+        config_path.parent().unwrap_or(fallback)
+    }
+}
+
+fn path_equal(left: &Path, right: &Path) -> bool {
+    path_has_prefix(left, right) && path_has_prefix(right, left)
+}
+
+fn path_has_prefix(path: &Path, prefix: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path.starts_with(prefix)
+    }
+    #[cfg(windows)]
+    {
+        let mut p_it = path.components();
+        for pref in prefix.components() {
+            let Some(part) = p_it.next() else {
+                return false;
+            };
+            let left = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+            let right = pref.as_os_str().to_string_lossy().to_ascii_lowercase();
+            if left != right {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn paths_equal_or_alias(left: &Path, right: &Path, is_dir: bool) -> bool {
+    if path_equal(left, right) {
+        return true;
+    }
+    let open = |path: &Path| {
+        if is_dir {
+            open_compute_host::open_dir_nofollow(path)
+        } else {
+            open_compute_host::open_regular_nofollow(path, false, false, false)
+        }
+    };
+    if let (Ok(left_file), Ok(right_file)) = (open(left), open(right))
+        && let (Ok(left_id), Ok(right_id)) = (
+            open_compute_host::file_identity(&left_file),
+            open_compute_host::file_identity(&right_file),
+        )
+    {
+        return left_id == right_id;
+    }
+    false
 }
 
 fn canonical_existing_dir(path: &Path) -> Result<PathBuf, PlatformError> {
-    fs::canonicalize(path).map_err(|_| manifest_invalid("OCD_DIR is unavailable"))
+    crate::config_load::canonicalize_path(path)
+        .map_err(|_| manifest_invalid("OCD_DIR is unavailable"))
 }
 
 pub(crate) fn current_binary_path() -> Result<PathBuf, PlatformError> {
@@ -741,9 +834,10 @@ pub(crate) fn current_binary_path() -> Result<PathBuf, PlatformError> {
             "failed to resolve the current ocd executable path",
         )
     })?;
-    Ok(path.canonicalize().unwrap_or(path))
+    Ok(crate::config_load::canonicalize_path(&path).unwrap_or(path))
 }
 
+#[cfg(unix)]
 fn default_user_ocd_root() -> Result<PathBuf, PlatformError> {
     Ok(user_home_for_uid()?.join(".open-compute"))
 }
@@ -752,5 +846,5 @@ fn manifest_invalid(message: &'static str) -> PlatformError {
     PlatformError::new(ErrorCode::InstanceRegistryInvalid, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

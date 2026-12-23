@@ -18,8 +18,10 @@ impl InstanceRegistry {
         let mut other_ids = Vec::new();
         for entry in read_manifest(root)?.instances {
             let registered_config = resolve_registered_config(root, &entry.config)?;
-            let loaded =
-                crate::config_load::load_platform_config_from(&registered_config, Path::new("/"))?;
+            let loaded = crate::config_load::load_platform_config_from(
+                &registered_config,
+                config_base_dir(&registered_config, root),
+            )?;
             let registered_data = validate_instance_data_path(root, &loaded.config.data.path)?;
             if target == registered_data && config_path == registered_config && !matched {
                 matched = true;

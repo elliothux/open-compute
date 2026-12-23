@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::future::Future;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -293,13 +294,15 @@ impl DispatchTarget {
 mod source_server;
 mod transport;
 
-/// Private Unix endpoint and the startup ID used to fence supervisor suspicion reports.
+/// Private runtime endpoint and the startup ID used to fence supervisor suspicion reports.
 pub(in crate::runtime_bridge) struct EndpointSnapshot {
+    #[cfg(unix)]
     pub(in crate::runtime_bridge) socket_path: PathBuf,
+    pub(in crate::runtime_bridge) ingress: open_compute_runtime::IngressEndpoint,
     pub(in crate::runtime_bridge) startup_id: Option<open_compute_core::ids::StartupId>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use source_server::source_platform_error;
 pub use source_server::*;
 pub use transport::WorkerdTransport;
@@ -308,7 +311,7 @@ pub use transport::WorkerdTransport;
 /// Only the Gateway and external ingress set it, after peer, Host, route, and transport checks.
 #[derive(Clone)]
 pub(crate) struct TrustedOrigin(pub(crate) String);
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use transport::{validate_alarm_dispatch_result, validate_alarm_repair_result};
 use transport::{
     validate_queue_dispatch_request, validate_queue_dispatch_result,
@@ -449,6 +452,6 @@ fn custom_event_protocol_error() -> PlatformError {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "runtime_bridge_tests.rs"]
 mod tests;

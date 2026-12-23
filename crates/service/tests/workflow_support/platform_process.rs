@@ -3,10 +3,8 @@
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use open_compute_service::instance_registry::{InstanceRegistry, ServiceScope};
-use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use std::fs;
 use std::net::SocketAddr;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -116,22 +114,99 @@ impl Process {
     )]
     pub(crate) async fn stop(&mut self) {
         let runtime_pid = lease_pid(&self.1);
-        let pid = Pid::from_raw(self.0.id() as i32).expect("ocd PID must be positive");
-        kill_process(pid, Signal::TERM).expect("signal ocd for graceful shutdown");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Some(status) = self.0.try_wait().expect("wait for ocd shutdown") {
-                assert!(status.success(), "ocd graceful shutdown failed: {status}");
-                break;
+        #[cfg(unix)]
+        {
+            use rustix::process::{Pid, Signal, kill_process};
+            let pid = Pid::from_raw(self.0.id() as i32).expect("ocd PID must be positive");
+            kill_process(pid, Signal::TERM).expect("signal ocd for graceful shutdown");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(status) = self.0.try_wait().expect("wait for ocd shutdown") {
+                    assert!(status.success(), "ocd graceful shutdown failed: {status}");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "ocd graceful shutdown timed out");
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            assert!(Instant::now() < deadline, "ocd graceful shutdown timed out");
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert!(
+                !self.1.exists(),
+                "normal shutdown left the workerd child lease"
+            );
         }
-        assert!(
-            !self.1.exists(),
-            "normal shutdown left the workerd child lease"
-        );
+        #[cfg(windows)]
+        {
+            let user_root = self.2.path().join("user");
+            let shutdown_req = request_shutdown_daemon_windows(&user_root).await;
+            if let Err(err) = shutdown_req {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                let _ = open_compute_runtime::recover_orphan_for_test(&self.1);
+                panic!("failed to request graceful ocd shutdown: {err}");
+            }
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(status) = self.0.try_wait().expect("wait for ocd shutdown") {
+                    assert!(status.success(), "ocd graceful shutdown failed: {status}");
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                    let _ = open_compute_runtime::recover_orphan_for_test(&self.1);
+                    panic!("ocd graceful shutdown timed out");
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                !self.1.exists(),
+                "normal shutdown left the workerd child lease"
+            );
+        }
         assert_pid_gone(runtime_pid, "stock workerd after ocd shutdown");
+    }
+}
+
+#[cfg(windows)]
+async fn request_shutdown_daemon_windows(user_root: &Path) -> Result<(), String> {
+    let same = |a: &Path, b: &Path| match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    };
+    let role = if open_compute_host::system_data_root()
+        .ok()
+        .is_some_and(|sys| same(&sys, user_root))
+    {
+        "system".to_owned()
+    } else if open_compute_host::user_data_root()
+        .ok()
+        .is_some_and(|usr| same(&usr, user_root))
+    {
+        let sid = open_compute_host::current_user_sid()
+            .map_err(|e| format!("resolve current user SID: {e}"))?;
+        format!("user-{sid}")
+    } else {
+        let hash = blake3::hash(user_root.to_string_lossy().as_bytes()).to_hex();
+        format!("test-{}", &hash[..16])
+    };
+    let pipe = open_compute_host::build_pipe_name(&role, "daemon")
+        .map_err(|e| format!("build daemon pipe name: {e}"))?;
+    let stream = open_compute_host::LocalPipeClient::connect(&pipe, Duration::from_secs(5))
+        .await
+        .map_err(|e| format!("connect daemon control pipe {pipe}: {e}"))?;
+    let reply = open_compute_host::client_exchange_line(
+        stream,
+        br#"{"op":"shutdown_daemon"}"#,
+        open_compute_host::DEFAULT_MAX_LINE_BYTES,
+        Duration::from_secs(5),
+    )
+    .await
+    .map_err(|e| format!("exchange shutdown_daemon: {e}"))?;
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&reply).map_err(|e| format!("parse shutdown response: {e}"))?;
+    if parsed["ok"].as_bool() == Some(true) {
+        Ok(())
+    } else {
+        Err(format!("daemon rejected shutdown_daemon: {parsed}"))
     }
 }
 
@@ -177,17 +252,43 @@ fn lease_pid(path: &Path) -> i32 {
 }
 
 fn assert_pid_gone(pid: i32, what: &str) {
-    let pid = Pid::from_raw(pid).expect("tracked PID must be positive");
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match test_kill_process(pid) {
-            Err(error) if error == rustix::io::Errno::SRCH => return,
-            Ok(()) => {}
-            Err(error) => panic!("failed to inspect {what}: {error}"),
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, test_kill_process};
+        let pid = Pid::from_raw(pid).expect("tracked PID must be positive");
+        loop {
+            match test_kill_process(pid) {
+                Err(error) if error == rustix::io::Errno::SRCH => return,
+                Ok(()) => {}
+                Err(error) => panic!("failed to inspect {what}: {error}"),
+            }
+            assert!(Instant::now() < deadline, "{what} is still live");
+            std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(Instant::now() < deadline, "{what} is still live");
-        std::thread::sleep(Duration::from_millis(20));
     }
+    #[cfg(windows)]
+    {
+        let Ok(raw) = u32::try_from(pid) else {
+            panic!("invalid tracked PID {pid} for {what}");
+        };
+        loop {
+            let output = Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {raw}"), "/NH", "/FO", "CSV"])
+                .output()
+                .expect("tasklist inspect process");
+            let text = String::from_utf8_lossy(&output.stdout);
+            if !text.contains(&format!("\"{raw}\"")) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what} is still live");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn set_private_file(path: &Path) {
+    open_compute_host::set_private_file_permissions(path).expect("set private file permissions");
 }
 pub(crate) struct Evidence(pub(crate) Option<tempfile::TempDir>);
 impl Drop for Evidence {
@@ -239,12 +340,16 @@ pub(crate) fn spawn(config: &ProcessConfig, log: &Path) -> Process {
 }
 
 fn spawn_child(config: &Path, ocd_root: &tempfile::TempDir, log: &Path) -> Child {
-    let output = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(log)
-        .unwrap();
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let output = options.open(log).unwrap();
+    #[cfg(windows)]
+    set_private_file(log);
     Command::new(env!("CARGO_BIN_EXE_ocd"))
         .arg("run")
         .env(
@@ -311,7 +416,7 @@ pub(crate) fn config(
     fs::write(&key, "AKIAEXAMPLEKEYID01").unwrap();
     fs::write(&secret, "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY").unwrap();
     for path in [&key, &secret] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        set_private_file(path);
     }
     let admin_token = root.join("admin.token");
     let deployer_token = root.join("deployer.token");
@@ -319,9 +424,9 @@ pub(crate) fn config(
     fs::write(&admin_token, b"workflow-admin\n").unwrap();
     fs::write(&deployer_token, b"workflow-deployer\n").unwrap();
     fs::write(&read_only_token, b"workflow-read-only\n").unwrap();
-    fs::set_permissions(&admin_token, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::set_permissions(&deployer_token, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::set_permissions(&read_only_token, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_file(&admin_token);
+    set_private_file(&deployer_token);
+    set_private_file(&read_only_token);
     let config = root.join("process.toml");
     fs::write(
         &config,
@@ -329,14 +434,14 @@ pub(crate) fn config(
             r#"
 [auth]
 [auth.deployer_auth]
-file = "{deployer_token}"
+file = {deployer_token}
 
 [auth.read_only_auth]
-file = "{read_only_token}"
+file = {read_only_token}
 
 [data]
-path = "{data_dir}"
-master_key_file = "{master_key_file}"
+path = {data_dir}
+master_key_file = {master_key_file}
 [storage]
 backend = "s3"
 endpoint = "{endpoint}"
@@ -344,8 +449,8 @@ region = "us-east-1"
 bucket = "open-compute"
 prefix = "system/"
 force_path_style = true
-access_key_id_file = "{access_key}"
-secret_access_key_file = "{secret_key}"
+access_key_id_file = {access_key}
+secret_access_key_file = {secret_key}
 max_retries = 1
 [runtime]
 startup_timeout_ms = 20000
@@ -359,25 +464,29 @@ heartbeat_ms = 1000
 dispatch_timeout_ms = 300000
 recovery_backoff_ms = 100
 "#,
-            deployer_token = deployer_token.display(),
-            read_only_token = read_only_token.display(),
-            data_dir = data.display(),
-            master_key_file = data.join("keys/master.key").display(),
+            deployer_token = toml::Value::String(deployer_token.display().to_string()),
+            read_only_token = toml::Value::String(read_only_token.display().to_string()),
+            data_dir = toml::Value::String(data.display().to_string()),
+            master_key_file =
+                toml::Value::String(data.join("keys/master.key").display().to_string()),
             endpoint = endpoint,
-            access_key = key.display(),
-            secret_key = secret.display(),
+            access_key = toml::Value::String(key.display().to_string()),
+            secret_key = toml::Value::String(secret.display().to_string()),
         ),
     )
     .unwrap();
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_file(&config);
     let home = root.join("home");
     fs::create_dir(&home).unwrap();
-    let ocd_root = Arc::new(
-        tempfile::Builder::new()
-            .prefix("ocd-")
-            .tempdir_in("/tmp")
-            .unwrap(),
-    );
+    let ocd_root = Arc::new({
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("ocd-");
+        #[cfg(unix)]
+        let dir = builder.tempdir_in("/tmp");
+        #[cfg(windows)]
+        let dir = builder.tempdir();
+        dir.unwrap()
+    });
     let user_root = ocd_root.path().join("user");
     fs::create_dir(&user_root).unwrap();
     let manifest = user_root.join("ocd.toml");
@@ -386,7 +495,7 @@ recovery_backoff_ms = 100
         format!("[server]\npublic_bind = \"{public}\"\nadmin_bind = \"{admin}\"\nadmin_auth = {{ file = {:?} }}\n", admin_token.display().to_string()),
     )
     .unwrap();
-    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_file(&manifest);
     InstanceRegistry::with_roots(ocd_root.path().join("system"), user_root)
         .register(&config, ServiceScope::User, SystemTime::now())
         .unwrap();

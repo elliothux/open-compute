@@ -67,7 +67,7 @@ fn workflow_doctor_fails_closed_when_authority_is_unavailable() {
 #[test]
 fn ai_provider_readiness_is_local_and_requires_resolvable_credentials() {
     assert_eq!(
-        inspect_ai_provider_config(&AiConfig::default()).unwrap(),
+        inspect_ai_provider_config(&AiConfig::default(), ServiceScope::User).unwrap(),
         "backends=0 embedding_profiles=0 embedding_models=0 generation_models=0 reranking_models=0 vlm_models=0"
     );
     let mut config = AiConfig::default();
@@ -87,7 +87,9 @@ fn ai_provider_readiness_is_local_and_requires_resolvable_credentials() {
         },
     );
     assert_eq!(
-        inspect_ai_provider_config(&config).unwrap_err().code(),
+        inspect_ai_provider_config(&config, ServiceScope::User)
+            .unwrap_err()
+            .code(),
         ErrorCode::SecretRefInvalid
     );
 }
@@ -626,6 +628,7 @@ fn workflow_doctor_reports_pending_receipt_and_interrupted_operation() {
 
 #[tokio::test]
 async fn mock_s3_doctor_reports_provider_capability_and_permission_failure() {
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
 
     let temporary = tempfile::tempdir().unwrap();
@@ -637,14 +640,11 @@ async fn mock_s3_doctor_reports_provider_capability_and_permission_failure() {
         (&access, b"fixture-access".as_slice()),
         (&secret, b"fixture-secret".as_slice()),
     ] {
-        std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)
-            .unwrap()
-            .write_all(value)
-            .unwrap();
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        options.open(path).unwrap().write_all(value).unwrap();
     }
     loaded.config.object_storage = ObjectStorageConfig::S3(open_compute_core::S3Config {
         endpoint: mock.endpoint.clone(),

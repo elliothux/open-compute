@@ -109,10 +109,11 @@ impl DiskAdmission {
     }
 }
 
-pub(crate) fn filesystem_space(path: &Path) -> rustix::io::Result<(u64, u64)> {
-    rustix::fs::statvfs(path).map(|stat| filesystem_space_from_stat(&stat))
+pub(crate) fn filesystem_space(path: &Path) -> std::io::Result<(u64, u64)> {
+    open_compute_host::filesystem_space(path)
 }
 
+#[cfg(unix)]
 pub(crate) fn filesystem_space_from_stat(stat: &rustix::fs::StatVfs) -> (u64, u64) {
     (
         stat.f_bavail.saturating_mul(stat.f_frsize),
@@ -126,7 +127,7 @@ fn owned_tree_bytes(root: &Path) -> Result<u64, PlatformError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(_) => return Err(staging_invalid()),
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if open_compute_host::is_reparse_point(&metadata) || !metadata.is_dir() {
         return Err(staging_invalid());
     }
     let mut pending = vec![root.to_path_buf()];
@@ -143,7 +144,7 @@ fn owned_tree_bytes(root: &Path) -> Result<u64, PlatformError> {
             let metadata =
                 std::fs::symlink_metadata(entry.path()).map_err(|_| staging_invalid())?;
             let kind = metadata.file_type();
-            if kind.is_symlink() {
+            if open_compute_host::is_reparse_point(&metadata) {
                 return Err(staging_invalid());
             }
             if kind.is_dir() {

@@ -9,9 +9,12 @@ fn write_atomic_new_destination_appears_race_preserves_winner() {
         move |path| {
             if path == dest {
                 fs::write(&dest, b"winner-bytes").unwrap();
-                let mut p = fs::metadata(&dest).unwrap().permissions();
-                p.set_mode(0o600);
-                fs::set_permissions(&dest, p).unwrap();
+                #[cfg(unix)]
+                {
+                    let mut p = fs::metadata(&dest).unwrap().permissions();
+                    p.set_mode(0o600);
+                    fs::set_permissions(&dest, p).unwrap();
+                }
             }
         }
     });

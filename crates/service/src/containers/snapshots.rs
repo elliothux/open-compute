@@ -6,6 +6,7 @@ use open_compute_storage::containers::{
     ContainerImage, ContainerSnapshotLimits, ContainerSnapshotSource, NewContainerSnapshot,
 };
 use std::io::{Read, Seek};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 mod retirement;
@@ -155,8 +156,9 @@ impl ContainerService {
         let pin = self.cache.acquire(&self.artifacts, &artifact).await?;
         #[cfg(feature = "test-support")]
         diagnostic_phase("source-artifact-pinned");
-        let temporary = std::fs::canonicalize(self.storage.data_dir().prepare_tmp_dir()?)
-            .map_err(|_| unavailable())?;
+        let temporary =
+            crate::config_load::canonicalize_path(&self.storage.data_dir().prepare_tmp_dir()?)
+                .map_err(|_| unavailable())?;
         let configuration = tokio::task::spawn_blocking(move || {
             let source_limits = image_limits(&original);
             let configuration = open_compute_artifacts::read_container_image_configuration(
@@ -205,13 +207,16 @@ impl ContainerService {
         let (image, output) = tokio::task::spawn_blocking(move || {
             let output = tempfile::tempfile_in(&temporary).map_err(|_| unavailable())?;
             let compressed = tempfile::tempfile_in(temporary).map_err(|_| unavailable())?;
-            // Linux anonymous files can inherit a permissive umask.
-            output
-                .set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|_| unavailable())?;
-            compressed
-                .set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|_| unavailable())?;
+            #[cfg(unix)]
+            {
+                // Linux anonymous files can inherit a permissive umask.
+                output
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|_| unavailable())?;
+                compressed
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|_| unavailable())?;
+            }
             let limits = ContainerImageLimits {
                 json_bytes: 1 << 20,
                 compressed_bytes: rootfs_budget,

@@ -35,6 +35,7 @@ zeroize.workspace = true
 [dev-dependencies]
 open-compute-artifacts = { path = "../artifacts", features = ["test-support"] }
 open-compute-core = { path = "../core", features = ["test-support"] }
+open-compute-host = { path = "../host" }
 open-compute-storage = { path = "../storage", features = ["test-support"] }
 rusqlite.workspace = true
 tempfile.workspace = true

@@ -1,7 +1,7 @@
 use std::fs;
 use std::io;
-use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -9,12 +9,13 @@ pub(super) struct Evidence(Option<TempDir>);
 
 impl Evidence {
     pub(super) fn new() -> Self {
-        Self(Some(
-            tempfile::Builder::new()
-                .prefix("single-")
-                .tempdir_in("/tmp")
-                .unwrap(),
-        ))
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("single-");
+        #[cfg(unix)]
+        let dir = builder.tempdir_in("/tmp");
+        #[cfg(windows)]
+        let dir = builder.tempdir();
+        Self(Some(dir.unwrap()))
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -55,19 +56,40 @@ pub(super) fn retain_directory(source: &Path, destination: &Path) -> io::Result<
 }
 
 fn copy_directory(source: &Path, destination: &Path) -> io::Result<()> {
-    let status = Command::new("/bin/cp")
-        .arg("-a")
-        .arg(source.join("."))
-        .arg(destination)
-        .status()?;
-    if !status.success() {
-        return Err(io::Error::other("failure evidence copy failed"));
+    #[cfg(unix)]
+    {
+        let status = Command::new("/bin/cp")
+            .arg("-a")
+            .arg(source.join("."))
+            .arg(destination)
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other("failure evidence copy failed"));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(windows)]
+    {
+        fs::create_dir_all(destination)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            let src = entry.path();
+            let dst = destination.join(entry.file_name());
+            if ty.is_dir() {
+                copy_directory(&src, &dst)?;
+            } else if ty.is_file() {
+                fs::copy(&src, &dst)?;
+            }
+        }
+        Ok(())
+    }
 }
 
+#[cfg(unix)]
 #[test]
 fn failure_evidence_copy_preserves_files_modes_and_symlinks() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
     let source = TempDir::new().unwrap();
     let destination = TempDir::new().unwrap();
     let file = source.path().join("marker");

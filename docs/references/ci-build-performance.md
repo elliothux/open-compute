@@ -130,7 +130,7 @@ workspace/final binary。当前没有应用 benchmark，且仓库 cache 已接�
   避免分支保护因跳过具体 job 失效。
 - tag qualification：`failfast` 先验证 release environment、source/release identity、notes、SDK report
   contract、npm credential 和目标版本。六个 coverage shard 与 package 并行， 在受控 egress fixture 中各执行一次 Gate 子集；四者合起来覆盖完整 workspace，包含 `workers`。
-- 三个正式平台 package：身份验证后即并行构建。六个 coverage shard 只等待 `failfast` 与 fixture images；候选 dispatch 在下载前复用 package 的同一来源校验步骤。含 `containers` 的第二片在 coverage flags 与 target 目录内先执行完整 workspace `cargo test --no-run`，得到本提交的 test-support Broker。Gate 再次调用同一 Cargo 构建只做 fresh 检查，保留精确对象且避免 feature graph 不同导致二次编译；其余三片不启动 Engine。`package` 等待全部平台包上传。`upgrade-driver` 在 `failfast` 后独立构建；安装等待 `package` 与驱动，stress 等待 `package`。两个 package Gate 任务各等待对应 package producer，再下载包执行测试；assemble 等待全部 Gate 与原有检查，publish 等待 assemble。
+- 四个正式平台 package：身份验证后即并行构建（含 `windows-2025` 上的 `package-windows-x64`）。六个 coverage shard 只等待 `failfast` 与 fixture images；候选 dispatch 在下载前复用 package 的同一来源校验步骤。含 `containers` 的第二片在 coverage flags 与 target 目录内先执行完整 workspace `cargo test --no-run`，得到本提交的 test-support Broker。Gate 再次调用同一 Cargo 构建只做 fresh 检查，保留精确对象且避免 feature graph 不同导致二次编译；其余三片不启动 Engine。`package` 等待全部四个平台包上传。`upgrade-driver` 在 `failfast` 后独立构建；安装等待 `package` 与驱动（Windows 升级验证待首个 Windows 正式版本发布后加入），stress 等待 `package`。三个 package Gate 任务各等待对应 package producer，再下载包执行测试；assemble 等待全部 Gate 与原有检查，publish 等待 assemble。
 - 候选 41581410808 中 service library 串行用时 31.6 分钟，是最长的单个目标。workspace Gate 把 service library 与 storage library 的普通 case 按名称 SHA-256 首字节取模分成 `CASE_PARTS` 中的四份与两份；service 的各份与独占的 `service-process-lifecycle` 共用同一 executable。各份由完整 inventory 推导，单片只持有其中一部分时结果不变，同一 library 的各份分在不同分片。候选 42265222727 中第二片先为 Broker 编译一次，Gate 又重编 26 个 crate 用时 581 秒：Broker 环境丢弃 setup-python 导出的 `PKG_CONFIG_PATH`，`aws-lc-sys` 与 `xberg-tesseract` 的 pkg-config build script 因此重跑。Broker 现在保留该变量。merge 并行解压所有分片并并行执行 lcov 与 summary 两次 export。rust-cache 命中后，候选 42324455717、42339728154 与 42344896562 总用时 42.9、47.8 与 48.5 分钟；同一目标在不同 runner 上相差 20%–75%，最慢分片每次不同。42344896562 中 service library 后半独占一个槽位 981 秒，storage library 778 秒，独占目标在第三片累计 1268 秒、第四片 280 秒。分片因此按“两个槽位并行跑独立目标，再串行跑独占目标”重排，使每片的独立目标与独占目标用时都接近平均值。拆分后的候选 42355843101 用时 44.5 分钟，第一片独占目标累计 823 秒、测试阶段 1633 秒，其余三片 1160–1311 秒；`browser` 与 `python-services` 因此移到第三、二片。候选 42364385332 中第一片降到 31.9 分钟，但第二、三片的 runner 慢 15%–45%，四片布局的测试阶段已接近下限。coverage 因此分为六片，按两次候选各目标的平均用时排布，估算每片测试阶段约 15 分钟；此后 stress 约 30 分钟的固定预算成为候选主要耗时。
 - `test/gate.py` 定义唯一分区，拒绝遗漏、重复和未分配的新 workspace 目标。各片保留本片测试 object 与共享子进程 binary；merge 复用 Linux wrapper 的磁盘检查与空闲 SDK 清理，不启动 Engine，再合并所有原始 profile 和精确 object，检查 90.00% 行覆盖率。四个冷插桩构建会增加总 runner 时间。
 - package 与普通 production hygiene 使用同一 executable verifier，生成 mode 0600 临时配置再查询
@@ -208,7 +208,7 @@ SKU，单独增加 SKU 预算不能覆盖它。要允许 cache 写入，Actions 
 ## 测试与复用边界
 
 本地选择、单轮策略与 evidence 复用统一见[测试说明](testing.md#按输入选择测试)。CI 各职责见上文；
-release 的 coverage 中的完整 Gate 与受控 egress、安装生命周期、stress、三平台 package 与公开字节回读互不替代。
+release 的 coverage 中的完整 Gate 与受控 egress、安装生命周期、stress、四平台 package 与公开字节回读互不替代。
 变更后的输入不能继承旧 PASS，也不重复调度未变化且身份一致的检查。
 
 ## 失败后的选择性重跑

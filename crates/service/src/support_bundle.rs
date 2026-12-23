@@ -1,6 +1,6 @@
 //! Allowlisted, secret-scanned local P1 support bundle generation.
 
-use crate::auth::resolve_admin_auth;
+use crate::auth::resolve_admin_auth_for_scope;
 use crate::capabilities::platform_release_metadata;
 use crate::config_load::LoadedConfig;
 use crate::doctor::{DoctorMode, doctor_report};
@@ -19,11 +19,13 @@ use open_compute_storage::inspect::{
 };
 use open_compute_storage::scheduler::inspect_scheduler_db_readonly as inspect_scheduler_db;
 use open_compute_storage::vectorize::VECTORIZE_SCHEMA_VERSION;
+#[cfg(unix)]
 use rustix::fs::{Mode, OFlags};
 use serde::Serialize;
 use sha2::Digest as _;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path};
 
@@ -50,15 +52,25 @@ pub async fn create_support_bundle(
     output: &Path,
     server: &open_compute_core::DaemonServerConfig,
 ) -> Result<SupportBundleResult, PlatformError> {
+    create_support_bundle_for_scope(
+        loaded,
+        output,
+        server,
+        crate::instance_registry::ServiceScope::User,
+    )
+    .await
+}
+
+/// Generate a bounded local tar for an explicit operator service scope.
+pub(crate) async fn create_support_bundle_for_scope(
+    loaded: &LoadedConfig,
+    output: &Path,
+    server: &open_compute_core::DaemonServerConfig,
+    scope: crate::instance_registry::ServiceScope,
+) -> Result<SupportBundleResult, PlatformError> {
     validate_output(output)?;
     let release = platform_release_metadata(loaded)?;
-    let mut doctor = doctor_report(
-        loaded,
-        DoctorMode::Basic,
-        crate::instance_registry::ServiceScope::User,
-        None,
-    )
-    .await;
+    let mut doctor = doctor_report(loaded, DoctorMode::Basic, scope, None).await;
     for check in &mut doctor.checks {
         if check.name == "resource_catalog"
             && let Some(value) = check.value.as_deref()
@@ -107,15 +119,9 @@ pub async fn create_support_bundle(
         append_tar_entry(&mut archive, name, bytes, max_bytes)?;
     }
     append_bounded(&mut archive, &[0_u8; 1024], max_bytes)?;
-    let needles = secret_needles(loaded, server)?;
+    let needles = secret_needles(loaded, server, scope)?;
     scan_secrets(&archive, &needles)?;
-    let fd = rustix::fs::open(
-        output,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )
-    .map_err(|_| bundle_invalid())?;
-    let mut file = File::from(fd);
+    let mut file = create_bundle_output_nofollow(output)?;
     let write_result = file.write_all(&archive).and_then(|()| file.sync_all());
     drop(file);
     if write_result.is_err() {
@@ -298,10 +304,14 @@ fn file_summary(loaded: &LoadedConfig) -> serde_json::Value {
                 continue;
             }
             if let Ok(metadata) = std::fs::symlink_metadata(entry.path()) {
+                #[cfg(unix)]
+                let mode = serde_json::json!(metadata.permissions().mode() & 0o777);
+                #[cfg(windows)]
+                let mode = serde_json::Value::Null;
                 values.push(serde_json::json!({
                     "name": name,
-                    "type": if metadata.file_type().is_symlink() { "symlink" } else if metadata.is_dir() { "directory" } else if metadata.is_file() { "file" } else { "other" },
-                    "mode": metadata.permissions().mode() & 0o777,
+                    "type": if open_compute_host::is_reparse_point(&metadata) { "symlink" } else if metadata.is_dir() { "directory" } else if metadata.is_file() { "file" } else { "other" },
+                    "mode": mode,
                     "size": if metadata.is_file() { Some(metadata.len()) } else { None },
                 }));
             }
@@ -471,7 +481,7 @@ fn receipt_entries(loaded: &LoadedConfig) -> Result<Vec<(String, Vec<u8>)>, Plat
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if metadata.file_type().is_symlink()
+        if open_compute_host::is_reparse_point(&metadata)
             || !metadata.file_type().is_file()
             || metadata.len() > MAX_RECEIPT_BYTES
         {
@@ -492,6 +502,7 @@ fn receipt_entries(loaded: &LoadedConfig) -> Result<Vec<(String, Vec<u8>)>, Plat
 fn secret_needles(
     loaded: &LoadedConfig,
     server: &open_compute_core::DaemonServerConfig,
+    scope: crate::instance_registry::ServiceScope,
 ) -> Result<Vec<Vec<u8>>, PlatformError> {
     let key = inspect_master_key(&loaded.config.data)?;
     let mut values = vec![
@@ -506,7 +517,7 @@ fn secret_needles(
         values.push(credentials.secret_access_key().expose().as_bytes().to_vec());
     }
     values.push(
-        resolve_admin_auth(&server.admin_auth)?
+        resolve_admin_auth_for_scope(&server.admin_auth, scope)?
             .expose()
             .as_bytes()
             .to_vec(),
@@ -514,14 +525,19 @@ fn secret_needles(
     for backend in loaded.config.ai.backends.values() {
         match &backend.auth {
             AiAuthConfig::Bearer { secret } | AiAuthConfig::Header { secret, .. } => {
-                values.push(resolve_admin_auth(secret)?.expose().as_bytes().to_vec());
+                values.push(
+                    resolve_admin_auth_for_scope(secret, scope)?
+                        .expose()
+                        .as_bytes()
+                        .to_vec(),
+                );
             }
             AiAuthConfig::None => {}
         }
     }
     for provider in loaded.config.ai.source_providers.values() {
         values.push(
-            resolve_admin_auth(&provider.credential)?
+            resolve_admin_auth_for_scope(&provider.credential, scope)?
                 .expose()
                 .as_bytes()
                 .to_vec(),
@@ -613,10 +629,28 @@ fn validate_output(output: &Path) -> Result<(), PlatformError> {
         return Err(bundle_invalid());
     }
     let parent = output.parent().ok_or_else(bundle_invalid)?;
-    if std::fs::canonicalize(parent).map_err(|_| bundle_invalid())? != parent {
+    if crate::config_load::canonicalize_path(parent).map_err(|_| bundle_invalid())? != parent {
         return Err(bundle_invalid());
     }
     Ok(())
+}
+
+fn create_bundle_output_nofollow(output: &Path) -> Result<File, PlatformError> {
+    #[cfg(unix)]
+    {
+        let fd = rustix::fs::open(
+            output,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|_| bundle_invalid())?;
+        Ok(File::from(fd))
+    }
+    #[cfg(windows)]
+    {
+        open_compute_host::open_regular_nofollow(output, false, true, true)
+            .map_err(|_| bundle_invalid())
+    }
 }
 
 fn hash_identifier(value: &str) -> String {

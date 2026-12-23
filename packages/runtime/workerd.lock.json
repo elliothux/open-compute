@@ -56,6 +56,12 @@
       "archiveSha256": "e82636839c9a4227f0d2dca4280a038e61777abc9fc1c697b952e36da3df65af",
       "binarySha256": "2475db5033138da875e8911570edcb7b0ec8904f6ff04bee15d928ae06669d04",
       "archiveUrl": "https://github.com/elliothux/workerd/releases/download/v1.20261201.1-open-compute-r27.976935249/workerd-linux-64.gz"
+    },
+    "windows-x64": {
+      "archiveName": "workerd-windows-64.gz",
+      "archiveSha256": "41c9275900ff00751c25d523f3497a0003c548332e7b0d31772a43aa0f55bd1b",
+      "binarySha256": "00df35191fc8b2f812e53128a0482888770e4aaba53f056585c24bcfabb6b377",
+      "archiveUrl": "https://github.com/elliothux/workerd/releases/download/v1.20261201.1-open-compute-r27.976935249/workerd-windows-64.gz"
     }
   },
   "source": {

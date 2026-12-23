@@ -16,6 +16,7 @@ use open_compute_workers::{CreateResourceOutcome, CreateResourceResult, Resource
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use std::io::Read as _;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::sync::Arc;
 use std::time::Duration;

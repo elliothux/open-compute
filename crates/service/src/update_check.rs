@@ -148,9 +148,13 @@ pub fn maybe_print_reminder(
     if cmp_stable_semver(latest, current_version) != Some(std::cmp::Ordering::Greater) {
         return;
     }
+    #[cfg(windows)]
+    let cmd = "ocd upgrade";
+    #[cfg(not(windows))]
+    let cmd = "sudo ocd upgrade";
     let _ = writeln!(
         stderr,
-        "Update available: {latest} (current {current_version}). Run: sudo ocd upgrade"
+        "Update available: {latest} (current {current_version}). Run: {cmd}"
     );
 }
 
@@ -327,11 +331,15 @@ mod tests {
         maybe_print_reminder(&cache, "0.1.0", false, &mut sink);
         assert!(sink.is_empty());
         maybe_print_reminder(&cache, "0.1.0", true, &mut sink);
-        assert!(
-            String::from_utf8(sink)
-                .unwrap()
-                .contains("Update available: 0.1.1")
-        );
+        let output = String::from_utf8(sink).unwrap();
+        assert!(output.contains("Update available: 0.1.1"));
+        #[cfg(windows)]
+        {
+            assert!(output.contains("Run: ocd upgrade"));
+            assert!(!output.contains("sudo"));
+        }
+        #[cfg(not(windows))]
+        assert!(output.contains("Run: sudo ocd upgrade"));
     }
 
     #[test]
@@ -484,14 +492,15 @@ mod tests {
         )
         .unwrap();
         let http = FixtureReleaseHttp::default();
-        let target = match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("macos", "aarch64") => "darwin-arm64",
-            ("linux", "x86_64") => "linux-x64",
-            ("linux", "aarch64") => "linux-arm64",
-            _ => "darwin-arm64",
+        let (target, os, arch, ext) = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "aarch64") => ("darwin-arm64", "darwin", "arm64", ""),
+            ("linux", "x86_64") => ("linux-x64", "linux", "x64", ""),
+            ("linux", "aarch64") => ("linux-arm64", "linux", "arm64", ""),
+            ("windows", "x86_64") => ("windows-x64", "windows", "x64", ".exe"),
+            _ => ("darwin-arm64", "darwin", "arm64", ""),
         };
         let tag = "v0.1.9";
-        let filename = format!("ocd-{tag}-{target}");
+        let filename = format!("ocd-{tag}-{target}{ext}");
         let binary_bytes = b"next";
         let digest = hex::encode(Sha256::digest(binary_bytes));
         let manifest = serde_json::json!({
@@ -503,8 +512,8 @@ mod tests {
             "workerdLockSha256": "cd".repeat(32),
             "artifacts": [{
                 "target": target,
-                "os": "darwin",
-                "arch": "arm64",
+                "os": os,
+                "arch": arch,
                 "filename": filename,
                 "bytes": binary_bytes.len(),
                 "sha256": digest,

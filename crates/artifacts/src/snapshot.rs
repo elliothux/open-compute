@@ -9,6 +9,7 @@ use open_compute_core::{ErrorCode, InstanceId, ObjectStorageKind, PlatformError}
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::str::FromStr as _;
@@ -281,11 +282,15 @@ impl SnapshotObjectStore {
             .await
             .map_err(error::from_backend)?;
         validate_exact_metadata(&output.metadata, expected_sha256, expected_size, true)?;
+        #[cfg(unix)]
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(destination)
+            .map_err(|_| snapshot_invalid())?;
+        #[cfg(windows)]
+        let file = open_compute_host::open_regular_nofollow(destination, true, true, true)
             .map_err(|_| snapshot_invalid())?;
         let mut file = tokio::fs::File::from_std(file);
         let mut reader = output.body.into_async_read();

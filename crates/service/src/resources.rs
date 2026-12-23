@@ -35,9 +35,9 @@ runbooks!(
 );
 
 pub(crate) fn write_config(data_dir: &Path, out: &mut impl Write) -> Result<(), PlatformError> {
-    let mut config = PlatformConfig::from_toml_str(DEFAULT_CONFIG)?;
+    let mut config = PlatformConfig::parse_default_template_draft(DEFAULT_CONFIG)?;
     config.data.path = data_dir.to_owned();
-    config.data.master_key_file = data_dir.join("keys/master.key");
+    config.data.master_key_file = data_dir.join("keys").join("master.key");
     let ObjectStorageConfig::Local(local) = &mut config.object_storage else {
         return Err(invalid());
     };

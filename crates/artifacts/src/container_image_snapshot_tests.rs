@@ -369,11 +369,17 @@ fn configuration_read_requires_the_complete_sealed_source_artifact() {
 
 #[test]
 fn snapshot_rehashes_the_spool_and_sanitizes_output_failures() {
+    #[cfg(unix)]
     use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
     struct MutatingWriter(File);
     impl Write for MutatingWriter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            #[cfg(unix)]
             self.0.write_at(b"X", 0)?;
+            #[cfg(windows)]
+            self.0.seek_write(b"X", 0)?;
             Ok(bytes.len())
         }
         fn flush(&mut self) -> io::Result<()> {

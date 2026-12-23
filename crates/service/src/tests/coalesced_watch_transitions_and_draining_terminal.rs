@@ -66,6 +66,7 @@ fn coalesced_watch_transitions_and_draining_terminal() {
         last_suspicion: None,
 
         ingress_socket: Some(PathBuf::from("/tmp/runtime.sock")),
+        ingress_endpoint: None,
     });
     assert_eq!(st, ComponentState::Draining);
     assert_eq!(reason, ReadinessReason::Draining);

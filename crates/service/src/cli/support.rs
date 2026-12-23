@@ -64,24 +64,39 @@ pub(super) fn resolve_loaded_config(
 pub(super) async fn interruptible_offline<T>(
     operation: impl Future<Output = Result<T, PlatformError>>,
 ) -> Result<T, PlatformError> {
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
-    tokio::pin!(operation);
-    tokio::select! {
-        result = &mut operation => result,
-        _ = async {
-            match sigterm.as_mut() {
-                Some(signal) => { signal.recv().await; }
-                None => std::future::pending::<()>().await,
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut sigint =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        tokio::pin!(operation);
+        tokio::select! {
+            result = &mut operation => result,
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(signal) => { signal.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => Err(offline_interrupted()),
+            _ = async {
+                match sigint.as_mut() {
+                    Some(signal) => { signal.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => Err(offline_interrupted()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        tokio::pin!(operation);
+        tokio::select! {
+            result = &mut operation => result,
+            ctrl_c = tokio::signal::ctrl_c() => match ctrl_c {
+                Ok(()) => Err(offline_interrupted()),
+                Err(_) => operation.await,
             }
-        } => Err(offline_interrupted()),
-        _ = async {
-            match sigint.as_mut() {
-                Some(signal) => { signal.recv().await; }
-                None => std::future::pending::<()>().await,
-            }
-        } => Err(offline_interrupted()),
+        }
     }
 }
 

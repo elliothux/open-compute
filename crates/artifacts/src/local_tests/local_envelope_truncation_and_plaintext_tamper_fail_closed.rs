@@ -16,7 +16,7 @@ async fn local_envelope_truncation_and_plaintext_tamper_fail_closed() {
     let path = fixture.object_file(&key);
     let original = fs::read(&path).unwrap();
     fs::write(&path, &original[..8]).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_file(&path);
     assert_eq!(
         fixture
             .backend
@@ -26,12 +26,12 @@ async fn local_envelope_truncation_and_plaintext_tamper_fail_closed() {
         BackendError::Corrupt
     );
     fs::write(&path, &original).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_file(&path);
     let mut tampered = original;
     let last = tampered.len() - 1;
     tampered[last] ^= 1;
     fs::write(&path, tampered).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_file(&path);
     let body = fixture
         .backend
         .get(&key, GetOptions::default())

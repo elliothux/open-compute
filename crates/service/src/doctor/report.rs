@@ -11,7 +11,7 @@ pub async fn doctor_report(
     gateway: Option<&open_compute_core::PublicGatewayConfig>,
 ) -> DoctorReport {
     let mut checks = Vec::new();
-    let (inspect, inspected_key, db_ok) = platform::inspect_platform(loaded, &mut checks);
+    let (inspect, inspected_key, db_ok) = platform::inspect_platform(loaded, scope, &mut checks);
     platform::inspect_scheduler(loaded, inspect.as_ref(), &mut checks);
     storage::inspect_local_components(loaded, &inspect, &inspected_key, &db_ok, &mut checks);
     let object_backend =

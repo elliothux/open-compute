@@ -7,7 +7,6 @@ use super::{
 use open_compute_core::PlatformError;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use std::path::{Component, Path};
 
 pub(super) const ROOT: &str = "/open-compute-rootfs";
 pub(super) const MOUNTS: &str = "/open-compute-directories";
@@ -16,32 +15,28 @@ pub(super) fn name(lease: &BrokerLease) -> String {
     format!("{}-directory-helper", lease.lease_key)
 }
 
-pub(super) fn upper_path(root: &str, upper: &str) -> Result<(), PlatformError> {
-    for path in [Path::new(root), Path::new(upper)] {
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|part| !matches!(part, Component::RootDir | Component::Normal(_)))
-            || path.to_str()
-                != Some(
-                    path.components()
-                        .collect::<std::path::PathBuf>()
-                        .to_str()
-                        .ok_or_else(invalid)?,
-                )
-        {
-            return Err(invalid());
-        }
+fn validate_posix_absolute(path: &str) -> Result<Vec<&str>, PlatformError> {
+    let rest = path.strip_prefix('/').ok_or_else(invalid)?;
+    if rest.is_empty() || path.contains('\\') || path.contains('\0') {
+        return Err(invalid());
     }
-    let base = Path::new(root).join("overlay2");
-    let relative = Path::new(upper)
-        .strip_prefix(&base)
-        .map_err(|_| invalid())?;
-    let parts: Vec<_> = relative.components().collect();
-    if parts.len() != 2
-        || parts[0].as_os_str().to_str().is_none_or(|id| !opaque(id))
-        || parts[1].as_os_str() != "diff"
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || *part == "." || *part == "..")
     {
+        return Err(invalid());
+    }
+    Ok(parts)
+}
+
+pub(super) fn upper_path(root: &str, upper: &str) -> Result<(), PlatformError> {
+    let root_parts = validate_posix_absolute(root)?;
+    let upper_parts = validate_posix_absolute(upper)?;
+    let Some(tail) = upper_parts.strip_prefix(root_parts.as_slice()) else {
+        return Err(invalid());
+    };
+    if tail.len() != 3 || tail[0] != "overlay2" || !opaque(tail[1]) || tail[2] != "diff" {
         return Err(invalid());
     }
     Ok(())

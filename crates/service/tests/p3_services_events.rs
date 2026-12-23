@@ -294,6 +294,9 @@ async fn p3_service_calls_from_queue_cron_do_and_workflow_event_sources() {
         outcome => panic!("unexpected Workflow outcome: {outcome:?}"),
     }
     wait_service_drain(&harness, "workflow").await;
+    // Drop cloned transport/service-invocation handles holding PlatformStorage before _temp drops.
+    drop(controller);
+    drop(validator);
     harness.stop().await;
 }
 

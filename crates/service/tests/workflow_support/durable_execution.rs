@@ -204,8 +204,12 @@ async fn production_driver_replays_waits_retries_and_events_after_runtime_restar
         json!({"status":"terminated"})
     );
     store.verify_workflow_history(identity.instance_id).unwrap();
-    harness.stop().await;
+    // Close server, API, and SchedulerStore handles before dropping harness's temp directory on Windows.
+    harness.quiesce().await;
     server.await.unwrap().unwrap();
+    drop(api);
+    drop(store);
+    drop(harness);
 }
 
 async fn wait_event_wait(

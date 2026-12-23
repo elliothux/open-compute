@@ -302,7 +302,7 @@ fn archive_proof(
             .map_err(|_| invalid())?
             .components()
             .filter(|part| *part != std::path::Component::CurDir)
-            .collect::<std::path::PathBuf>();
+            .collect::<PathBuf>();
         if name == std::path::Path::new(VOLATILE_MARKER)
             || name
                 == std::path::Path::new(
@@ -337,6 +337,6 @@ fn archive_proof(
     Ok(root)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "resources_tests.rs"]
 mod tests;

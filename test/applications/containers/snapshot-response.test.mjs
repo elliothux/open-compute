@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
@@ -140,13 +140,24 @@ function probeNative(
   };
 }
 
+function pythonCommand() {
+  for (const candidate of ["python3", "python"]) {
+    const probe = spawnSync(candidate, ["-c", ""], {
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    if (!probe.error && probe.status === 0) return candidate;
+  }
+  return "python3";
+}
+
 test("readiness diagnostics distinguish the last timeout from container loopback health", async () => {
   const error = new DOMException("private timeout detail", "TimeoutError");
   const native = probeNative();
   const execute = native.exec;
   native.exec = async (command, options) => {
     execFileSync(
-      "python3",
+      pythonCommand(),
       ["-B", "-c", "import sys; compile(sys.stdin.read(), '<probe>', 'exec')"],
       { input: command[2] },
     );

@@ -68,11 +68,19 @@ pub(super) async fn run(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), PlatformError> {
     config.validate()?;
+    #[cfg(unix)]
     if config.peer_uid != rustix::process::getuid().as_raw() {
         return Err(invalid());
     }
+    #[cfg(windows)]
+    if config.peer_sid != open_compute_host::current_user_sid().map_err(|_| invalid())? {
+        return Err(invalid());
+    }
     let journal = super::journal::Journal::open(&config.state_dir, config.max_leases)?;
+    #[cfg(unix)]
     let mut socket = BrokerSocket::bind(config.socket.clone(), config.peer_uid)?;
+    #[cfg(windows)]
+    let mut socket = BrokerSocket::bind(config.socket.clone())?;
     let engine = Engine::new(&config.engine_socket, "/_ping").await?;
     let contract = engine.qualify(&config).await?;
     let mut unknown = inventory(&engine, config.max_leases).await?;
@@ -111,10 +119,21 @@ pub(super) async fn run(
         shutdown.await;
         cancel.cancel();
     });
+    #[cfg(unix)]
     let serving = axum::serve(
         TrustedListener {
             listener,
             uid: state.config.peer_uid,
+        },
+        app,
+    )
+    .with_graceful_shutdown(cancellation.clone().cancelled_owned())
+    .into_future();
+    #[cfg(windows)]
+    let serving = axum::serve(
+        TrustedListener {
+            listener,
+            peer_sid: state.config.peer_sid.clone(),
         },
         app,
     )
@@ -134,11 +153,13 @@ pub(super) async fn run(
     result
 }
 
+#[cfg(unix)]
 struct TrustedListener {
     listener: tokio::net::UnixListener,
     uid: u32,
 }
 
+#[cfg(unix)]
 impl axum::serve::Listener for TrustedListener {
     type Io = tokio::net::UnixStream;
     type Addr = tokio::net::unix::SocketAddr;
@@ -157,6 +178,36 @@ impl axum::serve::Listener for TrustedListener {
     }
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
         self.listener.local_addr()
+    }
+}
+
+#[cfg(windows)]
+struct TrustedListener {
+    listener: open_compute_host::LocalPipeListener,
+    peer_sid: String,
+}
+
+#[cfg(windows)]
+impl axum::serve::Listener for TrustedListener {
+    type Io = super::socket::VerifiedPipeStream;
+    type Addr = ();
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.listener.accept().await {
+                Ok(stream) => {
+                    if let Ok(verified) =
+                        super::socket::VerifiedPipeStream::verify_peer_sid(stream, &self.peer_sid)
+                            .await
+                    {
+                        return (verified, ());
+                    }
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
+        }
+    }
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(())
     }
 }
 

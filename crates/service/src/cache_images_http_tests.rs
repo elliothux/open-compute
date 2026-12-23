@@ -61,11 +61,19 @@ async fn composed_cache_images_authority_reports_capacity_and_collects_empty_sto
             rusqlite::params![namespace_id, hex::encode(object_id)],
         )
         .unwrap();
+    let (data_path, master_key) = if cfg!(windows) {
+        (r"C:\open-compute", r"C:\open-compute\keys\master.key")
+    } else {
+        (
+            "/var/lib/open-compute",
+            "/var/lib/open-compute/keys/master.key",
+        )
+    };
     let s3 = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = '{data_path}'
+master_key_file = '{master_key}'
 
 [storage]
 backend = "s3"

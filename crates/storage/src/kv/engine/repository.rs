@@ -127,12 +127,7 @@ impl KvEngine {
             return Err(invariant());
         }
         let mut input = fs::open_file(source, false, false)?;
-        let mut output = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(DATABASE_FILE_MODE)
-            .open(destination)
+        let mut output = open_compute_host::open_regular_nofollow(destination, true, true, true)
             .map_err(|_| storage_unavailable())?;
         std::io::copy(&mut input, &mut output).map_err(|_| storage_unavailable())?;
         output.sync_all().map_err(|_| storage_unavailable())?;

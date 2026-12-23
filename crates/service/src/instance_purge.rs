@@ -9,6 +9,7 @@ use open_compute_core::{ErrorCode, InstanceSelector, PlatformError};
 use open_compute_storage::lock::InspectLock;
 use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -225,10 +226,13 @@ fn validate_printable_plan(plan: &PurgePlan) -> Result<(), PlatformError> {
 }
 
 fn validate_plan_paths(plan: &PurgePlan) -> Result<(), PlatformError> {
+    #[cfg(unix)]
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
     for path in [&plan.config_path, &plan.data_dir] {
         if !path.is_absolute()
-            || path == Path::new("/")
+            || path.parent().is_none()
             || home.as_deref() == Some(path.as_path())
             || path
                 .components()
@@ -240,7 +244,7 @@ fn validate_plan_paths(plan: &PurgePlan) -> Result<(), PlatformError> {
             ));
         }
         if let Ok(meta) = fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
+            && open_compute_host::is_reparse_point(&meta)
         {
             return Err(PlatformError::new(
                 ErrorCode::PathInvalid,
@@ -250,14 +254,14 @@ fn validate_plan_paths(plan: &PurgePlan) -> Result<(), PlatformError> {
         validate_no_symlink_ancestors(path)?;
     }
     if let Ok(meta) = fs::symlink_metadata(&plan.config_path)
-        && (!meta.is_file() || meta.nlink() != 1)
+        && (!meta.is_file() || link_count(&plan.config_path, &meta)? != 1)
     {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
             "purge config must be a uniquely owned regular file",
         ));
     }
-    if plan.config_path.starts_with(&plan.data_dir) {
+    if path_starts_with(&plan.config_path, &plan.data_dir) {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
             "purge config and data roots must not overlap",
@@ -300,7 +304,47 @@ fn validate_no_overlaps(
 }
 
 fn overlaps(left: &Path, right: &Path) -> bool {
-    left.starts_with(right) || right.starts_with(left)
+    path_starts_with(left, right) || path_starts_with(right, left)
+}
+
+fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path.starts_with(prefix)
+    }
+    #[cfg(windows)]
+    {
+        let mut p_it = path.components();
+        for pref in prefix.components() {
+            let Some(part) = p_it.next() else {
+                return false;
+            };
+            let left = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+            let right = pref.as_os_str().to_string_lossy().to_ascii_lowercase();
+            if left != right {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn link_count(path: &Path, meta: &fs::Metadata) -> Result<u64, PlatformError> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Ok(meta.nlink())
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        open_compute_host::path_link_count(path).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::PathInvalid,
+                "failed to inspect purge entry link count",
+            )
+        })
+    }
 }
 
 fn validate_delete_tree(root: &Path) -> Result<(), PlatformError> {
@@ -315,7 +359,7 @@ fn validate_delete_tree(root: &Path) -> Result<(), PlatformError> {
             ));
         }
     };
-    if !meta.is_dir() || meta.file_type().is_symlink() {
+    if !meta.is_dir() || open_compute_host::is_reparse_point(&meta) {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
             "purge root must be a real directory",
@@ -332,7 +376,7 @@ fn validate_delete_tree(root: &Path) -> Result<(), PlatformError> {
             let meta = fs::symlink_metadata(entry.path()).map_err(|_| {
                 PlatformError::new(ErrorCode::PathInvalid, "failed to inspect purge tree entry")
             })?;
-            if meta.file_type().is_symlink() {
+            if open_compute_host::is_reparse_point(&meta) {
                 return Err(PlatformError::new(
                     ErrorCode::PathInvalid,
                     "purge tree contains a symlink",
@@ -340,7 +384,7 @@ fn validate_delete_tree(root: &Path) -> Result<(), PlatformError> {
             }
             if meta.is_dir() {
                 pending.push(entry.path());
-            } else if !meta.is_file() || meta.nlink() != 1 {
+            } else if !meta.is_file() || link_count(&entry.path(), &meta)? != 1 {
                 return Err(PlatformError::new(
                     ErrorCode::PathInvalid,
                     "purge tree contains an ambiguous filesystem entry",
@@ -355,8 +399,11 @@ fn validate_no_symlink_ancestors(path: &Path) -> Result<(), PlatformError> {
     let mut current = PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
         match fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if open_compute_host::is_reparse_point(&meta) => {
                 return Err(PlatformError::new(
                     ErrorCode::PathInvalid,
                     "purge target has a symlink ancestor",
@@ -533,6 +580,6 @@ fn io_failed() -> PlatformError {
     PlatformError::new(ErrorCode::Internal, "failed to write lifecycle output")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "instance_purge_tests.rs"]
 mod tests;

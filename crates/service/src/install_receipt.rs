@@ -16,7 +16,7 @@ pub const RECEIPT_SCHEMA_VERSION: u32 = 1;
 pub const INSTALL_RECEIPT_NAME: &str = "install-receipt.json";
 
 /// Methods that may be upgraded/uninstalled by `ocd` itself.
-pub const SELF_MANAGED_METHODS: &[&str] = &["install.sh", "manual"];
+pub const SELF_MANAGED_METHODS: &[&str] = &["install.sh", "install.ps1", "manual"];
 
 /// Secret-free record written by `scripts/install.sh` or an operator.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -183,15 +183,23 @@ pub fn remove_receipt(path: &Path) -> Result<(), PlatformError> {
     }
 }
 
-/// True when the path looks owned by Homebrew, APT system bins, or similar.
+/// True when the path looks owned by Homebrew, APT, Scoop, Chocolatey, `WinGet`, or similar.
 #[must_use]
 pub fn path_looks_package_manager_owned(path: &Path) -> bool {
     let text = path.to_string_lossy();
-    text.contains("/Cellar/")
-        || text.contains("/opt/homebrew/")
-        || text.contains("/linuxbrew/")
-        || text.contains("/.linuxbrew/")
+    let slash = text.replace('\\', "/");
+    if slash.contains("/Cellar/")
+        || slash.contains("/opt/homebrew/")
+        || slash.contains("/linuxbrew/")
+        || slash.contains("/.linuxbrew/")
         || text == "/usr/bin/ocd"
+    {
+        return true;
+    }
+    let lower = slash.to_ascii_lowercase();
+    lower.contains("/scoop/")
+        || lower.contains("/chocolatey/")
+        || lower.contains("/microsoft/winget/")
 }
 
 /// Reject upgrades for package-manager installs or missing/foreign receipts.
@@ -208,7 +216,7 @@ pub fn require_upgradeable_receipt(
     let receipt = read_receipt(receipt_path).map_err(|_| {
         PlatformError::new(
             ErrorCode::ReleaseUnsupported,
-            "install receipt is missing; only install.sh/manual installs may be upgraded by ocd",
+            "install receipt is missing; only install.sh/install.ps1/manual installs may be upgraded by ocd",
         )
     })?;
     if !receipt.is_self_managed() {
@@ -277,6 +285,45 @@ fn ensure_receipt_parent(parent: &Path) -> Result<(), PlatformError> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "install_receipt_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod windows_path_tests {
+    use super::*;
+
+    #[test]
+    fn self_managed_methods_include_install_ps1() {
+        assert!(SELF_MANAGED_METHODS.contains(&"install.ps1"));
+    }
+
+    #[test]
+    fn windows_package_manager_paths_are_detected_case_insensitively() {
+        for owned in [
+            r"C:\Users\Alice\scoop\shims\ocd.exe",
+            r"C:\Users\Alice\SCOOP\apps\open-compute\current\ocd.exe",
+            r"C:/Users/Alice/Scoop/shims/ocd.exe",
+            r"C:\ProgramData\chocolatey\bin\ocd.exe",
+            r"C:\ProgramData\Chocolatey\lib\open-compute\tools\ocd.exe",
+            r"C:\Users\Alice\AppData\Local\Microsoft\WinGet\Links\ocd.exe",
+            r"C:\Users\Alice\AppData\Local\microsoft\winget\Packages\open-compute\ocd.exe",
+        ] {
+            assert!(
+                path_looks_package_manager_owned(Path::new(owned)),
+                "expected package-manager-owned: {owned}"
+            );
+        }
+        for self_managed in [
+            r"C:\Users\Alice\AppData\Local\OpenCompute\bin\ocd.exe",
+            r"C:\Program Files\OpenCompute\ocd.exe",
+            r"C:\Users\myscoop\OpenCompute\bin\ocd.exe",
+            r"C:\Program Files\ChocolateyTools\ocd.exe",
+        ] {
+            assert!(
+                !path_looks_package_manager_owned(Path::new(self_managed)),
+                "unexpected package-manager-owned: {self_managed}"
+            );
+        }
+    }
+}

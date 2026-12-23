@@ -2,6 +2,8 @@
 
 #![cfg(feature = "test-support")]
 
+#[path = "common/mod.rs"]
+mod common;
 #[allow(
     dead_code,
     reason = "this Gate reuses only the process half of the shared fixture"
@@ -22,7 +24,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -152,8 +153,7 @@ fn append_role_tokens(root: &Path) {
 }
 
 fn write_token(path: &Path, value: &str) {
-    fs::write(path, format!("{value}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    common::write_file_mode(path, format!("{value}\n"), 0o600);
 }
 
 fn seed_worker_and_workflow(storage: &PlatformStorage) {

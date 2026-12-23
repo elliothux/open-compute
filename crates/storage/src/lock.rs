@@ -2,9 +2,8 @@
 
 use crate::fs;
 use open_compute_core::{ErrorCode, PlatformError, StartupId};
-use rustix::fs::{FlockOperation, flock};
+use open_compute_host::FileLock;
 use serde::Serialize;
-use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -17,6 +16,16 @@ pub enum FilesystemDurability {
     NetworkOrRemote,
     /// Classification failed; must not be treated as safe.
     Unclassified,
+}
+
+impl From<open_compute_host::FilesystemDurability> for FilesystemDurability {
+    fn from(value: open_compute_host::FilesystemDurability) -> Self {
+        match value {
+            open_compute_host::FilesystemDurability::ApparentlyLocal => Self::ApparentlyLocal,
+            open_compute_host::FilesystemDurability::NetworkOrRemote => Self::NetworkOrRemote,
+            open_compute_host::FilesystemDurability::Unclassified => Self::Unclassified,
+        }
+    }
 }
 
 impl FilesystemDurability {
@@ -48,7 +57,7 @@ struct LockMetadata {
 #[derive(Debug)]
 pub struct DataDirLock {
     path: PathBuf,
-    file: File,
+    lock: FileLock,
     startup_id: StartupId,
     durability: FilesystemDurability,
 }
@@ -63,16 +72,23 @@ impl DataDirLock {
             )
         })?;
         fs::validate_authority_fd(&file)?;
-        flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
-            PlatformError::new(
-                ErrorCode::DataDirInUse,
-                "data directory exclusive lock is held by another instance",
-            )
-        })?;
+        let lock = open_compute_host::try_lock_exclusive(file)
+            .map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::PathInvalid,
+                    "failed to lock data directory lock file",
+                )
+            })?
+            .ok_or_else(|| {
+                PlatformError::new(
+                    ErrorCode::DataDirInUse,
+                    "data directory exclusive lock is held by another instance",
+                )
+            })?;
         let durability = classify_durability(path);
         let lock = Self {
             path: path.to_path_buf(),
-            file,
+            lock,
             startup_id,
             durability,
         };
@@ -125,9 +141,15 @@ impl DataDirLock {
                 "failed to encode lock diagnostic metadata",
             )
         })?;
-        // Write through the held fd so the advisory lock stays on the same inode.
+        if (json.len() as u64) >= open_compute_host::DIAGNOSTIC_LOCK_OFFSET {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "lock diagnostic metadata exceeds reserved lock offset",
+            ));
+        }
+        // Write through the held fd so the advisory lock stays on the same file.
         // Contents and PID are diagnostic only and are not treated as ownership.
-        let mut file = &self.file;
+        let mut file = &*self.lock;
         file.seek(SeekFrom::Start(0))
             .map_err(|_| PlatformError::new(ErrorCode::PathInvalid, "failed to seek lock file"))?;
         file.set_len(0).map_err(|_| {
@@ -143,12 +165,12 @@ impl DataDirLock {
     }
 }
 
-/// Non-mutating exclusive flock held for the duration of doctor inspection.
+/// Non-mutating exclusive advisory lock held for the duration of doctor inspection.
 ///
 /// Never writes lock metadata. Unlocks on drop.
 #[derive(Debug)]
 pub struct InspectLock {
-    file: File,
+    _lock: FileLock,
 }
 
 impl InspectLock {
@@ -157,75 +179,25 @@ impl InspectLock {
     /// Returns `Ok(None)` when another owner holds the platform lock.
     pub fn try_acquire(path: &Path) -> Result<Option<Self>, PlatformError> {
         fs::require_absolute(path)?;
-        let file = fs::open_file(path, false, false).map_err(|_| {
+        // Windows `LockFileEx` requires a writable handle even when probing without writing.
+        let write = cfg!(windows);
+        let file = fs::open_file(path, false, write).map_err(|_| {
             PlatformError::new(
                 ErrorCode::PathInvalid,
                 "failed to open data directory lock file",
             )
         })?;
         fs::validate_authority_fd(&file)?;
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Some(Self { file })),
-            Err(_) => Ok(None),
-        }
-    }
-}
-
-impl Drop for InspectLock {
-    fn drop(&mut self) {
-        let _ = flock(&self.file, FlockOperation::Unlock);
-    }
-}
-
-impl Drop for DataDirLock {
-    fn drop(&mut self) {
-        let _ = flock(&self.file, FlockOperation::Unlock);
+        let lock = open_compute_host::try_lock_exclusive(file).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::PathInvalid,
+                "failed to lock data directory lock file",
+            )
+        })?;
+        Ok(lock.map(|lock| Self { _lock: lock }))
     }
 }
 
 fn classify_durability(path: &Path) -> FilesystemDurability {
-    match rustix::fs::statfs(path) {
-        Ok(stat) => classify_statfs(&stat),
-        Err(_) => FilesystemDurability::Unclassified,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn classify_statfs(stat: &rustix::fs::StatFs) -> FilesystemDurability {
-    const NFS: i64 = 0x6969;
-    const CIFS: i64 = 0xFF5_34D42;
-    const SMB: i64 = 0x517B;
-    const FUSE: i64 = 0x6573_5546;
-    const AFS: i64 = 0x5346_414F;
-    let fs_type = stat.f_type;
-    if matches!(fs_type, NFS | CIFS | SMB | FUSE | AFS) {
-        FilesystemDurability::NetworkOrRemote
-    } else {
-        FilesystemDurability::ApparentlyLocal
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn classify_statfs(stat: &rustix::fs::StatFs) -> FilesystemDurability {
-    let raw = stat.f_fstypename;
-    let bytes: Vec<u8> = raw
-        .iter()
-        .copied()
-        .take_while(|c| *c != 0)
-        .map(|c| c as u8)
-        .collect();
-    let name = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-    if name.contains("nfs")
-        || name.contains("smb")
-        || name.contains("afp")
-        || name.contains("fuse")
-        || name.contains("webdav")
-        || name.contains("cifs")
-    {
-        FilesystemDurability::NetworkOrRemote
-    } else if name.is_empty() {
-        FilesystemDurability::Unclassified
-    } else {
-        FilesystemDurability::ApparentlyLocal
-    }
+    open_compute_host::classify_durability(path).into()
 }

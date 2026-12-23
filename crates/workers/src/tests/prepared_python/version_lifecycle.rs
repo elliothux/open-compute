@@ -12,7 +12,7 @@ async fn source_and_secret_rotation_restore_the_original_prepared_identity_after
     let evidence = recovery::Evidence(Some(
         tempfile::Builder::new()
             .prefix("versions-")
-            .tempdir_in(fs::canonicalize(base).unwrap())
+            .tempdir_in(std::path::absolute(base).unwrap())
             .unwrap(),
     ));
     let directory = evidence.0.as_ref().unwrap();

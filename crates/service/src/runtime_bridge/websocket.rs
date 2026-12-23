@@ -92,6 +92,6 @@ impl WebSocketHandshake {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "websocket_tests.rs"]
 mod tests;

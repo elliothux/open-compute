@@ -140,17 +140,26 @@ async fn workflow_production_step_http_known_unknown_commit_matrix() {
             trace: trace.clone(),
         };
         let mut shutdown = harness.shutdown.subscribe();
+        #[cfg_attr(windows, allow(unused_mut))]
         let mut listener = harness.binding_listener.take().unwrap();
+        let router = Router::new().fallback(handle).with_state(backend);
+        #[cfg(unix)]
         let server = tokio::spawn(async move {
-            axum::serve(
-                listener.take_listener().unwrap(),
-                Router::new().fallback(handle).with_state(backend),
-            )
-            .with_graceful_shutdown(async move {
-                let _ = shutdown.changed().await;
-            })
-            .await
-            .unwrap();
+            axum::serve(listener.take_listener().unwrap(), router)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown.changed().await;
+                })
+                .await
+                .unwrap();
+        });
+        #[cfg(windows)]
+        let server = tokio::spawn(async move {
+            listener
+                .serve(router, async move {
+                    let _ = shutdown.changed().await;
+                })
+                .await
+                .unwrap();
         });
         let account = harness.storage.identity().instance_id;
         let definition = WorkflowRepository::new(harness.storage.db())
@@ -450,8 +459,11 @@ async fn workflow_production_step_http_known_unknown_commit_matrix() {
                 }
             }
         }
-        harness.stop().await;
+        // Close server and SchedulerStore handles before dropping harness's temp directory on Windows.
+        harness.quiesce().await;
         server.await.unwrap();
+        drop(store);
+        drop(harness);
     }
 }
 

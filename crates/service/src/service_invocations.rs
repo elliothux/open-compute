@@ -370,6 +370,6 @@ fn limit() -> PlatformError {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "service_invocations_tests.rs"]
 mod tests;

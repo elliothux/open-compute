@@ -1,3 +1,6 @@
+#[path = "../common/mod.rs"]
+mod common;
+
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
@@ -15,18 +18,17 @@ use open_compute_core::{
     SystemSchedulerClock, WorkerId,
 };
 use open_compute_runtime::{
-    DirectoryServicePath, ExternalServiceAddress, OsJitter, PlatformReleaseMeta,
-    StaticConfigCompiler, SupervisorState, WorkerdSupervisor, WorkerdSupervisorOptions,
-    verify_runtime_binary,
+    DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
+    WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
 };
 use open_compute_service::http::{self, HttpState};
 use open_compute_service::runtime_bridge::{
-    DispatchTarget, WorkerdTransport, bind_runtime_source, serve_runtime_source,
+    DispatchTarget, WorkerdTransport, serve_runtime_source,
 };
 use open_compute_service::scheduler::SchedulerService;
 use open_compute_service::{
     D1ApiState, D1BindingService, HealthCoordinator, KvApiState, MetricsRegistry, R2ApiState,
-    R2BindingService, SqliteKvBindingExecutor, bind_binding_backend, serve_binding_backend,
+    R2BindingService, SqliteKvBindingExecutor, serve_binding_backend,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::d1::{D1DatabaseRepository, D1Paths};
@@ -39,6 +41,7 @@ use open_compute_workers::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -199,16 +202,13 @@ impl GateStack {
                 .expect("formal pinned runtime");
 
         // Socket names must stay short even when retained database evidence has a long path.
-        let sockets = tempfile::tempdir_in("/tmp").unwrap();
-        let source_listener = bind_runtime_source(&sockets.path().join("source.sock"))
-            .await
-            .unwrap();
-        let source_addr = source_listener.path().to_owned();
-
-        let binding_listener = bind_binding_backend(&sockets.path().join("binding.sock"))
-            .await
-            .unwrap();
-        let binding_addr = binding_listener.path().to_owned();
+        let sockets = common::short_tempdir();
+        let listeners = common::TestInternalListeners::bind(sockets.path()).await;
+        let source_listener = listeners.source_listener;
+        let binding_listener = listeners.binding_listener;
+        let external_services = listeners.external_services;
+        #[cfg(windows)]
+        let mtls = listeners.mtls;
         let d1 = Arc::new(D1BindingService::new(
             storage.clone(),
             pins.clone(),
@@ -287,6 +287,7 @@ impl GateStack {
                 runtime.version_output(),
             )
             .unwrap();
+        #[cfg(unix)]
         let supervisor = Arc::new(WorkerdSupervisor::new(
             WorkerdSupervisorOptions {
                 runtime,
@@ -296,12 +297,23 @@ impl GateStack {
                 jitter: Arc::new(OsJitter),
                 lease_path: Some(storage.data_dir().runtime_dir().join("p0-exit-gate.lease")),
             },
-            vec![
-                ExternalServiceAddress::unix("runtime-source", &source_addr).unwrap(),
-                ExternalServiceAddress::unix("binding-backend", &binding_addr).unwrap(),
-                ExternalServiceAddress::unix("observability-backend", &binding_addr).unwrap(),
-            ],
+            external_services,
             vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        ));
+        #[cfg(windows)]
+        let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
+            WorkerdSupervisorOptions {
+                runtime,
+                compiler,
+                config: runtime_config(),
+                clock: Arc::new(SystemClock),
+                jitter: Arc::new(OsJitter),
+                lease_path: Some(storage.data_dir().runtime_dir().join("p0-exit-gate.lease")),
+            },
+            external_services,
+            vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+            Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
+            mtls,
         ));
         *supervisor_slot.lock().unwrap() = Some(supervisor.clone());
         supervisor.start();
@@ -608,11 +620,7 @@ pub(super) async fn wait_pid_change(
 }
 
 pub(super) fn kill_workerd(pid: i32) {
-    let status = Command::new("kill")
-        .args(["-KILL", &pid.to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success(), "failed to SIGKILL workerd {pid}");
+    common::force_kill_pid(u32::try_from(pid).expect("workerd pid must be positive"));
 }
 
 pub(super) fn corrupt_d1(storage: &PlatformStorage, account: InstanceId, resource: ResourceId) {
@@ -630,8 +638,8 @@ pub(super) fn stores(mock: &MockS3) -> (ArtifactStore, R2ObjectStore) {
     let config = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = "{data_path}"
+master_key_file = "{data_path}/keys/master.key"
 
 [storage]
 backend = "s3"
@@ -648,7 +656,8 @@ retry_backoff_ms = 10
 connect_timeout_ms = 500
 request_timeout_ms = 5000
 "#,
-        mock.endpoint
+        mock.endpoint,
+        data_path = common::DUMMY_DATA_PATH
     ))
     .unwrap()
     .object_storage

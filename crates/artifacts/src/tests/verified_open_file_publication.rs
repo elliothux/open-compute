@@ -1,14 +1,21 @@
 use super::*;
 use open_compute_core::PlatformError;
 use std::io::{Seek as _, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+#[cfg(windows)]
+use std::os::windows::fs::FileExt as _;
 
 fn anonymous(payload: &[u8]) -> fs::File {
     let mut file = tempfile::tempfile().unwrap();
+    #[cfg(unix)]
     file.set_permissions(fs::Permissions::from_mode(0o600))
         .unwrap();
     file.write_all(payload).unwrap();
+    #[cfg(unix)]
     assert_eq!(file.metadata().unwrap().nlink(), 0);
+    #[cfg(windows)]
+    assert_eq!(open_compute_host::file_link_count(&file).unwrap(), 1);
     file
 }
 
@@ -89,13 +96,19 @@ async fn open_file_tampering_before_or_during_callback_never_sends_put() {
         let file = anonymous(payload);
         let writer = file.try_clone().unwrap();
         if !after_preflight {
+            #[cfg(unix)]
             writer.write_all_at(b"tampered", 0).unwrap();
+            #[cfg(windows)]
+            writer.seek_write(b"tampered", 0).unwrap();
         }
         let mut called = false;
         let failure = store
             .put_verified_open_file(file, &digest, payload.len() as u64, || {
                 called = true;
+                #[cfg(unix)]
                 writer.write_all_at(b"tampered", 0).unwrap();
+                #[cfg(windows)]
+                writer.seek_write(b"tampered", 0).unwrap();
                 Ok(())
             })
             .await

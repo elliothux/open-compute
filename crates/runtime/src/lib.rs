@@ -3,16 +3,20 @@
 //! The executable always contains the verified runtime payload; startup never downloads.
 
 pub mod browser;
+pub(crate) mod capnp_inject;
 pub mod compile;
 mod container_provider;
 mod embedded;
 mod launch_resources;
 mod lease;
 pub mod lock;
+pub mod mtls;
 mod persistent_process;
 pub mod process;
 pub mod supervisor;
 mod verify;
+#[rustfmt::skip]
+mod workerd_capnp;
 
 mod digest;
 mod fsutil;
@@ -45,10 +49,10 @@ pub use process::{clear_signal_log, set_reap_probe_fail, take_signal_log};
 pub use supervisor::FnCompiler;
 pub use supervisor::{
     ConfigCompiler, DirectoryServicePath, ExternalServiceAddress, HostExtensionBrokerRegistry,
-    JitterRng, LIVE_PATH, OsJitter, ProcessDiagnostics, PythonPreparationOptions,
+    IngressEndpoint, JitterRng, LIVE_PATH, OsJitter, ProcessDiagnostics, PythonPreparationOptions,
     PythonPreparationProcess, READY_PATH, RuntimeFailureEvidence, StaticConfigCompiler,
     SupervisorSnapshot, SupervisorState, WatchdogConfig, WorkerdSupervisor,
-    WorkerdSupervisorOptions, probe_ready, serve_argv,
+    WorkerdSupervisorOptions, probe_ready, probe_ready_endpoint, serve_argv,
 };
 pub use verify::VerifiedRuntime;
 #[cfg(any(test, feature = "test-support"))]

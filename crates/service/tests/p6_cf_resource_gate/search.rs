@@ -1,4 +1,4 @@
-use super::{CfCommand, assert_success, json_stdout};
+use super::{CfCommand, assert_success, common, json_stdout};
 use axum::Router;
 use axum::body::Bytes;
 use axum::routing::post;
@@ -44,10 +44,10 @@ impl Drop for EmbeddingFixture {
 }
 
 pub(super) fn ai_config_toml(embedding_base_url: &str) -> String {
-    let tokenizer_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/tokenizer-word-level.json")
-        .canonicalize()
-        .expect("in-repo tokenizer fixture");
+    let tokenizer_path = common::canonicalize_local(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tokenizer-word-level.json"),
+    )
+    .expect("in-repo tokenizer fixture");
     let tokenizer = std::fs::read(&tokenizer_path).unwrap();
     format!(
         r#"[ai]

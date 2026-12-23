@@ -5,8 +5,9 @@ use open_compute_document_parser::MAX_OUTPUT_FRAME_BYTES;
 use open_compute_runtime::{HostProcessSpec, VerifiedLaunchImage, run_host_process};
 use sha2::{Digest as _, Sha256};
 use std::ffi::OsString;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
@@ -61,7 +62,7 @@ impl ParserWorkingDirectory {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ParserFailureKind {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Spawn,
     InputIo,
     OutputIo,
@@ -74,7 +75,7 @@ pub(super) enum ParserFailureKind {
 impl ParserFailureKind {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             Self::Spawn => "spawn",
             Self::InputIo => "input_io",
             Self::OutputIo => "output_io",
@@ -116,7 +117,7 @@ impl ParserChildFailure {
         Self {
             kind,
             exit_code: status.and_then(ExitStatus::code),
-            signal: status.and_then(ExitStatusExt::signal),
+            signal: status.copied().and_then(exit_status_signal),
             stdout_bytes: output.stdout.len(),
             stderr_bytes: output.stderr.len(),
             stderr_sha256: (!output.stderr.is_empty())
@@ -124,17 +125,17 @@ impl ParserChildFailure {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) const fn kind(&self) -> ParserFailureKind {
         self.kind
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) const fn signal(&self) -> Option<i32> {
         self.signal
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) const fn exit_code(&self) -> Option<i32> {
         self.exit_code
     }
@@ -148,7 +149,7 @@ impl ParserChildFailure {
             ParserFailureKind::InputIo | ParserFailureKind::OutputIo => {
                 ErrorCode::DocumentUnavailable
             }
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             ParserFailureKind::Spawn => ErrorCode::DocumentUnavailable,
         }
     }
@@ -164,6 +165,18 @@ impl ParserChildFailure {
             stderr_sha256,
             "isolated document parser child failed"
         );
+    }
+}
+
+fn exit_status_signal(status: ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        ExitStatusExt::signal(&status)
+    }
+    #[cfg(windows)]
+    {
+        let _ = status;
+        None
     }
 }
 
@@ -213,7 +226,7 @@ async fn run_parser_image(
                 ),
                 (
                     OsString::from("LLVM_PROFILE_FILE"),
-                    OsString::from("/dev/null"),
+                    OsString::from(if cfg!(windows) { "NUL" } else { "/dev/null" }),
                 ),
             ],
             working_directory: working_dir.to_owned(),
@@ -223,6 +236,12 @@ async fn run_parser_image(
             max_stderr,
             redactor: Redactor::new(),
             lease: Some(working_dir.join("child.lease")),
+            #[cfg(windows)]
+            limits: Some(open_compute_host::ResourceLimits {
+                max_memory_bytes: (max_address_space_bytes > 0)
+                    .then(|| usize::try_from(max_address_space_bytes).unwrap_or(usize::MAX)),
+                max_cpu_seconds: (max_cpu_seconds > 0).then_some(max_cpu_seconds),
+            }),
         },
     )
     .await
@@ -254,7 +273,7 @@ async fn run_parser_image(
     Ok(captured.stdout)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) async fn run_parser_child_inner(
     executable: &Path,
     frame: Vec<u8>,
@@ -278,7 +297,7 @@ pub(super) async fn run_parser_child_inner(
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) async fn run_parser_child_path(
     executable: &Path,
     frame: Vec<u8>,

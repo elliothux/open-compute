@@ -3,6 +3,22 @@ use crate::SecretReference;
 
 const ALIAS: &str = "@cf/qwen/qwen3-embedding-0.6b";
 const PROFILE: &str = "fixture/qwen3-1024";
+#[cfg(not(windows))]
+const TEST_TOKENIZER_PATH: &str = "/opt/open-compute/models/qwen3/tokenizer.json";
+#[cfg(windows)]
+const TEST_TOKENIZER_PATH: &str = r"C:\opt\open-compute\models\qwen3\tokenizer.json";
+#[cfg(not(windows))]
+const TEST_ETC_DIR: &str = "/etc/open-compute";
+#[cfg(windows)]
+const TEST_ETC_DIR: &str = r"C:\etc\open-compute";
+#[cfg(not(windows))]
+const TEST_SOURCE_KEY: &str = "/etc/open-compute/keys/source";
+#[cfg(windows)]
+const TEST_SOURCE_KEY: &str = r"C:\etc\open-compute\keys\source";
+#[cfg(not(windows))]
+const TEST_ESCAPE_PATH: &str = "/../keys/source";
+#[cfg(windows)]
+const TEST_ESCAPE_PATH: &str = r"C:\..\keys\source";
 
 fn secret() -> SecretReference {
     SecretReference {
@@ -20,7 +36,7 @@ fn embedding_profile() -> AiEmbeddingProfileConfig {
             kind: AiTokenizer::Qwen3,
             revision: "tokenizer-revision".to_owned(),
             artifact: AiTokenizerArtifactConfig {
-                path: PathBuf::from("/opt/open-compute/models/qwen3/tokenizer.json"),
+                path: PathBuf::from(TEST_TOKENIZER_PATH),
                 sha256: "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a"
                     .to_owned(),
             },
@@ -610,7 +626,7 @@ fn source_provider_credential_paths_report_invalid_configuration() {
             source: "files".into(),
             credential: SecretReference {
                 env: None,
-                file: Some("/etc/open-compute/keys/source".into()),
+                file: Some(TEST_SOURCE_KEY.into()),
             },
             max_source_bytes: 1024,
         },
@@ -619,7 +635,7 @@ fn source_provider_credential_paths_report_invalid_configuration() {
     for (path, message) in [
         ("", "configured filesystem path is invalid"),
         (
-            "/../keys/source",
+            TEST_ESCAPE_PATH,
             "configured filesystem path escapes the filesystem root",
         ),
     ] {
@@ -630,9 +646,7 @@ fn source_provider_credential_paths_report_invalid_configuration() {
             .unwrap()
             .credential
             .file = Some(path.into());
-        let error = config
-            .resolve_paths(Path::new("/etc/open-compute"))
-            .unwrap_err();
+        let error = config.resolve_paths(Path::new(TEST_ETC_DIR)).unwrap_err();
         assert_eq!(
             (error.code(), error.message()),
             (ErrorCode::PathInvalid, message)

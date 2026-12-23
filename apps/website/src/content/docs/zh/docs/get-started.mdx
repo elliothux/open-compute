@@ -3,7 +3,7 @@ title: "快速开始"
 description: "安装 open-compute、启动一个本机实例并部署 TypeScript Worker。"
 ---
 
-这条路径安装当前正式版本，启动一个本机 instance，并部署最小 Worker。正式二进制支持 Apple silicon macOS、ARM64 Linux 和 x86-64 Linux。Linux 二进制要求 glibc 2.34 或更高版本，例如 RHEL、Rocky Linux 或 AlmaLinux 9、Ubuntu 22.04 和 Debian 12；主机版本更低时，安装器在下载二进制前停止。
+这条路径安装当前正式版本，启动一个本机 instance，并部署最小 Worker。正式二进制支持 Apple silicon macOS、ARM64 Linux、x86-64 Linux 和 x86-64 Windows。Linux 二进制要求 glibc 2.34 或更高版本，例如 RHEL、Rocky Linux 或 AlmaLinux 9、Ubuntu 22.04 和 Debian 12；主机版本更低时，安装器在下载二进制前停止。
 
 ## 让 AI coding agent 完成安装
 
@@ -23,7 +23,13 @@ description: "安装 open-compute、启动一个本机实例并部署 TypeScript
 curl -fsSL https://open-compute.dev/install.sh | sh
 ```
 
-Installer 会选择当前平台对应的二进制文件并验证 release checksum。它把 `ocd` 安装到 `~/.local`，把私有 receipt 存入 `~/.open-compute/install-receipt.json`，临时下载存入 `~/.open-compute/tmp/`。需要时它会更新支持的 shell 配置以加入 `~/.local/bin`，无法自动更新时会打印一条精确的 `export PATH=...` 命令。安装器不会创建配置、实例数据、密钥或 service。
+Windows x64（PowerShell）：
+
+```powershell
+irm https://open-compute.dev/install.ps1 | iex
+```
+
+macOS/Linux 安装器会选择当前平台对应的二进制文件并验证 release checksum。它把 `ocd` 安装到 `~/.local`，把私有 receipt 存入 `~/.open-compute/install-receipt.json`，临时下载存入 `~/.open-compute/tmp/`。需要时它会更新支持的 shell 配置以加入 `~/.local/bin`，无法自动更新时会打印一条精确的 `export PATH=...` 命令。Windows 安装器会校验 `release.json`、`SHA256SUMS` 和 PE32+ x64 二进制，将 `ocd.exe` 安装到 `%LOCALAPPDATA%\OpenCompute\bin`，并把 receipt 写入 `%LOCALAPPDATA%\OpenCompute\install-receipt.json`。安装器不会创建配置、实例数据、密钥或 service。
 
 ## 2. 初始化平台
 

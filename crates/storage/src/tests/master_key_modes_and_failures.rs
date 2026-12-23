@@ -28,7 +28,7 @@ fn master_key_modes_and_failures() {
     let mut env_only = storage_config(&root2);
     env_only.master_key_env = Some(env_name.to_string());
     fs::create_dir_all(root2.join("keys")).unwrap();
-    fs::set_permissions(root2.join("keys"), fs::Permissions::from_mode(0o700)).unwrap();
+    sfs::chmod(&root2.join("keys"), 0o700).unwrap();
     master_key::set_test_env(env_name, key_bytes.trim());
     let env_boot = PlatformStorage::bootstrap(&env_only, &SystemClock).expect("env only");
     assert!(

@@ -227,6 +227,51 @@ TIMING = {
 }
 
 
+PLATFORM_ONCE = {
+    'win32': {
+        'runtime': (
+            'windows_suite::invalid_compile_does_not_retry',
+            'windows_suite::shutdown_before_start_acks_and_is_idempotent',
+        ),
+        'single-binary': (
+            'readonly_commands_need_only_the_single_executable',
+            'external_ingress::external_proxy_origins_route_exact_hostnames_without_gateway',
+        ),
+    },
+}
+
+PLATFORM_TIMING = {
+    'win32': {
+        'runtime': (
+            'windows_suite::python_preparation_rejection_matrix',
+            'windows_suite::real_workerd_drop_reaps_child',
+            'windows_suite::real_workerd_mtls_control_probe_rotate_drain_reap',
+            'windows_suite::real_workerd_python_preparation_mtls_lifecycle',
+        ),
+        'single-binary': (
+            'one_daemon_starts_two_isolated_instance_children',
+            'single_file_first_start_restart_orphan_recovery_and_corruption_failure',
+        ),
+    },
+}
+
+
+def target_once(name, platform_name=None):
+    """Return the audited ONCE cases for `name` on `platform_name` (defaults to host)."""
+    key = sys.platform if platform_name is None else platform_name
+    if key in PLATFORM_ONCE and (name in PLATFORM_ONCE[key] or name in PLATFORM_TIMING.get(key, {})):
+        return PLATFORM_ONCE[key].get(name, ())
+    return ONCE.get(name, ())
+
+
+def target_timing(name, platform_name=None):
+    """Return the audited TIMING cases for `name` on `platform_name` (defaults to host)."""
+    key = sys.platform if platform_name is None else platform_name
+    if key in PLATFORM_TIMING and (name in PLATFORM_TIMING[key] or name in PLATFORM_ONCE.get(key, {})):
+        return PLATFORM_TIMING[key].get(name, ())
+    return TIMING.get(name, ())
+
+
 def validate_registry(target_names):
     """Fail closed on unaudited targets or ambiguous case ownership before building."""
     if (not SERVICE_PROCESS_CASES
@@ -240,6 +285,14 @@ def validate_registry(target_names):
         cases = ONCE.get(name, ()) + TIMING.get(name, ())
         if not cases or len(cases) != len(set(cases)):
             raise ValueError(f'duplicate or empty Gate case registration: {name}')
+    for key in PLATFORM_ONCE.keys() | PLATFORM_TIMING.keys():
+        overrides = PLATFORM_ONCE.get(key, {}).keys() | PLATFORM_TIMING.get(key, {}).keys()
+        if not overrides <= set(target_names):
+            raise ValueError(f'unknown platform Gate target override for {key}: {sorted(overrides - set(target_names))}')
+        for name in overrides:
+            cases = target_once(name, key) + target_timing(name, key)
+            if not cases or len(cases) != len(set(cases)):
+                raise ValueError(f'duplicate or empty platform Gate case registration ({key}): {name}')
 
 
 def registered_case_ids():

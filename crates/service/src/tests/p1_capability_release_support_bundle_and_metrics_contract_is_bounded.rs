@@ -94,24 +94,31 @@ async fn p1_capability_release_support_bundle_and_metrics_contract_is_bounded() 
 
     let operations = loaded.config.data.path.join("operations");
     fs::create_dir(&operations).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&operations, fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(windows)]
+    open_compute_host::set_private_dir_permissions(&operations).unwrap();
     let snapshot_receipt = operations.join("last-snapshot.json");
     write_mode(
         &snapshot_receipt,
         r#"{"schema_version":1,"created_at_ms":1,"verified":true}"#,
         0o600,
     );
-    let outside_receipt = dir.path().join("outside-receipt.json");
-    write_mode(&outside_receipt, r#"{"secret":"outside"}"#, 0o600);
-    std::os::unix::fs::symlink(&outside_receipt, operations.join("last-restore.json")).unwrap();
+    #[cfg(unix)]
+    {
+        let outside_receipt = dir.path().join("outside-receipt.json");
+        write_mode(&outside_receipt, r#"{"secret":"outside"}"#, 0o600);
+        std::os::unix::fs::symlink(&outside_receipt, operations.join("last-restore.json")).unwrap();
+    }
 
-    let output = fs::canonicalize(dir.path())
+    let output = crate::config_load::canonicalize_path(dir.path())
         .unwrap()
         .join("open-compute-support.tar");
     let result = crate::support_bundle::create_support_bundle(&loaded, &output, &server)
         .await
         .unwrap();
     assert_eq!(result.entries, 12);
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&output).unwrap().permissions().mode() & 0o777,
         0o600
@@ -183,7 +190,7 @@ async fn p1_capability_release_support_bundle_and_metrics_contract_is_bounded() 
     assert_eq!(
         crate::support_bundle::create_support_bundle(
             &loaded,
-            &fs::canonicalize(dir.path())
+            &crate::config_load::canonicalize_path(dir.path())
                 .unwrap()
                 .join("bounded-support.tar"),
             &server,
@@ -195,12 +202,13 @@ async fn p1_capability_release_support_bundle_and_metrics_contract_is_bounded() 
     );
     loaded.config.hardening.max_support_bundle_bytes = 32 * 1024 * 1024;
 
+    #[cfg(unix)]
     fs::remove_file(operations.join("last-restore.json")).unwrap();
     write_mode(&operations.join("last-restore.json"), "not-json", 0o600);
     assert_eq!(
         crate::support_bundle::create_support_bundle(
             &loaded,
-            &fs::canonicalize(dir.path())
+            &crate::config_load::canonicalize_path(dir.path())
                 .unwrap()
                 .join("invalid-receipt-support.tar"),
             &server,
@@ -229,7 +237,7 @@ async fn p1_capability_release_support_bundle_and_metrics_contract_is_bounded() 
             max_source_bytes: 1024,
         },
     );
-    let admin_output = fs::canonicalize(dir.path())
+    let admin_output = crate::config_load::canonicalize_path(dir.path())
         .unwrap()
         .join("admin-support.tar");
     crate::support_bundle::create_support_bundle(&loaded, &admin_output, &server)
@@ -243,7 +251,7 @@ async fn p1_capability_release_support_bundle_and_metrics_contract_is_bounded() 
     );
     assert!(
         !fs::read(
-            fs::canonicalize(dir.path())
+            crate::config_load::canonicalize_path(dir.path())
                 .unwrap()
                 .join("admin-support.tar")
         )

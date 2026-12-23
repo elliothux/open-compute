@@ -12,7 +12,9 @@ use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use md5::{Digest as _, Md5};
 use open_compute_core::{ErrorCode, InstanceId, LocalObjectStorageConfig, PlatformError};
 use rand::RngCore as _;
+#[cfg(unix)]
 use rustix::fd::{AsFd as _, OwnedFd};
+#[cfg(unix)]
 use rustix::fs::{
     AtFlags, FlockOperation, Mode, OFlags, RenameFlags, fchmod, flock, fstat, fsync, mkdirat, open,
     openat, renameat, renameat_with, statat, unlinkat,
@@ -24,7 +26,10 @@ use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Seek as _, SeekFrom, Write as _};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt as _;
+#[cfg(windows)]
+use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 use std::sync::Arc;
 #[cfg(test)]
@@ -158,8 +163,8 @@ enum MultipartStatus {
 /// One exclusively locked local object authority.
 #[derive(Clone)]
 pub(crate) struct LocalBackend {
-    root: Arc<OwnedFd>,
-    _lock: Arc<File>,
+    root: Arc<DirHandle>,
+    _lock: Arc<LockHandle>,
     prefix: Arc<str>,
     r2_prefix: Arc<str>,
     authority_sha256: [u8; 32],

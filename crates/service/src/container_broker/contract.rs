@@ -25,7 +25,11 @@ pub struct BrokerConfig {
     /// Operator-installed Docker socket, exposed only to this process.
     pub engine_socket: PathBuf,
     /// Unix user permitted to connect to the Broker.
+    #[cfg(unix)]
     pub peer_uid: u32,
+    /// Windows user SID permitted to connect to the Broker.
+    #[cfg(windows)]
+    pub peer_sid: String,
     /// Fixed, pre-materialized egress interceptor image configuration digest.
     pub sidecar_image: Option<String>,
     /// Pre-materialized local volume containing the immutable exec helper.
@@ -58,7 +62,10 @@ impl BrokerConfig {
     /// Reject unsafe endpoints and unbounded operator policy before engine I/O.
     pub fn validate(&self) -> Result<(), PlatformError> {
         validate_container_socket(&self.socket)?;
+        #[cfg(unix)]
         validate_container_socket(&self.engine_socket)?;
+        #[cfg(windows)]
+        validate_windows_engine_pipe_and_peer(&self.socket, &self.engine_socket, &self.peer_sid)?;
         if self.socket == self.engine_socket
             || self
                 .sidecar_image
@@ -321,6 +328,46 @@ pub(super) fn invalid() -> PlatformError {
         ErrorCode::ConfigInvalid,
         "Container provider contract rejected",
     )
+}
+
+#[cfg(windows)]
+pub(super) fn validate_windows_engine_pipe(path: &std::path::Path) -> Result<(), PlatformError> {
+    let raw = path.to_str().ok_or_else(invalid)?;
+    open_compute_host::validate_pipe_name(raw).map_err(|_| invalid())?;
+    if raw
+        .to_ascii_lowercase()
+        .starts_with(r"\\.\pipe\open-compute-broker-")
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn is_valid_windows_sid(sid: &str) -> bool {
+    let Some(rest) = sid.strip_prefix("S-1-") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.len() <= 184
+        && rest
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+#[cfg(windows)]
+fn validate_windows_engine_pipe_and_peer(
+    broker_socket: &std::path::Path,
+    engine_socket: &std::path::Path,
+    peer_sid: &str,
+) -> Result<(), PlatformError> {
+    validate_windows_engine_pipe(engine_socket)?;
+    let broker_raw = broker_socket.to_str().ok_or_else(invalid)?;
+    let engine_raw = engine_socket.to_str().ok_or_else(invalid)?;
+    if broker_raw.eq_ignore_ascii_case(engine_raw) || !is_valid_windows_sid(peer_sid) {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 pub(super) fn process_identity(

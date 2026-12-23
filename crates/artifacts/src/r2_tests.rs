@@ -7,6 +7,7 @@ use crate::r2_model::{
 };
 use open_compute_core::InstanceId;
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 
 #[path = "r2_tests/http_metadata.rs"]
@@ -69,7 +70,10 @@ fn content_range_and_md5_file_are_exact() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("value");
     std::fs::write(&path, b"hello").unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(windows)]
+    open_compute_host::set_private_file_permissions(&path).unwrap();
     assert_eq!(
         hex::encode(md5_file(&path, 5).unwrap()),
         "5d41402abc4b2a76b9719d911017c592"
@@ -215,7 +219,10 @@ fn conditions_use_exact_etag_and_upload_time() {
 }
 
 fn upload_source(path: std::path::PathBuf, bytes: &[u8]) -> R2UploadSource {
+    #[cfg(unix)]
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(windows)]
+    open_compute_host::set_private_file_permissions(&path).unwrap();
     R2UploadSource {
         path,
         length: u64::try_from(bytes.len()).unwrap(),

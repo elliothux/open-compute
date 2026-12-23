@@ -7,7 +7,7 @@ pub(super) async fn exercise_p20_project_workflow(fixture: &Fixture) {
     let config_home = root.join("client-config");
     fs::create_dir_all(config_home.join("user")).unwrap();
     for path in [&config_home, &config_home.join("user")] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        common::set_private_dir(path);
     }
     let token_file = root.join("deployer.token");
     write_token(&token_file, TOKEN);
@@ -88,7 +88,7 @@ pub(super) async fn exercise_p20_project_workflow(fixture: &Fixture) {
         json!({"name":"P20_SECRET", "text":TAIL_SECRET, "type":"secret_text"}).to_string(),
     )
     .unwrap();
-    fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o600)).unwrap();
+    common::set_private_file(&secret_file);
     let body = format!("@{}", secret_file.display());
     let prefix = [
         "cf",
@@ -261,11 +261,10 @@ fn create_project(root: &Path, name: &str) -> PathBuf {
     let directory = root.join(name);
     fs::create_dir(&directory).unwrap();
     write_project_manifest(&directory);
-    std::os::unix::fs::symlink(
-        repo_root().join("node_modules"),
-        directory.join("node_modules"),
-    )
-    .unwrap();
+    common::link_dir(
+        &repo_root().join("node_modules"),
+        &directory.join("node_modules"),
+    );
     fs::write(directory.join("vite.config.ts"), "import {cloudflare} from '@cloudflare/vite-plugin'; export default {plugins:[cloudflare({types:{generate:false}})]};").unwrap();
     fs::write(directory.join("cloudflare.config.ts"), format!("import {{bindings,defineConfig}} from 'cf/config'; export default defineConfig(({{mode}}) => ({{worker:{{name:'p20-wrapper-{name}-'+mode,entrypoint:'index.ts',compatibilityDate:'2026-09-08',workersDev:false,env:{{ENVIRONMENT:bindings.text(mode)}}}}}}));")).unwrap();
     fs::write(directory.join("index.ts"), format!("export default {{fetch(_request,env) {{return Response.json({{project:'{name}',environment:env.ENVIRONMENT}});}}}};")).unwrap();

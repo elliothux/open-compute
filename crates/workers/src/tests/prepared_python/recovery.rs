@@ -2,6 +2,7 @@
 
 use super::*;
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt as _;
 use tokio::io::AsyncBufReadExt as _;
 
@@ -71,7 +72,7 @@ async fn prepared_publication_recovers_abandoned_upload_and_disk_pressure_withou
     let base =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.temp/prepared-python-run");
     fs::create_dir_all(&base).unwrap();
-    let base = fs::canonicalize(base).unwrap();
+    let base = std::path::absolute(base).unwrap();
     let evidence = Evidence(Some(
         tempfile::Builder::new()
             .prefix("run-")
@@ -131,7 +132,13 @@ async fn prepared_publication_recovers_abandoned_upload_and_disk_pressure_withou
         child.start_kill().unwrap();
     }
     let status = child.wait().await.unwrap();
+    #[cfg(unix)]
     assert_eq!(status.signal(), Some(9));
+    #[cfg(windows)]
+    assert!(
+        !status.success() && status.code().is_some_and(|code| code != 0),
+        "{status}"
+    );
     assert!(
         matches!(reached, Ok(true)),
         "child upload boundary: {reached:?}"
@@ -300,7 +307,7 @@ async fn prepared_publication_after_sql_crash_reuses_committed_identity_without_
     let evidence = Evidence(Some(
         tempfile::Builder::new()
             .prefix("commit-crash-")
-            .tempdir_in(fs::canonicalize(base).unwrap())
+            .tempdir_in(std::path::absolute(base).unwrap())
             .unwrap(),
     ));
     let directory = evidence.0.as_ref().unwrap();
@@ -385,7 +392,13 @@ async fn prepared_publication_after_sql_crash_reuses_committed_identity_without_
         .await
         .unwrap()
         .unwrap();
+    #[cfg(unix)]
     assert_eq!(status.signal(), Some(9));
+    #[cfg(windows)]
+    assert!(
+        !status.success() && status.code().is_some_and(|code| code != 0),
+        "{status}"
+    );
     assert!(
         matches!(reached, Ok(true)),
         "SQL commit boundary: {reached:?}"

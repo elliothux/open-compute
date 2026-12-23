@@ -20,6 +20,11 @@
       "platform": "linux-arm64",
       "url": "https://storage.googleapis.com/chrome-for-testing-public/153.0.8010.12/linux-arm64/chrome-headless-shell-linux-arm64.zip",
       "sha256": "d433c45172c7836e38124fe545f767b02210bfb43a6262f08a297473a8e91c99"
+    },
+    "windows-x64": {
+      "platform": "win64",
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/153.0.8010.12/win64/chrome-headless-shell-win64.zip",
+      "sha256": "7aec872f3090e639c4237467624ea863c20fe2878914c93a6556bdbb52aa6c4c"
     }
   }
 }

@@ -731,10 +731,10 @@ fn kv_protocol_error() -> PlatformError {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "kv_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "kv_protocol_tests.rs"]
 mod protocol_tests;

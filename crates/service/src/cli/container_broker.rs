@@ -17,17 +17,29 @@ pub(super) async fn run(path: &Path, cwd: &Path) -> Result<(), PlatformError> {
         return Err(invalid());
     }
     let config = toml::from_str(&contents).map_err(|_| invalid())?;
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|_| invalid())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-        .map_err(|_| invalid())?;
-    crate::container_broker::run_broker(config, async move {
-        tokio::select! {
-            _ = terminate.recv() => {},
-            _ = interrupt.recv() => {},
-        }
-    })
-    .await
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|_| invalid())?;
+        let mut interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .map_err(|_| invalid())?;
+        return crate::container_broker::run_broker(config, async move {
+            tokio::select! {
+                _ = terminate.recv() => {},
+                _ = interrupt.recv() => {},
+            }
+        })
+        .await;
+    }
+    #[cfg(windows)]
+    {
+        crate::container_broker::run_broker(config, async move {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+    }
 }
 
 fn invalid() -> PlatformError {
@@ -81,6 +93,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn broker_cli_rejects_private_inputs_without_connecting_or_creating_authority() {
         let directory = tempfile::tempdir_in("/tmp").unwrap();

@@ -3,7 +3,6 @@
 use super::*;
 
 pub(super) struct R2Gate {
-    pub(super) _temp: tempfile::TempDir,
     pub(super) mock: MockS3,
     pub(super) storage: Arc<PlatformStorage>,
     pub(super) objects: R2ObjectStore,
@@ -14,6 +13,8 @@ pub(super) struct R2Gate {
     pub(super) shutdown_tx: tokio::sync::watch::Sender<bool>,
     pub(super) source_task: tokio::task::JoinHandle<Result<(), open_compute_core::PlatformError>>,
     pub(super) binding_task: tokio::task::JoinHandle<Result<(), open_compute_core::PlatformError>>,
+    // Drop last on Windows so open SQLite/lock handles inside the temp dir close first.
+    pub(super) _temp: tempfile::TempDir,
 }
 
 pub(super) async fn start(r2_config: R2Config, s3_endpoint: Option<&str>) -> R2Gate {
@@ -23,7 +24,7 @@ pub(super) async fn start(r2_config: R2Config, s3_endpoint: Option<&str>) -> R2G
     let root = repo_root();
     let lock = root.join("packages/runtime/workerd.lock.json");
     let assets = root.join("packages/runtime");
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = common::short_tempdir();
     let storage = Arc::new(
         PlatformStorage::bootstrap(&storage_config(&temp.path().join("data")), &SystemClock)
             .unwrap(),
@@ -49,17 +50,12 @@ pub(super) async fn start(r2_config: R2Config, s3_endpoint: Option<&str>) -> R2G
         .await
         .expect("formal pinned runtime");
 
-    let source_listener =
-        bind_runtime_source(&storage.data_dir().runtime_dir().join("source.sock"))
-            .await
-            .unwrap();
-    let source_addr = source_listener.path().to_owned();
-
-    let binding_listener =
-        bind_binding_backend(&storage.data_dir().runtime_dir().join("binding.sock"))
-            .await
-            .unwrap();
-    let binding_addr = binding_listener.path().to_owned();
+    let listeners = common::TestInternalListeners::bind(storage.data_dir().runtime_dir()).await;
+    let source_listener = listeners.source_listener;
+    let binding_listener = listeners.binding_listener;
+    let external_services = listeners.external_services;
+    #[cfg(windows)]
+    let mtls = listeners.mtls;
     let pins = ResourcePins::new();
     let r2_service = Arc::new(
         R2BindingService::new(
@@ -145,6 +141,7 @@ pub(super) async fn start(r2_config: R2Config, s3_endpoint: Option<&str>) -> R2G
             runtime.version_output(),
         )
         .unwrap();
+    #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
         WorkerdSupervisorOptions {
             runtime,
@@ -154,12 +151,23 @@ pub(super) async fn start(r2_config: R2Config, s3_endpoint: Option<&str>) -> R2G
             jitter: Arc::new(OsJitter),
             lease_path: Some(storage.data_dir().runtime_dir().join("p0-5-gate.lease")),
         },
-        vec![
-            ExternalServiceAddress::unix("runtime-source", &source_addr).unwrap(),
-            ExternalServiceAddress::unix("binding-backend", &binding_addr).unwrap(),
-            ExternalServiceAddress::unix("observability-backend", &binding_addr).unwrap(),
-        ],
+        external_services,
         vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+    ));
+    #[cfg(windows)]
+    let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
+        WorkerdSupervisorOptions {
+            runtime,
+            compiler,
+            config: runtime_config(),
+            clock: Arc::new(SystemClock),
+            jitter: Arc::new(OsJitter),
+            lease_path: Some(storage.data_dir().runtime_dir().join("p0-5-gate.lease")),
+        },
+        external_services,
+        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
+        mtls,
     ));
     *supervisor_slot.lock().unwrap() = Some(supervisor.clone());
     supervisor.start();

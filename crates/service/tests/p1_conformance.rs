@@ -1,5 +1,7 @@
 //! P1.0 release/capability contract black-box Gate.
 
+mod common;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,8 +25,8 @@ fn config(temp: &TempDir) -> PathBuf {
 [auth]
 
 [data]
-path = "{data}"
-master_key_file = "{key}"
+path = {data}
+master_key_file = {key}
 
 [storage]
 backend = "s3"
@@ -43,8 +45,8 @@ r2_prefix = "tenant/r2/"
 enabled = true
 max_label_value_bytes = 64
 "#,
-            data = temp.path().join("data").display(),
-            key = temp.path().join("recovery.key").display(),
+            data = common::toml_path(&temp.path().join("data")),
+            key = common::toml_path(&temp.path().join("recovery.key")),
         ),
     )
     .expect("write config");

@@ -70,6 +70,7 @@ test("runtime assets are reproducible and stale or unexpected output fails close
   const first = build(directory);
   assert.equal(first.status, 0, first.stderr);
   const names = (await readdir(directory, { recursive: true }))
+    .map((name) => name.replaceAll("\\", "/"))
     .filter((name) => name.endsWith(".js"))
     .sort();
   assert.ok(names.includes("kv/transport.js"));
@@ -142,8 +143,12 @@ test("runtime assets are reproducible and stale or unexpected output fails close
   const second = build(secondDirectory);
   assert.equal(second.status, 0, second.stderr);
   assert.deepEqual(
-    (await readdir(secondDirectory, { recursive: true })).sort(),
-    (await readdir(directory, { recursive: true })).sort(),
+    (await readdir(secondDirectory, { recursive: true }))
+      .map((name) => name.replaceAll("\\", "/"))
+      .sort(),
+    (await readdir(directory, { recursive: true }))
+      .map((name) => name.replaceAll("\\", "/"))
+      .sort(),
   );
   assert.deepEqual(
     await Promise.all(
@@ -248,8 +253,10 @@ test("runtime builder rejects symlinked assets without changing their targets", 
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /runtime asset must be a regular file/);
   assert.equal(await readFile(target, "utf8"), "retain");
-  assert.deepEqual((await readdir(directory, { recursive: true })).sort(), [
-    "gateway",
-    "gateway/ingress.js",
-  ]);
+  assert.deepEqual(
+    (await readdir(directory, { recursive: true }))
+      .map((name) => name.replaceAll("\\", "/"))
+      .sort(),
+    ["gateway", "gateway/ingress.js"],
+  );
 });

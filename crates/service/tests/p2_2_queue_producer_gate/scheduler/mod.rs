@@ -14,19 +14,17 @@ use open_compute_core::{
     WorkflowFence, WorkflowId, WorkflowInstanceId, WorkflowToken, WorkflowVersionId,
 };
 use open_compute_runtime::{
-    DirectoryServicePath, ExternalServiceAddress, OsJitter, PlatformReleaseMeta,
-    StaticConfigCompiler, WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
+    DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, WorkerdSupervisor,
+    WorkerdSupervisorOptions, verify_runtime_binary,
 };
 use open_compute_service::asset_backend::AssetBindingService;
 use open_compute_service::runtime_bridge::{
     DispatchTarget, LoaderOutcome, WorkerdTransport, WorkflowOutcome, WorkflowRunRequest,
-    bind_runtime_source, serve_runtime_source,
+    serve_runtime_source,
 };
 use open_compute_service::scheduler::SchedulerService;
 use open_compute_service::service_invocations::ServiceInvocationRegistry;
-use open_compute_service::{
-    SqliteKvBindingExecutor, bind_binding_backend, serve_binding_backend_with_assets,
-};
+use open_compute_service::{SqliteKvBindingExecutor, serve_binding_backend_with_assets};
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::durable_objects::DO_NAMESPACE_SCHEMA_VERSION;
 use open_compute_storage::queue_consumers::QueueConsumerConfig;

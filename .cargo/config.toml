@@ -3,3 +3,6 @@ TESSERACT_RS_CACHE_DIR = { value = "share/xberg-tesseract-cache", relative = tru
 # SQLite's default memory statistics take a process-wide mutex on every
 # allocation; parallel connections parsing the control schema serialize on it.
 LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

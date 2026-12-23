@@ -240,6 +240,11 @@ fn invalid(message: &'static str) -> PlatformError {
 mod tests {
     use super::*;
 
+    #[cfg(not(windows))]
+    const TEST_CADDY_FILE: &str = "/etc/open-compute/git.caddyfile";
+    #[cfg(windows)]
+    const TEST_CADDY_FILE: &str = r"C:\etc\open-compute\git.caddyfile";
+
     #[test]
     fn public_gateway_normalizes_and_rejects_unsafe_authority() {
         let mut domain = PublicDomainConfig {
@@ -252,7 +257,7 @@ mod tests {
             challenge_dns_listen: "0.0.0.0:8053".parse().unwrap(),
             proxy_protocol_from: Vec::new(),
             caddy: vec![CaddyFileConfig {
-                caddy_file: PathBuf::from("/etc/open-compute/git.caddyfile"),
+                caddy_file: PathBuf::from(TEST_CADDY_FILE),
             }],
         };
         domain.normalize().unwrap();

@@ -45,6 +45,6 @@ impl UploadInput {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "containers_tests.rs"]
 mod tests;

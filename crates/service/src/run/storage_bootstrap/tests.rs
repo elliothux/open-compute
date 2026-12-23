@@ -26,8 +26,7 @@ fn config() -> (tempfile::TempDir, PlatformConfig) {
 #[test]
 fn bootstrap_rejects_durable_object_disk_reserve_above_filesystem_capacity() {
     let (temp, mut config) = config();
-    let stat = rustix::fs::statvfs(temp.path()).unwrap();
-    let total_bytes = stat.f_blocks * stat.f_frsize;
+    let (_available, total_bytes) = open_compute_host::filesystem_space(temp.path()).unwrap();
     config.durable_objects.disk_stop_writes_free_bytes = 1;
     config.durable_objects.disk_degraded_free_bytes = total_bytes + 1;
     let error = bootstrap(&config).unwrap_err();

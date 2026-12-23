@@ -678,6 +678,7 @@ fn absolute_expiration_cursor_and_binary_values_are_stable() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn staged_value_drop_preserves_a_pending_writers_directory() {
     use std::os::unix::fs::OpenOptionsExt as _;

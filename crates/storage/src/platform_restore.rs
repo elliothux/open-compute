@@ -6,8 +6,8 @@ use crate::scheduler::inspect_scheduler_db;
 use open_compute_core::{
     ErrorCode, InstanceId, PlatformError, PlatformSnapshotManifestV1, ResourceId, SnapshotFileRole,
 };
+use open_compute_host::FileLock;
 use rusqlite::{Connection, OpenFlags};
-use rustix::fs::{FlockOperation, Mode, OFlags, flock};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -23,7 +23,7 @@ pub struct RestoreTarget {
     parent: PathBuf,
     staging: PathBuf,
     staging_id: String,
-    _lock: File,
+    _lock: FileLock,
     published: bool,
 }
 
@@ -38,7 +38,8 @@ impl RestoreTarget {
             return Err(restore_invalid());
         }
         let parent = target.parent().ok_or_else(restore_invalid)?;
-        let canonical_parent = std::fs::canonicalize(parent).map_err(|_| restore_invalid())?;
+        let canonical_parent =
+            crate::fs::canonicalize_local(parent).map_err(|_| restore_invalid())?;
         if canonical_parent != parent {
             return Err(restore_invalid());
         }
@@ -50,21 +51,17 @@ impl RestoreTarget {
             .ok_or_else(restore_invalid)?;
         validate_empty_target(target)?;
         let lock_path = canonical_parent.join(format!(".{name}.restore.lock"));
-        let lock = File::from(
-            rustix::fs::open(
-                &lock_path,
-                OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
-            )
-            .map_err(|_| restore_invalid())?,
-        );
-        crate::fs::validate_authority_fd(&lock)?;
-        flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
-            PlatformError::new(
-                ErrorCode::DataDirInUse,
-                "restore target is owned by another offline command",
-            )
-        })?;
+        let lock_file = open_compute_host::open_regular_nofollow(&lock_path, true, true, false)
+            .map_err(|_| restore_invalid())?;
+        crate::fs::validate_authority_fd(&lock_file)?;
+        let lock = open_compute_host::try_lock_exclusive(lock_file)
+            .map_err(|_| restore_invalid())?
+            .ok_or_else(|| {
+                PlatformError::new(
+                    ErrorCode::DataDirInUse,
+                    "restore target is owned by another offline command",
+                )
+            })?;
         validate_empty_target(target)?;
         let staging_id = Uuid::now_v7().hyphenated().to_string();
         let staging = canonical_parent.join(format!(".{name}.restore-{staging_id}"));
@@ -175,7 +172,6 @@ impl Drop for RestoreTarget {
                 &self.staging_id,
             );
         }
-        let _ = flock(&self._lock, FlockOperation::Unlock);
     }
 }
 
@@ -507,7 +503,9 @@ fn validate_owned_resource_db(
 
 fn validate_empty_target(target: &Path) -> Result<(), PlatformError> {
     match std::fs::symlink_metadata(target) {
-        Ok(metadata) if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {
+        Ok(metadata)
+            if metadata.file_type().is_dir() && !open_compute_host::is_reparse_point(&metadata) =>
+        {
             if std::fs::read_dir(target)
                 .map_err(|_| restore_invalid())?
                 .next()
@@ -529,22 +527,30 @@ fn enumerate_regular_files(root: &Path) -> Result<BTreeSet<String>, PlatformErro
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(&directory).map_err(|_| restore_invalid())? {
             let entry = entry.map_err(|_| restore_invalid())?;
-            let kind = entry.file_type().map_err(|_| restore_invalid())?;
-            if kind.is_symlink() || !(kind.is_dir() || kind.is_file()) {
+            let metadata =
+                std::fs::symlink_metadata(entry.path()).map_err(|_| restore_invalid())?;
+            let kind = metadata.file_type();
+            if open_compute_host::is_reparse_point(&metadata) || !(kind.is_dir() || kind.is_file())
+            {
                 return Err(restore_invalid());
             }
             if kind.is_dir() {
                 crate::fs::validate_owned_dir(&entry.path())?;
                 pending.push(entry.path());
             } else {
-                let relative = entry
-                    .path()
+                let path = entry.path();
+                let mut segments = Vec::new();
+                for component in path
                     .strip_prefix(root)
                     .map_err(|_| restore_invalid())?
-                    .to_str()
-                    .ok_or_else(restore_invalid)?
-                    .to_owned();
-                files.insert(relative);
+                    .components()
+                {
+                    let Component::Normal(segment) = component else {
+                        return Err(restore_invalid());
+                    };
+                    segments.push(segment.to_str().ok_or_else(restore_invalid)?);
+                }
+                files.insert(segments.join("/"));
             }
         }
     }
@@ -625,9 +631,7 @@ fn sync_tree(root: &Path) -> Result<(), PlatformError> {
             if kind.is_dir() {
                 pending.push(entry.path());
             } else if kind.is_file() {
-                File::open(entry.path())
-                    .and_then(|file| file.sync_all())
-                    .map_err(|_| restore_invalid())?;
+                crate::fs::sync_file(&entry.path()).map_err(|_| restore_invalid())?;
             } else {
                 return Err(restore_invalid());
             }

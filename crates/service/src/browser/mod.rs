@@ -293,6 +293,12 @@ impl BrowserService {
             let mut result = if method == "Cloudflare.getLiveView" {
                 json!({"result":self.cdp_live_view(id, cdp, params, attachment, current_target).await?})
             } else {
+                #[cfg(windows)]
+                if session.managed.is_none()
+                    && method == "Browser.setDownloadBehavior"
+                {
+                    self.rewrite_external_download_path(id, &mut params)?;
+                }
                 cdp.command(method, params, attachment)
                     .await
                     .map_err(|_| backend::unavailable())?
@@ -464,6 +470,8 @@ impl BrowserService {
             self.metrics.set_browser_sessions(sessions.len() as u64);
         }
         drop(sessions);
+        #[cfg(windows)]
+        self.remove_external_download_dir(id);
         self.prune_history()
     }
 
@@ -654,7 +662,87 @@ impl BrowserService {
         {
             failure.get_or_insert(error);
         }
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_dir(self.external_downloads_root());
+        }
         failure.map_or(Ok(()), Err)
+    }
+
+    #[cfg(windows)]
+    fn external_downloads_root(&self) -> std::path::PathBuf {
+        self.storage
+            .data_dir()
+            .runtime_dir()
+            .join("browser-external-downloads")
+    }
+
+    #[cfg(windows)]
+    fn is_loopback_external_cdp(&self) -> bool {
+        let open_compute_core::BrowserBackendConfig::Cdp { url, .. } = &self.config.backend else {
+            return false;
+        };
+        let Ok(parsed) = url::Url::parse(url) else {
+            return false;
+        };
+        match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+            Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+            Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+            None => false,
+        }
+    }
+
+    #[cfg(windows)]
+    fn rewrite_external_download_path(
+        &self,
+        id: &str,
+        params: &mut Value,
+    ) -> Result<(), PlatformError> {
+        if params.get("behavior").and_then(Value::as_str) != Some("allowAndName")
+            || !self.is_loopback_external_cdp()
+            || !params
+                .get("downloadPath")
+                .and_then(Value::as_str)
+                .is_some_and(|path| path.starts_with('/'))
+        {
+            return Ok(());
+        }
+        if uuid::Uuid::parse_str(id).is_err() {
+            return Err(invalid());
+        }
+        let parent = self.external_downloads_root();
+        ensure_private_dir(&parent)?;
+        let session_dir = parent.join(id);
+        ensure_private_dir(&session_dir)?;
+        let path_str = session_dir.to_str().ok_or_else(backend::unavailable)?;
+        params["downloadPath"] = Value::String(path_str.to_owned());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn remove_external_download_dir(&self, id: &str) {
+        if uuid::Uuid::parse_str(id).is_err() {
+            return;
+        }
+        let session_dir = self.external_downloads_root().join(id);
+        if std::fs::symlink_metadata(&session_dir).is_ok()
+            && open_compute_host::open_dir_nofollow(&session_dir).is_ok()
+        {
+            let _ = std::fs::remove_dir_all(&session_dir);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn ensure_private_dir(path: &std::path::Path) -> Result<(), PlatformError> {
+    match open_compute_host::create_dir_private(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            open_compute_host::open_dir_nofollow(path).map_err(|_| backend::unavailable())?;
+            Ok(())
+        }
+        Err(_) => Err(backend::unavailable()),
     }
 }
 

@@ -13,8 +13,8 @@ pub(super) fn write_platform_config(input: &PlatformConfigInput<'_>) -> PathBuf 
     let secret_key = input.temp.path().join("p1-s3-secret-key");
     fs::write(&access_key, b"AKIAEXAMPLEKEYID01").unwrap();
     fs::write(&secret_key, b"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY").unwrap();
-    fs::set_permissions(&access_key, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::set_permissions(&secret_key, fs::Permissions::from_mode(0o600)).unwrap();
+    open_compute_host::set_private_file_permissions(&access_key).unwrap();
+    open_compute_host::set_private_file_permissions(&secret_key).unwrap();
     let admin_token = input
         .temp
         .path()
@@ -30,9 +30,9 @@ pub(super) fn write_platform_config(input: &PlatformConfigInput<'_>) -> PathBuf 
     fs::write(&admin_token, b"p0-exit-admin\n").unwrap();
     fs::write(&deployer_token, b"p0-exit-deployer\n").unwrap();
     fs::write(&read_only_token, b"p0-exit-read-only\n").unwrap();
-    fs::set_permissions(&admin_token, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::set_permissions(&deployer_token, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::set_permissions(&read_only_token, fs::Permissions::from_mode(0o600)).unwrap();
+    open_compute_host::set_private_file_permissions(&admin_token).unwrap();
+    open_compute_host::set_private_file_permissions(&deployer_token).unwrap();
+    open_compute_host::set_private_file_permissions(&read_only_token).unwrap();
     let path = input.temp.path().join(format!("{}.toml", input.name));
     fs::write(
         &path,
@@ -40,14 +40,14 @@ pub(super) fn write_platform_config(input: &PlatformConfigInput<'_>) -> PathBuf 
             r#"
 [auth]
 [auth.deployer_auth]
-file = "{deployer_token}"
+file = {deployer_token}
 
 [auth.read_only_auth]
-file = "{read_only_token}"
+file = {read_only_token}
 
 [data]
-path = "{data_dir}"
-master_key_file = "{master_key}"
+path = {data_dir}
+master_key_file = {master_key}
 
 [storage]
 backend = "s3"
@@ -55,8 +55,8 @@ endpoint = "{endpoint}"
 region = "us-east-1"
 bucket = "open-compute"
 force_path_style = true
-access_key_id_file = "{access_key}"
-secret_access_key_file = "{secret_key}"
+access_key_id_file = {access_key}
+secret_access_key_file = {secret_key}
 prefix = "system/"
 r2_prefix = "tenant/r2/"
 max_retries = 1
@@ -76,13 +76,13 @@ max_artifact_bytes = 67108864
 enabled = true
 max_label_value_bytes = 64
 "#,
-            data_dir = input.path.display(),
-            master_key = input.master_key.display(),
+            data_dir = common::toml_path(input.path),
+            master_key = common::toml_path(input.master_key),
             endpoint = input.mock.endpoint,
-            access_key = access_key.display(),
-            secret_key = secret_key.display(),
-            deployer_token = deployer_token.display(),
-            read_only_token = read_only_token.display(),
+            access_key = common::toml_path(&access_key),
+            secret_key = common::toml_path(&secret_key),
+            deployer_token = common::toml_path(&deployer_token),
+            read_only_token = common::toml_path(&read_only_token),
         ),
     )
     .unwrap();

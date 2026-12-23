@@ -39,11 +39,18 @@ impl UpgradeBackups {
                 "failed to preserve the install receipt",
             ));
         };
+        #[cfg(unix)]
         let result = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&backups.receipt)
+            .and_then(|mut file| {
+                file.write_all(&receipt_bytes)?;
+                file.sync_all()
+            });
+        #[cfg(windows)]
+        let result = open_compute_host::open_regular_nofollow(&backups.receipt, false, true, true)
             .and_then(|mut file| {
                 file.write_all(&receipt_bytes)?;
                 file.sync_all()
@@ -59,15 +66,14 @@ impl UpgradeBackups {
     }
 
     pub(super) fn restore(&self, options: &UpgradeOptions) -> Result<(), PlatformError> {
-        let staged = options
-            .staging_dir
-            .join(format!(".ocd-restore-{}", Uuid::now_v7().as_hyphenated()));
+        let staged = options.staging_dir.join(staged_binary_name(".ocd-restore"));
         fs::copy(&self.binary, &staged).map_err(|_| {
             PlatformError::new(
                 ErrorCode::PathInvalid,
                 "failed to stage the previous binary",
             )
         })?;
+        #[cfg(unix)]
         fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).map_err(|_| {
             PlatformError::new(
                 ErrorCode::PathInvalid,

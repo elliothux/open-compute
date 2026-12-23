@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { validateCaseEvidence } from "./case-evidence.ts";
 
-function fixture() {
+function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "open-compute-evidence-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const directory = join(root, "test/conformance/fixtures/kv");
   mkdirSync(directory, { recursive: true });
   writeFileSync(
@@ -24,15 +25,15 @@ function fixture() {
   return { root, catalog, registry, runtime };
 }
 
-test("case evidence accepts exact registered runtime and contained compile fixtures", () => {
-  const value = fixture();
+test("case evidence accepts exact registered runtime and contained compile fixtures", (t) => {
+  const value = fixture(t);
   assert.doesNotThrow(() =>
     validateCaseEvidence(value.root, value.catalog, value.registry),
   );
 });
 
-test("case evidence rejects stale, duplicate, missing, and traversing identities", () => {
-  const value = fixture();
+test("case evidence rejects stale, duplicate, missing, and traversing identities", (t) => {
+  const value = fixture(t);
   assert.throws(
     () =>
       validateCaseEvidence(value.root, value.catalog, {
@@ -65,8 +66,8 @@ test("case evidence rejects stale, duplicate, missing, and traversing identities
   );
 });
 
-test("case evidence rejects duplicate per-member references", () => {
-  const value = fixture();
+test("case evidence rejects duplicate per-member references", (t) => {
+  const value = fixture(t);
   value.catalog.memberEvidence[0].runtimeCases = [value.runtime, value.runtime];
   assert.throws(
     () => validateCaseEvidence(value.root, value.catalog, value.registry),

@@ -69,6 +69,7 @@ async fn stream_budget_global_and_per_resource_limits_are_hard() {
     drop((first, other));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn aborted_staging_preserves_a_pending_writers_directory() {
     use std::os::unix::fs::OpenOptionsExt as _;

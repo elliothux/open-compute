@@ -9,9 +9,9 @@ pub struct WorkerdTransport {
     pub(super) version_pins: Option<VersionPins>,
     pub(super) service_invocations: Option<crate::service_invocations::ServiceInvocationRegistry>,
     pub(super) workflow_quarantine: Arc<Mutex<Option<open_compute_core::StartupId>>>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) test_endpoint: Option<PathBuf>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) test_generation: Option<open_compute_core::StartupId>,
 }
 
@@ -32,14 +32,15 @@ impl WorkerdTransport {
             version_pins: None,
             service_invocations: None,
             workflow_quarantine: Arc::new(Mutex::new(None)),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             test_endpoint: None,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             test_generation: None,
         }
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn for_test_endpoint(socket: &Path) -> Self {
         let mut transport = Self::new(Arc::new(Mutex::new(None)));
         transport.test_endpoint = Some(socket.to_owned());
@@ -47,6 +48,7 @@ impl WorkerdTransport {
         transport
     }
 
+    #[cfg(unix)]
     pub(super) async fn request(
         &self,
         socket: &Path,
@@ -69,6 +71,49 @@ impl WorkerdTransport {
             let _ = connection.with_upgrades().await;
         });
         Ok(sender.send_request(request).await?)
+    }
+
+    /// Issue one HTTP/1.1 request against a typed runtime ingress endpoint.
+    ///
+    /// Connections are never pooled across runtime generations.
+    pub(super) async fn request_endpoint(
+        &self,
+        endpoint: &open_compute_runtime::IngressEndpoint,
+        mut request: Request,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, Box<dyn std::error::Error + Send + Sync>>
+    {
+        match endpoint {
+            #[cfg(unix)]
+            open_compute_runtime::IngressEndpoint::Unix(socket) => {
+                self.request(socket, request).await
+            }
+            open_compute_runtime::IngressEndpoint::LoopbackHttps {
+                addr,
+                tls_client_config,
+                server_name,
+            } => {
+                request
+                    .headers_mut()
+                    .entry(header::HOST)
+                    .or_insert(HeaderValue::from_static("runtime"));
+                *request.uri_mut() = request
+                    .uri()
+                    .path_and_query()
+                    .map_or("/", hyper::http::uri::PathAndQuery::as_str)
+                    .parse()?;
+                let tcp = tokio::net::TcpStream::connect(*addr).await?;
+                let _ = tcp.set_nodelay(true);
+                let connector = tokio_rustls::TlsConnector::from(tls_client_config.clone());
+                let tls = connector.connect(server_name.clone(), tcp).await?;
+                let (mut sender, connection) =
+                    hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+                        .await?;
+                tokio::spawn(async move {
+                    let _ = connection.with_upgrades().await;
+                });
+                Ok(sender.send_request(request).await?)
+            }
+        }
     }
 
     /// Reduce the request body ceiling for bounded transport fault fixtures.
@@ -146,7 +191,7 @@ impl WorkerdTransport {
             .map_err(|_| runtime_unavailable())?;
         let response = tokio::time::timeout(
             RESPONSE_HEADER_TIMEOUT,
-            self.request(&endpoint.socket_path, request),
+            self.request_endpoint(&endpoint.ingress, request),
         )
         .await
         .map_err(|_| {
@@ -295,7 +340,7 @@ impl WorkerdTransport {
             .body(Body::from(bytes))
             .map_err(|_| alarm_protocol_error())?;
         let response = self
-            .request(&endpoint.socket_path, request)
+            .request_endpoint(&endpoint.ingress, request)
             .await
             .map_err(|_| runtime_unavailable())?;
         if !response.status().is_success() {
@@ -394,10 +439,11 @@ impl WorkerdTransport {
     }
 
     pub(super) fn endpoint(&self) -> Result<EndpointSnapshot, PlatformError> {
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if let Some(socket_path) = &self.test_endpoint {
             return Ok(EndpointSnapshot {
                 socket_path: socket_path.clone(),
+                ingress: open_compute_runtime::IngressEndpoint::Unix(socket_path.clone()),
                 startup_id: self.test_generation,
             });
         }
@@ -411,11 +457,35 @@ impl WorkerdTransport {
         if snapshot.state != SupervisorState::Running {
             return Err(runtime_unavailable());
         }
-        let socket_path = snapshot.ingress_socket.ok_or_else(runtime_unavailable)?;
+        #[cfg(unix)]
+        let (socket_path, ingress) = {
+            let socket_path = snapshot.ingress_socket.ok_or_else(runtime_unavailable)?;
+            let ingress = snapshot.ingress_endpoint.unwrap_or_else(|| {
+                open_compute_runtime::IngressEndpoint::Unix(socket_path.clone())
+            });
+            (socket_path, ingress)
+        };
+        #[cfg(windows)]
+        let ingress = snapshot.ingress_endpoint.ok_or_else(runtime_unavailable)?;
         Ok(EndpointSnapshot {
+            #[cfg(unix)]
             socket_path,
+            ingress,
             startup_id: snapshot.startup_id,
         })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn current_mtls(
+        &self,
+    ) -> Result<Arc<open_compute_runtime::mtls::GenerationMtls>, PlatformError> {
+        let supervisor = self
+            .supervisor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(runtime_unavailable)?;
+        supervisor.current_mtls().ok_or_else(runtime_unavailable)
     }
 }
 
@@ -661,7 +731,7 @@ impl RuntimeValidator for WorkerdTransport {
     }
 
     fn current_generation(&self) -> Option<open_compute_core::StartupId> {
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if self.test_endpoint.is_some() {
             return self.test_generation;
         }
@@ -767,6 +837,6 @@ struct ContainerStartResult {
     started: bool,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "container_transport_tests.rs"]
 mod container_transport_tests;

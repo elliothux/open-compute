@@ -60,7 +60,7 @@ async fn local_ssec_is_authenticated_chunked_and_never_persists_plaintext() {
     let last = persisted.len() - 1;
     persisted[last] ^= 1;
     fs::write(&path, persisted).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_file(&path);
     let output = fixture
         .backend
         .get(

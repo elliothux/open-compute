@@ -37,12 +37,32 @@ pub(super) struct PreparedPlatform {
     pub(super) response_cache_manager: Arc<CacheManager>,
     pub(super) images: Arc<ImageBindingService>,
     pub(super) document_parser: Arc<DocumentParserBindingService>,
+    #[cfg(unix)]
     pub(super) runtime_source_listener: http::PrivateUnixListener,
+    #[cfg(unix)]
     pub(super) runtime_source_addr: std::path::PathBuf,
+    #[cfg(unix)]
     pub(super) binding_backend_listener: http::PrivateUnixListener,
+    #[cfg(unix)]
     pub(super) binding_backend_addr: std::path::PathBuf,
+    #[cfg(unix)]
     pub(super) observability_backend_listener: http::PrivateUnixListener,
+    #[cfg(unix)]
     pub(super) observability_backend_addr: std::path::PathBuf,
+    #[cfg(windows)]
+    pub(super) runtime_source_listener: http::LoopbackMtlsListener,
+    #[cfg(windows)]
+    pub(super) runtime_source_addr: SocketAddr,
+    #[cfg(windows)]
+    pub(super) binding_backend_listener: http::LoopbackMtlsListener,
+    #[cfg(windows)]
+    pub(super) binding_backend_addr: SocketAddr,
+    #[cfg(windows)]
+    pub(super) observability_backend_listener: http::LoopbackMtlsListener,
+    #[cfg(windows)]
+    pub(super) observability_backend_addr: SocketAddr,
+    #[cfg(windows)]
+    pub(super) mtls: Arc<open_compute_runtime::mtls::GenerationMtls>,
     pub(super) compiler: StaticConfigCompiler,
 }
 
@@ -532,15 +552,63 @@ async fn bind_private_runtime(base: PreparedCache) -> Result<PreparedPlatform, P
         &platform.storage.identity().instance_id,
         run_root.as_deref(),
     )?;
-    // Validate the longest named socket before acquiring any listener.
-    open_compute_runtime::validate_socket_path(&sockets.join("observability.sock"))?;
-    let runtime_source_addr = sockets.join("source.sock");
-    let binding_backend_addr = sockets.join("bindings.sock");
-    let observability_backend_addr = sockets.join("observability.sock");
-    let runtime_source_listener = bind_runtime_source(&runtime_source_addr).await?;
-    let binding_backend_listener = bind_binding_backend(&binding_backend_addr).await?;
-    let observability_backend_listener =
-        bind_observability_backend(&observability_backend_addr).await?;
+    #[cfg(unix)]
+    let (
+        runtime_source_listener,
+        runtime_source_addr,
+        binding_backend_listener,
+        binding_backend_addr,
+        observability_backend_listener,
+        observability_backend_addr,
+    ) = {
+        // Validate the longest named socket before acquiring any listener.
+        open_compute_runtime::validate_socket_path(&sockets.join("observability.sock"))?;
+        let runtime_source_addr = sockets.join("source.sock");
+        let binding_backend_addr = sockets.join("bindings.sock");
+        let observability_backend_addr = sockets.join("observability.sock");
+        let runtime_source_listener = bind_runtime_source(&runtime_source_addr).await?;
+        let binding_backend_listener = bind_binding_backend(&binding_backend_addr).await?;
+        let observability_backend_listener =
+            bind_observability_backend(&observability_backend_addr).await?;
+        (
+            runtime_source_listener,
+            runtime_source_addr,
+            binding_backend_listener,
+            binding_backend_addr,
+            observability_backend_listener,
+            observability_backend_addr,
+        )
+    };
+    #[cfg(windows)]
+    let (
+        mtls,
+        runtime_source_listener,
+        runtime_source_addr,
+        binding_backend_listener,
+        binding_backend_addr,
+        observability_backend_listener,
+        observability_backend_addr,
+    ) = {
+        let mtls = Arc::new(open_compute_runtime::mtls::GenerationMtls::generate()?);
+        let runtime_source_listener =
+            http::LoopbackMtlsListener::bind(mtls.callback_server_config_runtime_source())?;
+        let runtime_source_addr = runtime_source_listener.local_addr();
+        let binding_backend_listener =
+            http::LoopbackMtlsListener::bind(mtls.callback_server_config_binding_backend())?;
+        let binding_backend_addr = binding_backend_listener.local_addr();
+        let observability_backend_listener =
+            http::LoopbackMtlsListener::bind(mtls.callback_server_config_observability_backend())?;
+        let observability_backend_addr = observability_backend_listener.local_addr();
+        (
+            mtls,
+            runtime_source_listener,
+            runtime_source_addr,
+            binding_backend_listener,
+            binding_backend_addr,
+            observability_backend_listener,
+            observability_backend_addr,
+        )
+    };
     let compiler = StaticConfigCompiler::new(
         base.base.base.runtime.clone(),
         base.base.base.package.lock_path(),
@@ -580,6 +648,8 @@ async fn bind_private_runtime(base: PreparedCache) -> Result<PreparedPlatform, P
         binding_backend_addr,
         observability_backend_listener,
         observability_backend_addr,
+        #[cfg(windows)]
+        mtls,
         compiler,
     })
 }

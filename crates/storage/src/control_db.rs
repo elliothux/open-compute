@@ -422,7 +422,7 @@ pub(crate) fn canonical_database_path(path: &Path) -> Result<std::path::PathBuf,
             "control database path must have a file name",
         )
     })?;
-    let parent_canon = std::fs::canonicalize(parent).map_err(|_| {
+    let parent_canon = crate::fs::canonicalize_local(parent).map_err(|_| {
         PlatformError::new(
             ErrorCode::PathInvalid,
             "control database parent cannot be canonicalized",
@@ -443,10 +443,23 @@ fn sqlite_wal_readonly_uri(path: &Path) -> String {
 fn sqlite_uri(path: &Path, immutable: bool) -> String {
     let raw = path.to_string_lossy();
     let mut encoded = String::from("file:");
-    for byte in raw.as_bytes() {
+    #[cfg(windows)]
+    let normalized = {
+        let slashes = raw.replace('\\', "/");
+        if slashes.len() >= 2 && slashes.as_bytes()[1] == b':' {
+            encoded.push_str("///");
+        }
+        slashes
+    };
+    #[cfg(not(windows))]
+    let normalized = raw.into_owned();
+    for byte in normalized.as_bytes() {
         match *byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
                 encoded.push(*byte as char);
+            }
+            b':' if cfg!(windows) => {
+                encoded.push(':');
             }
             other => {
                 encoded.push_str(&format!("%{other:02X}"));

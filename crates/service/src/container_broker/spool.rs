@@ -4,9 +4,10 @@ use super::contract::invalid;
 use axum::body::Body;
 use futures::StreamExt;
 use open_compute_core::PlatformError;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     io::{Seek, SeekFrom},
-    os::unix::fs::PermissionsExt,
     path::Path,
 };
 use tokio::io::AsyncWriteExt;
@@ -34,8 +35,12 @@ async fn stage_verified(
     maximum: u64,
     entries: usize,
 ) -> Result<(tokio::fs::File, u64), PlatformError> {
+    #[cfg(unix)]
     super::socket::validate_directory(directory, rustix::process::getuid().as_raw())?;
+    #[cfg(windows)]
+    super::socket::validate_directory(directory)?;
     let file = tempfile::tempfile_in(directory).map_err(|_| invalid())?;
+    #[cfg(unix)]
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
         .map_err(|_| invalid())?;
     // Batch transport fragments before dispatching file writes to the blocking pool.

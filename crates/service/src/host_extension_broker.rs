@@ -7,33 +7,59 @@ use open_compute_runtime::{
     HostExtensionBrokerRegistry, PersistentHostProcess, PersistentHostProcessSpec,
 };
 use rand::TryRngCore as _;
+#[cfg(unix)]
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 use std::collections::HashMap;
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::io::IoSlice;
+#[cfg(unix)]
 use std::mem::MaybeUninit;
+#[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream as StdUnixStream;
+#[cfg(windows)]
+use std::os::windows::io::{AsHandle, IntoRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt as _, Interest};
+use tokio::io::AsyncReadExt as _;
+#[cfg(windows)]
+use tokio::io::AsyncWriteExt as _;
+#[cfg(unix)]
+use tokio::io::Interest;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, watch};
 
 const REQUEST_MAGIC: &[u8; 4] = b"OCH1";
+#[cfg(unix)]
 const PROVIDER_ATTACH: &[u8; 4] = b"OCP2";
+#[cfg(windows)]
+const PROVIDER_ATTACH_WIN: &[u8; 4] = b"OCPW";
+#[cfg(windows)]
+const RESPONSE_MAGIC_WIN: &[u8; 4] = b"OCHW";
+#[cfg(windows)]
+const WIN_WIRE_VERSION: u8 = 1;
 const ATTACH_NONCE_BYTES: usize = 16;
 const MAX_SESSION_IDENTITY: usize = 128;
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
 const PROVIDER_STOP_GRACE: Duration = Duration::from_secs(2);
 const PROVIDER_KILL_AFTER: Duration = Duration::from_secs(2);
 const MAX_PROVIDER_FAILURES: u32 = 6;
+#[cfg(windows)]
+const WIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(unix)]
+type ControlStream = UnixStream;
+#[cfg(windows)]
+type ControlStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 struct Provider {
     process: PersistentHostProcess,
-    control: UnixStream,
+    control: ControlStream,
 }
 
 struct ProviderSlot {
@@ -114,6 +140,7 @@ impl HostExtensionBroker {
         &self,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), PlatformError> {
+        #[cfg(unix)]
         let result = loop {
             let socket = tokio::select! {
                 () = wait_shutdown(&mut shutdown) => break Ok(()),
@@ -133,11 +160,40 @@ impl HostExtensionBroker {
                 break Err(error);
             }
         };
+        #[cfg(windows)]
+        let result = loop {
+            let (generation, socket) = tokio::select! {
+                () = wait_shutdown(&mut shutdown) => break Ok(()),
+                pair = self.sockets.take() => pair,
+            };
+            let connect = tokio::select! {
+                () = wait_shutdown(&mut shutdown) => break Ok(()),
+                result = tokio::time::timeout(WIN_CONNECT_TIMEOUT, socket.connect()) => result,
+            };
+            if !matches!(connect, Ok(Ok(()))) {
+                break Err(unavailable());
+            }
+            let workerd_process = tokio::select! {
+                () = wait_shutdown(&mut shutdown) => break Ok(()),
+                process = self.sockets.wait_process(generation) => process,
+            };
+            let Some(workerd_process) = workerd_process else {
+                break Err(unavailable());
+            };
+            let served = tokio::select! {
+                () = wait_shutdown(&mut shutdown) => break Ok(()),
+                result = self.serve_generation_windows_stream(socket, Some(&workerd_process)) => result,
+            };
+            if let Err(error) = served {
+                break Err(error);
+            }
+        };
         self.stopped.store(true, Ordering::Release);
         self.shutdown_providers().await;
         result
     }
 
+    #[cfg(unix)]
     pub(crate) async fn serve_generation(
         &self,
         mut socket: UnixStream,
@@ -169,6 +225,52 @@ impl HostExtensionBroker {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) async fn serve_generation_windows_stream<S>(
+        &self,
+        mut socket: S,
+        workerd_process: Option<&OwnedHandle>,
+    ) -> Result<(), PlatformError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        loop {
+            let identity = match read_request(&mut socket).await {
+                Ok(Some(identity)) => identity,
+                Ok(None) => return Ok(()),
+                Err(_) => return Err(unavailable()),
+            };
+            let Some(name) = self.invocations.extension_for_session(&identity) else {
+                if send_windows_response(&mut socket, 1, 0).await.is_err() {
+                    return Ok(());
+                }
+                continue;
+            };
+            let Some(workerd_process) = workerd_process else {
+                if send_windows_response(&mut socket, 2, 0).await.is_err() {
+                    return Ok(());
+                }
+                continue;
+            };
+            match self
+                .open_session_windows(&identity, &name, workerd_process)
+                .await
+            {
+                Ok(handle) => {
+                    if send_windows_response(&mut socket, 0, handle).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                Err(_) => {
+                    if send_windows_response(&mut socket, 2, 0).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
     async fn open_session(&self, identity: &str, name: &str) -> Result<OwnedFd, PlatformError> {
         // ponytail: one global attach lock; split per provider if extension startup throughput
         // becomes material for the single-machine deployment profile.
@@ -224,25 +326,163 @@ impl HostExtensionBroker {
         Ok(workerd_fd)
     }
 
+    #[cfg(windows)]
+    async fn open_session_windows(
+        &self,
+        identity: &str,
+        name: &str,
+        workerd_process: &OwnedHandle,
+    ) -> Result<u64, PlatformError> {
+        let mut providers = self.providers.lock().await;
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
+        let slot = providers.entry(name.to_owned()).or_default();
+        if slot
+            .live
+            .as_ref()
+            .is_some_and(|provider| !provider.process.is_running())
+        {
+            if let Some(provider) = slot.live.take() {
+                provider
+                    .process
+                    .shutdown(PROVIDER_STOP_GRACE, PROVIDER_KILL_AFTER)
+                    .await;
+            }
+            record_failure(slot);
+        }
+        if slot.live.is_none() {
+            if slot.failures >= MAX_PROVIDER_FAILURES || Instant::now() < slot.retry_at {
+                return Err(unavailable());
+            }
+            match self.start_provider(name) {
+                Ok(provider) => slot.live = Some(provider),
+                Err(error) => {
+                    record_failure(slot);
+                    return Err(error);
+                }
+            }
+        }
+        let sddl = owner_private_pipe_sddl().map_err(|_| unavailable())?;
+        let pipe_name = open_compute_host::build_pipe_name(
+            "hostext-session",
+            &format!("{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()),
+        )
+        .map_err(|_| unavailable())?;
+        let (provider_end, workerd_end) =
+            open_compute_host::create_unregistered_overlapped_pipe_pair(&pipe_name, &sddl)
+                .map_err(|_| unavailable())?;
+        let provider = slot.live.as_mut().ok_or_else(unavailable)?;
+        let Some(provider_process) = provider.process.process_handle() else {
+            drop(provider_end);
+            drop(workerd_end);
+            if let Some(provider) = slot.live.take() {
+                provider
+                    .process
+                    .shutdown(PROVIDER_STOP_GRACE, PROVIDER_KILL_AFTER)
+                    .await;
+            }
+            record_failure(slot);
+            return Err(unavailable());
+        };
+        let provider_handle = open_compute_host::duplicate_handle_into_process(
+            provider_end.as_handle(),
+            provider_process,
+            false,
+        );
+        // Close parent's copy of the provider end immediately after duplication.
+        drop(provider_end);
+        let Ok(provider_handle) = provider_handle else {
+            drop(workerd_end);
+            if let Some(provider) = slot.live.take() {
+                provider
+                    .process
+                    .shutdown(PROVIDER_STOP_GRACE, PROVIDER_KILL_AFTER)
+                    .await;
+            }
+            record_failure(slot);
+            return Err(unavailable());
+        };
+        let acknowledged = attach_provider_windows(&mut provider.control, provider_handle).await;
+        if !acknowledged
+            || self.stopped.load(Ordering::Acquire)
+            || self.invocations.extension_for_session(identity).as_deref() != Some(name)
+        {
+            drop(workerd_end);
+            if let Some(provider) = slot.live.take() {
+                provider
+                    .process
+                    .shutdown(PROVIDER_STOP_GRACE, PROVIDER_KILL_AFTER)
+                    .await;
+            }
+            record_failure(slot);
+            return Err(unavailable());
+        }
+        let workerd_handle = open_compute_host::duplicate_handle_into_process(
+            workerd_end.as_handle(),
+            workerd_process.as_handle(),
+            false,
+        );
+        // Close parent's copy of the workerd end promptly regardless of outcome.
+        drop(workerd_end);
+        let workerd_handle = workerd_handle.map_err(|_| unavailable())?;
+        slot.failures = 0;
+        slot.retry_at = Instant::now();
+        Ok(workerd_handle)
+    }
+
     fn start_provider(&self, name: &str) -> Result<Provider, PlatformError> {
         let extension = self.extensions.get(name).ok_or_else(unavailable)?;
         let working_directory = self.work_dirs.get(name).ok_or_else(unavailable)?.clone();
         let environment = provider_environment(&self.data_root, name, &working_directory)?;
-        let (parent, child) = StdUnixStream::pair().map_err(|_| unavailable())?;
-        parent.set_nonblocking(true).map_err(|_| unavailable())?;
-        let control = UnixStream::from_std(parent).map_err(|_| unavailable())?;
-        let process = PersistentHostProcess::spawn(
-            &extension.executable,
-            PersistentHostProcessSpec {
-                args: Vec::new(),
-                environment,
-                lease_path: working_directory.join("provider.lease"),
-                working_directory,
-                private_fds: vec![(child.into(), 0)],
-                redactor: self.redactor.clone(),
-            },
-        )?;
-        Ok(Provider { process, control })
+        #[cfg(unix)]
+        {
+            let (parent, child) = StdUnixStream::pair().map_err(|_| unavailable())?;
+            parent.set_nonblocking(true).map_err(|_| unavailable())?;
+            let control = UnixStream::from_std(parent).map_err(|_| unavailable())?;
+            let process = PersistentHostProcess::spawn(
+                &extension.executable,
+                PersistentHostProcessSpec {
+                    args: Vec::new(),
+                    environment,
+                    lease_path: working_directory.join("provider.lease"),
+                    working_directory,
+                    private_fds: vec![(child.into(), 0)],
+                    redactor: self.redactor.clone(),
+                },
+            )?;
+            Ok(Provider { process, control })
+        }
+        #[cfg(windows)]
+        {
+            let sddl = owner_private_pipe_sddl().map_err(|_| unavailable())?;
+            let pipe_name = open_compute_host::build_pipe_name(
+                "hostext-ctrl",
+                &format!("{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()),
+            )
+            .map_err(|_| unavailable())?;
+            let (parent, child) =
+                open_compute_host::create_unregistered_overlapped_pipe_pair(&pipe_name, &sddl)
+                    .map_err(|_| unavailable())?;
+            let control = open_compute_host::adopt_overlapped_pipe_client(parent.into_raw_handle()
+                as usize
+                as u64)
+            .map_err(|_| unavailable())?;
+            let process = PersistentHostProcess::spawn(
+                &extension.executable,
+                PersistentHostProcessSpec {
+                    args: Vec::new(),
+                    environment,
+                    lease_path: working_directory.join("provider.lease"),
+                    working_directory,
+                    stdin_handle: Some(child),
+                    private_handles: Vec::new(),
+                    drain_handle_env: None,
+                    redactor: self.redactor.clone(),
+                },
+            )?;
+            Ok(Provider { process, control })
+        }
     }
 
     async fn shutdown_providers(&self) {
@@ -258,6 +498,7 @@ impl HostExtensionBroker {
     }
 }
 
+#[cfg(unix)]
 async fn attach_provider(control: &mut UnixStream, fd: &OwnedFd) -> bool {
     let mut nonce = [0u8; ATTACH_NONCE_BYTES];
     if rand::rngs::OsRng.try_fill_bytes(&mut nonce).is_err() {
@@ -277,6 +518,75 @@ async fn attach_provider(control: &mut UnixStream, fd: &OwnedFd) -> bool {
         && ack[1..] == nonce
 }
 
+#[cfg(windows)]
+pub(crate) fn owner_private_pipe_sddl() -> std::io::Result<String> {
+    const SYSTEM_SID: &str = "S-1-5-18";
+    const ADMINS_SID: &str = "S-1-5-32-544";
+    let user_sid = open_compute_host::current_user_sid()?;
+    if user_sid == SYSTEM_SID || user_sid == ADMINS_SID {
+        Ok("D:P(A;;FA;;;SY)(A;;FA;;;BA)".to_owned())
+    } else {
+        Ok(format!("D:P(A;;FA;;;{user_sid})(A;;FA;;;SY)(A;;FA;;;BA)"))
+    }
+}
+
+#[cfg(windows)]
+fn encode_provider_attach_windows(nonce: &[u8; ATTACH_NONCE_BYTES], handle: u64) -> [u8; 29] {
+    let mut frame = [0u8; 29];
+    frame[..4].copy_from_slice(PROVIDER_ATTACH_WIN);
+    frame[4] = WIN_WIRE_VERSION;
+    frame[5..21].copy_from_slice(nonce);
+    frame[21..29].copy_from_slice(&handle.to_be_bytes());
+    frame
+}
+
+#[cfg(windows)]
+fn encode_workerd_response_windows(status: u8, handle: u64) -> [u8; 14] {
+    let handle = if status == 0 { handle } else { 0 };
+    let mut frame = [0u8; 14];
+    frame[..4].copy_from_slice(RESPONSE_MAGIC_WIN);
+    frame[4] = WIN_WIRE_VERSION;
+    frame[5] = status;
+    frame[6..14].copy_from_slice(&handle.to_be_bytes());
+    frame
+}
+
+#[cfg(windows)]
+async fn attach_provider_windows(control: &mut ControlStream, handle: u64) -> bool {
+    let mut nonce = [0u8; ATTACH_NONCE_BYTES];
+    if rand::rngs::OsRng.try_fill_bytes(&mut nonce).is_err() {
+        return false;
+    }
+    let request = encode_provider_attach_windows(&nonce, handle);
+    if !matches!(
+        tokio::time::timeout(ATTACH_TIMEOUT, async {
+            control.write_all(&request).await?;
+            control.flush().await
+        })
+        .await,
+        Ok(Ok(()))
+    ) {
+        return false;
+    }
+    let mut ack = [1u8; 1 + ATTACH_NONCE_BYTES];
+    tokio::time::timeout(ATTACH_TIMEOUT, control.read_exact(&mut ack))
+        .await
+        .is_ok_and(|result| result.is_ok())
+        && ack[0] == 0
+        && ack[1..] == nonce
+}
+
+#[cfg(windows)]
+async fn send_windows_response<S: tokio::io::AsyncWrite + Unpin>(
+    socket: &mut S,
+    status: u8,
+    handle: u64,
+) -> std::io::Result<()> {
+    let frame = encode_workerd_response_windows(status, handle);
+    socket.write_all(&frame).await?;
+    socket.flush().await
+}
+
 fn provider_environment(
     data_root: &Path,
     name: &str,
@@ -293,7 +603,7 @@ fn provider_environment(
     };
     let tmp = root("tmp")?;
     let cache = root("cache")?;
-    Ok(vec![
+    let mut env = vec![
         (
             OsString::from("HOME"),
             working_directory.as_os_str().to_owned(),
@@ -302,7 +612,14 @@ fn provider_environment(
         (OsString::from("TMPDIR"), tmp.clone().into_os_string()),
         (OsString::from("TMP"), tmp.clone().into_os_string()),
         (OsString::from("TEMP"), tmp.into_os_string()),
-    ])
+    ];
+    #[cfg(windows)]
+    for key in ["SystemRoot", "WINDIR", "SYSTEMDRIVE"] {
+        if let Some(val) = std::env::var_os(key) {
+            env.push((OsString::from(key), val));
+        }
+    }
+    Ok(env)
 }
 
 fn record_failure(slot: &mut ProviderSlot) {
@@ -311,7 +628,9 @@ fn record_failure(slot: &mut ProviderSlot) {
     slot.retry_at = Instant::now() + Duration::from_millis(delay_ms);
 }
 
-async fn read_request(socket: &mut UnixStream) -> std::io::Result<Option<String>> {
+async fn read_request<S: tokio::io::AsyncRead + Unpin>(
+    socket: &mut S,
+) -> std::io::Result<Option<String>> {
     let mut header = [0u8; 6];
     match socket.read_exact(&mut header).await {
         Ok(_) => {}
@@ -338,6 +657,7 @@ async fn read_request(socket: &mut UnixStream) -> std::io::Result<Option<String>
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))
 }
 
+#[cfg(unix)]
 async fn send_status(socket: &UnixStream, status: u8) -> std::io::Result<()> {
     loop {
         socket.writable().await?;
@@ -350,6 +670,7 @@ async fn send_status(socket: &UnixStream, status: u8) -> std::io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 async fn send_fd(socket: &UnixStream, fd: &OwnedFd, bytes: &[u8]) -> std::io::Result<()> {
     loop {
         socket.writable().await?;
@@ -471,10 +792,14 @@ mod tests {
     use open_compute_core::clock::SystemClock;
     use open_compute_core::config::DataConfig;
     use open_compute_workers::VersionPins;
+    #[cfg(unix)]
     use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+    #[cfg(unix)]
     use std::io::{IoSliceMut, Read as _, Write as _};
+    #[cfg(unix)]
     use tokio::io::AsyncWriteExt as _;
 
+    #[cfg(unix)]
     fn receive_attach(control: &mut StdUnixStream) -> ([u8; ATTACH_NONCE_BYTES], OwnedFd) {
         let mut frame = [0u8; PROVIDER_ATTACH.len() + ATTACH_NONCE_BYTES];
         let mut slices = [IoSliceMut::new(&mut frame)];
@@ -563,6 +888,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn broker_frame_and_single_fd_handoff_are_exact() {
         let (request_client, request_server) = StdUnixStream::pair().unwrap();
@@ -610,6 +936,7 @@ mod tests {
         assert_eq!(slot.failures, MAX_PROVIDER_FAILURES);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn provider_attach_requires_the_current_nonce_and_passes_only_its_fd() {
         for valid_ack in [true, false] {
@@ -639,6 +966,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn late_ack_cannot_authorize_the_next_attach_or_cross_its_fd() {
         let (broker_control, mut provider_control) = StdUnixStream::pair().unwrap();
@@ -670,6 +998,7 @@ mod tests {
         provider.join().unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn generation_rejects_unknown_sessions_and_shutdown_is_bounded() {
         let (_temporary, broker) = empty_broker();
@@ -698,6 +1027,7 @@ mod tests {
         broker.run(receiver).await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_rejects_preparation_peer_provider_attach_before_creating_a_slot() {
         let (_root, broker) = empty_broker();
@@ -707,6 +1037,35 @@ mod tests {
         assert!(broker.providers.lock().await.is_empty());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_wire_frames_match_exact_sizes_and_zero_handle_on_error() {
+        let nonce = [0x42u8; ATTACH_NONCE_BYTES];
+        let attach = encode_provider_attach_windows(&nonce, 0x0102_0304_0506_0708);
+        assert_eq!(attach.len(), 29);
+        assert_eq!(&attach[..4], b"OCPW");
+        assert_eq!(attach[4], 1);
+        assert_eq!(&attach[5..21], &nonce);
+        assert_eq!(&attach[21..29], &0x0102_0304_0506_0708u64.to_be_bytes());
+
+        let ok = encode_workerd_response_windows(0, 0x1234);
+        assert_eq!(ok.len(), 14);
+        assert_eq!(&ok[..4], b"OCHW");
+        assert_eq!(ok[4], 1);
+        assert_eq!(ok[5], 0);
+        assert_eq!(&ok[6..14], &0x1234u64.to_be_bytes());
+
+        for status in [1u8, 2u8] {
+            let err = encode_workerd_response_windows(status, 0x9999);
+            assert_eq!(err.len(), 14);
+            assert_eq!(&err[..4], b"OCHW");
+            assert_eq!(err[4], 1);
+            assert_eq!(err[5], status);
+            assert_eq!(&err[6..14], &0u64.to_be_bytes());
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn foreign_instance_session_cannot_attach_to_another_generation() {
         let (_a_root, a) = empty_broker();

@@ -2,7 +2,7 @@
 
 use crate::config_load::{lexical_absolute, load_platform_config_from};
 use crate::instance_ops::wait_scoped_daemon_state;
-use crate::instance_registry::{InstanceRegistry, SYSTEM_REGISTRY_ROOT, ServiceScope};
+use crate::instance_registry::{InstanceRegistry, ServiceScope};
 use crate::service_manager::ServiceManager;
 use open_compute_core::clock::SystemClock;
 use open_compute_core::config::{
@@ -12,8 +12,11 @@ use open_compute_core::{DaemonServerConfig, ErrorCode, PlatformError};
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::fs::ensure_dir_secure;
 use rand::TryRngCore;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::{IsTerminal, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -46,7 +49,7 @@ impl SetupRoots {
         let system_registry_root = registry.root_for(ServiceScope::System).to_owned();
         let user_registry_root = registry.root_for(ServiceScope::User).to_owned();
         if system {
-            let config_parent = PathBuf::from(SYSTEM_REGISTRY_ROOT)
+            let config_parent = system_registry_root
                 .join("instances")
                 .join(DEFAULT_INSTANCE_NAME);
             let data_dir = config_parent.join("data");
@@ -237,10 +240,7 @@ fn execute_plan(
     let plan = &plan;
     ensure_dir_tree(registry.root_for(plan.scope), plan.scope)?;
     let scope_lock = crate::run::DaemonLock::acquire(registry.root_for(plan.scope))?;
-    let service_user = match plan.scope {
-        ServiceScope::System => Some(crate::service_manager::system_service_user()?),
-        ServiceScope::User => None,
-    };
+    let service_user = resolve_service_user(plan.scope)?;
     recover_setup_staging(registry.root_for(plan.scope))?;
     let config_parent = plan.config_path.parent().ok_or_else(|| {
         PlatformError::new(
@@ -248,10 +248,13 @@ fn execute_plan(
             "setup config path must name a regular file",
         )
     })?;
-    let admin_secret = registry.root_for(plan.scope).join("keys/admin.token");
+    let admin_secret = registry
+        .root_for(plan.scope)
+        .join("keys")
+        .join("admin.token");
     let deployer_secret = plan.secrets_dir.join("deployer.token");
     let read_only_secret = plan.secrets_dir.join("read-only.token");
-    let master_key_file = plan.data_dir.join("keys/master.key");
+    let master_key_file = plan.data_dir.join("keys").join("master.key");
     let objects_dir = plan.data_dir.join("objects");
     let keys_dir = plan.data_dir.join("keys");
 
@@ -296,10 +299,7 @@ fn execute_plan(
 
     let staging_name = format!(".ocd-setup-staging-{}", Uuid::now_v7().as_hyphenated());
     let staging_dir = tmp_root.join(&staging_name);
-    let mut staging_builder = fs::DirBuilder::new();
-    staging_builder.mode(0o700);
-    staging_builder
-        .create(&staging_dir)
+    create_staging_dir(&staging_dir)
         .map_err(|error| map_privilege(&error, plan.scope, "failed to create setup staging"))?;
     if let Err(err) = prepare_staging(
         plan,
@@ -335,6 +335,7 @@ fn execute_plan(
     let mut service_installed = false;
     let mut initialized = false;
     let prepared = (|| {
+        #[cfg(unix)]
         if let Some(service_user) = &service_user {
             assign_system_ownership(plan, service_user)?;
         }
@@ -355,6 +356,7 @@ fn execute_plan(
             &loaded.config.hardening,
             &SystemClock,
         )?);
+        #[cfg(unix)]
         if let Some(service_user) = &service_user {
             assign_initialized_data_ownership(&plan.data_dir, service_user)?;
         }
@@ -372,6 +374,7 @@ fn execute_plan(
             },
             SystemTime::now(),
         )?;
+        #[cfg(unix)]
         if let Some(service_user) = &service_user {
             assign_path_ownership(
                 &registry.root_for(plan.scope).join("ocd.toml"),
@@ -388,6 +391,20 @@ fn execute_plan(
             &crate::instance_registry::current_binary_path()?,
         )?;
         manager.enable(plan.scope)?;
+        #[cfg(windows)]
+        if let Some(service_user) = &service_user {
+            // Transfer ACLs only after manager.install registers the Windows
+            // service (so SCM/LSA maps NT SERVICE\OpenCompute without
+            // ERROR_NONE_MAPPED 1332) and after register_first_with_server
+            // completes (so ensure_ocd_root/write_manifest do not overwrite
+            // `instances` or `ocd.toml` back to the setup administrator's SID).
+            assign_system_ownership(plan, service_user)?;
+            assign_initialized_data_ownership(&plan.data_dir, service_user)?;
+            assign_path_ownership(
+                &registry.root_for(plan.scope).join("ocd.toml"),
+                service_user,
+            )?;
+        }
         Ok(record)
     })();
     let record = match prepared {
@@ -485,7 +502,9 @@ pub(crate) fn recover_setup_staging(root: &Path) -> Result<(), PlatformError> {
 }
 
 fn staging_directory(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        !open_compute_host::is_reparse_point(&metadata) && metadata.file_type().is_dir()
+    })
 }
 
 fn verified_setup_stage(path: &Path) -> bool {
@@ -551,7 +570,31 @@ fn verified_staging_secrets(path: &Path) -> bool {
 }
 
 fn staging_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        !open_compute_host::is_reparse_point(&metadata) && metadata.file_type().is_file()
+    })
+}
+
+fn resolve_service_user(
+    scope: ServiceScope,
+) -> Result<Option<crate::service_manager::SystemServiceUser>, PlatformError> {
+    match scope {
+        ServiceScope::System => Ok(Some(crate::service_manager::system_service_user()?)),
+        ServiceScope::User => Ok(None),
+    }
+}
+
+fn create_staging_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(windows)]
+    {
+        open_compute_host::create_dir_private(path)
+    }
 }
 
 mod filesystem;
@@ -560,6 +603,6 @@ mod instance;
 use filesystem::*;
 pub(crate) use instance::create_instance;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "setup_tests.rs"]
 mod tests;

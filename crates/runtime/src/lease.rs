@@ -1,8 +1,10 @@
-//! Recorded child process groups for next-start orphan recovery.
+//! Recorded child process groups (Unix) or PID + creation-time identities (Windows)
+//! for next-start orphan recovery.
 
 use crate::fsutil::{open_optional_file, require_absolute, write_atomic_replace};
 use crate::process::recover_unleased_staging;
 use open_compute_core::{ErrorCode, PlatformError};
+#[cfg(unix)]
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
 };
@@ -20,6 +22,9 @@ struct ChildLease {
     // PGIDs are reusable after reboot; recovery must stay within one boot.
     #[serde(default)]
     boot_id: String,
+    // On Windows, PID + 100ns FILETIME creation timestamp uniquely identifies one process.
+    #[serde(default)]
+    created_at_filetime: Option<u64>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -37,9 +42,25 @@ pub(crate) fn write_lease(path: &Path, pgid: i32) -> Result<(), PlatformError> {
         return Err(recovery_failed("injected lease write failure"));
     }
     require_absolute(path)?;
+    #[cfg(windows)]
+    let created_at_filetime = {
+        let Ok(pid) = u32::try_from(pgid) else {
+            return Err(recovery_failed("child lease process id is invalid"));
+        };
+        if pid == 0 {
+            return Err(recovery_failed("child lease process id is invalid"));
+        }
+        match win_custody::Process::open(pid, win_custody::ProcessAccess::QueryLimited) {
+            Ok(process) => process.creation_time().ok(),
+            Err(_) => None,
+        }
+    };
+    #[cfg(unix)]
+    let created_at_filetime = None;
     let lease = ChildLease {
         pgid,
         boot_id: host_boot_id()?,
+        created_at_filetime,
     };
     let bytes =
         serde_json::to_vec(&lease).map_err(|_| recovery_failed("failed to encode child lease"))?;
@@ -55,10 +76,11 @@ pub(crate) fn clear_lease(path: &Path) -> Result<(), PlatformError> {
     }
 }
 
-/// Stop the recorded process group, reap when permitted, then clear recovery state.
+/// Stop the recorded process group / Windows process, reap when permitted, then clear recovery state.
 pub(crate) fn recover_orphans(path: &Path) -> Result<Option<i32>, PlatformError> {
     require_absolute(path)?;
     let lease = load_lease(path)?;
+    #[cfg(unix)]
     if let Some(lease) = &lease {
         let raw = group_pid(lease)?;
         let started = Instant::now();
@@ -85,24 +107,79 @@ pub(crate) fn recover_orphans(path: &Path) -> Result<Option<i32>, PlatformError>
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+    #[cfg(windows)]
+    if let Some(lease) = &lease
+        && let Some(expected_creation) = lease.created_at_filetime
+        && let Ok(pid) = u32::try_from(lease.pgid)
+        && pid > 0
+        && let Ok(process) = win_custody::Process::open(pid, win_custody::ProcessAccess::Terminate)
+        && process.creation_time().ok() == Some(expected_creation)
+        && process.exit_code().ok().flatten().is_none()
+    {
+        crate::process::record_kill_target(lease.pgid);
+        let _ = process.terminate(1);
+        let started = Instant::now();
+        loop {
+            if matches!(process.exit_code(), Ok(Some(_))) {
+                break;
+            }
+            if started.elapsed() >= REAP_DEADLINE {
+                return Err(recovery_failed(
+                    "orphan runtime process did not exit before deadline",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     recover_unleased_staging(path)?;
     clear_lease(path)?;
     Ok(lease.map(|lease| lease.pgid))
 }
 
-/// Refuse offline mutation while the recorded runtime process group is still live.
+/// Refuse offline mutation while the recorded runtime process group / process is still live.
 pub fn assert_no_live_orphan(path: &Path) -> Result<(), PlatformError> {
     require_absolute(path)?;
     let Some(lease) = load_lease(path)? else {
         return Ok(());
     };
-    match test_kill_process_group(group_pid(&lease)?) {
-        Err(error) if error == rustix::io::Errno::SRCH => Ok(()),
-        Err(_) => Err(recovery_failed("failed to inspect runtime process group")),
-        Ok(()) => Err(PlatformError::new(
-            ErrorCode::PlatformUnavailable,
-            "workerd process group is still live; offline operation refused",
-        )),
+    #[cfg(unix)]
+    {
+        match test_kill_process_group(group_pid(&lease)?) {
+            Err(error) if error == rustix::io::Errno::SRCH => Ok(()),
+            Err(_) => Err(recovery_failed("failed to inspect runtime process group")),
+            Ok(()) => Err(PlatformError::new(
+                ErrorCode::PlatformUnavailable,
+                "workerd process group is still live; offline operation refused",
+            )),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let Some(expected_creation) = lease.created_at_filetime else {
+            return Ok(());
+        };
+        let Ok(pid) = u32::try_from(lease.pgid) else {
+            return Err(recovery_failed("child lease process id is invalid"));
+        };
+        if pid == 0 {
+            return Err(recovery_failed("child lease process id is invalid"));
+        }
+        let Ok(process) =
+            win_custody::Process::open(pid, win_custody::ProcessAccess::QueryLimitedAndSynchronize)
+        else {
+            return Ok(());
+        };
+        if process.creation_time().ok() != Some(expected_creation) {
+            return Ok(());
+        }
+        match process.exit_code() {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(PlatformError::new(
+                ErrorCode::PlatformUnavailable,
+                "workerd process is still live; offline operation refused",
+            )),
+            Err(_) => Err(recovery_failed("failed to inspect runtime process")),
+        }
     }
 }
 
@@ -112,6 +189,7 @@ pub fn recover_orphan_for_test(path: &Path) -> Result<Option<i32>, PlatformError
     recover_orphans(path)
 }
 
+#[cfg(unix)]
 fn group_pid(lease: &ChildLease) -> Result<Pid, PlatformError> {
     if lease.pgid <= 1 {
         return Err(recovery_failed("child lease process group is invalid"));
@@ -119,6 +197,7 @@ fn group_pid(lease: &ChildLease) -> Result<Pid, PlatformError> {
     Pid::from_raw(lease.pgid).ok_or_else(|| recovery_failed("child lease process group is invalid"))
 }
 
+#[cfg(unix)]
 fn signal_group(pgid: Pid, signal: Signal) -> Result<(), PlatformError> {
     match signal {
         Signal::KILL => crate::process::record_kill_target(pgid.as_raw_nonzero().get()),
@@ -166,6 +245,8 @@ fn host_boot_id() -> Result<String, PlatformError> {
         String::from_utf8(output.stdout)
             .map_err(|_| recovery_failed("host boot identity is not UTF-8"))?
     };
+    #[cfg(windows)]
+    let boot_id = "windows-filetime-lease".to_owned();
     let boot_id = boot_id.trim().to_owned();
     if boot_id.is_empty() {
         return Err(recovery_failed("host boot identity is empty"));
@@ -177,6 +258,6 @@ fn recovery_failed(message: &'static str) -> PlatformError {
     PlatformError::new(ErrorCode::RuntimeInvalid, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "lease_tests.rs"]
 mod tests;

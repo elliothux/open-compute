@@ -508,20 +508,20 @@ fn expected_start_identity(key: &str) -> String {
     hex::encode(hash.finalize())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod authority_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod startup_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod test_support;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod named_images_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod rollouts_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod materialization_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod snapshot_tests;

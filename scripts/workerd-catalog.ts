@@ -18,7 +18,7 @@ export async function compatibilityCatalog(
   if (
     !metadata.isFile() ||
     metadata.size > maxBinary ||
-    (metadata.mode & 0o111) === 0 ||
+    (process.platform !== "win32" && (metadata.mode & 0o111) === 0) ||
     digest(await readFile(binaryPath)) !== pin.binarySha256
   ) {
     throw new Error("prepared workerd does not match the formal pin");

@@ -4,6 +4,8 @@
 
 mod cf;
 mod cleanup;
+#[path = "../common/mod.rs"]
+mod common;
 mod directory_snapshots;
 mod exec_options;
 mod exec_options_probe;

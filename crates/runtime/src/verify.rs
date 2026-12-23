@@ -21,6 +21,8 @@ pub struct VerifiedRuntime {
     lock: RuntimeLock,
     lock_bytes: Vec<u8>,
     file: Arc<File>,
+    #[cfg(windows)]
+    executable_path: PathBuf,
     staging_lease_path: Option<PathBuf>,
     pyodide_bundle_cache_dir: Option<PathBuf>,
 }
@@ -35,6 +37,8 @@ impl Clone for VerifiedRuntime {
             lock: self.lock.clone(),
             lock_bytes: self.lock_bytes.clone(),
             file: self.file.clone(),
+            #[cfg(windows)]
+            executable_path: self.executable_path.clone(),
             staging_lease_path: self.staging_lease_path.clone(),
             pyodide_bundle_cache_dir: self.pyodide_bundle_cache_dir.clone(),
         }
@@ -138,6 +142,11 @@ impl VerifiedRuntime {
         self.file.as_ref()
     }
 
+    #[cfg(windows)]
+    pub(crate) fn executable_path(&self) -> &Path {
+        &self.executable_path
+    }
+
     pub(crate) fn pyodide_bundle_cache_dir(&self) -> Option<&Path> {
         self.pyodide_bundle_cache_dir.as_deref()
     }
@@ -153,32 +162,65 @@ impl VerifiedRuntime {
     ) -> Result<crate::process::BoundedOutput, PlatformError> {
         match &self.staging_lease_path {
             Some(path) => {
-                run_verified_fd_with_lease(
-                    self.file.as_ref(),
-                    path,
-                    args,
-                    deadline,
-                    max_stdout,
-                    redactor,
-                    stdout_file,
-                )
-                .await
+                #[cfg(unix)]
+                {
+                    run_verified_fd_with_lease(
+                        self.file.as_ref(),
+                        path,
+                        args,
+                        deadline,
+                        max_stdout,
+                        redactor,
+                        stdout_file,
+                    )
+                    .await
+                }
+                #[cfg(windows)]
+                {
+                    run_verified_fd_with_lease(
+                        self.file.as_ref(),
+                        Some(&self.executable_path),
+                        path,
+                        args,
+                        deadline,
+                        max_stdout,
+                        redactor,
+                        stdout_file,
+                    )
+                    .await
+                }
             }
             None => {
-                run_verified_fd(
-                    self.file.as_ref(),
-                    args,
-                    deadline,
-                    max_stdout,
-                    redactor,
-                    stdout_file,
-                )
-                .await
+                #[cfg(unix)]
+                {
+                    run_verified_fd(
+                        self.file.as_ref(),
+                        args,
+                        deadline,
+                        max_stdout,
+                        redactor,
+                        stdout_file,
+                    )
+                    .await
+                }
+                #[cfg(windows)]
+                {
+                    run_verified_fd(
+                        self.file.as_ref(),
+                        Some(&self.executable_path),
+                        args,
+                        deadline,
+                        max_stdout,
+                        redactor,
+                        stdout_file,
+                    )
+                    .await
+                }
             }
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_binary_sha256(mut self, value: String) -> Self {
         self.binary_sha256 = value;
         self
@@ -217,6 +259,26 @@ pub(crate) async fn verify_runtime_binary_inner(
             "runtime binary is missing or not a regular file",
         )
     })?;
+    #[cfg(windows)]
+    {
+        use std::io::{Read, Seek};
+        let mut reader = file.try_clone().map_err(|_| {
+            PlatformError::new(
+                ErrorCode::RuntimeInvalid,
+                "runtime binary is missing or not a regular file",
+            )
+        })?;
+        let mut header = vec![0u8; 4096];
+        let n = reader.read(&mut header).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::RuntimeInvalid,
+                "runtime binary header could not be read",
+            )
+        })?;
+        header.truncate(n);
+        let _ = reader.rewind();
+        crate::embedded::validate_pe_x64(&header)?;
+    }
     let binary_sha256 = target.binary_sha256.clone();
     if let Some(path) = staging_lease_path {
         crate::lease::recover_orphans(path)?;
@@ -224,27 +286,60 @@ pub(crate) async fn verify_runtime_binary_inner(
 
     let output = match staging_lease_path {
         Some(path) => {
-            run_verified_fd_with_lease(
-                &file,
-                path,
-                &[VERSION_ARG],
-                deadline,
-                VERSION_STDOUT_LIMIT,
-                redactor,
-                None,
-            )
-            .await?
+            #[cfg(unix)]
+            {
+                run_verified_fd_with_lease(
+                    &file,
+                    path,
+                    &[VERSION_ARG],
+                    deadline,
+                    VERSION_STDOUT_LIMIT,
+                    redactor,
+                    None,
+                )
+                .await?
+            }
+            #[cfg(windows)]
+            {
+                run_verified_fd_with_lease(
+                    &file,
+                    Some(binary),
+                    path,
+                    &[VERSION_ARG],
+                    deadline,
+                    VERSION_STDOUT_LIMIT,
+                    redactor,
+                    None,
+                )
+                .await?
+            }
         }
         None => {
-            run_verified_fd(
-                &file,
-                &[VERSION_ARG],
-                deadline,
-                VERSION_STDOUT_LIMIT,
-                redactor,
-                None,
-            )
-            .await?
+            #[cfg(unix)]
+            {
+                run_verified_fd(
+                    &file,
+                    &[VERSION_ARG],
+                    deadline,
+                    VERSION_STDOUT_LIMIT,
+                    redactor,
+                    None,
+                )
+                .await?
+            }
+            #[cfg(windows)]
+            {
+                run_verified_fd(
+                    &file,
+                    Some(binary),
+                    &[VERSION_ARG],
+                    deadline,
+                    VERSION_STDOUT_LIMIT,
+                    redactor,
+                    None,
+                )
+                .await?
+            }
         }
     };
     assert_reaped(output.pid)?;
@@ -295,6 +390,8 @@ pub(crate) async fn verify_runtime_binary_inner(
         lock,
         lock_bytes: lock_bytes.to_vec(),
         file: Arc::new(file),
+        #[cfg(windows)]
+        executable_path: binary.to_owned(),
         staging_lease_path: staging_lease_path.map(Path::to_path_buf),
         pyodide_bundle_cache_dir: pyodide_bundle_cache_dir.map(Path::to_path_buf),
     })

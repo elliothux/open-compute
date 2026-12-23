@@ -364,7 +364,7 @@ export async function scanOfficialPackage(
   const entries: Record<string, string> = {};
   const paths: string[] = [];
   for (const path of [...mjsFiles, ...dtsFiles]) {
-    const virtual = `${VIRTUAL_ROOT}/${relative(packageRoot, path)}`;
+    const virtual = `${VIRTUAL_ROOT}/${relative(packageRoot, path).replaceAll("\\", "/")}`;
     entries[virtual] = readFileSync(path, "utf8");
     paths.push(virtual);
   }
@@ -407,7 +407,7 @@ export async function scanOfficialPackage(
 
     const sources = new Map<string, SourceFile>();
     for (const path of [...dtsFiles, ...mjsFiles]) {
-      const module = relative(packageRoot, path);
+      const module = relative(packageRoot, path).replaceAll("\\", "/");
       const source = await project.program.getSourceFile(
         `${VIRTUAL_ROOT}/${module}`,
       );

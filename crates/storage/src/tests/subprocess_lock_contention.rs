@@ -19,7 +19,7 @@ fn subprocess_lock_contention() {
 
     let (_tmp, root) = unique_root();
     fs::create_dir_all(&root).unwrap();
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    sfs::chmod(&root, 0o700).unwrap();
     let ready = _tmp.path().join("ready");
     let stop = _tmp.path().join("stop");
     let exe = std::env::current_exe().unwrap();

@@ -50,6 +50,7 @@ hyper-util.workspace = true
 open-compute-artifacts = { path = "../artifacts" }
 open-compute-core = { path = "../core" }
 open-compute-document-parser = { path = "../document-parser" }
+open-compute-host = { path = "../host" }
 open-compute-images = { path = "../images" }
 open-compute-runtime = { path = "../runtime" }
 open-compute-search = { path = "../search" }
@@ -59,8 +60,6 @@ rayon.workspace = true
 rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-rustix = { workspace = true, features = ["alloc", "fs", "net", "process", "pty"] }
-nix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -68,6 +67,7 @@ subtle.workspace = true
 tempfile.workspace = true
 tar.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-util = { workspace = true, features = ["compat"] }
 tower = { workspace = true, features = ["util"] }
 tokenizers.workspace = true
@@ -79,6 +79,14 @@ uuid.workspace = true
 webpki-root-certs.workspace = true
 
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+rustix = { workspace = true, features = ["alloc", "fs", "net", "process", "pty"] }
+
+[target.'cfg(windows)'.dependencies]
+win-custody.workspace = true
+windows-service.workspace = true
 
 [build-dependencies]
 hex.workspace = true

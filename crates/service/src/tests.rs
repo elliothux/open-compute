@@ -40,16 +40,19 @@ use open_compute_workers::{BundleLimits, VersionPins};
 use sha2::Digest;
 use std::fs::{self, File};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as Proc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tower::ServiceExt;
 
 // SIGTERM reaches every daemon listener in a process, including other tests.
+#[cfg(unix)]
 async fn run_signal_test_in_child(test: &str) -> bool {
     const MARKER: &str = "OPEN_COMPUTE_SIGNAL_TEST_CHILD";
     if std::env::var(MARKER).as_deref() == Ok(test) {
@@ -94,12 +97,12 @@ prefix = "system/"
     let toml = format!(
         r#"
 [auth]
-deployer_auth = {{ file = "{deployer_auth}" }}
-read_only_auth = {{ file = "{read_only_auth}" }}
+deployer_auth = {{ file = '{deployer_auth}' }}
+read_only_auth = {{ file = '{read_only_auth}' }}
 
 [data]
-path = "{data_dir}"
-master_key_file = "{master_key_file}"
+path = '{data_dir}'
+master_key_file = '{master_key_file}'
 {object_storage}
 [cache]
 max_bytes = 1048576
@@ -198,6 +201,7 @@ impl SnapInit for SupervisorSnapshot {
             last_suspicion: None,
 
             ingress_socket: None,
+            ingress_endpoint: None,
         }
     }
 }
@@ -241,16 +245,18 @@ fn encode_master_key(bytes: &[u8; 32]) -> String {
 }
 
 fn write_mode(path: &Path, contents: &str, mode: u32) {
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(path)
-        .unwrap();
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(mode);
+    let mut f = options.open(path).unwrap();
     f.write_all(contents.as_bytes()).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    #[cfg(not(unix))]
+    let _ = mode;
 }
 
 fn admin_reference(file: Option<&Path>) -> SecretReference {
@@ -328,8 +334,8 @@ endpoint = "{endpoint}"
 region = "us-east-1"
 bucket = "open-compute"
 force_path_style = true
-access_key_id_file = "{ak}"
-secret_access_key_file = "{sk}"
+access_key_id_file = '{ak}'
+secret_access_key_file = '{sk}'
 verify_tls = true
 prefix = "system/"
 max_retries = 1
@@ -472,6 +478,7 @@ mod full_doctor_reports_object_storage_canary_failure_without_leaking_objects;
 
 mod run_startup_failure_matrix_releases_owned_resources;
 
+#[cfg(unix)]
 mod run_real_workerd_with_separate_admin_listener_and_maintenance_tick;
 
 mod worker_artifact_gc_skips_when_final_reference_snapshot_fails;
@@ -480,9 +487,11 @@ mod reused_old_artifact_commit_precedes_gc_reference_snapshot;
 
 mod kv_maintenance_gc_skip_checkpoint_and_corruption_isolation;
 
+#[cfg(unix)]
 mod run_real_workerd_on_merged_listener_serves_status_and_shuts_down;
 
 #[path = "instance_registry_validation_matrix.rs"]
 mod instance_registry_validation_matrix;
 
+#[cfg(unix)]
 mod queue_cron_dispatch_and_operator_controls;

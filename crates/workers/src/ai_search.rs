@@ -310,6 +310,7 @@ impl ResourceDriver for AiSearchInstanceResourceDriver<'_> {
                     resource.created_at_ms,
                 )?;
             }
+            drop(store);
             paths.publish_staging(&staging, resource.instance_id, resource.id)?;
             self.verify_live(resource)
         })();
@@ -397,6 +398,7 @@ impl ResourceDriver for AiSearchInstanceResourceDriver<'_> {
             return Err(not_ready());
         }
         store.checkpoint(true)?;
+        drop(store);
         paths.quarantine(resource.instance_id, resource.id)?;
         Ok(())
     }

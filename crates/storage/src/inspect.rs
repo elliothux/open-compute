@@ -415,6 +415,7 @@ fn inspect_error() -> PlatformError {
 }
 
 fn free_bytes(path: &Path) -> Option<u64> {
-    let stat = rustix::fs::statvfs(path).ok()?;
-    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+    open_compute_host::filesystem_space(path)
+        .ok()
+        .map(|(free, _)| free)
 }

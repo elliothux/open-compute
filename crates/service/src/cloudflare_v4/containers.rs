@@ -601,6 +601,6 @@ async fn registry_credentials(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "container_rollouts_tests.rs"]
 mod tests;

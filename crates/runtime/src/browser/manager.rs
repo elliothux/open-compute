@@ -299,6 +299,6 @@ fn unavailable() -> PlatformError {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "manager_tests.rs"]
 pub(super) mod tests;

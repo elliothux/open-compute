@@ -5,14 +5,9 @@ async fn dry_run_with_fixture_metadata() {
     let temp = TempDir::new().unwrap();
     let bin_dir = temp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    let binary_path = bin_dir.join("ocd");
+    let binary_path = bin_dir.join(binary_name());
     let current = fake_binary("0.1.0");
-    fs::write(&binary_path, &current).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&binary_path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_executable_file(&binary_path, &current);
     let receipt_path = temp.path().join("ocd/install-receipt.json");
     write_receipt(
         &receipt_path,

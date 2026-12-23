@@ -170,6 +170,8 @@ async fn p3_service_generation_exit_releases_inflight_handles_and_pins() {
         },
     )
     .await;
+    // Drop controller before harness so validator's cloned PlatformStorage closes before _temp drops.
+    drop(controller);
     harness.stop().await;
 }
 
@@ -266,11 +268,27 @@ async fn dispatch(
 }
 
 fn kill_workerd(pid: i32) {
-    let status = Command::new("kill")
-        .args(["-KILL", &pid.to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success(), "failed to SIGKILL workerd {pid}");
+    #[cfg(unix)]
+    {
+        let status = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to SIGKILL workerd {pid}");
+    }
+    #[cfg(windows)]
+    {
+        let status = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "failed to kill workerd {pid}: stdout={} stderr={}",
+            String::from_utf8_lossy(&status.stdout),
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
 }
 
 async fn wait_for(timeout: Duration, label: &str, condition: impl Fn() -> bool) {

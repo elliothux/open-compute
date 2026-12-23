@@ -15,6 +15,7 @@ use open_compute_workers::{CreateResourceOutcome, CreateResourceResult};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::sync::Arc;
 
@@ -244,12 +245,19 @@ pub(crate) async fn restore_backup(
         .join(format!("{}.d1.restore", uuid::Uuid::now_v7().hyphenated()));
     let stage_for_create = stage.clone();
     let mut file = tokio::task::spawn_blocking(move || {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(stage_for_create)
+        #[cfg(unix)]
+        {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(stage_for_create)
+        }
+        #[cfg(windows)]
+        {
+            open_compute_host::open_regular_nofollow(&stage_for_create, false, true, true)
+        }
     })
     .await
     .map_err(|_| internal())?

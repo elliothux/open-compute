@@ -10,8 +10,9 @@ async fn local_object_tree_rejects_special_leaves() {
         .ancestors()
         .take_while(|path| *path != fixture.config.path)
     {
-        fs::set_permissions(ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+        set_private_dir(ancestor);
     }
+    #[cfg(unix)]
     assert!(
         std::process::Command::new("mkfifo")
             .arg(fixture.object_file(&key))
@@ -19,6 +20,23 @@ async fn local_object_tree_rejects_special_leaves() {
             .unwrap()
             .success()
     );
+    #[cfg(windows)]
+    {
+        let junction_target = fixture
+            .config
+            .path
+            .parent()
+            .unwrap()
+            .join("junction-target");
+        fs::create_dir_all(&junction_target).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(fixture.object_file(&key))
+            .arg(&junction_target)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
     assert_eq!(
         fixture
             .backend

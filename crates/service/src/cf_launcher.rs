@@ -1,6 +1,6 @@
 //! Thin project-local Cf process launcher.
 
-use crate::auth::resolve_bearer_auth;
+use crate::auth::resolve_bearer_auth_for_scope;
 use crate::config_load::load_platform_config_from;
 use crate::instance_control::{
     CONTROL_SCHEMA_VERSION, GenerationDescriptor, probe_status, runtime_dir_for,
@@ -17,10 +17,12 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitCode};
 
 const REMOVED_ENVIRONMENT: &[&str] = &[
     "CLOUDFLARE_API_KEY",
@@ -66,8 +68,8 @@ pub struct CfLaunch {
 }
 
 impl CfLaunch {
-    /// Replace the current Unix process with the selected Cf executable.
-    pub fn exec(self, diagnostic: &mut impl Write) -> Result<(), PlatformError> {
+    /// Replace the current Unix process with Cf, or run and propagate exit status on Windows.
+    pub fn exec(self, diagnostic: &mut impl Write) -> Result<ExitCode, PlatformError> {
         writeln!(
             diagnostic,
             "CF_TARGET kind={} name={} origin={} instance_id={} cf={} certified_cf={}",
@@ -79,20 +81,53 @@ impl CfLaunch {
             self.certified_cf_version
         )
         .map_err(|_| cf_invalid("failed to write the Cf target summary"))?;
-        let mut command = Command::new("node");
-        command
-            .arg(&self.executable)
-            .current_dir(&self.cwd)
-            .args(&self.arguments);
-        apply_child_environment(&mut command, &self)?;
-        let error = command.exec();
-        let _ = error;
-        Err(cf_invalid(
-            "failed to replace the current process with project-local Cf",
-        ))
+        #[cfg(unix)]
+        {
+            let mut command = Command::new("node");
+            command
+                .arg(&self.executable)
+                .current_dir(&self.cwd)
+                .args(&self.arguments);
+            apply_child_environment(&mut command, &self)?;
+            let error = command.exec();
+            let _ = error;
+            Err(cf_invalid(
+                "failed to replace the current process with project-local Cf",
+            ))
+        }
+        #[cfg(windows)]
+        {
+            let node = resolve_windows_node()?;
+            let mut spec = open_compute_host::SpawnSpec::new(node, &self.cwd);
+            spec.arg(&self.executable).args(&self.arguments);
+            apply_windows_child_environment(&mut spec, &self)?;
+            spec.stdin(clone_std_handle(std::os::windows::io::AsHandle::as_handle(
+                &std::io::stdin(),
+            )));
+            spec.stdout(clone_std_handle(std::os::windows::io::AsHandle::as_handle(
+                &std::io::stdout(),
+            )));
+            spec.stderr(clone_std_handle(std::os::windows::io::AsHandle::as_handle(
+                &std::io::stderr(),
+            )));
+            // Run inside a kill-on-close Job Object so terminating ocd cf reaps node cf.
+            let mut tree = open_compute_host::ChildTree::spawn(spec)
+                .map_err(|_| cf_invalid("failed to start project-local Cf"))?;
+            let code = loop {
+                if let Some(done) = tree
+                    .wait(std::time::Duration::from_secs(60))
+                    .map_err(|_| cf_invalid("failed to wait for project-local Cf"))?
+                {
+                    break done
+                        .code
+                        .map_or(1u8, |value| u8::try_from(value).unwrap_or(1));
+                }
+            };
+            Ok(ExitCode::from(code))
+        }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn child_command(&self) -> Command {
         let mut command = Command::new("node");
         command
@@ -245,7 +280,8 @@ fn local_execution(
     })?;
     validate_descriptor(&descriptor, &record)?;
     let loaded = load_platform_config_from(record.config_path(), startup_cwd)?;
-    let token = resolve_bearer_auth(&loaded.config.auth.deployer_auth)?;
+    let token =
+        resolve_bearer_auth_for_scope(&loaded.config.auth.deployer_auth, record.service_scope)?;
     let server = registry.server_config(record.service_scope)?;
     Ok(ExecutionTarget {
         api_base_url: instance_api_base_url(&descriptor, server.admin_bind.is_some())?,
@@ -320,7 +356,7 @@ fn resolve_project_directory(
             }
         },
     );
-    let canonical = fs::canonicalize(candidate)
+    let canonical = crate::config_load::canonicalize_path(&candidate)
         .map_err(|_| cf_invalid("Cf project directory could not be canonicalized"))?;
     if !canonical.is_dir() {
         return Err(cf_invalid("Cf project path must be a directory"));
@@ -333,9 +369,7 @@ fn resolve_project_directory(
 /// `node_modules/.bin/cf` can be a POSIX shell shim, so node never runs it directly.
 fn resolve_project_cf(project: &Path) -> Result<(PathBuf, PathBuf), PlatformError> {
     let mut directory = project.to_path_buf();
-    let device = fs::metadata(&directory)
-        .map_err(|_| cf_invalid("Cf project directory could not be inspected"))?
-        .dev();
+    let device = dir_volume_id(&directory, "Cf project directory could not be inspected")?;
     loop {
         let modules = directory.join("node_modules");
         let manifest = modules.join("cf/package.json");
@@ -354,9 +388,8 @@ fn resolve_project_cf(project: &Path) -> Result<(PathBuf, PathBuf), PlatformErro
         let Some(parent) = directory.parent() else {
             break;
         };
-        let parent_meta = fs::metadata(parent)
-            .map_err(|_| cf_invalid("Cf parent directory could not be inspected"))?;
-        if parent_meta.dev() != device || parent == directory {
+        let parent_device = dir_volume_id(parent, "Cf parent directory could not be inspected")?;
+        if parent_device != device || parent == directory {
             break;
         }
         directory = parent.to_path_buf();
@@ -364,6 +397,22 @@ fn resolve_project_cf(project: &Path) -> Result<(PathBuf, PathBuf), PlatformErro
     Err(cf_invalid(
         "project-local Cf is missing; install Cf in the project",
     ))
+}
+
+fn dir_volume_id(path: &Path, message: &'static str) -> Result<u64, PlatformError> {
+    #[cfg(unix)]
+    {
+        fs::metadata(path)
+            .map(|meta| meta.dev())
+            .map_err(|_| cf_invalid(message))
+    }
+    #[cfg(windows)]
+    {
+        let dir = open_compute_host::open_dir_nofollow(path).map_err(|_| cf_invalid(message))?;
+        open_compute_host::file_identity(&dir)
+            .map(|(vol, _)| vol)
+            .map_err(|_| cf_invalid(message))
+    }
 }
 
 const MAX_CF_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -391,12 +440,9 @@ fn cf_package_entry(package: &Path) -> Result<PathBuf, PlatformError> {
     if manifest.name != "cf" || Path::new(&relative).is_absolute() {
         return Err(invalid());
     }
-    let root = package
-        .canonicalize()
+    let root = crate::config_load::canonicalize_path(package)
         .map_err(|_| cf_invalid("project-local Cf package could not be inspected"))?;
-    let entry = root
-        .join(&relative)
-        .canonicalize()
+    let entry = crate::config_load::canonicalize_path(&root.join(&relative))
         .map_err(|_| cf_invalid("project-local Cf entry is missing"))?;
     if !entry.starts_with(&root) {
         return Err(cf_invalid("project-local Cf entry escapes its package"));
@@ -444,6 +490,7 @@ fn detect_cf_version(executable: &Path, cwd: &Path) -> Result<String, PlatformEr
     Ok(version.to_owned())
 }
 
+#[cfg(unix)]
 fn apply_child_environment(command: &mut Command, launch: &CfLaunch) -> Result<(), PlatformError> {
     let mut paths = vec![launch.tool_directory.clone()];
     paths.extend(std::env::split_paths(
@@ -457,6 +504,75 @@ fn apply_child_environment(command: &mut Command, launch: &CfLaunch) -> Result<(
     clear_conflicting_environment(command);
     command
         .env("CLOUDFLARE_API_BASE_URL", &launch.api_base_url)
+        .env("CLOUDFLARE_API_TOKEN", launch.token.expose())
+        .env("CLOUDFLARE_ACCOUNT_ID", launch.instance_id.as_str())
+        .env("WRANGLER_LOG_SANITIZE", "true")
+        .env("CF_SEND_TELEMETRY", "false")
+        .env("DO_NOT_TRACK", "1");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn resolve_windows_node() -> Result<PathBuf, PlatformError> {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        for candidate in ["node.exe", "node"] {
+            let full = dir.join(candidate);
+            if full.is_file() {
+                return Ok(full);
+            }
+        }
+    }
+    Err(cf_invalid(
+        "Node.js 22.18 or later is required; install Node explicitly",
+    ))
+}
+
+#[cfg(windows)]
+fn clone_std_handle(
+    handle: std::os::windows::io::BorrowedHandle<'_>,
+) -> open_compute_host::ChildStdio {
+    handle
+        .try_clone_to_owned()
+        .map_or(open_compute_host::ChildStdio::Null, |owned| {
+            open_compute_host::ChildStdio::File(fs::File::from(owned))
+        })
+}
+
+#[cfg(windows)]
+fn apply_windows_child_environment(
+    spec: &mut open_compute_host::SpawnSpec,
+    launch: &CfLaunch,
+) -> Result<(), PlatformError> {
+    let is_filtered = |key: &std::ffi::OsStr| {
+        key.to_str().is_some_and(|name| {
+            name.eq_ignore_ascii_case("PATH")
+                || name.eq_ignore_ascii_case("CLOUDFLARE_API_BASE_URL")
+                || name.eq_ignore_ascii_case("CLOUDFLARE_API_TOKEN")
+                || name.eq_ignore_ascii_case("CLOUDFLARE_ACCOUNT_ID")
+                || REMOVED_ENVIRONMENT
+                    .iter()
+                    .any(|removed| name.eq_ignore_ascii_case(removed))
+        })
+    };
+    for (key, value) in std::env::vars_os() {
+        if !is_filtered(&key) {
+            spec.env(key, value);
+        }
+    }
+    let mut paths = vec![launch.tool_directory.clone()];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    spec.env(
+        "PATH",
+        std::env::join_paths(paths)
+            .map_err(|_| cf_invalid("project tool directory cannot be added to PATH"))?,
+    );
+    spec.env("CLOUDFLARE_API_BASE_URL", &launch.api_base_url)
         .env("CLOUDFLARE_API_TOKEN", launch.token.expose())
         .env("CLOUDFLARE_ACCOUNT_ID", launch.instance_id.as_str())
         .env("WRANGLER_LOG_SANITIZE", "true")
@@ -484,6 +600,6 @@ fn cf_invalid(message: &'static str) -> PlatformError {
     PlatformError::new(ErrorCode::CfInvalid, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "cf_launcher_tests.rs"]
 mod tests;

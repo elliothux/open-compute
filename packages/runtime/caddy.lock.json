@@ -26,6 +26,12 @@
       "archiveUrl": "https://github.com/elliothux/open-compute-caddy/releases/download/v2.11.9-open-compute.1/caddy-linux-x64.gz",
       "archiveSha256": "02b0d12f6107249be1313c7d9af58cc0479c1dfeaa1f144655db25611235cde8",
       "binarySha256": "5f2f614d23bcc77c820f3f30926cd28757ac3b0c0b701b381657f43f4c37bc07"
+    },
+    "windows-x64": {
+      "archiveName": "caddy-windows-x64.gz",
+      "archiveUrl": "https://github.com/elliothux/open-compute-caddy/releases/download/v2.11.9-open-compute.1/caddy-windows-x64.gz",
+      "archiveSha256": "6fd4c324157d40ba5f108c684a5bb83ace2333f8a809d0633709dc1fdd2d91ba",
+      "binarySha256": "f83c9b9d2b6431e0445a39a5519b743b4d7f704dc5c312807836328f31238ff6"
     }
   },
   "source": {

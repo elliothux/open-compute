@@ -10,14 +10,9 @@ async fn upgrade_rejects_artifact_checksum_mismatch() {
     let next = fake_binary("0.1.7");
     let tag = "v0.1.7";
     let target = host_target();
-    let filename = format!("ocd-{tag}-{target}");
+    let filename = format!("ocd-{tag}-{target}{}", binary_ext());
     let wrong_digest = "ab".repeat(32);
-    let (os, arch) = match target {
-        "darwin-arm64" => ("darwin", "arm64"),
-        "linux-x64" => ("linux", "x64"),
-        "linux-arm64" => ("linux", "arm64"),
-        _ => ("darwin", "arm64"),
-    };
+    let (os, arch) = target_os_arch(target);
     let manifest = serde_json::json!({
         "schemaVersion": 1,
         "tag": tag,

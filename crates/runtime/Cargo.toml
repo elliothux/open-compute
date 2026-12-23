@@ -7,6 +7,7 @@ homepage.workspace = true
 rust-version.workspace = true
 description = "Pinned workerd supply chain, binary verification, and static config compilation"
 publish.workspace = true
+autobins = false
 
 [features]
 default = []
@@ -14,21 +15,33 @@ test-support = ["open-compute-core/test-support", "dep:signal-hook"]
 
 [dependencies]
 base64.workspace = true
-command-fds.workspace = true
+capnp.workspace = true
 flate2.workspace = true
 futures.workspace = true
 hex.workspace = true
 open-compute-core = { path = "../core" }
+open-compute-host = { path = "../host" }
 rand.workspace = true
-rustix = { workspace = true, features = ["alloc", "process"] }
+rcgen.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-signal-hook = { workspace = true, optional = true }
+time.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 url.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+command-fds.workspace = true
+rustix = { workspace = true, features = ["alloc", "process"] }
+signal-hook = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+win-custody.workspace = true
 
 [build-dependencies]
 flate2.workspace = true
@@ -39,11 +52,13 @@ sha2.workspace = true
 [dev-dependencies]
 hex.workspace = true
 open-compute-core = { path = "../core", features = ["test-support"] }
-rustix = { workspace = true, features = ["process"] }
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["process"] }
 
 [[test]]
 name = "supervisor"

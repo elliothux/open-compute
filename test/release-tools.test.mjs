@@ -44,6 +44,7 @@ import {
   prepareWorkerd,
   sha256,
   sourceArguments,
+  targetExecutableName,
 } from "../scripts/workerd-archive.ts";
 import { createReleaseEvidence } from "./fixtures/release-evidence.mjs";
 
@@ -693,8 +694,10 @@ test("Cargo-heavy jobs opt into the pinned compiler cache and report statistics"
       [
         "coverage-shards",
         "package-other",
+        "package-windows-x64",
         "upgrade-driver",
         "package-gate-other",
+        "package-gate-windows-x64",
       ],
     ],
     [
@@ -729,7 +732,8 @@ test("recovery rebuilds the stress index without accepting failed or unknown res
     "package (macos)",
     "package (arm64)",
     "package (x64)",
-    ...["macos", "arm64", "x64"].flatMap((target) => [
+    "package (windows)",
+    ...["macos", "arm64", "x64", "windows"].flatMap((target) => [
       `package-gate (${target})`,
       `upgrade-driver (${target})`,
     ]),
@@ -826,7 +830,7 @@ test("recovery rebuilds the stress index without accepting failed or unknown res
   }
 });
 
-test("release assembly requires and describes the exact three native executables", async () => {
+test("release assembly requires and describes the exact four native executables", async () => {
   const root = await mkdtemp(join(tmpdir(), "oc-release-assembly-test-"));
   const evidenceDirectory = await mkdtemp(
     join(tmpdir(), "oc-release-evidence-test-"),
@@ -835,6 +839,7 @@ test("release assembly requires and describes the exact three native executables
     "darwin-arm64",
     "linux-arm64",
     "linux-x64",
+    "windows-x64",
   ]);
   const identity = {
     version: "1.2.3",
@@ -869,11 +874,23 @@ test("release assembly requires and describes the exact three native executables
     /schema/,
   );
   try {
+    const syntheticPeX64 = () => {
+      const buffer = Buffer.alloc(0x80 + 26);
+      buffer.writeUInt16LE(0x5a4d, 0);
+      buffer.writeUInt32LE(0x80, 0x3c);
+      buffer.writeUInt32LE(0x00004550, 0x80);
+      buffer.writeUInt16LE(0x8664, 0x84);
+      buffer.writeUInt16LE(0xf0, 0x94);
+      buffer.writeUInt16LE(0x020b, 0x98);
+      return buffer;
+    };
     for (const target of releaseTargets) {
-      const filename = `ocd-v1.2.3-${target}`;
+      const filename = targetExecutableName(`ocd-v1.2.3-${target}`, target);
       const bytes = target.startsWith("linux-")
         ? syntheticElf(["libc.so.6"], [["libc.so.6", ["GLIBC_2.34"]]])
-        : Buffer.from(`native-${target}`);
+        : target.startsWith("windows-")
+          ? syntheticPeX64()
+          : Buffer.from(`native-${target}`);
       await writeFile(join(root, filename), bytes);
       await writeFile(
         join(root, `release-report-${target}.json`),
@@ -934,7 +951,9 @@ test("release assembly requires and describes the exact three native executables
       (await readdir(root)).sort(),
       [
         "SHA256SUMS",
-        ...releaseTargets.map((target) => `ocd-v1.2.3-${target}`),
+        ...releaseTargets.map((target) =>
+          targetExecutableName(`ocd-v1.2.3-${target}`, target),
+        ),
         ...releaseTargets.map((target) => `release-report-${target}.json`),
         "release.json",
         "test-report.json",
@@ -962,14 +981,15 @@ test("release assembly requires and describes the exact three native executables
         ["darwin-arm64", undefined],
         ["linux-arm64", "2.34"],
         ["linux-x64", "2.34"],
+        ["windows-x64", undefined],
       ],
     );
     const checksums = await readFile(join(root, "SHA256SUMS"), "utf8");
-    assert.equal(checksums.trim().split("\n").length, 6);
+    assert.equal(checksums.trim().split("\n").length, 7);
     assert.match(checksums, /  release\.json$/m);
     await assert.rejects(
       assembleRelease(root, "v1.2.3", identity, sdkReport, evidenceDirectory),
-      /exact three binaries/,
+      /exact four binaries/,
     );
   } finally {
     await rm(evidenceDirectory, { recursive: true, force: true });
@@ -1367,7 +1387,7 @@ test("installation qualification is a mandatory publication dependency", async (
   );
   const recovery = await readFile(recoveryWorkflowPath, "utf8");
   assert.match(recovery, /startswith\("install-lifecycle \("\)/);
-  assert.match(recovery, /length == 21 and all\(\.conclusion == "success"\)/);
+  assert.match(recovery, /length == 24 and all\(\.conclusion == "success"\)/);
   await execFileAsync(
     "python3",
     ["-B", "-m", "unittest", "discover", "-s", "test/install-lifecycle"],
@@ -1404,6 +1424,10 @@ test("manual native qualification preserves immutable inputs and cannot publish"
   assert.deepEqual(workflow.jobs["package-linux-x64"].strategy.matrix.include, [
     { target: "linux-x64", os: "ubuntu-24.04" },
   ]);
+  assert.deepEqual(
+    workflow.jobs["package-windows-x64"].strategy.matrix.include,
+    [{ target: "windows-x64", os: "windows-2025" }],
+  );
   const installMatrices = [
     ...workflow.jobs["install-lifecycle"].strategy.matrix.include.matchAll(
       /'([\[{].*?)'/g,
@@ -1420,11 +1444,13 @@ test("manual native qualification preserves immutable inputs and cannot publish"
   for (const name of [
     "package-other",
     "package-linux-x64",
+    "package-windows-x64",
     "install-lifecycle",
     "stress",
     "upgrade-driver",
     "package-gate-other",
     "package-gate-linux-x64",
+    "package-gate-windows-x64",
   ]) {
     const job = workflow.jobs[name];
     assert.match(job.if, /always\(\) && !cancelled\(\)/);
@@ -1758,6 +1784,7 @@ test("release coverage partitions start independently and publish waits for thei
     "failfast",
     "package-linux-x64",
     "package-other",
+    "package-windows-x64",
   ]);
   for (const name of ["install-lifecycle", "stress", "assemble"])
     assert.ok(jobs[name].needs.includes("package"));
@@ -1772,6 +1799,9 @@ test("release coverage partitions start independently and publish waits for thei
   );
   assert.ok(
     jobs["package-linux-x64"].if.includes("inputs.target == 'linux-x64'"),
+  );
+  assert.ok(
+    jobs["package-windows-x64"].if.includes("inputs.target == 'windows-x64'"),
   );
 });
 
@@ -1797,7 +1827,7 @@ test("package uploads unblock qualification while native gates still block assem
     /needs.upgrade-driver.result == 'success'/,
   );
   assert.deepEqual(jobs.stress.needs, ["failfast", "package"]);
-  for (const suffix of ["other", "linux-x64"]) {
+  for (const suffix of ["other", "linux-x64", "windows-x64"]) {
     const name = `package-gate-${suffix}`;
     const gate = jobs[name];
     assert.equal(gate.needs, `package-${suffix}`);
@@ -1829,15 +1859,19 @@ test("package uploads unblock qualification while native gates still block assem
     );
     assert.ok(
       gate.steps.some((step) =>
-        step.run?.includes("./test/gate.py single-binary --jobs 1"),
+        suffix === "windows-x64"
+          ? step.run?.includes("python test/gate.py single-binary --jobs 1")
+          : step.run?.includes("./test/gate.py single-binary --jobs 1"),
       ),
     );
-    assert.equal(
-      gate.steps.find((step) =>
-        step.name?.startsWith("Exercise the packaged Dashboard"),
-      ).if,
-      "matrix.target == 'linux-arm64'",
-    );
+    if (suffix !== "windows-x64") {
+      assert.equal(
+        gate.steps.find((step) =>
+          step.name?.startsWith("Exercise the packaged Dashboard"),
+        ).if,
+        "matrix.target == 'linux-arm64'",
+      );
+    }
   }
   for (const name of ["package", "coverage", "install-lifecycle", "stress"])
     assert.ok(jobs.assemble.needs.includes(name));
@@ -1874,25 +1908,33 @@ test("package uploads unblock qualification while native gates still block assem
     );
   }
   for (const [event, target, expected] of [
-    ["push", "", ["darwin-arm64", "linux-arm64", "linux-x64"]],
+    ["push", "", ["darwin-arm64", "linux-arm64", "linux-x64", "windows-x64"]],
     ["workflow_dispatch", "linux-x64", ["linux-x64"]],
     ["workflow_dispatch", "darwin-arm64", ["darwin-arm64"]],
+    ["workflow_dispatch", "windows-x64", ["windows-x64"]],
   ]) {
     const dispatch = event === "workflow_dispatch";
     const needs = {
       failfast: { result: dispatch ? "skipped" : "success" },
       "fixture-images": { result: dispatch ? "skipped" : "success" },
       "package-other": {
-        result: dispatch && target === "linux-x64" ? "skipped" : "success",
+        result: dispatch && target !== "darwin-arm64" ? "skipped" : "success",
       },
       "package-linux-x64": {
-        result: dispatch && target === "darwin-arm64" ? "skipped" : "success",
+        result: dispatch && target !== "linux-x64" ? "skipped" : "success",
+      },
+      "package-windows-x64": {
+        result: dispatch && target !== "windows-x64" ? "skipped" : "success",
       },
       package: { result: "success" },
       "upgrade-driver": { result: "success" },
     };
     const activeTargets = [];
-    for (const name of ["package-other", "package-linux-x64"]) {
+    for (const name of [
+      "package-other",
+      "package-linux-x64",
+      "package-windows-x64",
+    ]) {
       const job = jobs[name];
       const active = evaluate(job.if, event, target, needs);
       assert.equal(active, needs[name].result === "success");
@@ -1925,8 +1967,12 @@ test("package uploads unblock qualification while native gates still block assem
         .sort(),
       expected,
     );
-    for (const name of ["package", "upgrade-driver", "install-lifecycle"])
+    for (const name of ["package", "upgrade-driver"])
       assert.equal(evaluate(jobs[name].if, event, target, needs), true);
+    assert.equal(
+      evaluate(jobs["install-lifecycle"].if, event, target, needs),
+      target !== "windows-x64",
+    );
     needs["fixture-images"].result = "failure";
     assert.equal(
       evaluate(jobs["upgrade-driver"].if, event, target, needs),
@@ -1936,7 +1982,7 @@ test("package uploads unblock qualification while native gates still block assem
     for (const name of ["stress", "coverage-shards"])
       assert.equal(
         evaluate(jobs[name].if, event, target, needs),
-        target !== "darwin-arm64",
+        !dispatch || target === "linux-x64",
       );
     needs["upgrade-driver"].result = "failure";
     assert.equal(

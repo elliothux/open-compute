@@ -32,6 +32,10 @@ pub(super) struct Actor {
     pub(super) probe_failures: u32,
     /// Next periodic liveness probe due time; set only while Running.
     pub(super) next_periodic_probe_at: Option<std::time::SystemTime>,
+    #[cfg(windows)]
+    pub(super) active_mtls: Arc<std::sync::Mutex<Option<Arc<crate::mtls::GenerationMtls>>>>,
+    #[cfg(windows)]
+    pub(super) preset_mtls: Option<Arc<crate::mtls::GenerationMtls>>,
 }
 
 impl Actor {
@@ -232,6 +236,24 @@ impl Actor {
         let compiler = self.compiler.clone();
         let runtime = self.runtime.clone();
         let startup = Duration::from_millis(self.config.startup_timeout_ms);
+        #[cfg(windows)]
+        let mtls = match &self.preset_mtls {
+            Some(existing) => existing.clone(),
+            None => match crate::mtls::GenerationMtls::generate() {
+                Ok(generated) => Arc::new(generated),
+                Err(error) => {
+                    self.permanent_fail(error.code());
+                    return;
+                }
+            },
+        };
+        #[cfg(windows)]
+        {
+            *self
+                .active_mtls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(mtls.clone());
+        }
         let task = tokio::spawn(run_attempt(
             compiler,
             startup_id,
@@ -243,6 +265,15 @@ impl Actor {
                 directory_services: self.directory_services.clone(),
                 lease_path: self.lease_path.clone(),
                 host_extension_fd,
+                #[cfg(windows)]
+                host_extension_publish: self
+                    .host_extension_broker
+                    .as_ref()
+                    .map(|registry| (registry.clone(), startup_id)),
+                #[cfg(windows)]
+                mtls,
+                #[cfg(windows)]
+                do_router_client_mtls: None,
             },
             cancel_rx,
         ));
@@ -291,6 +322,15 @@ impl Actor {
                 self.schedule_first_periodic_probe();
                 self.snap.config_digest = live.config_digest.clone();
                 self.snap.ingress_socket = Some(live.socket_path.clone());
+                #[cfg(unix)]
+                {
+                    self.snap.ingress_endpoint =
+                        Some(IngressEndpoint::Unix(live.socket_path.clone()));
+                }
+                #[cfg(windows)]
+                {
+                    self.snap.ingress_endpoint = live.ingress_endpoint.clone();
+                }
                 let pid = live.pid();
                 let pgid = live.pgid();
                 self.child = Some(*live);
@@ -320,6 +360,7 @@ impl Actor {
                 self.snap.pid = None;
                 self.snap.pgid = None;
                 self.snap.ingress_socket = None;
+                self.snap.ingress_endpoint = None;
                 if self.shutting_down {
                     self.transition(
                         SupervisorState::Stopped,
@@ -356,27 +397,53 @@ impl Actor {
             if !live.handle.leader_alive() {
                 exited = true;
             } else {
-                let mut buf = [0u8; 1024];
-                let read = if let Ok(control) = live.ensure_control() {
-                    tokio::time::timeout(Duration::from_millis(1), control.read(&mut buf)).await
-                } else {
-                    unhealthy = true;
-                    Ok(Ok(0))
-                };
-                if !unhealthy {
-                    match read {
-                        Ok(Ok(0)) => {
-                            if !live.parser.accepted() {
+                #[cfg(unix)]
+                {
+                    let mut buf = [0u8; 1024];
+                    let read = if let Ok(control) = live.ensure_control() {
+                        tokio::time::timeout(Duration::from_millis(1), control.read(&mut buf)).await
+                    } else {
+                        unhealthy = true;
+                        Ok(Ok(0))
+                    };
+                    if !unhealthy {
+                        match read {
+                            Ok(Ok(0)) => {
+                                if !live.parser.accepted() {
+                                    unhealthy = true;
+                                }
+                            }
+                            Ok(Ok(n)) => {
+                                if live.parser.push(&buf[..n]).is_err() {
+                                    unhealthy = true;
+                                }
+                            }
+                            Ok(Err(_)) => unhealthy = true,
+                            Err(_) => {}
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    while let Ok(chunk) = live.control_rx.try_recv() {
+                        match chunk {
+                            spawn::ControlChunk::Bytes(bytes) => {
+                                if live.parser.push(&bytes).is_err() {
+                                    unhealthy = true;
+                                    break;
+                                }
+                            }
+                            spawn::ControlChunk::Eof => {
+                                if !live.parser.accepted() {
+                                    unhealthy = true;
+                                }
+                                break;
+                            }
+                            spawn::ControlChunk::Error => {
                                 unhealthy = true;
+                                break;
                             }
                         }
-                        Ok(Ok(n)) => {
-                            if live.parser.push(&buf[..n]).is_err() {
-                                unhealthy = true;
-                            }
-                        }
-                        Ok(Err(_)) => unhealthy = true,
-                        Err(_) => {}
                     }
                 }
             }
@@ -481,19 +548,21 @@ impl Actor {
         if self.snap.state == SupervisorState::Stopped {
             return;
         }
-        self.transition(
-            SupervisorState::Draining,
-            ReadinessReason::Draining,
-            self.snap.pid,
-            self.snap.pgid,
-        );
-        tokio::time::sleep(Duration::from_millis(self.config.drain_timeout_ms)).await;
-        self.transition(
-            SupervisorState::Stopping,
-            ReadinessReason::Draining,
-            self.snap.pid,
-            self.snap.pgid,
-        );
+        if self.child.is_some() {
+            self.transition(
+                SupervisorState::Draining,
+                ReadinessReason::Draining,
+                self.snap.pid,
+                self.snap.pgid,
+            );
+            tokio::time::sleep(Duration::from_millis(self.config.drain_timeout_ms)).await;
+            self.transition(
+                SupervisorState::Stopping,
+                ReadinessReason::Draining,
+                self.snap.pid,
+                self.snap.pgid,
+            );
+        }
         match self.teardown_child().await {
             Ok(_) => self.transition(
                 SupervisorState::Stopped,
@@ -558,6 +627,7 @@ impl Actor {
         self.snap.pid = None;
         self.snap.pgid = None;
         self.snap.ingress_socket = None;
+        self.snap.ingress_endpoint = None;
         Ok(report)
     }
 
@@ -636,4 +706,86 @@ fn is_permanent(code: ErrorCode) -> bool {
             | ErrorCode::SchemaTooNew
             | ErrorCode::MasterKeyMismatch
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn graceful_stop_skips_drain_sleep_without_live_child() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pkg = crate::materialize_embedded_runtime(dir.path()).unwrap();
+        let lease_path = dir.path().join("verify.lease");
+        let runtime = pkg
+            .verify(Duration::from_secs(10), &Redactor::new(), &lease_path)
+            .await
+            .unwrap();
+        let config = RuntimeConfig {
+            drain_timeout_ms: 15_000,
+            ..RuntimeConfig::default()
+        };
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let digest = runtime.binary_sha256().to_owned();
+        let initial = SupervisorSnapshot::initial(clock.now(), digest.clone());
+        let (watch_tx, watch_rx) = watch::channel(initial);
+        let mut actor = Actor {
+            cmd_tx,
+            runtime,
+            compiler: Arc::new(FnCompiler(|_| {
+                let fut: Pin<
+                    Box<dyn Future<Output = Result<CompiledConfig, PlatformError>> + Send>,
+                > = Box::pin(async {
+                    Err(PlatformError::new(
+                        ErrorCode::ConfigCompileFailed,
+                        "unused compiler",
+                    ))
+                });
+                fut
+            })),
+            config,
+            clock: clock.clone(),
+            jitter: Arc::new(OsJitter),
+            cmd_rx,
+            watch_tx,
+            snap: SupervisorSnapshot {
+                state: SupervisorState::Starting,
+                reason: ReadinessReason::RuntimeStarting,
+                ..SupervisorSnapshot::initial(clock.now(), digest)
+            },
+            child: None,
+            in_flight: None,
+            budget: RestartBudget::new(),
+            consecutive_failures: 0,
+            shutting_down: false,
+            owners: OwnerRegistry::default(),
+            pending_shutdown_acks: Vec::new(),
+            diagnostics: Arc::new(std::sync::Mutex::new(None)),
+            last_report: None,
+            lease_path: None,
+            host_extension_broker: None,
+            lease_active: false,
+            recovery_failed: false,
+            external_services: Arc::from([]),
+            directory_services: Arc::from([]),
+            watchdog: Arc::new(std::sync::RwLock::new(WatchdogConfig::default())),
+            probe_flight: None,
+            probe_failures: 0,
+            next_periodic_probe_at: None,
+            #[cfg(windows)]
+            active_mtls: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(windows)]
+            preset_mtls: None,
+        };
+        let started = std::time::Instant::now();
+        actor.handle(Command::BeginDrain).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "graceful_stop without a live child slept {:?}",
+            started.elapsed()
+        );
+        assert_eq!(watch_rx.borrow().state, SupervisorState::Stopped);
+        assert_eq!(watch_rx.borrow().reason, ReadinessReason::Draining);
+    }
 }

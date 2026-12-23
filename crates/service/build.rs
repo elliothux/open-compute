@@ -10,8 +10,38 @@ use std::path::{Path, PathBuf};
 const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILES: usize = 20_000;
+const WINDOWS_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings xmlns:ws2="http://schemas.microsoft.com/SMI/2016/WindowsSettings">
+      <ws2:longPathAware>true</ws2:longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>
+"#;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    let out = PathBuf::from(env::var("OUT_DIR")?);
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        // Match the 8 MiB Linux/macOS default stack to prevent STATUS_STACK_OVERFLOW in deep paths.
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+        let manifest_path = out.join("ocd.manifest");
+        fs::write(&manifest_path, WINDOWS_MANIFEST)?;
+        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
+            manifest_path.display()
+        );
+    }
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("../..");
     let dist = root.join("apps/dashboard/dist");
     println!("cargo:rerun-if-changed={}", dist.display());
@@ -39,7 +69,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let assets_hash = hex::encode(digest.finalize());
 
-    let out = PathBuf::from(env::var("OUT_DIR")?);
     let mut source = format!(
         "pub(super) const ASSETS_SHA256: &str = {assets_hash:?};\n\
          pub(super) const FILES: &[(&str, &[u8])] = &[\n"

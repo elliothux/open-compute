@@ -1,8 +1,7 @@
 use super::*;
 
 pub(super) fn write_mode(path: &Path, bytes: &[u8], mode: u32) {
-    fs::write(path, bytes).expect("write fixture");
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("fixture mode");
+    common::write_file_mode(path, bytes, mode);
 }
 
 pub(super) struct ConfigInputs<'a> {
@@ -28,14 +27,14 @@ pub(super) fn write_config(input: &ConfigInputs<'_>) -> PathBuf {
             r#"
 [auth]
 [auth.deployer_auth]
-file = "{deployer_token}"
+file = {deployer_token}
 
 [auth.read_only_auth]
-file = "{read_only_token}"
+file = {read_only_token}
 
 [data]
-path = "{data}"
-master_key_file = "{key}"
+path = {data}
+master_key_file = {key}
 
 [storage]
 backend = "s3"
@@ -43,8 +42,8 @@ endpoint = "{endpoint}"
 region = "us-east-1"
 bucket = "open-compute"
 force_path_style = true
-access_key_id_file = "{access_key}"
-secret_access_key_file = "{secret_key}"
+access_key_id_file = {access_key}
+secret_access_key_file = {secret_key}
 prefix = "{prefix}"
 max_retries = 1
 retry_backoff_ms = 10
@@ -63,13 +62,13 @@ max_artifact_bytes = 65536
 enabled = true
 max_label_value_bytes = 64
 "#,
-            data = input.path.display(),
-            key = input.master_key.display(),
+            data = common::toml_path(input.path),
+            key = common::toml_path(input.master_key),
             endpoint = input.endpoint,
-            access_key = input.access_key.display(),
-            secret_key = input.secret_key.display(),
-            deployer_token = deployer_token.display(),
-            read_only_token = read_only_token.display(),
+            access_key = common::toml_path(input.access_key),
+            secret_key = common::toml_path(input.secret_key),
+            deployer_token = common::toml_path(&deployer_token),
+            read_only_token = common::toml_path(&read_only_token),
             prefix = input.prefix,
         ),
     )

@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(unix)]
 #[test]
 fn scoped_daemon_requires_nonroot_user() {
     if rustix::process::getuid().is_root() {

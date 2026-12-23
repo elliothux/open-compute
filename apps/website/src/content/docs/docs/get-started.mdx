@@ -3,7 +3,7 @@ title: "Get started"
 description: "Install open-compute, start one local instance, and deploy a TypeScript Worker."
 ---
 
-This path installs the current formal release, starts one local instance, and deploys a minimal Worker. Formal binaries are available for macOS on Apple silicon and Linux on ARM64 or x86-64. Linux binaries need glibc 2.34 or newer, for example RHEL, Rocky Linux or AlmaLinux 9, Ubuntu 22.04 or Debian 12; the installer stops on an older host before it downloads the binary.
+This path installs the current formal release, starts one local instance, and deploys a minimal Worker. Formal binaries are available for macOS on Apple silicon, Linux on ARM64 or x86-64, and Windows on x86-64. Linux binaries need glibc 2.34 or newer, for example RHEL, Rocky Linux or AlmaLinux 9, Ubuntu 22.04 or Debian 12; the installer stops on an older host before it downloads the binary.
 
 ## Set up with an AI coding agent
 
@@ -23,7 +23,13 @@ Install the latest formal release:
 curl -fsSL https://open-compute.dev/install.sh | sh
 ```
 
-The installer selects the matching platform binary and verifies the release checksums. It installs `ocd` below `~/.local` and stores its private receipt in `~/.open-compute/install-receipt.json`; temporary downloads stay under `~/.open-compute/tmp/`. It adds `~/.local/bin` to supported shell configuration when needed, or prints one exact `export PATH=...` command. It does not create configuration, instance data, secrets, or a service.
+On Windows x64 (PowerShell):
+
+```powershell
+irm https://open-compute.dev/install.ps1 | iex
+```
+
+The macOS/Linux installer selects the matching platform binary and verifies the release checksums. It installs `ocd` below `~/.local` and stores its private receipt in `~/.open-compute/install-receipt.json`; temporary downloads stay under `~/.open-compute/tmp/`. It adds `~/.local/bin` to supported shell configuration when needed, or prints one exact `export PATH=...` command. The Windows installer verifies `release.json`, `SHA256SUMS`, and the PE32+ x64 binary, installs `ocd.exe` under `%LOCALAPPDATA%\OpenCompute\bin`, and stores its receipt in `%LOCALAPPDATA%\OpenCompute\install-receipt.json`. Neither installer creates configuration, instance data, secrets, or a service.
 
 ## 2. Set up the platform
 

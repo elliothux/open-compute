@@ -7,7 +7,7 @@ pub(super) async fn run() {
     let root = repo_root();
     let lock = root.join("packages/runtime/workerd.lock.json");
     let assets = root.join("packages/runtime");
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = common::short_tempdir();
     let storage = Arc::new(
         PlatformStorage::bootstrap(&storage_config(&temp.path().join("data")), &SystemClock)
             .unwrap(),
@@ -18,17 +18,19 @@ pub(super) async fn run() {
         .await
         .expect("formal pinned runtime");
 
-    let source_listener =
-        bind_runtime_source(&storage.data_dir().runtime_dir().join("source.sock"))
-            .await
-            .unwrap();
-    let source_addr = source_listener.path().to_owned();
-
-    let binding_listener =
-        bind_binding_backend(&storage.data_dir().runtime_dir().join("binding.sock"))
-            .await
-            .unwrap();
-    let binding_addr = binding_listener.path().to_owned();
+    let listeners = common::TestInternalListeners::bind(storage.data_dir().runtime_dir()).await;
+    let source_listener = listeners.source_listener;
+    let binding_listener = listeners.binding_listener;
+    let external_services = listeners.external_services;
+    #[cfg(unix)]
+    let binding_addr = BackendEndpoint::Unix(binding_listener.path().to_owned());
+    #[cfg(windows)]
+    let mtls = listeners.mtls;
+    #[cfg(windows)]
+    let binding_addr = BackendEndpoint::Mtls {
+        addr: binding_listener.local_addr(),
+        client_config: callback_client_config(&mtls),
+    };
     let pins = ResourcePins::new();
     let fake = Arc::new(FakeState::default());
     let (shutdown_tx, mut source_shutdown) = tokio::sync::watch::channel(false);
@@ -96,6 +98,7 @@ pub(super) async fn run() {
             runtime.version_output(),
         )
         .unwrap();
+    #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
         WorkerdSupervisorOptions {
             runtime,
@@ -105,12 +108,23 @@ pub(super) async fn run() {
             jitter: Arc::new(OsJitter),
             lease_path: Some(storage.data_dir().runtime_dir().join("p0-3-gate.lease")),
         },
-        vec![
-            ExternalServiceAddress::unix("runtime-source", &source_addr).unwrap(),
-            ExternalServiceAddress::unix("binding-backend", &binding_addr).unwrap(),
-            ExternalServiceAddress::unix("observability-backend", &binding_addr).unwrap(),
-        ],
+        external_services,
         vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+    ));
+    #[cfg(windows)]
+    let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
+        WorkerdSupervisorOptions {
+            runtime,
+            compiler,
+            config: runtime_config(),
+            clock: Arc::new(SystemClock),
+            jitter: Arc::new(OsJitter),
+            lease_path: Some(storage.data_dir().runtime_dir().join("p0-3-gate.lease")),
+        },
+        external_services,
+        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
+        mtls,
     ));
     *supervisor_slot.lock().unwrap() = Some(supervisor.clone());
     supervisor.start();

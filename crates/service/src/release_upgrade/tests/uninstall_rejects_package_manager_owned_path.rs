@@ -3,8 +3,14 @@ use super::*;
 #[tokio::test]
 async fn uninstall_rejects_package_manager_owned_path() {
     let temp = TempDir::new().unwrap();
+    #[cfg(unix)]
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(windows)]
+    open_compute_host::set_private_dir_permissions(temp.path()).unwrap();
+    #[cfg(unix)]
     let brewish = PathBuf::from("/opt/homebrew/bin/ocd");
+    #[cfg(windows)]
+    let brewish = PathBuf::from(r"C:\Users\tester\scoop\shims\ocd.exe");
     let receipt_path = temp.path().join("receipt.json");
     write_receipt(
         &receipt_path,

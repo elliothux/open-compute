@@ -1,9 +1,11 @@
 use super::*;
 
+#[cfg(unix)]
 #[test]
 fn secure_directory_creation_restores_owner_access_under_a_restrictive_umask() {
     const ROOT_ENV: &str = "OPEN_COMPUTE_STORAGE_DIRECTORY_TEST_ROOT";
     if let Some(path) = std::env::var_os(ROOT_ENV) {
+        use std::os::unix::fs::PermissionsExt;
         let directory = PathBuf::from(path);
         sfs::create_dir_secure(&directory).unwrap();
         assert_eq!(
@@ -62,10 +64,7 @@ fn secure_directory_creation_is_shared_by_concurrent_writers() {
             writer.join().unwrap().unwrap();
         }
     });
-    assert_eq!(
-        fs::metadata(directory).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
+    sfs::assert_private_for_test(&directory, 0o700);
 }
 
 #[test]
@@ -73,7 +72,7 @@ fn filesystem_helpers_cover_secure_success_and_failure_paths() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("root");
     fs::create_dir(&root).unwrap();
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    sfs::chmod(&root, 0o700).unwrap();
 
     assert!(sfs::require_absolute(&root).is_ok());
     assert!(sfs::require_absolute(Path::new("relative")).is_err());
@@ -95,7 +94,11 @@ fn filesystem_helpers_cover_secure_success_and_failure_paths() {
 
     let loose = root.join("loose");
     fs::write(&loose, b"x").unwrap();
-    fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).unwrap();
+    }
     assert!(sfs::validate_owned_file(&loose).is_ok());
     sfs::chmod(&loose, 0o600).unwrap();
     assert!(sfs::validate_owned_file(&loose).is_ok());
@@ -103,7 +106,7 @@ fn filesystem_helpers_cover_secure_success_and_failure_paths() {
 
     let opened = sfs::open_file(&file, false, false).unwrap();
     sfs::validate_authority_fd(&opened).unwrap();
-    let directory_fd = File::open(&owned_dir).unwrap();
+    let directory_fd = open_compute_host::open_dir_nofollow(&owned_dir).unwrap();
     assert!(sfs::validate_authority_fd(&directory_fd).is_err());
     let loose_fd = File::open(&loose).unwrap();
     sfs::validate_authority_fd(&loose_fd).unwrap();

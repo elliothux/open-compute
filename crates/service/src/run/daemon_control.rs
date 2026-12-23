@@ -8,13 +8,18 @@ use open_compute_storage::PlatformStorage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -98,6 +103,8 @@ pub(crate) enum ControlRequest {
     CleanGlobalCache {
         dry_run: bool,
     },
+    /// Request global graceful shutdown of the scoped daemon (distinct from stopping one instance).
+    ShutdownDaemon,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -113,9 +120,16 @@ pub(crate) struct ControlResponse {
     pub(crate) error: Option<String>,
 }
 
+#[cfg(unix)]
 pub(crate) struct DaemonSocket {
     listener: UnixListener,
     path: PathBuf,
+}
+
+#[cfg(windows)]
+pub(crate) struct DaemonSocket {
+    listener: open_compute_host::LocalPipeListener,
+    expected_sid: String,
 }
 
 impl DaemonApi {
@@ -418,6 +432,7 @@ fn unavailable() -> PlatformError {
     )
 }
 
+#[cfg(unix)]
 impl DaemonSocket {
     pub(crate) fn bind(root: &Path) -> Result<Self, PlatformError> {
         let run = root.join("run");
@@ -469,12 +484,14 @@ impl DaemonSocket {
     }
 }
 
+#[cfg(unix)]
 impl Drop for DaemonSocket {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
 }
 
+#[cfg(unix)]
 async fn handle_connection(
     mut stream: tokio::net::UnixStream,
     api: &DaemonApi,
@@ -504,7 +521,116 @@ async fn handle_connection(
     })
     .await
     .map_err(|_| invalid("daemon control request timed out"))??;
-    let response = match serde_json::from_slice::<ControlRequest>(&bytes) {
+    let response = dispatch_request(&bytes, api).await;
+    let mut body = serde_json::to_vec(&response).map_err(|_| unavailable())?;
+    body.push(b'\n');
+    stream
+        .write_all(&body)
+        .await
+        .map_err(|_| invalid("failed to write daemon control response"))
+}
+
+#[cfg(windows)]
+impl DaemonSocket {
+    pub(crate) fn bind(root: &Path) -> Result<Self, PlatformError> {
+        let pipe_name = pipe_name_for_root(root)?;
+        let expected_sid = open_compute_host::current_user_sid()
+            .map_err(|_| invalid("daemon control owner SID is unavailable"))?;
+        let listener = open_compute_host::LocalPipeListener::bind(&pipe_name, 16)
+            .map_err(|_| invalid("failed to bind daemon control named pipe"))?;
+        Ok(Self {
+            listener,
+            expected_sid,
+        })
+    }
+
+    pub(crate) async fn serve(
+        mut self,
+        api: DaemonApi,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), PlatformError> {
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    self.listener.close();
+                    return Ok(());
+                }
+                accepted = self.listener.accept() => {
+                    let stream = accepted
+                        .map_err(|_| invalid("failed to accept daemon control connection"))?;
+                    if let Err(error) = handle_pipe_connection(stream, &self.expected_sid, &api).await {
+                        tracing::warn!(code = error.code().as_str(), "daemon control request rejected");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn handle_pipe_connection(
+    mut stream: open_compute_host::LocalPipeStream,
+    expected_sid: &str,
+    api: &DaemonApi,
+) -> Result<(), PlatformError> {
+    // Win32 ImpersonateNamedPipeClient requires reading at least 1 byte before peer_sid().
+    let bytes =
+        open_compute_host::read_line_bounded(&mut stream, 16 * 1024, Duration::from_secs(2))
+            .await
+            .map_err(|_| invalid("failed to read daemon control request"))?;
+    let peer_sid = stream
+        .peer_sid()
+        .map_err(|_| invalid("daemon control peer SID is unavailable"))?;
+    if !authorized_peer_sid(&peer_sid, expected_sid)
+        && !stream.peer_is_builtin_admin().unwrap_or(false)
+    {
+        let _ = stream.disconnect_server();
+        return Err(invalid("daemon control peer is not authorized"));
+    }
+    let response = dispatch_request(&bytes, api).await;
+    let body = serde_json::to_vec(&response).map_err(|_| unavailable())?;
+    open_compute_host::server_finish_response(stream, &body, 256 * 1024, Duration::from_secs(2))
+        .await
+        .map_err(|_| invalid("failed to write daemon control response"))
+}
+
+#[cfg(windows)]
+fn authorized_peer_sid(peer_sid: &str, expected_sid: &str) -> bool {
+    peer_sid == expected_sid || peer_sid == "S-1-5-18" || peer_sid == "S-1-5-32-544"
+}
+
+#[cfg(windows)]
+pub(crate) fn pipe_name_for_root(root: &Path) -> Result<String, PlatformError> {
+    let role = if open_compute_host::system_data_root()
+        .ok()
+        .is_some_and(|sys| same_path(&sys, root))
+    {
+        "system".to_owned()
+    } else if open_compute_host::user_data_root()
+        .ok()
+        .is_some_and(|usr| same_path(&usr, root))
+    {
+        let sid = open_compute_host::current_user_sid()
+            .map_err(|_| invalid("failed to resolve current Windows user SID"))?;
+        format!("user-{sid}")
+    } else {
+        let hash = blake3::hash(root.to_string_lossy().as_bytes()).to_hex();
+        format!("test-{}", &hash[..16])
+    };
+    open_compute_host::build_pipe_name(&role, "daemon")
+        .map_err(|_| invalid("daemon control named-pipe path is invalid"))
+}
+
+#[cfg(windows)]
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+async fn dispatch_request(bytes: &[u8], api: &DaemonApi) -> ControlResponse {
+    match serde_json::from_slice::<ControlRequest>(bytes) {
         Ok(ControlRequest::List) => match api.list() {
             Ok(instances) => ControlResponse {
                 ok: true,
@@ -531,13 +657,7 @@ async fn handle_connection(
         },
         Ok(request) => operation_response(api.command_with_report(request).await),
         Err(_) => error_response(&invalid("daemon control request is invalid")),
-    };
-    let mut body = serde_json::to_vec(&response).map_err(|_| unavailable())?;
-    body.push(b'\n');
-    stream
-        .write_all(&body)
-        .await
-        .map_err(|_| invalid("failed to write daemon control response"))
+    }
 }
 
 fn operation_response(result: Result<Option<CacheCleanReport>, PlatformError>) -> ControlResponse {
@@ -563,6 +683,7 @@ fn error_response(error: &PlatformError) -> ControlResponse {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn exchange(
     root: &Path,
     request: &ControlRequest,
@@ -608,6 +729,47 @@ pub(crate) fn exchange(
     serde_json::from_slice(&bytes).map_err(|_| invalid("daemon control response is invalid"))
 }
 
+#[cfg(windows)]
+pub(crate) fn exchange(
+    root: &Path,
+    request: &ControlRequest,
+) -> Result<ControlResponse, PlatformError> {
+    let pipe_name = pipe_name_for_root(root)?;
+    let body = serde_json::to_vec(request)
+        .map_err(|_| invalid("failed to encode daemon control request"))?;
+    let timeout = response_timeout(request);
+    let response_bytes = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| invalid("failed to create IPC runtime"))?;
+        rt.block_on(async move {
+            let stream =
+                open_compute_host::LocalPipeClient::connect(&pipe_name, Duration::from_secs(3))
+                    .await
+                    .map_err(|_| invalid("daemon is not running"))?;
+            open_compute_host::client_exchange_line(stream, &body, 256 * 1024, timeout)
+                .await
+                .map_err(|_| invalid("failed to exchange daemon control message"))
+        })
+    })
+    .join()
+    .map_err(|_| invalid("daemon control IPC thread failed"))??;
+    serde_json::from_slice(&response_bytes)
+        .map_err(|_| invalid("daemon control response is invalid"))
+}
+
+/// Request graceful global shutdown of the scoped daemon over its local control endpoint.
+#[allow(dead_code)]
+pub(crate) fn request_shutdown_daemon(root: &Path) -> Result<(), PlatformError> {
+    let response = exchange(root, &ControlRequest::ShutdownDaemon)?;
+    if response.ok {
+        Ok(())
+    } else {
+        Err(invalid("daemon rejected global shutdown request"))
+    }
+}
+
 fn response_timeout(request: &ControlRequest) -> Duration {
     match request {
         ControlRequest::CleanCache { .. } | ControlRequest::CleanGlobalCache { .. } => {
@@ -627,6 +789,6 @@ fn invalid(message: &'static str) -> PlatformError {
     PlatformError::new(ErrorCode::InstanceRegistryInvalid, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "daemon_control_tests.rs"]
 mod tests;

@@ -159,11 +159,19 @@ fn storage_config(root: &std::path::Path) -> DataConfig {
 }
 
 fn s3_config(endpoint: &str) -> open_compute_core::S3Config {
+    let (data_path, key_path) = if cfg!(windows) {
+        (r"C:\open-compute", r"C:\open-compute\keys\master.key")
+    } else {
+        (
+            "/var/lib/open-compute",
+            "/var/lib/open-compute/keys/master.key",
+        )
+    };
     PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = '{data_path}'
+master_key_file = '{key_path}'
 
 [storage]
 backend = "s3"

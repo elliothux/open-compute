@@ -26,8 +26,12 @@ function sha256(value) {
 // check, and pre-commit hooks agree on the exact bytes.
 export function prettierJson(text) {
   const formatted = spawnSync(
-    join(ROOT, "node_modules/.bin/prettier"),
-    ["--stdin-filepath", "authority.json"],
+    process.execPath,
+    [
+      join(ROOT, "node_modules/prettier/bin/prettier.cjs"),
+      "--stdin-filepath",
+      "authority.json",
+    ],
     { input: text, cwd: ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
   );
   if (formatted.error) throw formatted.error;

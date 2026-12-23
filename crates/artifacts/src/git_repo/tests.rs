@@ -315,7 +315,18 @@ fn repository_tree_helpers_copy_harden_size_and_reject_links() {
     let linked = temp.path().join("linked");
     std::fs::create_dir(&linked).unwrap();
     set_private_permissions(&linked, true).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(source.join("root.txt"), linked.join("link")).unwrap();
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(linked.join("link"))
+            .arg(source.join("nested"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
     assert!(validate_repository_tree(&linked).is_err());
     assert!(directory_size(&linked, 1024).is_err());
     assert!(harden_repository_tree(&linked).is_err());

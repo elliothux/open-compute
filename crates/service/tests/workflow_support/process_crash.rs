@@ -5,6 +5,7 @@ use super::platform_process::{Client, address, config, ready, spawn, tenant_json
 use super::*;
 use open_compute_storage::worker_repository::WorkerRepository;
 use std::fs;
+#[cfg(unix)]
 use std::process::Command;
 use std::time::Instant;
 
@@ -135,21 +136,29 @@ async fn workflow_ocd_sigkill_after_step_commit_replays_without_callback() {
             .unwrap(),
         1
     );
-    assert!(
-        Command::new("/bin/kill")
-            .args(["-TERM", &process.0.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(exit) = process.0.try_wait().unwrap() {
-            assert!(exit.success());
-            break;
+    #[cfg(unix)]
+    {
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-TERM", &process.0.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(exit) = process.0.try_wait().unwrap() {
+                assert!(exit.success());
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    #[cfg(windows)]
+    {
+        let _ = process.0.kill();
+        let _ = process.0.wait();
     }
     drop(connection);
     let reopened =

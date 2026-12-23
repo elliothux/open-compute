@@ -1,0 +1,30 @@
+[package]
+name = "open-compute-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Platform-specific host filesystem, process, identity, and local IPC primitives"
+publish.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["alloc", "fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+file-guard = { workspace = true }
+fs4 = { workspace = true }
+open-compute-win32-ipc = { path = "../win32-ipc" }
+win-custody = { workspace = true }
+winapi-util = { workspace = true }
+windows-acl = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -2,13 +2,20 @@
 
 use crate::{ErrorCode, PlatformError, containers::ContainerResources};
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path, PathBuf};
+#[cfg(not(windows))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+const WINDOWS_BROKER_PIPE_PREFIX: &str = r"\\.\pipe\open-compute-broker-";
+#[cfg(windows)]
+const WINDOWS_PIPE_MAX_CHARS: usize = 256;
 
 /// Instance admission limits and the independently operated Broker endpoint.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ContainersConfig {
-    /// Absolute private Unix socket path; never a Docker engine endpoint.
+    /// Absolute private Unix socket path or Windows Broker named pipe; never a Docker engine endpoint.
     pub broker_socket: PathBuf,
     /// Expected digest of the qualified, secret-free provider contract.
     pub provider_contract_sha256: String,
@@ -38,6 +45,7 @@ impl ContainersConfig {
 }
 
 /// Reject relative, ambiguous, or overlong Unix socket paths before bind/connect.
+#[cfg(not(windows))]
 pub fn validate_container_socket(path: &Path) -> Result<(), PlatformError> {
     if !path.is_absolute()
         || path.as_os_str().as_encoded_bytes().len() > 103
@@ -46,6 +54,36 @@ pub fn validate_container_socket(path: &Path) -> Result<(), PlatformError> {
         || path
             .components()
             .any(|part| !matches!(part, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Accept only explicit local Windows Broker named pipes (`\\.\pipe\open-compute-broker-<slug>`).
+#[cfg(windows)]
+pub fn validate_container_socket(path: &Path) -> Result<(), PlatformError> {
+    let Some(raw) = path.to_str() else {
+        return Err(invalid());
+    };
+    if raw.chars().count() > WINDOWS_PIPE_MAX_CHARS
+        || raw.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(invalid());
+    }
+    let prefix_len = WINDOWS_BROKER_PIPE_PREFIX.len();
+    if raw.len() <= prefix_len || !raw.is_char_boundary(prefix_len) {
+        return Err(invalid());
+    }
+    if !raw[..prefix_len].eq_ignore_ascii_case(WINDOWS_BROKER_PIPE_PREFIX) {
+        return Err(invalid());
+    }
+    let slug = &raw[prefix_len..];
+    let bytes = slug.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
     {
         return Err(invalid());
     }
@@ -70,10 +108,15 @@ fn invalid() -> PlatformError {
 mod tests {
     use super::*;
 
+    #[cfg(not(windows))]
+    const TEST_BROKER_SOCKET: &str = "/tmp/container-broker.sock";
+    #[cfg(windows)]
+    const TEST_BROKER_SOCKET: &str = r"\\.\pipe\open-compute-broker-prod";
+
     #[test]
     fn container_config_rejects_untrusted_endpoint_and_unbounded_policy() {
         let valid = ContainersConfig {
-            broker_socket: PathBuf::from("/tmp/container-broker.sock"),
+            broker_socket: PathBuf::from(TEST_BROKER_SOCKET),
             provider_contract_sha256: "a".repeat(64),
             max_instances: 4,
             max_snapshots: 32,
@@ -87,6 +130,7 @@ mod tests {
             },
         };
         valid.validate().unwrap();
+        #[cfg(not(windows))]
         for path in [
             "relative.sock".to_owned(),
             "/tmp/../socket".to_owned(),
@@ -95,6 +139,44 @@ mod tests {
             "/tmp/a\0b".to_owned(),
         ] {
             assert!(validate_container_socket(Path::new(&path)).is_err());
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                validate_container_socket(Path::new(r"\\.\PIPE\OPEN-COMPUTE-BROKER-Prod_1-a"))
+                    .is_ok()
+            );
+            let max_len = format!(
+                "{WINDOWS_BROKER_PIPE_PREFIX}{}",
+                "a".repeat(WINDOWS_PIPE_MAX_CHARS - WINDOWS_BROKER_PIPE_PREFIX.len())
+            );
+            assert_eq!(max_len.chars().count(), WINDOWS_PIPE_MAX_CHARS);
+            assert!(validate_container_socket(Path::new(&max_len)).is_ok());
+
+            let over_len = format!("{max_len}a");
+            for path in [
+                "relative.sock".to_owned(),
+                r"\\host\pipe\open-compute-broker-prod".to_owned(),
+                r"\\.\pipe\other".to_owned(),
+                r"\\.\pipe\docker_engine".to_owned(),
+                WINDOWS_BROKER_PIPE_PREFIX.to_owned(),
+                r"\\.\pipe\open-compute-broker-a\b".to_owned(),
+                r"\\.\pipe\open-compute-broker-a/b".to_owned(),
+                r"\\.\pipe\open-compute-broker-.".to_owned(),
+                r"\\.\pipe\open-compute-broker-..".to_owned(),
+                r"\\.\pipe\open-compute-broker--bad".to_owned(),
+                r"\\.\pipe\open-compute-broker-_bad".to_owned(),
+                "//./pipe/open-compute-broker-prod".to_owned(),
+                r"\\.\pipe\open-compute-broker-生产".to_owned(),
+                format!("{WINDOWS_BROKER_PIPE_PREFIX}prod\0"),
+                format!("{WINDOWS_BROKER_PIPE_PREFIX}prod\n"),
+                over_len,
+            ] {
+                assert!(
+                    validate_container_socket(Path::new(&path)).is_err(),
+                    "expected rejection for {path:?}"
+                );
+            }
         }
         for maximum in [0, 1_025] {
             let mut config = valid.clone();

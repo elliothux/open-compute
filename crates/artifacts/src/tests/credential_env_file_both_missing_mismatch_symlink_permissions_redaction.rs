@@ -62,7 +62,20 @@ fn credential_env_file_both_missing_mismatch_symlink_permissions_redaction() {
     write_mode(&target, "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", 0o600);
     let before = fs::read(&target).unwrap();
     let link = dir.path().join("access-link");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&target, &link).unwrap();
+    #[cfg(windows)]
+    {
+        let link_dir = dir.path().join("link-dir");
+        fs::create_dir(&link_dir).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&link_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
     cfg.access_key_id_file = Some(link);
     write_mode(&access, "AKIAEXAMPLEKEYID01", 0o600);
     assert_eq!(

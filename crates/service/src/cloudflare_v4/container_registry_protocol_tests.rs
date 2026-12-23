@@ -413,7 +413,10 @@ async fn container_registry_failed_uploads_remain_fenced_after_restart_and_expir
             "length" => std::fs::write(&spool, b"bytes outside the committed append").unwrap(),
             "symlink" => {
                 std::fs::remove_file(&spool).unwrap();
+                #[cfg(unix)]
                 std::os::unix::fs::symlink(&target, &spool).unwrap();
+                #[cfg(windows)]
+                std::os::windows::fs::symlink_file(&target, &spool).unwrap();
             }
             "stream-limit" => {
                 let limit = fixture.service.registry_request_bytes();

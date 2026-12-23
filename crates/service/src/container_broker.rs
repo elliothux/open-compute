@@ -1,4 +1,4 @@
-//! Operator-owned, Unix-only restricted Container engine Broker.
+//! Operator-owned restricted Container engine Broker.
 //!
 //! The daemon performs preflight and registers persisted leases. It never starts,
 //! supervises, or stops this independently operated process or the Docker engine.
@@ -34,6 +34,6 @@ pub async fn run_broker(
     server::run(config, shutdown).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "container_broker/tests.rs"]
 mod tests;

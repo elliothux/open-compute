@@ -11,8 +11,11 @@ use open_compute_core::{ErrorCode, PlatformError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::{File, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -33,7 +36,7 @@ pub use crate::release_http::{
 };
 
 /// Supported formal release targets.
-pub const RELEASE_TARGETS: &[&str] = &["darwin-arm64", "linux-arm64", "linux-x64"];
+pub const RELEASE_TARGETS: &[&str] = &["darwin-arm64", "linux-arm64", "linux-x64", "windows-x64"];
 
 /// Parsed `release.json` identity for one formal tag.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -114,7 +117,8 @@ impl UpgradeOptions {
                 "failed to resolve the current ocd executable path",
             )
         })?;
-        let binary_path = binary_path.canonicalize().unwrap_or(binary_path);
+        let binary_path =
+            crate::config_load::canonicalize_path(&binary_path).unwrap_or(binary_path);
         let receipt_path = receipt_path_in(InstanceRegistry::production()?.root_for(scope));
         let staging_dir = binary_path
             .parent()
@@ -148,6 +152,7 @@ pub fn host_release_target() -> Result<String, PlatformError> {
         ("macos", "aarch64") => "darwin-arm64",
         ("linux", "x86_64") => "linux-x64",
         ("linux", "aarch64") => "linux-arm64",
+        ("windows", "x86_64") => "windows-x64",
         _ => {
             return Err(PlatformError::new(
                 ErrorCode::ReleaseUnsupported,
@@ -356,9 +361,7 @@ pub async fn run_upgrade(
             "failed to create upgrade staging directory",
         )
     })?;
-    let staged = options
-        .staging_dir
-        .join(format!(".ocd-upgrade-{}", Uuid::now_v7().as_hyphenated()));
+    let staged = options.staging_dir.join(staged_binary_name(".ocd-upgrade"));
     write_staged_binary(&staged, &bytes)?;
     verify_staged_version(&staged, &manifest.version)?;
     if daemon_active {
@@ -529,17 +532,55 @@ pub fn run_uninstall(
         writeln!(out, "UNINSTALL_DRY_RUN_OK").map_err(|_| io_failed())?;
         return Ok(());
     }
+    #[cfg(windows)]
+    let mut deferred_cleanup: Option<PathBuf> = None;
     match fs::remove_file(&owned) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => {
-            return Err(PlatformError::new(
-                ErrorCode::PathInvalid,
-                "failed to remove the installed ocd binary",
-            ));
+        Ok(()) => {
+            install_receipt::remove_receipt(receipt_path)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            install_receipt::remove_receipt(receipt_path)?;
+        }
+        Err(err) => {
+            #[cfg(windows)]
+            if owned.is_file()
+                && (err.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(
+                        err.raw_os_error(),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                    ))
+            {
+                if is_current_executable(&owned) {
+                    deferred_cleanup =
+                        Some(remove_current_windows_executable(&owned, receipt_path)?);
+                } else {
+                    return Err(PlatformError::new(
+                        ErrorCode::PathInvalid,
+                        "failed to remove the installed ocd binary because it is currently running or in use; close running ocd processes and retry uninstall",
+                    ));
+                }
+            } else {
+                let _ = err;
+                return Err(uninstall_remove_failed());
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = err;
+                return Err(uninstall_remove_failed());
+            }
         }
     }
-    install_receipt::remove_receipt(receipt_path)?;
+    #[cfg(windows)]
+    if let Some(old_path) = deferred_cleanup
+        && !spawn_self_delete_helper(&old_path)
+    {
+        writeln!(
+            out,
+            "UNINSTALL_CLEANUP_PENDING {} could not be scheduled for deletion after exit; remove it manually",
+            old_path.display()
+        )
+        .map_err(|_| io_failed())?;
+    }
     if purge {
         writeln!(
             out,
@@ -680,12 +721,21 @@ fn write_staged_binary(path: &Path, bytes: &[u8]) -> Result<(), PlatformError> {
             "staging path must be absolute",
         ));
     }
+    #[cfg(unix)]
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o755)
         .open(path)
         .map_err(|_| {
+            PlatformError::new(
+                ErrorCode::PathInvalid,
+                "failed to create staged upgrade binary",
+            )
+        })?;
+    #[cfg(windows)]
+    let mut file =
+        open_compute_host::open_regular_nofollow(path, false, true, true).map_err(|_| {
             PlatformError::new(
                 ErrorCode::PathInvalid,
                 "failed to create staged upgrade binary",
@@ -704,6 +754,7 @@ fn write_staged_binary(path: &Path, bytes: &[u8]) -> Result<(), PlatformError> {
         )
     })?;
     drop(file);
+    #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|_| {
         PlatformError::new(
             ErrorCode::PathInvalid,
@@ -766,11 +817,21 @@ fn verify_staged_instance(path: &Path, config: &Path) -> Result<(), PlatformErro
 }
 
 fn sync_parent(path: &Path) {
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
+    if let Some(parent) = path.parent() {
+        #[cfg(unix)]
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        #[cfg(windows)]
+        {
+            let _ = open_compute_host::sync_dir(parent);
+        }
     }
+}
+
+fn staged_binary_name(prefix: &str) -> String {
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    format!("{prefix}-{}{ext}", Uuid::now_v7().as_hyphenated())
 }
 
 fn atomic_replace_binary(staged: &Path, destination: &Path) -> Result<(), PlatformError> {
@@ -781,14 +842,295 @@ fn atomic_replace_binary(staged: &Path, destination: &Path) -> Result<(), Platfo
             "upgrade staging directory must be on the same filesystem as the destination",
         ));
     }
-    fs::rename(staged, destination).map_err(|_| {
-        PlatformError::new(
+    #[cfg(unix)]
+    {
+        open_compute_host::atomic_replace_file(staged, destination).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::PathInvalid,
+                "failed to atomically replace the ocd binary",
+            )
+        })?;
+        sync_parent(destination);
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        replace_windows_binary(staged, destination)
+    }
+}
+
+#[cfg(windows)]
+const ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg(windows)]
+const ERROR_SHARING_VIOLATION: i32 = 32;
+#[cfg(windows)]
+const OLD_BINARY_PREFIX: &str = ".ocd-old-";
+#[cfg(windows)]
+const OLD_BINARY_SUFFIX: &str = ".exe";
+
+#[cfg(windows)]
+fn is_old_binary_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(OLD_BINARY_PREFIX) else {
+        return false;
+    };
+    let Some(uuid_part) = rest.strip_suffix(OLD_BINARY_SUFFIX) else {
+        return false;
+    };
+    Uuid::parse_str(uuid_part).is_ok()
+}
+
+#[cfg(windows)]
+fn remove_old_binary_best_effort(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if open_compute_host::is_reparse_point(&meta) || !meta.is_file() {
+        return;
+    }
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                || matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                ) => {}
+        Err(_) => {}
+    }
+}
+
+#[cfg(windows)]
+fn sweep_stale_old_binaries(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if is_old_binary_name(name_str) {
+            remove_old_binary_best_effort(&entry.path());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn replace_failed() -> PlatformError {
+    PlatformError::new(
+        ErrorCode::PathInvalid,
+        "failed to atomically replace the ocd binary",
+    )
+}
+
+#[cfg(windows)]
+fn check_not_reparse(path: &Path) -> Result<Option<fs::Metadata>, PlatformError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if open_compute_host::is_reparse_point(&meta) {
+                return Err(PlatformError::new(
+                    ErrorCode::PathInvalid,
+                    "refusing to replace a reparse point binary path",
+                ));
+            }
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(replace_failed()),
+    }
+}
+
+#[cfg(windows)]
+fn same_volume_and_regular(staged: &Path, destination: &Path) -> Result<bool, PlatformError> {
+    let parent = destination.parent().ok_or_else(replace_failed)?;
+    let _ = check_not_reparse(parent)?.ok_or_else(replace_failed)?;
+    let staged_meta = check_not_reparse(staged)?.ok_or_else(replace_failed)?;
+    if !staged_meta.is_file() {
+        return Err(replace_failed());
+    }
+    let staged_file = open_compute_host::open_regular_nofollow(staged, false, false, false)
+        .map_err(|_| replace_failed())?;
+    let parent_dir = open_compute_host::open_dir_nofollow(parent).map_err(|_| replace_failed())?;
+    let staged_vol = open_compute_host::file_identity(&staged_file)
+        .map_err(|_| replace_failed())?
+        .0;
+    let parent_vol = open_compute_host::file_identity(&parent_dir)
+        .map_err(|_| replace_failed())?
+        .0;
+    if staged_vol != parent_vol {
+        return Err(PlatformError::new(
             ErrorCode::PathInvalid,
-            "failed to atomically replace the ocd binary",
-        )
-    })?;
+            "upgrade staging directory must be on the same filesystem as the destination",
+        ));
+    }
+    let Some(dest_meta) = check_not_reparse(destination)? else {
+        return Ok(false);
+    };
+    if !dest_meta.is_file() {
+        return Err(replace_failed());
+    }
+    let dest_file = open_compute_host::open_regular_nofollow(destination, false, false, false)
+        .map_err(|_| replace_failed())?;
+    let dest_vol = open_compute_host::file_identity(&dest_file)
+        .map_err(|_| replace_failed())?
+        .0;
+    if dest_vol != staged_vol {
+        return Err(PlatformError::new(
+            ErrorCode::PathInvalid,
+            "upgrade staging directory must be on the same filesystem as the destination",
+        ));
+    }
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn replace_windows_binary(staged: &Path, destination: &Path) -> Result<(), PlatformError> {
+    let dest_exists = same_volume_and_regular(staged, destination)?;
+    let parent = destination.parent().ok_or_else(replace_failed)?;
+    sweep_stale_old_binaries(parent);
+    if !dest_exists {
+        open_compute_host::atomic_replace_file(staged, destination)
+            .map_err(|_| replace_failed())?;
+        sync_parent(destination);
+        return Ok(());
+    }
+    let old_path = parent.join(staged_binary_name(".ocd-old"));
+    // Rename-aside succeeds on NTFS even while `destination` is executing.
+    fs::rename(destination, &old_path).map_err(|_| replace_failed())?;
+    if open_compute_host::atomic_replace_file(staged, destination).is_err() {
+        // Restore the original binary, moving any unexpected occupant aside first.
+        if destination.exists() {
+            let displaced = parent.join(staged_binary_name(".ocd-old"));
+            if fs::rename(destination, &displaced).is_ok() {
+                remove_old_binary_best_effort(&displaced);
+            }
+        }
+        let _ = open_compute_host::atomic_replace_file(&old_path, destination);
+        sync_parent(destination);
+        return Err(replace_failed());
+    }
+    remove_old_binary_best_effort(&old_path);
     sync_parent(destination);
     Ok(())
+}
+
+fn uninstall_remove_failed() -> PlatformError {
+    PlatformError::new(
+        ErrorCode::PathInvalid,
+        "failed to remove the installed ocd binary",
+    )
+}
+
+#[cfg(windows)]
+fn is_current_executable(path: &Path) -> bool {
+    let Ok(current) = std::env::current_exe() else {
+        return false;
+    };
+    let current = crate::config_load::canonicalize_path(&current).unwrap_or(current);
+    let Ok(current_file) = open_compute_host::open_regular_nofollow(&current, false, false, false)
+    else {
+        return false;
+    };
+    let Ok(target_file) = open_compute_host::open_regular_nofollow(path, false, false, false)
+    else {
+        return false;
+    };
+    let Ok(current_id) = open_compute_host::file_identity(&current_file) else {
+        return false;
+    };
+    let Ok(target_id) = open_compute_host::file_identity(&target_file) else {
+        return false;
+    };
+    current_id == target_id
+}
+
+#[cfg(windows)]
+fn remove_current_windows_executable(
+    owned: &Path,
+    receipt_path: &Path,
+) -> Result<PathBuf, PlatformError> {
+    let parent = owned.parent().ok_or_else(uninstall_remove_failed)?;
+    let _ = check_not_reparse(parent)?.ok_or_else(uninstall_remove_failed)?;
+    let owned_meta = check_not_reparse(owned)?.ok_or_else(uninstall_remove_failed)?;
+    if !owned_meta.is_file() {
+        return Err(uninstall_remove_failed());
+    }
+    sweep_stale_old_binaries(parent);
+    let old_path = parent.join(staged_binary_name(".ocd-old"));
+    // Rename-aside succeeds on NTFS even while the current executable image is mapped.
+    fs::rename(owned, &old_path).map_err(|_| {
+        PlatformError::new(
+            ErrorCode::PathInvalid,
+            "failed to move the running ocd binary aside during uninstall",
+        )
+    })?;
+    if let Err(err) = install_receipt::remove_receipt(receipt_path) {
+        let _ = fs::rename(&old_path, owned);
+        sync_parent(owned);
+        return Err(err);
+    }
+    sync_parent(owned);
+    Ok(old_path)
+}
+
+#[cfg(windows)]
+fn has_forbidden_cmd_chars(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().any(|unit| {
+        unit == 0 || unit == u16::from(b'\r') || unit == u16::from(b'\n') || unit == u16::from(b'"')
+    })
+}
+
+#[cfg(windows)]
+fn resolve_system32_dir() -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("SystemRoot")?);
+    if !root.is_absolute() {
+        return None;
+    }
+    let dir = root.join("System32");
+    let _ = open_compute_host::open_dir_nofollow(&dir).ok()?;
+    Some(dir)
+}
+
+#[cfg(windows)]
+fn resolve_system32_tool(system32: &Path, name: &str) -> Option<PathBuf> {
+    let tool = system32.join(name);
+    let _ = open_compute_host::open_regular_nofollow(&tool, false, false, false).ok()?;
+    Some(tool)
+}
+
+#[cfg(windows)]
+fn spawn_self_delete_helper(old_path: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const SELF_DELETE_SCRIPT: &str = r#"/d /v:off /c for /l %i in (1,1,30) do @(del /f /q "%OCD_SELF_DELETE_PATH%" >nul 2>&1 & if exist "%OCD_SELF_DELETE_PATH%" ("%OCD_SELF_DELETE_PING%" -n 2 127.0.0.1 >nul) else (exit /b 0))"#;
+
+    let Some(system32) = resolve_system32_dir() else {
+        return false;
+    };
+    let Some(cmd_path) = resolve_system32_tool(&system32, "cmd.exe") else {
+        return false;
+    };
+    let Some(ping_path) = resolve_system32_tool(&system32, "PING.EXE") else {
+        return false;
+    };
+    if has_forbidden_cmd_chars(old_path) || has_forbidden_cmd_chars(&ping_path) {
+        return false;
+    }
+    Command::new(cmd_path)
+        .current_dir(system32)
+        .raw_arg(SELF_DELETE_SCRIPT)
+        .env("OCD_SELF_DELETE_PATH", old_path)
+        .env("OCD_SELF_DELETE_PING", ping_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .is_ok()
 }
 
 fn io_failed() -> PlatformError {

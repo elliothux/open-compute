@@ -346,11 +346,7 @@ pub(super) async fn rollback_and_restart(
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     let old_pid = supervisor.snapshot().pid.unwrap();
-    rustix::process::kill_process(
-        rustix::process::Pid::from_raw(old_pid).unwrap(),
-        rustix::process::Signal::KILL,
-    )
-    .unwrap();
+    common::force_kill_pid(u32::try_from(old_pid).unwrap());
     wait_pid_change(supervisor, old_pid, Duration::from_secs(30)).await;
     match tokio::time::timeout(Duration::from_secs(10), pending_capability).await {
         Ok(Ok(response)) => assert_ne!(

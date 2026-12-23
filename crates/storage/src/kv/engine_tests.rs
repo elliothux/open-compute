@@ -1,8 +1,6 @@
 use super::*;
 use open_compute_core::{ErrorCode, InstanceId, ResourceId};
 use serde_json::json;
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt as _;
 
 struct PausingReader {
     cursor: std::io::Cursor<Vec<u8>>,
@@ -22,7 +20,7 @@ impl Read for PausingReader {
 
 fn fixture() -> (tempfile::TempDir, KvEngine, InstanceId, ResourceId) {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+    fs::chmod(dir.path(), 0o700).unwrap();
     let account = InstanceId::generate();
     let resource = ResourceId::generate();
     let engine = KvEngine::create(
@@ -176,7 +174,7 @@ fn incremental_blob_is_atomic_and_backup_restores_as_new_identity() {
     engine.online_backup(&backup).unwrap();
     let restored_dir = dir.path().join("restored");
     std::fs::create_dir(&restored_dir).unwrap();
-    std::fs::set_permissions(&restored_dir, Permissions::from_mode(0o700)).unwrap();
+    fs::chmod(&restored_dir, 0o700).unwrap();
     let new_account = InstanceId::generate();
     let new_resource = ResourceId::generate();
     let restored = KvEngine::restore(
@@ -319,7 +317,7 @@ fn value_multi_and_list_limits_fail_without_mutating_old_value() {
 #[test]
 fn private_validation_and_sqlite_error_classification_matrix_is_stable() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+    fs::chmod(dir.path(), 0o700).unwrap();
     assert_eq!(
         KvEngine::create(
             &dir.path().join("invalid.sqlite"),
@@ -478,14 +476,18 @@ fn shared_connection_limit_evicts_idle_namespaces_and_rejects_replaced_files() {
     first
         .put("fresh", b"value", &KvPutOptions::default(), 1_004)
         .unwrap();
-    let moved = first.path.with_extension("moved");
-    std::fs::rename(&first.path, &moved).unwrap();
-    let replacement = Connection::open(&first.path).unwrap();
-    fs::chmod(&first.path, DATABASE_FILE_MODE).unwrap();
-    assert_eq!(
-        first.get("key", 1_005).unwrap_err().code(),
-        ErrorCode::KvCorrupt
-    );
-    drop(replacement);
+    // NTFS rejects renaming a file while SQLite holds it open without `FILE_SHARE_DELETE`.
+    #[cfg(unix)]
+    {
+        let moved = first.path.with_extension("moved");
+        std::fs::rename(&first.path, &moved).unwrap();
+        let replacement = Connection::open(&first.path).unwrap();
+        fs::chmod(&first.path, DATABASE_FILE_MODE).unwrap();
+        assert_eq!(
+            first.get("key", 1_005).unwrap_err().code(),
+            ErrorCode::KvCorrupt
+        );
+        drop(replacement);
+    }
     drop(first);
 }

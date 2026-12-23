@@ -5,7 +5,6 @@ use crate::ArtifactRef;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
 
 /// Verify the artifact bytes, closed OCI archive layout, and complete image graph.
 /// Reads use file offsets and do not change the caller's file cursor.
@@ -274,11 +273,30 @@ impl FileReader {
 }
 impl Read for FileReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = self.file.read_at(buffer, self.offset)?;
+        let count = read_at_preserving_cursor(&self.file, buffer, self.offset)?;
         self.offset = self
             .offset
             .checked_add(count as u64)
             .ok_or_else(|| io::Error::other("archive offset exceeds bounds"))?;
+        Ok(count)
+    }
+}
+
+fn read_at_preserving_cursor(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        open_compute_host::read_at(file, buffer, offset)
+    }
+    #[cfg(windows)]
+    {
+        // `FileExt::seek_read` advances the Windows file handle cursor, which is shared
+        // across `try_clone()` handles; save and restore it to preserve caller position.
+        let mut cursor = file;
+        let saved = cursor.stream_position()?;
+        let result = open_compute_host::read_at(file, buffer, offset);
+        let restore = cursor.seek(SeekFrom::Start(saved));
+        let count = result?;
+        restore?;
         Ok(count)
     }
 }

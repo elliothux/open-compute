@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readdir, readFile, stat } from "node:fs/promises";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { JsonRecord, PortableBinding, PortableFixture } from "./types.ts";
 
 function record(value: unknown, label: string): JsonRecord {
@@ -67,7 +67,7 @@ async function fixtureDigest(root: string): Promise<string> {
   await visit(root);
   const digest = createHash("sha256");
   for (const path of files.sort()) {
-    digest.update(relative(root, path));
+    digest.update(relative(root, path).replaceAll("\\", "/"));
     digest.update("\0");
     digest.update(await readFile(path));
   }
@@ -138,7 +138,14 @@ export async function loadPortableFixtures(
       throw new Error("portable fixture schema version is unsupported");
     const fixtureRoot = dirname(path);
     const source = resolve(fixtureRoot, string(input.source, "fixture.source"));
-    if (!source.startsWith(`${fixtureRoot}/`) || !(await stat(source)).isFile())
+    const relativeSource = relative(fixtureRoot, source);
+    if (
+      !relativeSource ||
+      relativeSource === ".." ||
+      relativeSource.startsWith(`..${sep}`) ||
+      isAbsolute(relativeSource) ||
+      !(await stat(source)).isFile()
+    )
       throw new Error("portable fixture source escapes its root");
     const observations = input.observations;
     if (!Array.isArray(observations) || !observations.length)

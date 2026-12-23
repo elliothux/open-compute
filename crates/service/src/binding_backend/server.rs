@@ -1,6 +1,7 @@
 use super::*;
 
 /// Bind the private binding backend to an private Unix socket.
+#[cfg(unix)]
 pub async fn bind_binding_backend(
     path: &std::path::Path,
 ) -> Result<crate::http::PrivateUnixListener, PlatformError> {
@@ -9,7 +10,7 @@ pub async fn bind_binding_backend(
 
 /// Serve every composed product plane on the private binding listener.
 pub async fn serve_binding_backend(
-    listener: crate::http::PrivateUnixListener,
+    listener: crate::http::InternalListener,
     storage: Arc<PlatformStorage>,
     pins: ResourcePins,
     executor: Arc<dyn KvBindingExecutor>,
@@ -50,7 +51,7 @@ pub async fn serve_binding_backend(
 
 /// Serve every product plane plus the version-scoped static-assets binding backend.
 pub async fn serve_binding_backend_with_assets(
-    listener: crate::http::PrivateUnixListener,
+    listener: crate::http::InternalListener,
     storage: Arc<PlatformStorage>,
     pins: ResourcePins,
     executor: Arc<dyn KvBindingExecutor>,
@@ -94,7 +95,7 @@ pub async fn serve_binding_backend_with_assets(
 }
 
 pub(super) async fn serve_binding_backend_inner(
-    mut listener: crate::http::PrivateUnixListener,
+    #[cfg_attr(windows, allow(unused_mut))] mut listener: crate::http::InternalListener,
     storage: Arc<PlatformStorage>,
     pins: ResourcePins,
     executor: Arc<dyn KvBindingExecutor>,
@@ -229,13 +230,20 @@ pub(super) async fn serve_binding_backend_inner(
         let _ = vectorize_task.await;
         let _ = ai_search_task.await;
     };
-    axum::serve(listener.take_listener()?, router.into_make_service())
-        .with_graceful_shutdown(managed_shutdown)
-        .await
-        .map_err(|_| {
-            PlatformError::new(
-                ErrorCode::RuntimeUnavailable,
-                "private binding backend listener failed",
-            )
-        })
+    #[cfg(unix)]
+    {
+        axum::serve(listener.take_listener()?, router.into_make_service())
+            .with_graceful_shutdown(managed_shutdown)
+            .await
+            .map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::RuntimeUnavailable,
+                    "private binding backend listener failed",
+                )
+            })
+    }
+    #[cfg(windows)]
+    {
+        listener.serve(router, managed_shutdown).await
+    }
 }

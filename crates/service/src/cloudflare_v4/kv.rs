@@ -346,6 +346,8 @@ async fn delete_namespace(
     let driver = KvResourceDriver::new(api.storage(), api.config().namespace_quota_bytes);
     let controller = ResourceController::new(api.storage(), api.pins().clone(), driver);
     let now = now_ms();
+    // Close any cached SQLite pool handles before quarantine/rename on Windows.
+    api.executor().evict_handle(record.resource.id);
     let result = controller
         .delete(
             account_id,

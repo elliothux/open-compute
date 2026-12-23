@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 pub use source_provider::AiSourceProviderConfig;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 pub use vlm::{AiVlmModelConfig, ResolvedVlmModelContract};
 
 const MAX_BACKEND_NAME_BYTES: usize = 64;
@@ -501,11 +501,8 @@ pub struct AiTokenizerArtifactConfig {
 
 impl AiTokenizerArtifactConfig {
     fn validate(&self) -> Result<(), PlatformError> {
-        if !self.path.is_absolute()
-            || self
-                .path
-                .components()
-                .any(|component| matches!(component, Component::ParentDir))
+        if super::require_absolute(&self.path, "ai.embedding_profiles.tokenizer.artifact.path")
+            .is_err()
             || self.sha256.len() != 64
             || !self
                 .sha256

@@ -8,6 +8,7 @@ pub(super) async fn run_prepared(prepared: PreparedPlatform) -> Result<(), Platf
     serve(Box::pin(composition::compose(prepared)).await?).await
 }
 
+#[cfg(unix)]
 fn spawn_instance_control(
     mut control: crate::instance_control::InstanceControl,
     mut updates: mpsc::UnboundedReceiver<crate::instance_control::GenerationDescriptor>,
@@ -26,6 +27,36 @@ fn spawn_instance_control(
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_millis(50)) => control.poll_once()?,
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(windows)]
+fn spawn_instance_control(
+    mut control: crate::instance_control::InstanceControl,
+    mut updates: mpsc::UnboundedReceiver<crate::instance_control::GenerationDescriptor>,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<Result<(), PlatformError>> {
+    tokio::spawn(async move {
+        let mut updates_open = true;
+        loop {
+            let stream = tokio::select! {
+                _ = shutdown.changed() => break,
+                update = updates.recv(), if updates_open => {
+                    if let Some(descriptor) = update {
+                        control.update_descriptor(descriptor)?;
+                    } else {
+                        updates_open = false;
+                    }
+                    continue;
+                }
+                result = control.accept_stream() => result?,
+            };
+            control.serve_stream(stream).await?;
+            if *shutdown.borrow() {
+                break;
             }
         }
         Ok(())
@@ -103,6 +134,8 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         binding_backend_addr,
         observability_backend_listener,
         observability_backend_addr,
+        #[cfg(windows)]
+        mtls,
         compiler,
         maintenance_backend,
         maintenance_object_storage,
@@ -323,6 +356,8 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         binding_backend_addr,
         observability_backend_listener,
         observability_backend_addr,
+        #[cfg(windows)]
+        mtls,
         compiler,
         store,
         package,

@@ -21,7 +21,7 @@ try {
   console.log(
     `OPEN_COMPUTE_BUILD_WORKERD_ARCHIVE=${join(destination, result.archiveName)}`,
   );
-  console.log(`OPEN_COMPUTE_TEST_WORKERD=${join(destination, "workerd")}`);
+  console.log(`OPEN_COMPUTE_TEST_WORKERD=${result.binary}`);
 } finally {
   if (!complete) await rm(destination, { recursive: true, force: true });
 }

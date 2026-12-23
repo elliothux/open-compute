@@ -40,7 +40,7 @@ async fn upgrade_rejects_equal_version_and_staged_version_mismatch() {
     assert!(err.message().contains("already installed"));
 
     // Staged binary --version does not contain the release identity.
-    let mismatched = b"#!/bin/sh\necho \"ocd 9.9.9\"\n".to_vec();
+    let mismatched = fake_binary("9.9.9");
     fixture_release(
         &http,
         &download_base,

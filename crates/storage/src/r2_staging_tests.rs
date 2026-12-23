@@ -8,7 +8,7 @@ fn creates_exclusive_canonical_files_and_cleans_stale_uploads() {
     let resource = ResourceId::generate();
     let request = uuid::Uuid::now_v7().hyphenated().to_string();
     let (path, file) = staging.create(resource, &request).unwrap();
-    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    crate::fs::assert_private_for_test(&path, 0o600);
     assert_eq!(path.file_name().unwrap(), request.as_str());
     assert_eq!(
         staging.create(resource, &request).unwrap_err().code(),
@@ -73,5 +73,3 @@ fn rejects_noncanonical_uuid_and_typed_path_kind_drift() {
         ErrorCode::PathInvalid
     );
 }
-
-use std::os::unix::fs::PermissionsExt as _;

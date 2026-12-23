@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -6,8 +6,13 @@ import {
   repositoryReleaseIdentity,
   verifyPackageArtifact,
 } from "./assemble-release.ts";
+import { checkPeX64 } from "./pe-check.ts";
 import { verifyReleaseExecutable } from "./verify-release-executable.ts";
-import { hostTarget, loadPin } from "./workerd-archive.ts";
+import {
+  hostTarget,
+  loadPin,
+  targetExecutableName,
+} from "./workerd-archive.ts";
 
 /** Verify the native package before the CI Broker can execute it. */
 export async function verifyReleasePackage(directory: string): Promise<void> {
@@ -16,8 +21,17 @@ export async function verifyReleasePackage(directory: string): Promise<void> {
   const identity = await repositoryReleaseIdentity();
   const target = hostTarget();
   await verifyPackageArtifact(directory, target, identity);
-  const binary = join(directory, `ocd-v${identity.version}-${target}`);
-  await chmod(binary, 0o555);
+  const filename = targetExecutableName(
+    `ocd-v${identity.version}-${target}`,
+    target,
+  );
+  const binary = join(directory, filename);
+  if (target === "windows-x64") {
+    checkPeX64(await readFile(binary), filename);
+  }
+  if (process.platform !== "win32") {
+    await chmod(binary, 0o555);
+  }
   const check = await mkdtemp(join(tmpdir(), "oc-package-check-"));
   try {
     if (

@@ -12,7 +12,7 @@ async fn binding_and_flags_are_frozen_and_corrupt_authority_cannot_restore() {
     let evidence = recovery::Evidence(Some(
         tempfile::Builder::new()
             .prefix("bindings-")
-            .tempdir_in(fs::canonicalize(base).unwrap())
+            .tempdir_in(std::path::absolute(base).unwrap())
             .unwrap(),
     ));
     let config = storage_config(&evidence.0.as_ref().unwrap().path().join("data"));

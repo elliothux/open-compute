@@ -2,6 +2,7 @@
 
 use super::*;
 use std::io::{BufRead as _, Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -96,5 +97,11 @@ fn kill_at_boundary(root: &Path, definition: WorkflowId, cut: &str, child_test: 
         matches!(reached, Ok(true)),
         "checkpoint {cut}: {reached:?}; {status}"
     );
+    #[cfg(unix)]
     assert_eq!(status.signal(), Some(9), "{cut}");
+    #[cfg(windows)]
+    assert!(
+        !status.success() && status.code().is_some_and(|code| code != 0),
+        "{cut}: {status}"
+    );
 }

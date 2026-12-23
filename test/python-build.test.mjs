@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import {
   access,
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -36,14 +37,66 @@ async function project() {
   return dir;
 }
 
+let windowsLauncherPromise;
+async function windowsLauncher() {
+  if (!windowsLauncherPromise) {
+    windowsLauncherPromise = (async () => {
+      const parent = join(repository, ".temp/python-build-tests");
+      await mkdir(parent, { recursive: true });
+      const dir = await mkdtemp(join(parent, "launcher-"));
+      const source = join(dir, "launcher.cs");
+      const exe = join(dir, "launcher.exe");
+      const csc = join(
+        process.env.SystemRoot ?? "C:\\Windows",
+        "Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe",
+      );
+      await writeFile(
+        source,
+        `using System;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Text;
+class Program {
+  static string Quote(string arg) {
+    if (arg.Length > 0 && arg.IndexOfAny(new char[] { ' ', '\\t', '"' }) == -1) return arg;
+    var sb = new StringBuilder("\\"");
+    int bs = 0;
+    foreach (char c in arg) {
+      if (c == '\\\\') bs++;
+      else if (c == '"') { sb.Append('\\\\', bs * 2 + 1).Append('"'); bs = 0; }
+      else { sb.Append('\\\\', bs).Append(c); bs = 0; }
+    }
+    sb.Append('\\\\', bs * 2).Append('"');
+    return sb.ToString();
+  }
+  static int Main(string[] args) {
+    string self = Assembly.GetExecutingAssembly().Location;
+    string script = Path.ChangeExtension(self, ".cjs");
+    var psi = new ProcessStartInfo(${JSON.stringify(process.execPath)});
+    var sb = new StringBuilder(Quote(script));
+    foreach (string a in args) sb.Append(' ').Append(Quote(a));
+    psi.Arguments = sb.ToString();
+    psi.UseShellExecute = false;
+    var p = Process.Start(psi);
+    p.WaitForExit();
+    return p.ExitCode;
+  }
+}
+`,
+      );
+      await execute(csc, ["/nologo", `/out:${exe}`, source]);
+      return exe;
+    })();
+  }
+  return windowsLauncherPromise;
+}
+
 async function fakeTool(dir, fail = "") {
   const bin = join(dir, ".venv/bin");
   await mkdir(bin, { recursive: true });
   await writeFile(join(bin, "package.json"), '{"type":"commonjs"}\n');
-  await writeFile(
-    join(bin, "pywrangler"),
-    `#!${process.execPath}
-const fs = require("node:fs");
+  const script = `const fs = require("node:fs");
 const args = process.argv.slice(2);
 fs.appendFileSync("calls.jsonl", JSON.stringify(args) + "\\n");
 if (args[0] === "sync") {
@@ -56,9 +109,16 @@ if (args[0] === "sync") {
   fs.writeFileSync(".cloudflare/output/v1/config.json", "{}");
 } else process.exit(98); // Reject version probes and every deployment command.
 if (args[0] === ${JSON.stringify(fail)}) process.exit(23);
-`,
-    { mode: 0o700 },
-  );
+`;
+  if (process.platform === "win32") {
+    const exePath = join(bin, "pywrangler.exe");
+    await writeFile(join(bin, "pywrangler.cjs"), script);
+    await copyFile(await windowsLauncher(), exePath);
+    return exePath;
+  }
+  await writeFile(join(bin, "pywrangler"), `#!${process.execPath}\n${script}`, {
+    mode: 0o700,
+  });
   return join(bin, "pywrangler");
 }
 

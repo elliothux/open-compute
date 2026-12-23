@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   chmod,
   mkdir,
@@ -11,16 +12,52 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const repository = fileURLToPath(new URL("../", import.meta.url));
 const script = join(repository, "scripts/prepare-browser.ts");
 
+function pythonCommand() {
+  for (const candidate of ["python3", "python"]) {
+    const probe = spawnSync(candidate, ["-c", ""], {
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    if (!probe.error && probe.status === 0) return candidate;
+  }
+  return "python3";
+}
+
+function bashCommand() {
+  if (process.platform === "win32") {
+    const gitBash = "C:\\Program Files\\Git\\bin\\bash.exe";
+    if (existsSync(gitBash)) return gitBash;
+  }
+  return "bash";
+}
+
+function buildWindowsBrowserFixture(outputPath) {
+  const csc = join(
+    process.env.SystemRoot ?? "C:\\Windows",
+    "Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe",
+  );
+  const sourcePath = `${outputPath}.cs`;
+  const compile = spawnSync(
+    csc,
+    ["/nologo", `/out:${outputPath}`, sourcePath],
+    {
+      encoding: "utf8",
+      timeout: 15_000,
+    },
+  );
+  return { compile };
+}
+
 test("CI browser AppArmor authorization and always cleanup preserve failure propagation", async () => {
   const checks = spawnSync(
-    "python3",
+    pythonCommand(),
     [
       "-I",
       "-B",
@@ -81,27 +118,66 @@ test("browser preparation retains bounded stderr and precise early-exit evidence
   const retained = [];
   let passed = false;
   try {
-    for (const [name, program, expected] of [
-      [
-        "exit",
-        `#!${process.execPath}\n// \0inspector.html\0\nprocess.stderr.write("x".repeat(20000) + "native failure"); process.exit(23);\n`,
-        { exitCode: 23, signal: null, spawnError: null },
-      ],
-      [
-        "signal",
-        `#!${process.execPath}\n// \0inspector.html\0\nprocess.kill(process.pid, "SIGTERM");\n`,
-        { exitCode: null, signal: "SIGTERM", spawnError: null },
-      ],
-      [
-        "spawn",
-        "#!/nonexistent/browser-interpreter\n# \0inspector.html\0\n",
-        { exitCode: null, signal: null, spawnError: "ENOENT" },
-      ],
-    ]) {
+    const cases =
+      process.platform === "win32"
+        ? [
+            [
+              "exit",
+              `using System; class Program { static int Main() { Console.Error.Write(new string('x', 20000) + "native failure"); return 23; } }\n`,
+              { exitCode: 23, signal: null, spawnError: null },
+            ],
+            [
+              "signal",
+              `using System; using System.Diagnostics; class Program { static int Main() { var p = Process.Start(new ProcessStartInfo(${JSON.stringify(process.execPath)}, "-e \\"process.kill(process.pid, 'SIGTERM')\\"") { UseShellExecute = false }); p.WaitForExit(); return p.ExitCode; } }\n`,
+              { exitCode: 1, signal: null, spawnError: null },
+            ],
+            [
+              "spawn",
+              "#!/nonexistent/browser-interpreter\n# \0inspector.html\0\n",
+              { exitCode: null, signal: null, spawnError: "ENOENT" },
+            ],
+          ]
+        : [
+            [
+              "exit",
+              `#!${process.execPath}\n// \0inspector.html\0\nprocess.stderr.write("x".repeat(20000) + "native failure"); process.exit(23);\n`,
+              { exitCode: 23, signal: null, spawnError: null },
+            ],
+            [
+              "signal",
+              `#!${process.execPath}\n// \0inspector.html\0\nprocess.kill(process.pid, "SIGTERM");\n`,
+              { exitCode: null, signal: "SIGTERM", spawnError: null },
+            ],
+            [
+              "spawn",
+              "#!/nonexistent/browser-interpreter\n# \0inspector.html\0\n",
+              { exitCode: null, signal: null, spawnError: "ENOENT" },
+            ],
+          ];
+    for (const [name, program, expected] of cases) {
       const input = join(root, name);
       await mkdir(input);
-      const source = join(input, "chrome-headless-shell");
-      await writeFile(source, program, { mode: 0o700 });
+      const source = join(
+        input,
+        process.platform === "win32" && name !== "spawn"
+          ? "chrome-headless-shell.exe"
+          : "chrome-headless-shell",
+      );
+      if (process.platform === "win32" && name !== "spawn") {
+        await writeFile(`${source}.cs`, program);
+        const { compile } = buildWindowsBrowserFixture(source);
+        assert.equal(compile.error, undefined);
+        assert.equal(compile.status, 0, compile.stdout + compile.stderr);
+        const exeBytes = Buffer.concat([
+          await readFile(source),
+          Buffer.from("\0inspector.html\0"),
+        ]);
+        await writeFile(source, exeBytes);
+        await rm(`${source}.cs`);
+      } else {
+        await writeFile(source, program, { mode: 0o700 });
+      }
+      const sourceBytes = await readFile(source);
       const result = spawnSync(
         process.execPath,
         [script, "--source", source, "--dest", join(root, `prepared-${name}`)],
@@ -122,21 +198,22 @@ test("browser preparation retains bounded stderr and precise early-exit evidence
       assert.equal(report.readinessFailure, "process-exited");
       assert.equal(
         report.binarySha256,
-        createHash("sha256").update(program).digest("hex"),
+        createHash("sha256").update(sourceBytes).digest("hex"),
       );
       for (const [key, value] of Object.entries(expected))
         assert.equal(report[key], value);
       const stderr = await readFile(join(evidence, "stderr.log"), "utf8");
       assert.ok(stderr.length <= 16384);
-      for (const name of ["result.json", "stderr.log"])
-        assert.equal((await stat(join(evidence, name))).mode & 0o777, 0o600);
+      if (process.platform !== "win32") {
+        for (const name of ["result.json", "stderr.log"])
+          assert.equal((await stat(join(evidence, name))).mode & 0o777, 0o600);
+      }
       if (name === "exit") assert.ok(stderr.endsWith("native failure"));
       else assert.equal(stderr, "");
     }
-    const workflow = await readFile(
-      join(repository, ".github/workflows/release.yml"),
-      "utf8",
-    );
+    const workflow = (
+      await readFile(join(repository, ".github/workflows/release.yml"), "utf8")
+    ).replaceAll("\r\n", "\n");
     for (const job of ["coverage-shards"]) {
       const body = workflow
         .split(`\n  ${job}:\n`)[1]
@@ -192,15 +269,18 @@ test("browser preparation rejects unsafe inputs and never overwrites an installa
     assert.equal(prefixed.error, undefined);
     assert.match(prefixed.stderr, /destination already exists/);
     assert.equal(await readFile(sentinel, "utf8"), "existing installation");
-    await chmod(source, 0o777);
-    let result = spawnSync(
-      process.execPath,
-      [script, "--source", source, "--dest", join(root, "unsafe")],
-      { cwd: repository, encoding: "utf8", timeout: 10_000 },
-    );
-    assert.equal(result.error, undefined);
-    assert.match(result.stderr, /unsafe browser executable/);
-    await chmod(source, 0o700);
+    let result;
+    if (process.platform !== "win32") {
+      await chmod(source, 0o777);
+      result = spawnSync(
+        process.execPath,
+        [script, "--source", source, "--dest", join(root, "unsafe")],
+        { cwd: repository, encoding: "utf8", timeout: 10_000 },
+      );
+      assert.equal(result.error, undefined);
+      assert.match(result.stderr, /unsafe browser executable/);
+      await chmod(source, 0o700);
+    }
     const alias = join(root, "alias");
     await symlink(source, alias);
     result = spawnSync(
@@ -222,10 +302,12 @@ test("CI browser preparation verifies the archive before invoking the native pre
   const root = await mkdtemp(join(purpose, "ci-"));
   let passed = false;
   try {
-    const action = await readFile(
-      join(repository, ".github/actions/setup-open-compute/action.yml"),
-      "utf8",
-    );
+    const action = (
+      await readFile(
+        join(repository, ".github/actions/setup-open-compute/action.yml"),
+        "utf8",
+      )
+    ).replaceAll("\r\n", "\n");
     const body = action
       .split("- name: Download and verify chrome-headless-shell fixture")[1]
       .split("run: |\n")[1]
@@ -258,6 +340,11 @@ test("CI browser preparation verifies the archive before invoking the native pre
         },
       }),
     );
+    const bash = bashCommand();
+    const hasTool = (name) =>
+      spawnSync(bash, ["-c", `command -v ${name}`], {
+        encoding: "utf8",
+      }).status === 0;
     const commands = {
       uname:
         'if [ "$1" = -s ]; then echo "$FIXTURE_OS"; else echo "$FIXTURE_ARCH"; fi',
@@ -267,6 +354,26 @@ test("CI browser preparation verifies the archive before invoking the native pre
       python3:
         'test "$#" = 3 && test "$1" = scripts/ci-browser-apparmor.py && test "$2" = allow; printf "%s" "$3" > "$PWD/policy-check"; if [ "$FIXTURE_OS" = Linux ]; then echo "OPEN_COMPUTE_CI_BROWSER_APPARMOR_EXECUTABLE=$3"; fi',
       bun: 'test "$1" = scripts/prepare-browser.ts && test -f "$3" && test "$4" = --dest && test "$(cat "$PWD/policy-check")" = "$5/chrome-headless-shell" && echo "OPEN_COMPUTE_TEST_BROWSER=$5/chrome-headless-shell"',
+      ...(hasTool("jq")
+        ? {}
+        : {
+            jq: `node -e '
+const fs = require("node:fs");
+const [target, query, file] = process.argv.slice(1);
+const data = JSON.parse(fs.readFileSync(file, "utf8"));
+const field = query.match(/^\\.targets\\[\\$target\\]\\.([a-z0-9]+)$/)?.[1];
+if (!field) process.exit(2);
+const value = data.targets?.[target]?.[field];
+if (value === undefined) process.exit(1);
+console.log(value);
+' "$4" "$5" "$6"`,
+          }),
+      ...(hasTool("shasum")
+        ? {}
+        : {
+            shasum:
+              'test "$1" = -a && test "$2" = 256 && shift 2 && exec sha256sum "$@"',
+          }),
     };
     for (const [name, command] of Object.entries(commands))
       await writeFile(
@@ -278,19 +385,23 @@ test("CI browser preparation verifies the archive before invoking the native pre
       );
     const environment = join(root, "environment");
     const run = (os, arch, platform) =>
-      spawnSync("bash", ["-c", body], {
-        cwd: root,
-        env: {
-          ...process.env,
-          PATH: `${join(root, "bin")}:${process.env.PATH}`,
-          GITHUB_ENV: environment,
-          FIXTURE_OS: os,
-          FIXTURE_ARCH: arch,
-          FIXTURE_PLATFORM: platform,
+      spawnSync(
+        bashCommand(),
+        ["-c", `export PATH="$PWD/bin:$PATH"\n${body}`],
+        {
+          cwd: root,
+          env: {
+            ...process.env,
+            PATH: `${join(root, "bin")}${delimiter}${process.env.PATH}`,
+            GITHUB_ENV: environment,
+            FIXTURE_OS: os,
+            FIXTURE_ARCH: arch,
+            FIXTURE_PLATFORM: platform,
+          },
+          encoding: "utf8",
+          timeout: 10_000,
         },
-        encoding: "utf8",
-        timeout: 10_000,
-      });
+      );
     const unsupported = run("Darwin", "x86_64", "mac-x64");
     assert.equal(unsupported.error, undefined);
     assert.equal(unsupported.status, 1);

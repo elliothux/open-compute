@@ -458,7 +458,7 @@ fn write_project(project: &Path, account_id: &str) {
             "cf":catalog["cf"], "vite":catalog["vite"], "@cloudflare/vite-plugin":catalog["@cloudflare/vite-plugin"]
         }
     }).to_string()).unwrap();
-    std::os::unix::fs::symlink(root.join("node_modules"), project.join("node_modules")).unwrap();
+    common::link_dir(&root.join("node_modules"), &project.join("node_modules"));
     std::fs::write(project.join("vite.config.ts"), "import {cloudflare} from '@cloudflare/vite-plugin'; export default {plugins:[cloudflare({types:{generate:false}})]};").unwrap();
     std::fs::create_dir(project.join("xdg")).unwrap();
     let mut bindings = serde_json::Map::new();

@@ -13,12 +13,32 @@ pub(super) struct BoundPlatform {
     pub(super) images: Arc<ImageBindingService>,
     pub(super) browser: Option<Arc<crate::browser::BrowserService>>,
     pub(super) document_parser: Arc<DocumentParserBindingService>,
+    #[cfg(unix)]
     pub(super) runtime_source_listener: http::PrivateUnixListener,
+    #[cfg(unix)]
     pub(super) runtime_source_addr: std::path::PathBuf,
+    #[cfg(unix)]
     pub(super) binding_backend_listener: http::PrivateUnixListener,
+    #[cfg(unix)]
     pub(super) binding_backend_addr: std::path::PathBuf,
+    #[cfg(unix)]
     pub(super) observability_backend_listener: http::PrivateUnixListener,
+    #[cfg(unix)]
     pub(super) observability_backend_addr: std::path::PathBuf,
+    #[cfg(windows)]
+    pub(super) runtime_source_listener: http::LoopbackMtlsListener,
+    #[cfg(windows)]
+    pub(super) runtime_source_addr: SocketAddr,
+    #[cfg(windows)]
+    pub(super) binding_backend_listener: http::LoopbackMtlsListener,
+    #[cfg(windows)]
+    pub(super) binding_backend_addr: SocketAddr,
+    #[cfg(windows)]
+    pub(super) observability_backend_listener: http::LoopbackMtlsListener,
+    #[cfg(windows)]
+    pub(super) observability_backend_addr: SocketAddr,
+    #[cfg(windows)]
+    pub(super) mtls: Arc<open_compute_runtime::mtls::GenerationMtls>,
     pub(super) compiler: StaticConfigCompiler,
     pub(super) store: ArtifactStore,
     pub(super) package: open_compute_runtime::RuntimePackage,
@@ -71,6 +91,8 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         binding_backend_addr,
         observability_backend_listener,
         observability_backend_addr,
+        #[cfg(windows)]
+        mtls,
         compiler,
         store,
         package,
@@ -129,11 +151,11 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
             package,
             runtime_config: loaded.config.runtime.clone(),
             durable_objects: loaded.config.durable_objects.clone(),
-            services: [
-                ExternalServiceAddress::unix("runtime-source", &runtime_source_addr)?,
-                ExternalServiceAddress::unix("binding-backend", &binding_backend_addr)?,
-                ExternalServiceAddress::unix("observability-backend", &observability_backend_addr)?,
-            ],
+            services: callback_services(
+                &runtime_source_addr,
+                &binding_backend_addr,
+                &observability_backend_addr,
+            )?,
             broker: host_extension_broker.clone(),
             serial: tokio::sync::Mutex::new(()),
         },
@@ -217,6 +239,7 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
     let broker = host_extension_broker.clone();
     let broker_shutdown = shutdown_rx.clone();
     let host_extension_broker_task = tokio::spawn(async move { broker.run(broker_shutdown).await });
+    #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new_with_host_extension_broker(
         WorkerdSupervisorOptions {
             runtime,
@@ -226,21 +249,53 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
             jitter: Arc::new(OsJitter),
             lease_path: Some(runtime_lease_path),
         },
-        vec![
-            ExternalServiceAddress::unix("runtime-source", &runtime_source_addr)?,
-            ExternalServiceAddress::unix("binding-backend", &binding_backend_addr)?,
-            ExternalServiceAddress::unix("observability-backend", &observability_backend_addr)?,
-        ],
+        callback_services(
+            &runtime_source_addr,
+            &binding_backend_addr,
+            &observability_backend_addr,
+        )?
+        .to_vec(),
         vec![DirectoryServicePath::local(
             "do-storage",
             &durable_object_storage,
         )?],
         host_extension_socket_registry,
     ));
+    #[cfg(windows)]
+    let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
+        WorkerdSupervisorOptions {
+            runtime,
+            compiler,
+            config: loaded.config.runtime.clone(),
+            clock: Arc::new(SystemClock),
+            jitter: Arc::new(OsJitter),
+            lease_path: Some(runtime_lease_path),
+        },
+        callback_services(
+            &runtime_source_addr,
+            &binding_backend_addr,
+            &observability_backend_addr,
+        )?
+        .to_vec(),
+        vec![DirectoryServicePath::local(
+            "do-storage",
+            &durable_object_storage,
+        )?],
+        Some(host_extension_socket_registry),
+        mtls,
+    ));
     *supervisor_handle
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(supervisor.clone());
-    supervisor.start();
+    let daemon_shutdown = opts.shutdown.clone().ok_or_else(|| {
+        PlatformError::new(
+            ErrorCode::ConfigInvalid,
+            "instance shutdown channel is missing",
+        )
+    })?;
+    if !*daemon_shutdown.borrow() {
+        supervisor.start();
+    }
     record(&opts, "supervisor");
     metrics.inc_start(StartResult::Success, StartStage::Supervisor);
     let scheduler_task = Some(tokio::spawn(async move {
@@ -263,12 +318,6 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         daemon_status,
     });
 
-    let daemon_shutdown = opts.shutdown.clone().ok_or_else(|| {
-        PlatformError::new(
-            ErrorCode::ConfigInvalid,
-            "instance shutdown channel is missing",
-        )
-    })?;
     let run_err = wait_instance_and_servers(
         &health,
         &supervisor,
@@ -450,4 +499,42 @@ fn artifact_api(
 ) -> Result<Arc<crate::artifact_api::ArtifactApiState>, PlatformError> {
     crate::artifact_api::ArtifactApiState::new(Arc::clone(storage), config.clone(), requests)
         .map(Arc::new)
+}
+
+#[cfg(unix)]
+fn callback_services(
+    runtime_source_addr: &std::path::Path,
+    binding_backend_addr: &std::path::Path,
+    observability_backend_addr: &std::path::Path,
+) -> Result<[ExternalServiceAddress; 3], PlatformError> {
+    Ok([
+        ExternalServiceAddress::unix("runtime-source", runtime_source_addr)?,
+        ExternalServiceAddress::unix("binding-backend", binding_backend_addr)?,
+        ExternalServiceAddress::unix("observability-backend", observability_backend_addr)?,
+    ])
+}
+
+#[cfg(windows)]
+fn callback_services(
+    runtime_source_addr: &SocketAddr,
+    binding_backend_addr: &SocketAddr,
+    observability_backend_addr: &SocketAddr,
+) -> Result<[ExternalServiceAddress; 3], PlatformError> {
+    Ok([
+        ExternalServiceAddress::loopback_https(
+            "runtime-source",
+            *runtime_source_addr,
+            open_compute_runtime::mtls::RUNTIME_SOURCE_DNS_SAN,
+        )?,
+        ExternalServiceAddress::loopback_https(
+            "binding-backend",
+            *binding_backend_addr,
+            open_compute_runtime::mtls::BINDING_BACKEND_DNS_SAN,
+        )?,
+        ExternalServiceAddress::loopback_https(
+            "observability-backend",
+            *observability_backend_addr,
+            open_compute_runtime::mtls::OBSERVABILITY_BACKEND_DNS_SAN,
+        )?,
+    ])
 }

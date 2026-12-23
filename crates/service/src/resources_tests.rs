@@ -34,8 +34,13 @@ fn embedded_resources_list_current_runbooks_and_report_output_failures() {
         write_licenses(&mut RejectWrites).unwrap_err().code(),
         ErrorCode::ConfigInvalid
     );
+    let sample_dir = if cfg!(windows) {
+        Path::new(r"C:\tmp\open-compute-test")
+    } else {
+        Path::new("/tmp/open-compute-test")
+    };
     assert_eq!(
-        write_config(Path::new("/tmp/open-compute-test"), &mut RejectWrites)
+        write_config(sample_dir, &mut RejectWrites)
             .unwrap_err()
             .code(),
         ErrorCode::ConfigInvalid

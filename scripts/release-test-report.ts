@@ -12,6 +12,7 @@ export const gateEvidence = [
   "package-gate-darwin-arm64",
   "package-gate-linux-arm64",
   "package-gate-linux-x64",
+  "package-gate-windows-x64",
 ] as const;
 export const installEvidence = [
   "ubuntu-24-x64",
@@ -383,7 +384,7 @@ async function render(report: {
 </style>
 <header><a class="brand" href="https://open-compute.dev" style="color:inherit;text-decoration:none">${brand}open-compute</a><nav><a href="#gates">Gates</a><a href="#stress">Stress</a><a href="#install">Lifecycle</a></nav></header><main>
 <section class="hero"><div class="eyebrow">v${escape(report.version)}</div><h1>Release test report</h1><span class="pill">PASS</span><p>Stress environment: 2 CPUs / 4 GiB; suite duration: ${(report.stress.seconds / 60).toFixed(1)} minutes; includes at least 10 minutes of restart-recovery soak and three verified restarts.</p></section>
-<div class="metrics"><div class="card accent"><small>Gate cases executed</small><strong>${cases.toLocaleString("en")}</strong><small>One round per qualification suite</small></div><div class="card"><small>Rust line coverage</small><strong>${report.coverage.percent.toFixed(2)}%</strong><small>${report.coverage.covered.toLocaleString("en")} / ${report.coverage.count.toLocaleString("en")} lines</small></div><div class="card"><small>Native release targets</small><strong>3</strong><small>macOS arm64 · Linux arm64 / x64</small></div><div class="card"><small>Stress budget</small><strong>40 min</strong><small>Includes soak · three verified restarts</small></div></div>
+<div class="metrics"><div class="card accent"><small>Gate cases executed</small><strong>${cases.toLocaleString("en")}</strong><small>One round per qualification suite</small></div><div class="card"><small>Rust line coverage</small><strong>${report.coverage.percent.toFixed(2)}%</strong><small>${report.coverage.covered.toLocaleString("en")} / ${report.coverage.count.toLocaleString("en")} lines</small></div><div class="card"><small>Native release targets</small><strong>4</strong><small>macOS arm64 · Linux arm64 / x64 · Windows x64</small></div><div class="card"><small>Stress budget</small><strong>40 min</strong><small>Includes soak · three verified restarts</small></div></div>
 <section class="identity"><p><b>Version</b> ${escape(report.version)} &nbsp; <b>Workerd</b> ${escape(report.workerd)}</p><p><b>Source revision</b> <code>${escape(report.revision)}</code></p><p>Machine-readable metrics: <a href="test-report.json">test-report.json</a>. Verify both reports with this release’s SHA256SUMS.</p></section>
 <h2 id="gates">Runtime &amp; workspace Gates</h2><p>Counts include coverage execution and package qualification.</p>
 ${report.gates.map((gate) => `<details><summary>${escape(gate.label)} <span>${gate.cases} cases · ${gate.seconds.toFixed(1)} s · PASS</span></summary><div>${gate.targets.map((target) => `<details><summary>${escape(target.name)} <span>${target.cases.length} cases · ${target.seconds.toFixed(1)} s</span></summary><div><ul>${target.cases.map((name) => `<li><code>${escape(name)}</code> — passed</li>`).join("")}</ul></div></details>`).join("")}</div></details>`).join("")}

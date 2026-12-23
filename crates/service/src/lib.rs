@@ -131,11 +131,13 @@ pub fn cloudflare_v4_for_test(
 
 #[cfg(any(test, feature = "test-support"))]
 pub use binding_backend::UnavailableKvBindingExecutor;
+#[cfg(unix)]
+pub use binding_backend::bind_binding_backend;
 #[cfg(any(test, feature = "test-support"))]
 pub use binding_backend::serve_binding_backend_with_ai_search;
 pub use binding_backend::{
-    KvBindingExecutor, bind_binding_backend, serve_binding_backend,
-    serve_binding_backend_with_assets, serve_binding_backend_with_document_parser,
+    KvBindingExecutor, serve_binding_backend, serve_binding_backend_with_assets,
+    serve_binding_backend_with_document_parser,
 };
 pub use cli::{Cli, Command, execute};
 pub use d1_api::D1ApiState;

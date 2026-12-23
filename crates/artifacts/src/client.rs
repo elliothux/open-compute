@@ -26,7 +26,6 @@ use open_compute_core::{ErrorCode, PlatformError, S3Config};
 use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::io::{Seek as _, SeekFrom};
-use std::os::unix::fs::FileExt as _;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -605,8 +604,7 @@ fn content_md5_at(file: &std::fs::File, length: u64) -> Result<String, BackendEr
     while offset < length {
         let remaining = usize::try_from((length - offset).min(buffer.len() as u64))
             .map_err(|_| BackendError::Capacity)?;
-        let count = file
-            .read_at(&mut buffer[..remaining], offset)
+        let count = open_compute_host::read_at(file, &mut buffer[..remaining], offset)
             .map_err(|_| BackendError::Unavailable)?;
         if count == 0 {
             return Err(BackendError::Corrupt);

@@ -70,6 +70,7 @@ pub(super) fn instance_runtime_healthy(status: &str) -> bool {
         == Some(true)
 }
 
+#[cfg(unix)]
 pub(super) fn probe_workerd(socket: &Path) -> bool {
     let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket) else {
         return false;
@@ -84,47 +85,144 @@ pub(super) fn probe_workerd(socket: &Path) -> bool {
     response.starts_with("HTTP/1.1 204")
 }
 
-pub(super) fn listen_ports(pid: i32) -> Vec<u16> {
-    let out = Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-p", &pid.to_string(), "-a", "-iTCP", "-sTCP:LISTEN"])
+#[cfg(windows)]
+pub(super) fn windows_system_command(relative_path: &str, fallback: &str) -> Command {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let candidate = PathBuf::from(root).join("System32").join(relative_path);
+        if candidate.is_file() {
+            return Command::new(candidate);
+        }
+    }
+    Command::new(fallback)
+}
+
+#[cfg(windows)]
+pub(super) fn listen_addrs(pid: i32) -> Vec<(String, u16)> {
+    if pid <= 0 {
+        return Vec::new();
+    }
+    let pid_text = pid.to_string();
+    let out = windows_system_command("netstat.exe", "netstat")
+        .args(["-ano"])
+        .stdin(Stdio::null())
         .output()
-        .or_else(|first| {
-            Command::new("lsof")
-                .args(["-nP", "-p", &pid.to_string(), "-a", "-iTCP", "-sTCP:LISTEN"])
-                .output()
-                .map_err(|_| first)
-        })
-        .expect("lsof is required by the process Gate");
-    let code = out.status.code();
+        .expect("netstat is required by the process Gate");
     assert!(
-        matches!(code, Some(0 | 1)),
-        "lsof failed for pid {pid}: {}",
+        out.status.success(),
+        "netstat failed for pid {pid}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut ports = Vec::new();
-    for line in text.lines().filter(|line| line.contains("(LISTEN)")) {
+    let mut addrs = Vec::new();
+    for line in text.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
-        let Some(listen_index) = fields.iter().position(|field| *field == "(LISTEN)") else {
+        if fields.len() < 5
+            || !fields[0].eq_ignore_ascii_case("TCP")
+            || !fields[3].eq_ignore_ascii_case("LISTENING")
+            || fields[4] != pid_text
+        {
             continue;
-        };
-        let Some(address) = listen_index
-            .checked_sub(1)
-            .and_then(|index| fields.get(index))
-        else {
-            continue;
-        };
-        let Some((_, port)) = address.rsplit_once(':') else {
+        }
+        let Some((host, port)) = fields[1].rsplit_once(':') else {
             continue;
         };
         if let Ok(port) = port.parse::<u16>()
             && port != 0
-            && !ports.contains(&port)
         {
-            ports.push(port);
+            let entry = (host.to_owned(), port);
+            if !addrs.contains(&entry) {
+                addrs.push(entry);
+            }
         }
     }
-    ports
+    addrs
+}
+
+#[cfg(windows)]
+pub(super) fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(windows)]
+pub(super) fn http_status_addr(host: &str, port: u16, path: &str) -> Option<u16> {
+    let trimmed = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    let ip: std::net::IpAddr = trimmed.parse().ok()?;
+    let addr = std::net::SocketAddr::new(ip, port);
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    text.split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+}
+
+pub(super) fn listen_ports(pid: i32) -> Vec<u16> {
+    #[cfg(unix)]
+    {
+        let out = Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-p", &pid.to_string(), "-a", "-iTCP", "-sTCP:LISTEN"])
+            .output()
+            .or_else(|first| {
+                Command::new("lsof")
+                    .args(["-nP", "-p", &pid.to_string(), "-a", "-iTCP", "-sTCP:LISTEN"])
+                    .output()
+                    .map_err(|_| first)
+            })
+            .expect("lsof is required by the process Gate");
+        let code = out.status.code();
+        assert!(
+            matches!(code, Some(0 | 1)),
+            "lsof failed for pid {pid}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut ports = Vec::new();
+        for line in text.lines().filter(|line| line.contains("(LISTEN)")) {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let Some(listen_index) = fields.iter().position(|field| *field == "(LISTEN)") else {
+                continue;
+            };
+            let Some(address) = listen_index
+                .checked_sub(1)
+                .and_then(|index| fields.get(index))
+            else {
+                continue;
+            };
+            let Some((_, port)) = address.rsplit_once(':') else {
+                continue;
+            };
+            if let Ok(port) = port.parse::<u16>()
+                && port != 0
+                && !ports.contains(&port)
+            {
+                ports.push(port);
+            }
+        }
+        ports
+    }
+    #[cfg(windows)]
+    {
+        let mut ports = Vec::new();
+        for (_, port) in listen_addrs(pid) {
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+        ports
+    }
 }
 
 pub(super) fn health_port_from(ports: &[u16]) -> Option<u16> {
@@ -155,6 +253,7 @@ pub(super) fn respond_once(listener: TcpListener, status: u16) -> std::thread::J
     })
 }
 
+#[cfg(unix)]
 pub(super) fn staged_executable(pid: i32) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -200,26 +299,74 @@ pub(super) fn staging_directories() -> BTreeSet<PathBuf> {
 }
 
 pub(super) fn child_pids(parent: i32) -> Vec<i32> {
-    let out = Command::new("pgrep")
-        .args(["-P", &parent.to_string()])
-        .output()
-        .expect("pgrep is required by the process Gate");
-    match out.status.code() {
-        Some(0) => {}
-        Some(1) => return Vec::new(),
-        code => panic!(
-            "pgrep failed for parent {parent} with {code:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ),
+    #[cfg(unix)]
+    {
+        let out = Command::new("pgrep")
+            .args(["-P", &parent.to_string()])
+            .output()
+            .expect("pgrep is required by the process Gate");
+        match out.status.code() {
+            Some(0) => {}
+            Some(1) => return Vec::new(),
+            code => panic!(
+                "pgrep failed for parent {parent} with {code:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|line| {
+                line.trim()
+                    .parse()
+                    .unwrap_or_else(|_| panic!("pgrep returned a non-PID line: {line:?}"))
+            })
+            .collect()
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|line| {
-            line.trim()
-                .parse()
-                .unwrap_or_else(|_| panic!("pgrep returned a non-PID line: {line:?}"))
-        })
-        .collect()
+    #[cfg(windows)]
+    {
+        if parent <= 0 {
+            return Vec::new();
+        }
+        let script = format!(
+            "Get-CimInstance Win32_Process -Filter 'ParentProcessId = {parent}' -ErrorAction Stop | ForEach-Object {{ $_.ProcessId }}"
+        );
+        let out =
+            windows_system_command(r"WindowsPowerShell\v1.0\powershell.exe", "powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .stdin(Stdio::null())
+                .output();
+        let out = match out {
+            Ok(out) => out,
+            Err(err) if std::thread::panicking() => {
+                eprintln!("child_pids failed during unwind for parent {parent}: {err}");
+                return Vec::new();
+            }
+            Err(err) => panic!("powershell is required by the process Gate: {err}"),
+        };
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if std::thread::panicking() {
+                eprintln!(
+                    "child_pids query failed during unwind for parent {parent} ({:?}): {stderr}",
+                    out.status.code()
+                );
+                return Vec::new();
+            }
+            panic!(
+                "Get-CimInstance failed for parent {parent} with {:?}: {stderr}",
+                out.status.code()
+            );
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                line.parse()
+                    .unwrap_or_else(|_| panic!("Get-CimInstance returned a non-PID line: {line:?}"))
+            })
+            .collect()
+    }
 }
 
 pub(super) fn leased_workerd_pid(data: &Path, parent: i32) -> i32 {
@@ -238,30 +385,92 @@ pub(super) fn leased_workerd_pid(data: &Path, parent: i32) -> i32 {
 }
 
 pub(super) fn pid_alive(pid: i32) -> bool {
-    let raw = Pid::from_raw(pid).expect("tracked PID must be positive");
-    match test_kill_process(raw) {
-        Ok(()) => true,
-        Err(err) if err == rustix::io::Errno::SRCH => false,
-        Err(err) => panic!("failed to probe pid {pid}: {err}"),
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, test_kill_process};
+        let raw = Pid::from_raw(pid).expect("tracked PID must be positive");
+        match test_kill_process(raw) {
+            Ok(()) => true,
+            Err(err) if err == rustix::io::Errno::SRCH => false,
+            Err(err) => panic!("failed to probe pid {pid}: {err}"),
+        }
+    }
+    #[cfg(windows)]
+    {
+        u32::try_from(pid).is_ok_and(common::pid_alive)
+    }
+}
+
+pub(super) fn signal_kill(pid: i32) {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process};
+        if let Some(raw) = Pid::from_raw(pid) {
+            let _ = kill_process(raw, Signal::KILL);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(raw) = u32::try_from(pid) {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/PID", &raw.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn signal_term(pid: i32) {
+    use rustix::process::{Pid, Signal, kill_process};
+    if let Some(raw) = Pid::from_raw(pid) {
+        let _ = kill_process(raw, Signal::TERM);
+    }
+}
+
+pub(super) fn signal_cont(pid: i32) {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process};
+        if let Some(raw) = Pid::from_raw(pid) {
+            let _ = kill_process(raw, Signal::CONT);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let raw = u32::try_from(pid).expect("tracked PID must be positive");
+        assert!(raw > 0, "tracked PID must be positive");
+        let _ = open_compute_host::resume_process(raw);
     }
 }
 
 pub(super) fn stop_process(pid: i32) {
-    let raw = Pid::from_raw(pid).expect("tracked PID must be positive");
-    kill_process(raw, Signal::STOP).expect("SIGSTOP the tracked process");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let output = Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
-            .expect("ps is required by the process Gate");
-        let state = String::from_utf8_lossy(&output.stdout);
-        if output.status.success() && state.trim_start().starts_with('T') {
-            return;
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process};
+        let raw = Pid::from_raw(pid).expect("tracked PID must be positive");
+        kill_process(raw, Signal::STOP).expect("SIGSTOP the tracked process");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let output = Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .expect("ps is required by the process Gate");
+            let state = String::from_utf8_lossy(&output.stdout);
+            if output.status.success() && state.trim_start().starts_with('T') {
+                return;
+            }
+            assert!(pid_alive(pid), "process exited before SIGSTOP took effect");
+            assert!(Instant::now() < deadline, "process did not stop: {state:?}");
+            std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(pid_alive(pid), "process exited before SIGSTOP took effect");
-        assert!(Instant::now() < deadline, "process did not stop: {state:?}");
-        std::thread::sleep(Duration::from_millis(20));
+    }
+    #[cfg(windows)]
+    {
+        let raw = u32::try_from(pid).expect("tracked PID must be positive");
+        assert!(raw > 0, "tracked PID must be positive");
+        open_compute_host::suspend_process(raw).expect("suspend the tracked process");
     }
 }
 
@@ -309,9 +518,7 @@ pub(super) fn kill_tree(pid: i32) {
     for c in child_pids(pid) {
         kill_tree(c);
     }
-    if let Some(raw) = Pid::from_raw(pid) {
-        let _ = kill_process(raw, Signal::KILL);
-    }
+    signal_kill(pid);
 }
 
 pub(super) fn instance_id(data: &Path) -> String {

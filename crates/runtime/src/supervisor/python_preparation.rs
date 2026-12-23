@@ -4,7 +4,6 @@ use super::attempt::{ChildStartOptions, spawn_ready};
 use super::*;
 use crate::compile::ConfigRole;
 use crate::fsutil::{open_dir, require_absolute};
-use std::os::fd::OwnedFd;
 
 /// Exact host-owned inputs for an isolated preparation process.
 ///
@@ -21,8 +20,15 @@ pub struct PythonPreparationOptions {
     pub lease_path: PathBuf,
     /// Exactly the instance Source, binding/observability backends and DO router.
     pub external_services: Vec<ExternalServiceAddress>,
-    /// Optional independent broker socket for the instance's existing extension authority.
-    pub host_extension_fd: Option<OwnedFd>,
+    /// Optional independent broker socket (Unix) or overlapped pipe handle (Windows).
+    pub host_extension_fd: Option<host_extensions::BrokerChildHandle>,
+    /// Optional ephemeral mTLS bundle for this preparation process on Windows.
+    #[cfg(windows)]
+    pub mtls: Option<Arc<crate::mtls::GenerationMtls>>,
+    /// Running main generation's `ingress_server_ca` PEM and a short-lived client keypair
+    /// signed by main's `ingress_client_ca` for `do-router` CONNECT calls.
+    #[cfg(windows)]
+    pub do_router_client_mtls: Option<(String, crate::mtls::PemKeypair)>,
 }
 
 impl Debug for PythonPreparationOptions {
@@ -60,6 +66,11 @@ impl PythonPreparationProcess {
         let lease_path = options.lease_path;
         let compiled = options.compiled;
         let (cancel, cancelled) = oneshot::channel();
+        #[cfg(windows)]
+        let mtls = match options.mtls {
+            Some(existing) => existing,
+            None => Arc::new(crate::mtls::GenerationMtls::generate()?),
+        };
         let task = tokio::spawn(spawn_ready(
             ChildStartOptions {
                 runtime: options.runtime,
@@ -69,6 +80,12 @@ impl PythonPreparationProcess {
                 directory_services: Arc::from([]),
                 lease_path: Some(lease_path.clone()),
                 host_extension_fd: options.host_extension_fd,
+                #[cfg(windows)]
+                host_extension_publish: None,
+                #[cfg(windows)]
+                mtls,
+                #[cfg(windows)]
+                do_router_client_mtls: options.do_router_client_mtls,
             },
             compiled,
             cancelled,
@@ -91,6 +108,12 @@ impl PythonPreparationProcess {
     #[must_use]
     pub fn ingress_socket(&self) -> &Path {
         &self.live.socket_path
+    }
+
+    /// Typed ingress endpoint (Unix socket or loopback mTLS HTTPS).
+    #[must_use]
+    pub fn ingress_endpoint(&self) -> Option<&IngressEndpoint> {
+        self.live.ingress_endpoint.as_ref()
     }
 
     /// Gracefully stop, force-stop when needed, prove reaping, and clear the private lease.

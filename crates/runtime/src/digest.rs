@@ -10,7 +10,10 @@ use open_compute_core::{DurableObjectsConfig, ErrorCode, PlatformError};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 const DIGEST_TAG: &[u8] = b"open-compute-static-config-v1\0";
+#[cfg(windows)]
+const DIGEST_TAG: &[u8] = b"open-compute-static-config-v1-win-mtls\0";
 pub(crate) const SYSTEM_COMPATIBILITY_DATE_PLACEHOLDER: &str =
     "__OPEN_COMPUTE_SYSTEM_COMPATIBILITY_DATE__";
 pub(crate) const SYSTEM_COMPATIBILITY_FLAGS_PLACEHOLDER: &str =
@@ -101,6 +104,10 @@ type WorkerFiles = Vec<(String, Vec<u8>)>;
 pub(crate) fn load_assets(
     assets_dir: &Path,
 ) -> Result<(Vec<u8>, WorkerFiles, PathBuf), PlatformError> {
+    #[cfg(windows)]
+    let assets_dir_buf = crate::fsutil::normalize_disk_path(assets_dir);
+    #[cfg(windows)]
+    let assets_dir = assets_dir_buf.as_path();
     crate::fsutil::require_absolute(assets_dir)?;
     let _ = open_dir(assets_dir)?;
     let config_path = assets_dir.join("config.capnp");
@@ -162,45 +169,95 @@ fn asset_bytes_sha256(template: &[u8], workers: &[(String, Vec<u8>)]) -> String 
 }
 
 pub(crate) fn render_config(template: &str, socket: &Path) -> Result<String, PlatformError> {
-    validate_socket_path(socket)?;
     if template.matches("__OPEN_COMPUTE_INGRESS_ADDRESS__").count() != 1 {
         return Err(PlatformError::new(
             ErrorCode::ConfigCompileFailed,
             "config template must contain one ingress address placeholder",
         ));
     }
-    let address = format!(
-        "unix:{}",
-        socket.to_str().ok_or_else(|| PlatformError::new(
-            ErrorCode::ConfigInvalid,
-            "Unix socket path is not UTF-8"
-        ))?
-    );
+    #[cfg(unix)]
+    let address = {
+        validate_socket_path(socket)?;
+        format!(
+            "unix:{}",
+            socket.to_str().ok_or_else(|| PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "Unix socket path is not UTF-8"
+            ))?
+        )
+    };
+    #[cfg(windows)]
+    let address = {
+        let _ = socket;
+        // Static compiled template stays secret-free; runtime injects ephemeral loopback mTLS
+        // and keypairs in memory via Cap'n Proto before writing to workerd stdin.
+        "127.0.0.1:0".to_owned()
+    };
     // JSON string escaping also escapes the characters significant in Cap'n Proto text.
     Ok(template.replace(
         "\"__OPEN_COMPUTE_INGRESS_ADDRESS__\"",
         &serde_json::to_string(&address).map_err(|_| {
-            PlatformError::new(ErrorCode::ConfigInvalid, "Unix socket address is invalid")
+            PlatformError::new(ErrorCode::ConfigInvalid, "ingress address is invalid")
         })?,
     ))
 }
 
 /// Named Unix sockets must fit every supported host before config rendering or binding.
 pub fn validate_socket_path(path: &Path) -> Result<(), PlatformError> {
-    if !path.is_absolute()
-        || path.to_str().is_none()
-        || path.as_os_str().as_encoded_bytes().len() > 103
-        || path.as_os_str().as_encoded_bytes().contains(&0)
+    #[cfg(unix)]
     {
-        return Err(PlatformError::new(
-            ErrorCode::ConfigInvalid,
-            "Unix socket path must be absolute and at most 103 bytes",
-        ));
+        if !path.is_absolute()
+            || path.to_str().is_none()
+            || path.as_os_str().as_encoded_bytes().len() > 103
+            || path.as_os_str().as_encoded_bytes().contains(&0)
+        {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "Unix socket path must be absolute and at most 103 bytes",
+            ));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(windows)]
+    {
+        let raw = path.to_str().ok_or_else(|| {
+            PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "ingress endpoint path must be valid UTF-8",
+            )
+        })?;
+        if raw.is_empty() || raw.contains('\0') {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "ingress endpoint path is invalid",
+            ));
+        }
+        if let Some(rest) = raw
+            .get(..r"\\.\pipe\".len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(r"\\.\pipe\"))
+            .map(|_| &raw[r"\\.\pipe\".len()..])
+        {
+            if rest.is_empty() {
+                return Err(PlatformError::new(
+                    ErrorCode::ConfigInvalid,
+                    "named pipe path must include a pipe name",
+                ));
+            }
+            return open_compute_host::validate_pipe_name(rest).map_err(|_| {
+                PlatformError::new(ErrorCode::ConfigInvalid, "named pipe name is invalid")
+            });
+        }
+        if !path.is_absolute() || raw.len() > 260 {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "endpoint path must be absolute",
+            ));
+        }
+        Ok(())
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn digest_for(
     assets_dir: &Path,
     lock_bytes: &[u8],

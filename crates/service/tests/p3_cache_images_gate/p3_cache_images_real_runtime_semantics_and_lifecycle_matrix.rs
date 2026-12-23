@@ -6,7 +6,7 @@ pub(super) async fn run() {
         .expect("OPEN_COMPUTE_TEST_WORKERD must name the verified stock runtime");
     let root = repo_root();
     let lock = root.join("packages/runtime/workerd.lock.json");
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = common::short_tempdir();
     let storage = Arc::new(
         PlatformStorage::bootstrap(&storage_config(&temp.path().join("data")), &SystemClock)
             .unwrap(),
@@ -25,17 +25,12 @@ pub(super) async fn run() {
         .await
         .unwrap();
 
-    let source_listener =
-        bind_runtime_source(&storage.data_dir().runtime_dir().join("source.sock"))
-            .await
-            .unwrap();
-
-    let binding_listener =
-        bind_binding_backend(&storage.data_dir().runtime_dir().join("binding.sock"))
-            .await
-            .unwrap();
-    let source_addr = source_listener.path().to_owned();
-    let binding_addr = binding_listener.path().to_owned();
+    let listeners = common::TestInternalListeners::bind(storage.data_dir().runtime_dir()).await;
+    let source_listener = listeners.source_listener;
+    let binding_listener = listeners.binding_listener;
+    let external_services = listeners.external_services;
+    #[cfg(windows)]
+    let mtls = listeners.mtls;
     let version_pins = VersionPins::new();
     let (shutdown, mut source_shutdown) = tokio::sync::watch::channel(false);
     let mut binding_shutdown = shutdown.subscribe();
@@ -146,6 +141,7 @@ pub(super) async fn run() {
             runtime.version_output(),
         )
         .unwrap();
+    #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
         WorkerdSupervisorOptions {
             runtime,
@@ -160,12 +156,28 @@ pub(super) async fn run() {
                     .join("p3-cache-images.lease"),
             ),
         },
-        vec![
-            ExternalServiceAddress::unix("runtime-source", &source_addr).unwrap(),
-            ExternalServiceAddress::unix("binding-backend", &binding_addr).unwrap(),
-            ExternalServiceAddress::unix("observability-backend", &binding_addr).unwrap(),
-        ],
+        external_services,
         vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+    ));
+    #[cfg(windows)]
+    let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
+        WorkerdSupervisorOptions {
+            runtime,
+            compiler,
+            config: runtime_config(),
+            clock: Arc::new(SystemClock),
+            jitter: Arc::new(OsJitter),
+            lease_path: Some(
+                storage
+                    .data_dir()
+                    .runtime_dir()
+                    .join("p3-cache-images.lease"),
+            ),
+        },
+        external_services,
+        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
+        mtls,
     ));
     *supervisor_slot.lock().unwrap() = Some(supervisor.clone());
     supervisor.start();

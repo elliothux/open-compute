@@ -591,8 +591,13 @@ async fn exact_prefixed_endpoint_headers_and_compatible_response_are_supported()
     let root = tempfile::tempdir().unwrap();
     let secret_path = root.path().join("api-key");
     fs::write(&secret_path, b"secret-value\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    open_compute_host::set_private_file_permissions(&secret_path).unwrap();
 
     let mut config = embedding_config(&format!(
         "http://127.0.0.1:{port}/tenant/acme/compatible-mode/v1"
@@ -720,7 +725,10 @@ async fn embeddings_maps_http_status_and_malformed_bodies() {
 
 #[tokio::test]
 async fn embeddings_times_out_and_connection_failures_are_transient() {
-    let config = embedding_config("http://127.0.0.1:1/v1");
+    let mut config = embedding_config("http://127.0.0.1:1/v1");
+    // Windows TCP loopback RST backoff can exceed 2 seconds before failing closed.
+    config.provider_timeout_ms = 5_000;
+    config.query_timeout_ms = 5_000;
     let contract = config.resolve_embedding_model(None).unwrap();
     let client = OpenAiProviderClient::new(&config, &contract).unwrap();
     assert_eq!(
@@ -1131,8 +1139,13 @@ async fn chat_stream_rejects_malformed_choice_shapes_and_sends_bearer() {
     let mut config = chat_config(&format!("http://127.0.0.1:{port}/v1"));
     let token_path = std::env::temp_dir().join(format!("oc-ai-token-{}.txt", std::process::id()));
     fs::write(&token_path, b"test-token\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    open_compute_host::set_private_file_permissions(&token_path).unwrap();
     config.backends.get_mut("fixture-chat").unwrap().auth = AiAuthConfig::Bearer {
         secret: SecretReference {
             env: None,

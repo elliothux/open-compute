@@ -34,17 +34,18 @@ async function socketAttempt(address, options) {
 function nodeAttempt(host, port) {
   return new Promise(resolve => {
     let settled = false;
+    const startedAt = Date.now();
     const socket = nodeConnect({ host, port });
     const finish = result => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       socket.destroy();
-      resolve(result);
+      resolve({ host, ...result, elapsedMs: Date.now() - startedAt });
     };
     const timer = setTimeout(
       () => finish({ opened: false, denied: false, timeout: true, code: null }),
-      1000,
+      5000,
     );
     socket.once("connect", () => finish({ opened: true, denied: false, timeout: false, code: null }));
     socket.once("error", error => {

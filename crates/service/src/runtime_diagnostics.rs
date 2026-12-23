@@ -89,7 +89,11 @@ mod tests {
     fn last_exit_is_bounded_and_replaces_prior_evidence() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("diagnostics")).unwrap();
-        let root = root.path().canonicalize().unwrap();
+        let root = if cfg!(unix) {
+            root.path().canonicalize().unwrap()
+        } else {
+            root.path().to_owned()
+        };
         let startup_id = StartupId::generate();
         let exit = SanitizedExit {
             code: Some(1),

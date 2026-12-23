@@ -1,6 +1,10 @@
 //! Current Workflow snapshot, process-recovery, transport-fault, and product-binding Gate.
 
 #![cfg(feature = "test-support")]
+#![allow(
+    clippy::duplicate_mod,
+    reason = "workflow_support and p0_exit_support each load ../common/mod.rs so sibling gates stay standalone"
+)]
 
 mod workflow_support;
 

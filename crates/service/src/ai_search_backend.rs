@@ -53,6 +53,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -78,7 +79,7 @@ use protocol::*;
 use search_projection::*;
 use search_types::*;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 const CALL_PATH: &str = "/internal/ai-search/v1/call";
@@ -87,7 +88,7 @@ const UPLOAD_PATH: &str = "/internal/ai-search/v1/upload";
 const DOWNLOAD_PATH: &str = "/internal/ai-search/v1/download";
 const FRAME_CONTENT_TYPE: &str = "application/vnd.open-compute.ai-search.v1+frame";
 const MAX_JSON_BYTES: usize = 256 * 1024;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 const MAX_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FRAME_METADATA_BYTES: usize = 64 * 1024;
 const JOB_LEASE_MS: u64 = 120_000;

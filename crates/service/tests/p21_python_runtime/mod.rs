@@ -2,6 +2,8 @@
 
 #![cfg(feature = "test-support")]
 
+#[path = "../common/mod.rs"]
+mod common;
 #[path = "../python_support/mod.rs"]
 mod python_support;
 
