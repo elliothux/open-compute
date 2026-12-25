@@ -121,8 +121,14 @@ pub(super) fn validate_portable_config(
         &config.auth.read_only_auth,
         &canonical_root.join(REL_READ_ONLY_TOKEN),
     )?;
-    if let ObjectStorageConfig::Local(local) = &config.object_storage {
-        require_no_escape_under(&expected_data, &local.path)?;
+    match &config.object_storage {
+        ObjectStorageConfig::Local(local) => require_no_escape_under(&expected_data, &local.path)?,
+        ObjectStorageConfig::S3(_) => {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "portable mode requires local object storage",
+            ));
+        }
     }
     let extensions_root = canonical_root.join("extensions");
     for extension in config.extensions.values() {
@@ -213,7 +219,7 @@ fn require_no_escape_under(base: &Path, candidate: &Path) -> Result<(), Platform
     Ok(())
 }
 
-fn normalize_with_existing(path: &Path) -> Result<PathBuf, PlatformError> {
+pub(super) fn normalize_with_existing(path: &Path) -> Result<PathBuf, PlatformError> {
     let mut existing = path.to_path_buf();
     let mut suffix = Vec::new();
     while !existing.exists() {

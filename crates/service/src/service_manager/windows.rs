@@ -196,19 +196,10 @@ impl ServiceManager for WindowsServiceManager {
             ServiceScope::User => {
                 let _ = self.stop(ServiceScope::User);
                 let task = user_task_name()?;
-                let output = Command::new("schtasks.exe")
-                    .args(["/Delete", "/TN", &task, "/F"])
-                    .output()
-                    .map_err(|_| service_err("failed to invoke schtasks.exe"))?;
-                if output.status.success() {
+                if query_user_task_state(&task)?.is_none() {
                     return Ok(());
                 }
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if stderr.contains("cannot find") || stderr.contains("does not exist") {
-                    Ok(())
-                } else {
-                    Err(service_err("failed to delete OpenCompute scheduled task"))
-                }
+                schtasks(&["/Delete", "/TN", &task, "/F"])
             }
         }
     }
@@ -669,16 +660,47 @@ fn install_user_task(ocd_path: &Path) -> Result<(), PlatformError> {
     schtasks(&["/Create", "/TN", &task_name, "/XML", &xml_path, "/F"])
 }
 
-fn user_task_is_running(task: &str) -> Result<bool, PlatformError> {
-    let output = Command::new("schtasks.exe")
-        .args(["/Query", "/TN", task, "/FO", "CSV", "/NH"])
+const TASK_STATE_RUNNING: u32 = 4;
+const QUERY_TASK_STATE_SCRIPT: &str = concat!(
+    "try { $t = Get-ScheduledTask -TaskPath '\\' -TaskName $env:OC_TASK_NAME -ErrorAction Stop; ",
+    "if ($null -ne $t) { [int]$t.State } } ",
+    "catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound' ",
+    "-and $_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*,Get-ScheduledTask') ",
+    "{ exit 0 } [Console]::Error.WriteLine($_.Exception.Message); exit 1 }",
+);
+
+fn query_user_task_state(task: &str) -> Result<Option<u32>, PlatformError> {
+    // Query TaskPath '\' and return numeric MSFT_ScheduledTask.State (4 = Running).
+    // Only Get-ScheduledTask's unlocalized missing-task error exits 0; missing cmdlets,
+    // module failures, access errors, and other cmdlet NotFound errors fail closed.
+    // The task name is passed through the environment to avoid script interpolation.
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            QUERY_TASK_STATE_SCRIPT,
+        ])
+        .env("OC_TASK_NAME", task)
         .output()
-        .map_err(|_| service_err("failed to invoke schtasks.exe"))?;
+        .map_err(|_| service_err("failed to invoke powershell.exe"))?;
     if !output.status.success() {
-        return Ok(false);
+        return Err(service_err("failed to query OpenCompute scheduled task"));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout.to_ascii_lowercase().contains("\"running\""))
+    let stdout = std::str::from_utf8(&output.stdout)
+        .map_err(|_| service_err("OpenCompute scheduled task state output is not UTF-8"))?;
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<u32>()
+        .map(Some)
+        .map_err(|_| service_err("failed to parse OpenCompute scheduled task state"))
+}
+
+fn user_task_is_running(task: &str) -> Result<bool, PlatformError> {
+    Ok(query_user_task_state(task)? == Some(TASK_STATE_RUNNING))
 }
 
 fn user_task_name() -> Result<String, PlatformError> {
@@ -1100,5 +1122,35 @@ mod tests {
                 "expected rejection for {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn query_user_task_state_treats_only_missing_task_as_none() {
+        assert_eq!(
+            query_user_task_state("OpenCompute-DefinitelyMissing-UnitTest-99999").unwrap(),
+            None
+        );
+
+        let (_, catch_block) = QUERY_TASK_STATE_SCRIPT
+            .split_once("} catch {")
+            .expect("QUERY_TASK_STATE_SCRIPT must contain a catch block");
+        let missing_cmdlet_script = format!(
+            "try {{ Get-ScheduledTaskMissingCmdletProbe -ErrorAction Stop }} catch {{{catch_block}"
+        );
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &missing_cmdlet_script,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "missing cmdlet must fail instead of exiting 0; stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

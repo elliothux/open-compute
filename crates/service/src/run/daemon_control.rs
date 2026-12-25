@@ -501,12 +501,26 @@ impl DaemonSocket {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), PlatformError> {
         loop {
+            if *shutdown.borrow_and_update() {
+                return Ok(());
+            }
             tokio::select! {
+                biased;
                 _ = shutdown.changed() => return Ok(()),
                 accepted = self.listener.accept() => {
                     let (stream, _) = accepted.map_err(|_| invalid("failed to accept daemon control connection"))?;
-                    if let Err(error) = handle_connection(stream, &api).await {
-                        tracing::warn!(code = error.code().as_str(), "daemon control request rejected");
+                    let mut handled = std::pin::pin!(handle_connection(stream, &api));
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => {
+                            let _ = tokio::time::timeout(Duration::from_secs(2), handled).await;
+                            return Ok(());
+                        }
+                        handled = &mut handled => {
+                            if let Err(error) = handled {
+                                tracing::warn!(code = error.code().as_str(), "daemon control request rejected");
+                            }
+                        }
                     }
                 }
             }
@@ -580,7 +594,12 @@ impl DaemonSocket {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), PlatformError> {
         loop {
+            if *shutdown.borrow_and_update() {
+                self.listener.close();
+                return Ok(());
+            }
             tokio::select! {
+                biased;
                 _ = shutdown.changed() => {
                     self.listener.close();
                     return Ok(());
@@ -588,8 +607,19 @@ impl DaemonSocket {
                 accepted = self.listener.accept() => {
                     let stream = accepted
                         .map_err(|_| invalid("failed to accept daemon control connection"))?;
-                    if let Err(error) = handle_pipe_connection(stream, &self.expected_sid, &api).await {
-                        tracing::warn!(code = error.code().as_str(), "daemon control request rejected");
+                    let mut handled = std::pin::pin!(handle_pipe_connection(stream, &self.expected_sid, &api));
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => {
+                            let _ = tokio::time::timeout(Duration::from_secs(2), handled).await;
+                            self.listener.close();
+                            return Ok(());
+                        }
+                        handled = &mut handled => {
+                            if let Err(error) = handled {
+                                tracing::warn!(code = error.code().as_str(), "daemon control request rejected");
+                            }
+                        }
                     }
                 }
             }
@@ -837,3 +867,38 @@ fn invalid(message: &'static str) -> PlatformError {
 #[cfg(all(test, unix))]
 #[path = "daemon_control_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_command_receiver_unblocks_waiting_command_with_error() {
+        let (api, receiver) =
+            DaemonApi::channel(&[], Vec::new(), SecretString::new("admin")).unwrap();
+        let wait = tokio::spawn({
+            let api = api.clone();
+            async move {
+                api.command_with_report(ControlRequest::ShutdownDaemon)
+                    .await
+            }
+        });
+        while receiver.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        drop(receiver);
+        let result = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .expect("command_with_report did not unblock after dropping receiver")
+            .expect("command task panicked");
+        assert_eq!(result.unwrap_err().code(), ErrorCode::RuntimeUnavailable);
+
+        let after = tokio::time::timeout(
+            Duration::from_secs(2),
+            api.command_with_report(ControlRequest::ShutdownDaemon),
+        )
+        .await
+        .expect("command_with_report did not fail after receiver drop");
+        assert_eq!(after.unwrap_err().code(), ErrorCode::RuntimeUnavailable);
+    }
+}

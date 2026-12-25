@@ -25,6 +25,13 @@ W2 通过请求限额、isolate 摘除和执行器自恢复三层机制消除失
 不要另建一份 workerd 实现、复制到其他目录，
 或为了匹配旧的测试二进制而重置这个 checkout。
 
+### R28（2026-12-25）
+
+R28 基于 R27 `976935249a14daf08ef8bcc846695ae215611c12`，合入 [P26 Windows 原生支持](../implemented/p26-windows-native-support.md) 的全部补丁。不可变 Release [`v1.20261201.1-open-compute-r28.6c573ed5a`](https://github.com/elliothux/workerd/releases/tag/v1.20261201.1-open-compute-r28.6c573ed5a) 已发布全部 5 平台资产（共 12 件资产，`SHA256SUMS` 校验通过）：`linux-x64`、`linux-arm64`、`windows-x64` 来自 [run 51807650311](https://github.com/elliothux/workerd/actions/runs/51807650311)；`darwin-arm64` 与 `darwin-x64` 因 GitHub `macos-26` runner 在 0 步骤时取消，改在本机 Apple Silicon 构建。全部 5 个目标的 `compatibility-catalog.json` 逐字节一致（SHA-256 见[`packages/runtime/workerd.lock.json`](../../packages/runtime/workerd.lock.json)）。
+
+- `b45931fbd835`：合入 Windows x64 IPC（`kj-rs-io` overlapped 命名管道与 `PipeMode::Message` half-close、4 KiB 写入分片）、句柄参数与扩展 Broker 协议、命名管道 Container Broker 传输、静态 MSVC CRT（`static_link_msvcrt` + `+crt-static`）以及 `worker-loader.c++`/`bootstrap.c++` 修复。
+- `6c573ed5afed`：修复 Windows `Win32CpuClock` 线程句柄生命周期（`finishTurn` 锁外释放）并在 fork GitHub Actions 发布工作流中启用 `windows-x64` 构建目标。
+
 ### R27 候选（2026-12-04）
 
 R27 基于上游 `v1.20261201.1`（`d37a9a309131fec5c6c3a6ea6db15fe42904cd6a`）。
@@ -152,9 +159,9 @@ catalog 应逐字节一致。tenant Version 的 date/flags 不使用 system 值�
 | branding／docs               | `fbd4dddad`、`c7feb6dae`、`5347a1d6a`                                                                                                                                                                                     | R26 的 fork README 改写已退出 R27 差异（[历史](w4-thin-fork.md#54-w3-与-catalog-的取舍)）。                                                                           | —（仅下游）                                                                                                                                                                | 本项 README 改写已去除。                                                                                    |
 | upstream merges              | `be28acacd`、`3dd26f66e`、`15ef3a0ab`、`6c3222ee5`                                                                                                                                                                        | 集成上游更新（[详情](../references/workerd-upstream.md#2026-09-30-fork-ahead-审计)）。                                                                                | —（仅下游）                                                                                                                                                                | 合并提交不单独删除，保留的冲突解法归所属功能补丁。                                                          |
 
-### P26 Windows 原生补丁（基于 R27 `976935249` 工作区未提交）
+### P26 Windows 原生补丁（已合入 R28 `6c573ed5afed`）
 
-以下补丁覆盖 `third_party/workerd` 中当前 31 个修改文件（1080 行新增、98 行删除），尚未提交到 fork 或发布新 pin。
+以下补丁已随 `b45931fbd835` 与 `6c573ed5afed` 合入 fork R28（见 [P26 实现记录](../implemented/p26-windows-native-support.md)）。
 
 | 补丁项                                 | 涉及文件                                                                                                                                                                                                                                                    | 用途                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | 删除条件                                                                                                                                                                                                 |
 | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -22,7 +22,7 @@ GitHub Releases 是公开二进制的唯一权威来源。每个 release 固定�
 
 macOS Intel 不提供官方二进制、CI package 或 GitHub Release asset。需要在目标机器上使用自己的
 Rust/Bun/Bazel 工具链，从源码手动编译，并显式提供与正式 lock 匹配的 workerd 输入；该路径不属于正式发布资格。
-Windows Authenticode 签名仍为 GA 前待办项（见 [P26](../p26-windows-native-support.md)），当前 workflow 不配置占位证书秘密。
+Windows Authenticode 签名仍为 GA 前待办项（见 [P26](../implemented/p26-windows-native-support.md)），当前 workflow 不配置占位证书秘密。
 
 不发布 Rust crate、sidecar 布局、外部 workerd、安装器或自动更新通道。npm 发布仅限
 `@open-compute/sdk` 一个 public scoped package，且只使用 `NPM_ACCESS_TOKEN` secret
@@ -86,7 +86,7 @@ macOS 入口先在 `container-images.yml` 的手动入口为同一候选构建�
 checkout、main CI 证据、release notes 章节和占位符、Workerd 章节的精确 gitlink 或
 `submodule revision is unchanged` 句子、Thanks、`sourceDigest`、release-tool 单元契约、
 `NPM_ACCESS_TOKEN`/`npm whoami` 以及目标 npm 版本尚未发布。SDK report 由 packaging 与 assembler 共用同一个
-parser，producer 在写报告前即调用 consumer parser；schema 漂移不再等到三平台产物完成后才发现。
+parser，producer 在写报告前即调用 consumer parser；schema 漂移不再等到四平台产物完成后才发现。
 `failfast` 不拉取 LFS、不构建 Rust/workerd、不跑 coverage 或完整 Gate。
 
 四个正式平台在校验后并行打包。`package-linux-x64` 构建 Linux x64，`package-other` 用同一步骤构建 Darwin ARM64 和 Linux ARM64，`package-windows-x64` 在 `windows-2025` 上通过 `bun scripts/package-release.ts --download` 构建 Windows x64。
@@ -98,7 +98,7 @@ parser，producer 在写报告前即调用 consumer parser；schema 漂移不再
 只有含 `containers` 的第二片在 coverage 环境与 target 目录中先执行 Gate 的完整 workspace `cargo test --no-run` 构建，得到本提交的 test-support Broker，再进入 Linux engine；四片都在受控 egress 中执行 workspace 子集。
 `coverage` 合并六片的原始 profile 和各片的精确 object 集合，再检查 90.00% 行覆盖率；release report 要求六片各有一份成功的 Gate 报告。
 静态资格直接复用 release source commit 已通过的 main `ci`，不在 tag workflow 重跑。
-三个原生 runner 使用正式 workerd lock 打包自己的 `ocd`，并以 `OPEN_COMPUTE_TEST_OCD` 跑单文件隔离、
+四个正式目标在对应原生 runner 上使用正式 workerd lock 打包各自的 `ocd`，并以 `OPEN_COMPUTE_TEST_OCD` 跑单文件隔离、
 首启、重启和损坏拒绝测试。Linux ARM64 package 还对 production binary 执行精确的 embedded Dashboard
 smoke：未认证 shell、admin session、account discovery、顶层 reload 和真实 Worker 创建/删除。完整 Dashboard
 E2E 依赖专用多实例与可选产品 fixture，不在干净的 production package scope 中冒充发行资格。
@@ -214,7 +214,7 @@ git push origin vX.Y.Z
 
 每个 coverage shard 显式构建资产并准备锁定依赖，与 package 独立运行。Broker 来自本提交的完整插桩构建，Gate 复用相同 feature graph、普通二进制与测试产物，只重复 Cargo 的 fresh 检查；包仍由自己的 `single-binary` Gate、安装生命周期和 stress 验证。
 原始 profile 与精确 object 使用 `zstd -T0` 归档，上传关闭二次压缩，merge 解包后保持相同输入集合。
-merge 等待所有 shard；publish 等待三个正式平台包与完整成功证据。任务依赖见 [CI 构建性能](ci-build-performance.md#当前执行分工)。
+merge 等待所有 shard；publish 等待四个正式平台包与完整成功证据。任务依赖见 [CI 构建性能](ci-build-performance.md#当前执行分工)。
 
 push tag 是唯一发布触发器。随后在 GitHub Actions 的 `release` workflow 中确认所有 qualification、
 四个正式目标 package、package Gate 和 `publish` job 成功，并在 GitHub Release 页面核对八个 assets。仓库已配置以下设置（2026-09-06 按用户要求迁移）：

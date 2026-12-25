@@ -24,16 +24,26 @@ impl DaemonLock {
             File::from(fd)
         };
         #[cfg(windows)]
-        let file = {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)
-                .map_err(|_| invalid("failed to open OCD lock"))?;
-            let _ = open_compute_host::set_private_file_permissions(&path);
-            file
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                let _ = open_compute_host::set_private_file_permissions(&path);
+                file
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(false)
+                    .truncate(false)
+                    .open(&path)
+                    .map_err(|_| invalid("failed to open OCD lock"))?
+            }
+            Err(_) => return Err(invalid("failed to open OCD lock")),
         };
         Self::from_file(file)
     }

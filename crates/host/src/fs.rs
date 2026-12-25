@@ -542,9 +542,12 @@ mod windows_acl_impl {
 
     fn resolve_account_sid(account: &str) -> io::Result<(Vec<u8>, String)> {
         let mut sid = name_to_sid(account, None).map_err(|code| {
-            io::Error::other(format!(
-                "failed to resolve SID for account {account} (error {code})"
-            ))
+            let msg = format!("failed to resolve SID for account {account} (error {code})");
+            if code == 0 || code == 1332 {
+                io::Error::new(io::ErrorKind::NotFound, msg)
+            } else {
+                io::Error::other(msg)
+            }
         })?;
         let sid_str = sid_to_string(sid.as_mut_ptr().cast()).map_err(|code| {
             io::Error::other(format!(

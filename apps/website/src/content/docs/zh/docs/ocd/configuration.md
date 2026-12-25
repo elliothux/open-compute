@@ -29,7 +29,7 @@ config = "instances/default/compute.toml"
 autostart = true
 ```
 
-受管实例必须在 `<OCD_DIR>/ocd.toml` 中显式登记。其 `[server]` 配置共享的 `public_bind` 和可选 `admin_bind`；`[artifacts].max_concurrent_requests`（默认 16）限制所有实例的 Git 在途请求，`[metrics].max_series`（默认 1024）限制 daemon 对外暴露的 metric series。每个 `[[instances]]` 条目只包含 `config` 与 `autostart`；身份、数据路径、digest 与进程状态不会复制进清单。用户 OCD 目录由运行 UID 的系统账户 home 加 `.open-compute` 确定，不受覆盖的 `HOME` 影响；系统 OCD 目录是 `/var/lib/open-compute`。
+受管实例必须在 `<OCD_DIR>/ocd.toml` 中显式登记。其 `[server]` 配置共享的 `public_bind` 和可选 `admin_bind`；`[artifacts].max_concurrent_requests`（默认 16）限制所有实例的 Git 在途请求，`[metrics].max_series`（默认 1024）限制 daemon 对外暴露的 metric series。每个 `[[instances]]` 条目只包含 `config` 与 `autostart`；身份、数据路径、digest 与进程状态不会复制进清单。在 macOS/Linux 上，用户 OCD 目录由运行 UID 的系统账户 home 加 `.open-compute` 确定（不受覆盖的 `HOME` 影响），系统 OCD 目录是 `/var/lib/open-compute`；在 Windows 上，用户 OCD 目录是 `%LOCALAPPDATA%\OpenCompute`，系统 OCD 目录是 `%ProgramData%\OpenCompute`。
 
 `<OCD_DIR>/instances/` 只是 setup 建议的默认位置。运行时不扫描该目录，不据此登记或启动实例，也不从目录名推导身份或数据位置；外置配置和数据目录仍然支持。
 
@@ -56,7 +56,7 @@ operator-owned AI、target、release 与远程 S3 请求在 `ocd` 启动时选�
 HTTPS_PROXY → https_proxy → ALL_PROXY → all_proxy → HTTP_PROXY → http_proxy → direct
 ```
 
-选中值必须是无 credential 的 canonical `http://host:port` URL。`NO_PROXY` 优先于 `no_proxy`，支持 `*`、exact IP、IP CIDR、exact domain 与 domain suffix；loopback destination 始终直连。不支持 macOS System Settings、PAC/WPAD、SOCKS、proxy authentication、interception CA 或 OS proxy discovery。必须把变量写入实际启动 `ocd` 的 shell、launchd unit 或 service environment；显式 proxy 无效或不可达时 fail closed。tenant Worker egress 与 public Git import 不使用该策略。
+选中值必须是无 credential 的 canonical `http://host:port` URL。`NO_PROXY` 优先于 `no_proxy`，支持 `*`、exact IP、IP CIDR、exact domain 与 domain suffix；loopback destination 始终直连。不支持 macOS System Settings、PAC/WPAD、SOCKS、proxy authentication、interception CA 或 OS proxy discovery。必须把变量写入实际启动 `ocd` 的 shell、launchd unit、systemd unit 或 Windows service environment；显式 proxy 无效或不可达时 fail closed。tenant Worker egress 与 public Git import 不使用该策略。
 
 `GET /client/v4/open-compute/system/status` 只报告 `direct`、`proxy` 或 `invalid`；有效 proxy 还会报告命中的变量名和无 credential 的 origin。
 

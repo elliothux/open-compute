@@ -241,6 +241,16 @@ pub(crate) fn validate_contained(root: &Path, child: &Path) -> Result<(), Platfo
 
 /// Write `contents` to `path` via a unique temp file on the same filesystem.
 pub fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), PlatformError> {
+    atomic_write_with_on_publish(path, contents, || {})
+}
+
+/// Write `contents` to `path` via a unique temp file on the same filesystem,
+/// invoking `on_publish` immediately after rename succeeds and before syncing the parent directory.
+pub fn atomic_write_with_on_publish<F: FnOnce()>(
+    path: &Path,
+    contents: &[u8],
+    on_publish: F,
+) -> Result<(), PlatformError> {
     require_absolute(path)?;
     let parent = path.parent().ok_or_else(|| {
         PlatformError::new(
@@ -251,7 +261,7 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), PlatformError> {
     validate_owned_dir(parent)?;
     let temp_name = format!(".tmp-{}", Uuid::now_v7().as_hyphenated());
     let temp_path = parent.join(temp_name);
-    let result = write_temp_then_rename(parent, path, &temp_path, contents);
+    let result = write_temp_then_rename(parent, path, &temp_path, contents, on_publish);
     if result.is_err() {
         let _ = fs::remove_file(&temp_path);
     }
@@ -264,11 +274,12 @@ pub fn ensure_dir_secure(path: &Path) -> Result<(), PlatformError> {
     create_dir_secure(path)
 }
 
-fn write_temp_then_rename(
+fn write_temp_then_rename<F: FnOnce()>(
     parent: &Path,
     final_path: &Path,
     temp_path: &Path,
     contents: &[u8],
+    on_publish: F,
 ) -> Result<(), PlatformError> {
     let mut file = open_compute_host::open_regular_nofollow(temp_path, true, true, true)
         .map_err(|_| PlatformError::new(ErrorCode::PathInvalid, "failed to create temp file"))?;
@@ -285,6 +296,7 @@ fn write_temp_then_rename(
             "failed to rename atomic temp file into place",
         )
     })?;
+    on_publish();
     fsync_dir(parent)?;
     Ok(())
 }

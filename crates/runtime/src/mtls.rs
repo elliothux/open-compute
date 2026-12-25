@@ -35,7 +35,10 @@ pub const OBSERVABILITY_BACKEND_DNS_SAN: &str = "observability-backend.open-comp
 /// DNS SAN for `do-router` CONNECT calls from preparation into the main runtime.
 pub const DO_ROUTER_DNS_SAN: &str = "do-router.open-compute.internal";
 
-const GENERATION_TTL_HOURS: i64 = 24;
+// `GenerationMtls` is strictly ephemeral in-memory loopback identity zeroized on
+// drop (matching Unix socket peer-UID lifetime), so long-running Windows
+// processes and watchdog restarts never hit a 24-hour certificate cliff.
+const GENERATION_TTL_DAYS: i64 = 3650;
 const PREPARATION_TTL_MINUTES: i64 = 15;
 
 /// In-memory PEM keypair whose private key is zeroized on drop and redacted in logs.
@@ -112,7 +115,7 @@ impl GenerationMtls {
     pub fn generate() -> Result<Self, PlatformError> {
         let now = OffsetDateTime::now_utc();
         let not_before = now - TimeDuration::minutes(5);
-        let not_after = now + TimeDuration::hours(GENERATION_TTL_HOURS);
+        let not_after = now + TimeDuration::days(GENERATION_TTL_DAYS);
 
         let (ingress_server_ca_cert, ingress_server_ca_key) =
             generate_ca("oc-ingress-server-ca", not_before, not_after)?;

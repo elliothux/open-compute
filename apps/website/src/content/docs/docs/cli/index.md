@@ -7,7 +7,7 @@ description: "Task-oriented guide to the open-compute daemon, developer launcher
 
 ## Install and run
 
-- `setup`, `run`
+- `setup`, `run`, `portable`
 - `start`, `stop`, `restart`, `status`, `logs`
 - `instances`, `instance setup|add|start|stop|restart|remove`, `purge`
 - `dashboard`
@@ -58,6 +58,27 @@ Backup and scheduler recovery commands require the offline or exclusive conditio
 `ocd instance setup --name dev --yes` creates a fresh instance through the running daemon. `--config` and `--data-dir` independently choose its configuration and explicit `[data].path`; `--autostart=false` and `--start=false` disable the two default startup choices. Without `--yes`, an interactive confirmation is required. Existing configuration or nonempty unknown data is never overwritten.
 
 Successful `ocd cf` execution replaces the launcher process, so cf owns the final stdout, stderr, signals, and exit status.
+
+## Portable mode
+
+`ocd portable --data-dir /absolute/path/to/compute [--listen 127.0.0.1:0] [--lifetime-stdin]` runs one standalone foreground instance backed by an isolated private root. It does not register an OS service (systemd, launchd, Windows SCM, or Task Scheduler) and does not read or write the global user or system registry. It rejects `--system`, `--instance`, and `--config`.
+
+- **Loopback listener:** `--listen` defaults to `127.0.0.1:0` and accepts only `127.0.0.1:<port>` or `[::1]:<port>`. Port `0` selects an ephemeral port; an occupied explicit port fails closed.
+- **Lifecycle:** By default stdin is ignored and termination signals (SIGTERM, Ctrl+C, or Windows control events) trigger graceful shutdown. With `--lifetime-stdin`, the launcher holds the exclusive write end of a stdin pipe and EOF triggers graceful shutdown; terminals and regular files are rejected.
+- **Readiness event:** Once deployable, `ocd portable` writes one UTF-8 JSON line (at most 4 KiB) to stdout and flushes; diagnostics go to stderr:
+
+```json
+{
+  "v": 1,
+  "event": "ready",
+  "instanceId": "01934eab02817b35a55213213d5c6e47",
+  "apiBaseUrl": "http://127.0.0.1:51324/client/v4",
+  "origin": "http://127.0.0.1:51324"
+}
+```
+
+- **Credential handoff:** Fresh per-launch tokens are generated before `ready` and written with owner-only permissions (0600 on Unix, protected DACL on Windows). After receiving `ready`, the deployer reads `<root>/run/keys/deployer.token`. Temporary tokens are deleted on exit and rotated on the next launch.
+- **Isolated root layout:** `<root>` holds `portable.json`, `ocd.lock`, `compute.toml`, `data/`, `extensions/`, `cache/`, `run/`, and `tmp/`. Persistent state (`data/` and instance identity) survives restarts; runtime tokens, port, and ephemeral files are recreated each launch.
 
 ## Container Broker
 

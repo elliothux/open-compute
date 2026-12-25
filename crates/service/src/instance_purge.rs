@@ -7,7 +7,7 @@ use crate::instance_ops::{
 };
 use crate::instance_registry::{
     InstanceRecord, InstanceRegistry, RegisteredEntryInspection, RegisteredObjectAuthority,
-    ServiceScope, validate_unique_records,
+    ServiceScope, path_has_prefix, paths_overlap, validate_unique_records,
 };
 use crate::service_manager::ServiceManager;
 use open_compute_core::{ErrorCode, InstanceSelector, PlatformError};
@@ -100,6 +100,20 @@ pub(crate) fn purge_records(
         return Ok(());
     }
     let _guards = offline_guards(&plans, registry, manager)?;
+    let verified = build_plans(records, registry, true)?;
+    let unchanged = plans.len() == verified.len()
+        && plans.iter().zip(verified.iter()).all(|(before, after)| {
+            before.record.instance_id == after.record.instance_id
+                && before.config_path == after.config_path
+                && before.data_dir == after.data_dir
+                && before.external_authority == after.external_authority
+        });
+    if !unchanged {
+        return Err(PlatformError::new(
+            ErrorCode::InstanceRegistryInvalid,
+            "instance registration changed during purge confirmation",
+        ));
+    }
     for plan in &plans {
         if let Err(error) = delete_state_roots(plan, out) {
             write_remaining(&plans, out)?;
@@ -428,7 +442,7 @@ fn validate_plan_paths(plan: &PurgePlan) -> Result<(), PlatformError> {
             "purge config must be a uniquely owned regular file",
         ));
     }
-    if path_starts_with(&plan.config_path, &plan.data_dir) {
+    if path_has_prefix(&plan.config_path, &plan.data_dir) {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
             "purge config and data roots must not overlap",
@@ -463,8 +477,8 @@ fn validate_no_overlaps(
         if deletion_roots
             .iter()
             .skip(index + 1)
-            .any(|other| overlaps(root, other))
-            || protected.iter().any(|other| overlaps(root, other))
+            .any(|other| paths_overlap(root, other))
+            || protected.iter().any(|other| paths_overlap(root, other))
         {
             return Err(PlatformError::new(
                 ErrorCode::PathInvalid,
@@ -473,32 +487,6 @@ fn validate_no_overlaps(
         }
     }
     Ok(())
-}
-
-fn overlaps(left: &Path, right: &Path) -> bool {
-    path_starts_with(left, right) || path_starts_with(right, left)
-}
-
-fn path_starts_with(path: &Path, prefix: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        path.starts_with(prefix)
-    }
-    #[cfg(windows)]
-    {
-        let mut p_it = path.components();
-        for pref in prefix.components() {
-            let Some(part) = p_it.next() else {
-                return false;
-            };
-            let left = part.as_os_str().to_string_lossy().to_ascii_lowercase();
-            let right = pref.as_os_str().to_string_lossy().to_ascii_lowercase();
-            if left != right {
-                return false;
-            }
-        }
-        true
-    }
 }
 
 fn link_count(path: &Path, meta: &fs::Metadata) -> Result<u64, PlatformError> {

@@ -16,7 +16,8 @@ use crate::service_manager::{ServiceManager, host_service_manager};
 use crate::support_bundle::create_support_bundle_for_scope;
 use crate::target_http::{LiveTargetHttp, TargetHttp};
 use crate::target_registry::TargetRegistry;
-use clap::{Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser, Subcommand};
 use open_compute_core::{
     ErrorCode, GatewayDnsRecordKind, InstanceSelector, PlatformError, PublicGatewayConfig,
 };
@@ -54,7 +55,31 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    Cli::try_parse_from(iter)
+    let cli = Cli::try_parse_from(iter)?;
+    if let Command::Instance {
+        command: InstanceCommand::Remove { selector },
+    } = &cli.command
+    {
+        if cli.instance.is_some() {
+            return Err(Cli::command().error(
+                ErrorKind::ArgumentConflict,
+                "instance remove does not accept --instance",
+            ));
+        }
+        if selector.is_none() && cli.config.is_none() {
+            return Err(Cli::command().error(
+                ErrorKind::MissingRequiredArgument,
+                "instance remove requires either <selector> or --config <exact-path>",
+            ));
+        }
+        if selector.is_some() && cli.config.is_some() {
+            return Err(Cli::command().error(
+                ErrorKind::ArgumentConflict,
+                "instance remove selector conflicts with --config",
+            ));
+        }
+    }
+    Ok(cli)
 }
 
 /// Injectable registry/manager dependencies for operator commands.

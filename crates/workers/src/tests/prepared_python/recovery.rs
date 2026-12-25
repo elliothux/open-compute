@@ -72,7 +72,7 @@ async fn prepared_publication_recovers_abandoned_upload_and_disk_pressure_withou
     let base =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.temp/prepared-python-run");
     fs::create_dir_all(&base).unwrap();
-    let base = std::path::absolute(base).unwrap();
+    let base = canonicalize_local(&base).unwrap();
     let evidence = Evidence(Some(
         tempfile::Builder::new()
             .prefix("run-")
@@ -307,7 +307,7 @@ async fn prepared_publication_after_sql_crash_reuses_committed_identity_without_
     let evidence = Evidence(Some(
         tempfile::Builder::new()
             .prefix("commit-crash-")
-            .tempdir_in(std::path::absolute(base).unwrap())
+            .tempdir_in(canonicalize_local(&base).unwrap())
             .unwrap(),
     ));
     let directory = evidence.0.as_ref().unwrap();

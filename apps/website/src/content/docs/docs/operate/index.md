@@ -14,7 +14,7 @@ ocd logs --follow
 ocd restart
 ```
 
-`ocd logs` prints the last 100 daemon log lines, and `--follow` keeps streaming new lines. On Linux it reads the systemd journal of the scope's unit. On macOS, launchd writes daemon output to `ocd.log` in the scope root (`~/.open-compute` or `/var/lib/open-compute`); rotation is not configured yet.
+`ocd logs` prints the last 100 daemon log lines, and `--follow` keeps streaming new lines. On Linux it reads the systemd journal of the scope's unit. On macOS, launchd writes daemon output to `ocd.log` in the scope root (`~/.open-compute` or `/var/lib/open-compute`); rotation is not configured yet. On Windows, `ocd logs` reads `ocd.log` in the scope root (`%LOCALAPPDATA%\OpenCompute` or `%ProgramData%\OpenCompute`).
 
 `ocd status` reports the selected user or system daemon's liveness. `ocd instances` reads live instance states from its control socket; when the daemon is offline, it lists explicit manifest entries as stopped. A held scope lock with an unavailable control socket is an error, not a stopped result.
 
@@ -34,7 +34,7 @@ ocd capabilities --json
 
 ## Configuration and data
 
-The default setup is user-owned at `~/.open-compute/instances/default/compute.toml`, with explicit `[data].path` pointing to its `data` sibling. `ocd setup --system --yes` is the explicit system alternative at `/var/lib/open-compute/instances/default/compute.toml`. Both register the exact config in their scope's `ocd.toml`; `instances/` is not a discovery mechanism. Root execution without `--system` is rejected.
+The default setup is user-owned at `~/.open-compute/instances/default/compute.toml` (Windows: `%LOCALAPPDATA%\OpenCompute\instances\default\compute.toml`, registered as a per-user Task Scheduler task), with explicit `[data].path` pointing to its `data` sibling. `ocd setup --system --yes` is the explicit system alternative at `/var/lib/open-compute/instances/default/compute.toml` (Windows: `%ProgramData%\OpenCompute\instances\default\compute.toml`, registered as Windows SCM service `NT SERVICE\OpenCompute`). Both register the exact config in their scope's `ocd.toml`; `instances/` is not a discovery mechanism. Root execution without `--system` is rejected. For a standalone foreground instance without OS service registration or global registry access, see [CLI portable mode](/docs/cli/#portable-mode).
 
 Secrets are references to environment variables or owner-only files, never inline values. Local object storage is the default; S3 is an explicit alternative authority and is not a runtime fallback.
 

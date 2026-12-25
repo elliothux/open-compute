@@ -741,7 +741,7 @@ jobs:
           $destination = Join-Path $env:RUNNER_TEMP "ocd-$env:RELEASE_TAG-$env:RELEASE_TARGET.exe"
           $report = Join-Path $env:RUNNER_TEMP "release-report-$env:RELEASE_TARGET.json"
           $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE ".temp/release-target"
-          # Authenticode signing is a documented pre-GA item (docs/p26-windows-native-support.md);
+          # Authenticode signing is a documented pre-GA item (docs/implemented/p26-windows-native-support.md);
           # do not add placeholder certificate secrets here.
           bun scripts/package-release.ts --dest $destination --download | Tee-Object -FilePath $report
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

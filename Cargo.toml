@@ -18,7 +18,7 @@ members = [
 exclude = ["third_party/gitserver"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 license = "Apache-2.0"
 homepage = "https://open-compute.dev"

@@ -137,9 +137,47 @@ fn classify_unix_statfs(stat: &rustix::fs::StatFs) -> FilesystemDurability {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut bytes = Vec::with_capacity(stat.f_fstypename.len());
+        for &ch in &stat.f_fstypename {
+            if ch == 0 {
+                break;
+            }
+            let Ok(byte) = u8::try_from(ch) else {
+                return FilesystemDurability::Unclassified;
+            };
+            bytes.push(byte);
+        }
+        let Ok(name) = std::str::from_utf8(&bytes) else {
+            return FilesystemDurability::Unclassified;
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "apfs" | "hfs" | "ufs" | "tmpfs" => FilesystemDurability::ApparentlyLocal,
+            "nfs" | "smbfs" | "afpfs" | "webdav" | "osxfuse" | "macfuse" | "fuse" | "fusefs"
+            | "acfs" | "lifs" | "cifs" | "autofs" | "vmhgfs" | "virtiofs" => {
+                FilesystemDurability::NetworkOrRemote
+            }
+            _ => FilesystemDurability::Unclassified,
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     {
         let _ = stat;
         FilesystemDurability::Unclassified
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_temp_dir_is_apparently_local() {
+        assert_eq!(
+            classify_durability(&std::env::temp_dir()),
+            FilesystemDurability::ApparentlyLocal
+        );
     }
 }

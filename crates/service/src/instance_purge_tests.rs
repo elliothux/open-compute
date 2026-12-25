@@ -683,8 +683,8 @@ fn purge_path_validation_rejects_ambiguous_targets_and_overlaps() {
         r2_prefix: "tenant/r2/".to_owned(),
     };
     assert!(validate_no_overlaps(&[plan_from(&record)], &[s3_protected], &[]).is_ok());
-    assert!(overlaps(&data, &data.join("nested")));
-    assert!(!overlaps(&data, &base.join("separate")));
+    assert!(paths_overlap(&data, &data.join("nested")));
+    assert!(!paths_overlap(&data, &base.join("separate")));
 }
 
 #[test]
@@ -1166,4 +1166,44 @@ fn dual_instance_purge_allows_non_overlapping_healthy_and_blocks_overlap_or_ambi
         &remaining[0],
         RegisteredEntryInspection::MissingData { config_path, .. } if config_path == stale.config_path()
     ));
+}
+
+#[test]
+fn purge_rejects_case_variant_overlapping_roots() {
+    let (_temp, _registry, record, _config, _data, _objects) = fixture();
+    let temp = TempDir::new().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let probe = base.join("CaseProbe");
+    fs::create_dir(&probe).unwrap();
+    let probe_file = open_compute_host::open_dir_nofollow(&probe).unwrap();
+    let probe_id = open_compute_host::file_identity(&probe_file).unwrap();
+    let case_insensitive = open_compute_host::open_dir_nofollow(&base.join("caseprobe"))
+        .and_then(|file| open_compute_host::file_identity(&file))
+        .is_ok_and(|id| id == probe_id);
+
+    let upper = base.join("Data");
+    fs::create_dir(&upper).unwrap();
+    let lower_nested = base.join("data/nested");
+
+    assert_eq!(paths_overlap(&upper, &lower_nested), case_insensitive);
+    assert_eq!(
+        paths_overlap(&base.join("MissingCafé"), &base.join("missingcafé/nested")),
+        case_insensitive
+    );
+
+    let mut left = plan_from(&record);
+    left.data_dir = upper;
+    let mut right = plan_from(&record);
+    right.record.instance_id.push('x');
+    right.data_dir = lower_nested;
+    if case_insensitive {
+        assert_eq!(
+            validate_no_overlaps(&[left, right], &[], &[])
+                .unwrap_err()
+                .code(),
+            ErrorCode::PathInvalid
+        );
+    } else {
+        assert!(validate_no_overlaps(&[left, right], &[], &[]).is_ok());
+    }
 }

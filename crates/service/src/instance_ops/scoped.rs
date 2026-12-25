@@ -239,15 +239,44 @@ fn offline_if_unlocked<T>(root: &Path) -> Result<Option<T>, PlatformError> {
 }
 
 pub(crate) fn stale_unregister_command(scope: ServiceScope, config_path: &Path) -> String {
+    let config = quote_cli_path(config_path);
     match scope {
-        ServiceScope::System => {
-            format!(
-                "ocd --system --config {} instance remove",
-                config_path.display()
-            )
+        ServiceScope::System => format!("ocd --system --config {config} instance remove"),
+        ServiceScope::User => format!("ocd --config {config} instance remove"),
+    }
+}
+
+fn quote_cli_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    #[cfg(unix)]
+    {
+        let is_plain = !text.is_empty()
+            && text.chars().all(|ch| {
+                ch.is_ascii_alphanumeric()
+                    || matches!(ch, '/' | '.' | '_' | '-' | ':' | '@' | '+' | '=')
+            });
+        if is_plain {
+            text
+        } else {
+            format!("'{}'", text.replace('\'', "'\\''"))
         }
-        ServiceScope::User => {
-            format!("ocd --config {} instance remove", config_path.display())
+    }
+    #[cfg(windows)]
+    {
+        let is_plain = !text.is_empty()
+            && text.chars().all(|ch| {
+                ch.is_ascii_alphanumeric()
+                    || matches!(ch, '\\' | '/' | '.' | '_' | '-' | ':' | '@' | '+')
+            });
+        if is_plain {
+            text
+        } else {
+            let escaped = text.replace('"', "\\\"");
+            if escaped.ends_with('\\') {
+                format!("\"{escaped}\\\"")
+            } else {
+                format!("\"{escaped}\"")
+            }
         }
     }
 }
@@ -432,13 +461,7 @@ pub async fn remove_registered_instance(
         }
         let id = record.instance_id()?;
         let state = state(root, &id)?;
-        if matches!(state.as_str(), "starting" | "running") {
-            send(root, &ControlRequest::Stop { instance_id: id })?;
-        }
-        if matches!(state.as_str(), "starting" | "running" | "stopping") {
-            wait_state(root, &id, "stopped", INSTANCE_STOP_TIMEOUT, true).await?;
-        }
-        send(root, &ControlRequest::Remove { instance_id: id })?;
+        stop_and_remove_runtime(root, id, &state).await?;
         return writeln!(out, "INSTANCE_REMOVED {id}").map_err(|_| io_failed());
     }
     if matching_missing.len() == 1 {
@@ -513,13 +536,7 @@ pub async fn remove_registered_instance_by_config(
                 ));
             }
             let id = open_compute_core::InstanceId::from_str(&entry.instance_id)?;
-            if matches!(entry.state.as_str(), "starting" | "running") {
-                send(root, &ControlRequest::Stop { instance_id: id })?;
-            }
-            if matches!(entry.state.as_str(), "starting" | "running" | "stopping") {
-                wait_state(root, &id, "stopped", INSTANCE_STOP_TIMEOUT, true).await?;
-            }
-            send(root, &ControlRequest::Remove { instance_id: id })?;
+            stop_and_remove_runtime(root, id, &entry.state).await?;
             writeln!(out, "INSTANCE_REMOVED {id}").map_err(|_| io_failed())
         }
         None => {
@@ -533,6 +550,46 @@ pub async fn remove_registered_instance_by_config(
             registry.remove_config_path(scope, &exact_path)?;
             writeln!(out, "INSTANCE_REMOVED_CONFIG {}", exact_path.display())
                 .map_err(|_| io_failed())
+        }
+    }
+}
+
+async fn stop_and_remove_runtime(
+    root: &Path,
+    id: open_compute_core::InstanceId,
+    initial_state: &str,
+) -> Result<(), PlatformError> {
+    let mut wait_for_stop = initial_state == "stopping";
+    let mut retry_remove = wait_for_stop;
+    if matches!(initial_state, "starting" | "running" | "failed") {
+        match send(root, &ControlRequest::Stop { instance_id: id }) {
+            Ok(()) => {
+                wait_for_stop = true;
+                retry_remove = true;
+            }
+            Err(err)
+                if initial_state == "failed"
+                    && err.code() == ErrorCode::InstanceRegistryInvalid => {}
+            Err(err) => return Err(err),
+        }
+    }
+    if wait_for_stop {
+        wait_state(root, &id, "stopped", INSTANCE_STOP_TIMEOUT, true).await?;
+    }
+    if !retry_remove {
+        return send(root, &ControlRequest::Remove { instance_id: id });
+    }
+    let deadline = Instant::now() + INSTANCE_STOP_TIMEOUT;
+    loop {
+        match send(root, &ControlRequest::Remove { instance_id: id }) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if err.code() == ErrorCode::InstanceRegistryInvalid
+                    && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => return Err(err),
         }
     }
 }

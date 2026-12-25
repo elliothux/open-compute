@@ -41,4 +41,6 @@ open-compute 将主机级服务与它管理的应用和数据分开。一个 `oc
 
 继续阅读：[实例管理](/zh/docs/ocd/instances/)、[配置](/zh/docs/ocd/configuration/)、[Gateway](/zh/docs/gateway/)和 [Native extensions](/zh/docs/extension/)。
 
+如需在没有 OS 服务或全局 `ocd.toml` registry 的前提下嵌入单个实例，`ocd portable --data-dir /absolute/path/to/compute` 可在隔离的私有根目录（`portable.json`、`ocd.lock`、`compute.toml`、`data/`、`extensions/`、`cache/`、`run/` 和 `tmp/`）中运行一个仅回环监听的前台实例。详见 [CLI Portable 独立模式](/zh/docs/cli/#portable-独立模式)。
+
 可选 Browser Run 由实例配置 backend：managed 模式按需启动一个受监督 browser 进程组，每 session 独立临时 context；external CDP 的进程由 operator 管理。终态 session history 在实例 SQLite 中，临时 profile 与下载不纳入备份。浏览器不是内嵌 payload，不自动下载。见 [Browser Run](/zh/docs/browser-run/)。

@@ -26,7 +26,7 @@ Browser Run 的支持路径和已接受限制见 [Browser Run](/zh/docs/browser-
 
 ## Runtime 与项目合同
 
-正式 release 内嵌由 formal runtime lock 选择并校验 checksum 的 `elliothux/workerd` fork，生产启动保持离线。项目使用标准 `cloudflare.config.ts` 和项目内 cf。exact binary 校验每个 Version 原样保存的 compatibility date/flags；reflection catalog 只用于能力发现，不是第二套 admission policy。
+正式 release 内嵌由 formal runtime lock 选择并校验 checksum 的 `elliothux/workerd` fork，生产启动保持离线。正式二进制覆盖 4 个官方平台：macOS ARM64、Linux x64/ARM64（glibc 2.34 或更高版本）和 Windows x64（`ocd-v0.5.0-windows-x64.exe`，静态 CRT，无需 VC++ 运行库）。macOS Intel 仍需手动从源码构建；Windows Authenticode 签名将于 GA 前完成。`ocd portable` 在独立前台根目录内运行相同的单机合同。项目使用标准 `cloudflare.config.ts` 和项目内 cf。exact binary 校验每个 Version 原样保存的 compatibility date/flags；reflection catalog 只用于能力发现，不是第二套 admission policy。
 
 Dynamic Worker Loader 由原生 runtime 提供有界 surface，并执行文档列出的本地 CPU、memory、subrequest、startup 与 simultaneous-connection ceiling；仍有两个 experimental trust/tail member blocked，因此不代表完整 Workers for Platforms 产品。
 

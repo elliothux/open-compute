@@ -514,12 +514,9 @@ pub fn run_uninstall(
             &mut std::io::sink(),
         )?;
     }
-    if !dry_run {
-        if manager.is_active(scope)? {
-            manager.stop(scope)?;
-            wait_scoped_daemon_state(registry, manager, scope, false)?;
-        }
-        manager.uninstall(scope)?;
+    if !dry_run && manager.is_active(scope)? {
+        manager.stop(scope)?;
+        wait_scoped_daemon_state(registry, manager, scope, false)?;
     }
     if purge {
         crate::instance_purge::purge_records(&records, registry, manager, yes, dry_run, out)?;
@@ -532,6 +529,9 @@ pub fn run_uninstall(
         writeln!(out, "UNINSTALL_DRY_RUN_OK").map_err(|_| io_failed())?;
         return Ok(());
     }
+    // Delete the OS service only after registrations are removed so its account SID remains
+    // resolvable during Windows system-scope manifest updates.
+    manager.uninstall(scope)?;
     #[cfg(windows)]
     let mut deferred_cleanup: Option<PathBuf> = None;
     match fs::remove_file(&owned) {

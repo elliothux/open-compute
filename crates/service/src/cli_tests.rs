@@ -1746,8 +1746,8 @@ async fn caddy_tools_fail_closed_without_required_inputs() {
     }
 }
 
-#[tokio::test]
-async fn instance_remove_accepts_selector_or_config_and_rejects_both_or_neither() {
+#[test]
+fn instance_remove_accepts_selector_or_config_and_rejects_both_or_neither() {
     let by_selector = parse_from(["ocd", "instance", "remove", TEST_INSTANCE_ID]).unwrap();
     assert!(by_selector.config.is_none());
     assert!(matches!(
@@ -1770,32 +1770,56 @@ async fn instance_remove_accepts_selector_or_config_and_rejects_both_or_neither(
         }
     ));
 
-    let temp = TempDir::new().unwrap();
-    let deps = test_deps(&temp);
-    for (args, expected) in [
-        (
-            vec!["ocd", "--no-update-check", "instance", "remove"],
-            "requires either <selector> or --config",
-        ),
-        (
-            vec![
-                "ocd",
-                "--no-update-check",
-                "--config",
-                "/tmp/compute.toml",
-                "instance",
-                "remove",
-                TEST_INSTANCE_ID,
-            ],
-            "conflicts with --config",
-        ),
+    let by_trailing_config =
+        parse_from(["ocd", "instance", "remove", "--config", "/tmp/compute.toml"]).unwrap();
+    assert_eq!(
+        by_trailing_config.config.as_deref(),
+        Some(Path::new("/tmp/compute.toml"))
+    );
+    assert!(matches!(
+        by_trailing_config.command,
+        Command::Instance {
+            command: InstanceCommand::Remove { selector: None }
+        }
+    ));
+
+    for args in [
+        vec!["ocd", "--no-update-check", "instance", "remove"],
+        vec![
+            "ocd",
+            "--no-update-check",
+            "--config",
+            "/tmp/compute.toml",
+            "instance",
+            "remove",
+            TEST_INSTANCE_ID,
+        ],
+        vec![
+            "ocd",
+            "--no-update-check",
+            "instance",
+            "remove",
+            "--config",
+            "/tmp/compute.toml",
+            TEST_INSTANCE_ID,
+        ],
+        vec![
+            "ocd",
+            "--no-update-check",
+            "instance",
+            "remove",
+            "--instance",
+            TEST_INSTANCE_ID,
+        ],
+        vec![
+            "ocd",
+            "--no-update-check",
+            "--instance",
+            TEST_INSTANCE_ID,
+            "instance",
+            "remove",
+        ],
     ] {
-        let cli = parse_from(args).unwrap();
-        let mut stderr = Vec::new();
-        let exit = execute_with_deps(cli, &mut Vec::new(), &mut stderr, temp.path(), &deps).await;
-        assert_ne!(exit, ExitCode::SUCCESS);
-        let text = String::from_utf8(stderr).unwrap();
-        assert!(text.contains("CONFIG_PATH_INVALID"), "{text}");
-        assert!(text.contains(expected), "{text}");
+        assert!(parse_from(args.clone()).is_err(), "{args:?}");
     }
 }

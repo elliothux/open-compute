@@ -631,3 +631,114 @@ async fn offline_remove_by_config_and_healthy_positional_remove_coexist_with_sta
     );
     assert!(stale.config_path().exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_by_config_stops_failed_active_runtime_and_retries_remove() {
+    let temp = tempfile::Builder::new()
+        .prefix("scoped-failed-rm-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = temp.path().join("ocd");
+    let registry = InstanceRegistry::with_roots(temp.path().join("system"), root.clone());
+    let stale_config = temp.path().join("stale.toml");
+    let stale_data = temp.path().join("stale-data");
+    crate::setup::create_instance(&root, ServiceScope::User, &stale_config, &stale_data, None)
+        .unwrap();
+    let stale = registry
+        .register(&stale_config, ServiceScope::User, SystemTime::now())
+        .unwrap();
+    let stale_id = stale.instance_id().unwrap();
+    std::fs::remove_file(stale_data.join("control.sqlite")).unwrap();
+
+    let (api, mut commands) = DaemonApi::channel(
+        std::slice::from_ref(&stale),
+        vec![RegisteredTokens {
+            instance_id: stale_id,
+            deployer: SecretString::new("d1"),
+            read_only: SecretString::new("r1"),
+        }],
+        SecretString::new("admin"),
+    )
+    .unwrap();
+    api.mark(&stale_id, "failed", Some(ErrorCode::RuntimeUnavailable))
+        .unwrap();
+    let socket = DaemonSocket::bind(&root).unwrap();
+    let (stop, receiver) = watch::channel(false);
+    let server = tokio::spawn(socket.serve(api.clone(), receiver));
+    let daemon_api = api.clone();
+    let daemon_registry = registry.clone();
+    let stale_clone = stale.clone();
+    let handler = tokio::spawn(async move {
+        let mut saw_stop = false;
+        let mut remove_attempts = 0;
+        loop {
+            let command = commands.recv().await.unwrap();
+            match command.request {
+                ControlRequest::Stop { instance_id } => {
+                    assert_eq!(instance_id, stale_id);
+                    saw_stop = true;
+                    command.reply.send(Ok(None)).unwrap();
+                }
+                ControlRequest::Remove { instance_id } => {
+                    assert_eq!(instance_id, stale_id);
+                    assert!(saw_stop);
+                    remove_attempts += 1;
+                    if remove_attempts == 1 {
+                        command
+                            .reply
+                            .send(Err(PlatformError::new(
+                                ErrorCode::InstanceRegistryInvalid,
+                                "failed runtime is still stopping",
+                            )))
+                            .unwrap();
+                        continue;
+                    }
+                    daemon_registry.remove_record(&stale_clone)?;
+                    daemon_api.remove(&instance_id)?;
+                    command.reply.send(Ok(None)).unwrap();
+                    break;
+                }
+                _ => panic!("unexpected lifecycle request"),
+            }
+        }
+        assert_eq!(remove_attempts, 2);
+        Ok::<(), PlatformError>(())
+    });
+
+    let manager = crate::service_manager::FakeServiceManager::default();
+    let mut output = Vec::new();
+    remove_registered_instance_by_config(
+        &registry,
+        &manager,
+        ServiceScope::User,
+        &stale_config,
+        temp.path(),
+        &mut output,
+    )
+    .await
+    .unwrap();
+    handler.await.unwrap().unwrap();
+    assert!(
+        String::from_utf8(output)
+            .unwrap()
+            .contains(&format!("INSTANCE_REMOVED {stale_id}"))
+    );
+    assert!(registry.list_scope(ServiceScope::User).unwrap().is_empty());
+    assert!(stale_config.exists());
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[test]
+fn stale_unregister_command_quotes_paths_with_spaces_or_metacharacters() {
+    let plain = Path::new("/var/lib/open-compute/instances/app/compute.toml");
+    assert_eq!(
+        stale_unregister_command(ServiceScope::User, plain),
+        "ocd --config /var/lib/open-compute/instances/app/compute.toml instance remove"
+    );
+    let spaced = Path::new("/tmp/my app's dir/compute.toml");
+    assert_eq!(
+        stale_unregister_command(ServiceScope::System, spaced),
+        "ocd --system --config '/tmp/my app'\\''s dir/compute.toml' instance remove"
+    );
+}

@@ -29,7 +29,7 @@ config = "instances/default/compute.toml"
 autostart = true
 ```
 
-Managed instances are listed explicitly in `<OCD_DIR>/ocd.toml`. Its `[server]` section owns the shared `public_bind` and optional `admin_bind`; `[artifacts].max_concurrent_requests` (default 16) bounds Git requests across all instances, and `[metrics].max_series` (default 1024) bounds the daemon's exposed metric series. Each `[[instances]]` entry contains only `config` and `autostart`; identity, data paths, digests, and process state are not copied into the manifest. The user OCD directory is the running UID's account home plus `.open-compute`, independent of an overridden `HOME`; the system OCD directory is `/var/lib/open-compute`.
+Managed instances are listed explicitly in `<OCD_DIR>/ocd.toml`. Its `[server]` section owns the shared `public_bind` and optional `admin_bind`; `[artifacts].max_concurrent_requests` (default 16) bounds Git requests across all instances, and `[metrics].max_series` (default 1024) bounds the daemon's exposed metric series. Each `[[instances]]` entry contains only `config` and `autostart`; identity, data paths, digests, and process state are not copied into the manifest. The user OCD directory is the running UID's account home plus `.open-compute` on macOS/Linux (independent of an overridden `HOME`), or `%LOCALAPPDATA%\OpenCompute` on Windows; the system OCD directory is `/var/lib/open-compute` on macOS/Linux, or `%ProgramData%\OpenCompute` on Windows.
 
 `<OCD_DIR>/instances/` is only the setup default location. It is never scanned, does not register or start an instance, and does not derive identity or data location. External configuration and data paths remain supported.
 
@@ -56,7 +56,7 @@ Operator-owned AI, target, release, and remote S3 requests select one proxy when
 HTTPS_PROXY → https_proxy → ALL_PROXY → all_proxy → HTTP_PROXY → http_proxy → direct
 ```
 
-The selected value must be a credential-free canonical `http://host:port` URL. `NO_PROXY` takes precedence over `no_proxy` and accepts `*`, exact IPs, IP CIDRs, exact domains, and domain suffixes. Loopback destinations always connect directly. macOS System Settings, PAC/WPAD, SOCKS, proxy authentication, interception CAs, and OS proxy discovery are not supported. Put the variables in the actual shell, launchd unit, or service environment that starts `ocd`; invalid or unreachable explicit proxies fail closed. Tenant Worker egress and public Git imports do not use this policy.
+The selected value must be a credential-free canonical `http://host:port` URL. `NO_PROXY` takes precedence over `no_proxy` and accepts `*`, exact IPs, IP CIDRs, exact domains, and domain suffixes. Loopback destinations always connect directly. macOS System Settings, PAC/WPAD, SOCKS, proxy authentication, interception CAs, and OS proxy discovery are not supported. Put the variables in the actual shell, launchd unit, systemd unit, or Windows service environment that starts `ocd`; invalid or unreachable explicit proxies fail closed. Tenant Worker egress and public Git imports do not use this policy.
 
 `GET /client/v4/open-compute/system/status` reports only `direct`, `proxy`, or `invalid`; for a valid proxy it also reports the selecting variable and credential-free origin.
 

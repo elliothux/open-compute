@@ -3,7 +3,7 @@ title: "Get started"
 description: "Install open-compute, start one local instance, and deploy a TypeScript Worker."
 ---
 
-This path installs the current formal release, starts one local instance, and deploys a minimal Worker. Formal binaries are available for macOS on Apple silicon, Linux on ARM64 or x86-64, and Windows on x86-64. Linux binaries need glibc 2.34 or newer, for example RHEL, Rocky Linux or AlmaLinux 9, Ubuntu 22.04 or Debian 12; the installer stops on an older host before it downloads the binary.
+This path installs the current formal release, starts one local instance, and deploys a minimal Worker. Formal binaries cover 4 official platforms: macOS on Apple silicon, Linux on ARM64 or x86-64, and Windows on x86-64 (`ocd-v0.5.0-windows-x64.exe`, static CRT, no VC++ Redistributable required). Linux binaries need glibc 2.34 or newer, for example RHEL, Rocky Linux or AlmaLinux 9, Ubuntu 22.04 or Debian 12; the installer stops on an older host before it downloads the binary. macOS Intel remains a manual source build, and Windows Authenticode signing is pending pre-GA.
 
 ## Set up with an AI coding agent
 
@@ -50,12 +50,22 @@ ocd dashboard
 
 This creates one scoped daemon and its first isolated instance. Add more later with `ocd instance setup --name staging --yes`; then use `--instance staging` for instance-scoped commands. See [Instances](/docs/ocd/instances/).
 
-The user service starts again at login but may stop at logout. To run a host-wide service before login, explicitly install and set up system scope:
+The user service starts again at login but may stop at logout (on Windows, user scope registers a per-user Task Scheduler task). To run a host-wide service before login, explicitly install and set up system scope (on Windows, `--system` registers the Windows SCM service `NT SERVICE\OpenCompute`):
 
 ```sh
 curl -fsSL https://open-compute.dev/install.sh | sudo sh
 sudo ocd setup --system --yes
 ```
+
+On Windows x64 from an elevated PowerShell prompt:
+
+```powershell
+Invoke-WebRequest -Uri https://open-compute.dev/install.ps1 -OutFile install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -System
+ocd setup --system --yes
+```
+
+To run one standalone foreground instance without OS service registration or global registry access, use `ocd portable --data-dir /absolute/path/to/compute`. See [CLI portable mode](/docs/cli/#portable-mode).
 
 ## 3. Create a Worker project
 

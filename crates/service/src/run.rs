@@ -603,6 +603,7 @@ async fn run_until_signal(
             },
         }
     }
+    drop(daemon_commands);
     let _ = shutdown_tx.send(true);
     for instance_shutdown in &instance_shutdowns {
         let _ = instance_shutdown.send(true);

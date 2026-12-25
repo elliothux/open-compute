@@ -1,15 +1,20 @@
 //! Secure bounded OCD manifest reads, revisions, and atomic writes.
 
-use super::{MANIFEST_NAME, MAX_MANIFEST_BYTES, OcdManifest, ensure_ocd_root, manifest_invalid};
+use super::{
+    MANIFEST_NAME, MAX_MANIFEST_BYTES, OcdManifest, ServiceScope, ensure_ocd_root, manifest_invalid,
+};
 use open_compute_core::PlatformError;
+#[cfg(unix)]
 use open_compute_storage::fs::atomic_write;
+#[cfg(windows)]
+use std::fs::File;
 #[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
-#[cfg(windows)]
-use std::fs::{File, OpenOptions};
 use std::io::Read;
+#[cfg(windows)]
+use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 use std::path::Path;
 
 pub(super) fn read_manifest(root: &Path) -> Result<OcdManifest, PlatformError> {
@@ -55,25 +60,81 @@ fn read_manifest_bytes(root: &Path) -> Result<Option<Vec<u8>>, PlatformError> {
     Ok(Some(bytes))
 }
 
-pub(super) fn write_manifest(root: &Path, manifest: &OcdManifest) -> Result<(), PlatformError> {
-    ensure_ocd_root(root)?;
+pub(super) fn write_manifest(
+    root: &Path,
+    scope: ServiceScope,
+    manifest: &OcdManifest,
+    allow_unmapped_service_account: bool,
+) -> Result<(), PlatformError> {
+    ensure_ocd_root(root, scope, allow_unmapped_service_account)?;
     let body = toml::to_string_pretty(manifest)
         .map_err(|_| manifest_invalid("failed to encode ocd.toml"))?;
     let path = root.join(MANIFEST_NAME);
     if body.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(manifest_invalid("ocd.toml exceeds its size limit"));
     }
-    atomic_write(&path, body.as_bytes())
-        .map_err(|_| manifest_invalid("failed to persist ocd.toml"))?;
     #[cfg(unix)]
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-        .map_err(|_| manifest_invalid("failed to secure ocd.toml"))?;
+    {
+        let _ = (scope, allow_unmapped_service_account);
+        let prior_owner = fs::symlink_metadata(&path)
+            .ok()
+            .map(|meta| (meta.uid(), meta.gid()));
+        atomic_write(&path, body.as_bytes())
+            .map_err(|_| manifest_invalid("failed to persist ocd.toml"))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .map_err(|_| manifest_invalid("failed to secure ocd.toml"))?;
+        if rustix::process::geteuid().is_root()
+            && let Some((uid, gid)) = prior_owner
+        {
+            rustix::fs::chown(
+                &path,
+                Some(rustix::fs::Uid::from_raw(uid)),
+                Some(rustix::fs::Gid::from_raw(gid)),
+            )
+            .map_err(|_| manifest_invalid("failed to restore ocd.toml ownership"))?;
+        }
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.sync_all())
+            .map_err(|_| manifest_invalid("failed to sync ocd.toml"))
+    }
     #[cfg(windows)]
-    open_compute_host::set_private_file_permissions(&path)
-        .map_err(|_| manifest_invalid("failed to secure ocd.toml"))?;
-    OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .and_then(|file| file.sync_all())
-        .map_err(|_| manifest_invalid("failed to sync ocd.toml"))
+    {
+        let temp_path = root.join(format!(".tmp-{}", uuid::Uuid::now_v7().as_hyphenated()));
+        let result = (|| -> Result<(), PlatformError> {
+            let mut file = open_compute_host::open_regular_nofollow(&temp_path, true, true, true)
+                .map_err(|_| manifest_invalid("failed to stage ocd.toml"))?;
+            file.write_all(body.as_bytes())
+                .map_err(|_| manifest_invalid("failed to write staged ocd.toml"))?;
+            file.sync_all()
+                .map_err(|_| manifest_invalid("failed to sync staged ocd.toml"))?;
+            drop(file);
+            match scope {
+                ServiceScope::System => {
+                    if !super::apply_system_service_acl(
+                        &temp_path,
+                        false,
+                        allow_unmapped_service_account,
+                        "failed to secure ocd.toml",
+                    )? {
+                        open_compute_host::set_private_file_permissions(&temp_path)
+                            .map_err(|_| manifest_invalid("failed to secure ocd.toml"))?;
+                    }
+                }
+                ServiceScope::User => {
+                    open_compute_host::set_private_file_permissions(&temp_path)
+                        .map_err(|_| manifest_invalid("failed to secure ocd.toml"))?;
+                }
+            }
+            open_compute_host::atomic_replace_file(&temp_path, &path)
+                .map_err(|_| manifest_invalid("failed to persist ocd.toml"))?;
+            open_compute_host::sync_dir(root)
+                .map_err(|_| manifest_invalid("failed to sync ocd.toml"))
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+        result
+    }
 }

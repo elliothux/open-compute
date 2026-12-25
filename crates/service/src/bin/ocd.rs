@@ -1,7 +1,6 @@
 //! Thin `ocd` binary: parse, log, exit-code adapter.
 
-use clap::Parser;
-use open_compute_service::cli::{Cli, execute};
+use open_compute_service::cli::{execute, parse_from};
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
@@ -32,7 +31,7 @@ fn main() -> ExitCode {
 }
 
 async fn run_cli() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    let cli = match parse_from(std::env::args_os()) {
         Ok(cli) => cli,
         Err(err) => {
             let _ = err.print();

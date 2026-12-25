@@ -551,17 +551,27 @@ mod windows_impl {
                     "pipe listener is closed",
                 ));
             }
-            let server = match self.current.take() {
-                Some(server) => server,
-                None => create_server_instance(
+            if self.current.is_none() {
+                let created = create_server_instance(
                     &self.name,
                     &self.sddl,
                     self.max_instances,
                     self.message_mode,
                     false,
-                )?,
-            };
-            server.connect().await?;
+                )?;
+                self.current = Some(created);
+            }
+            if let Err(err) = self
+                .current
+                .as_mut()
+                .expect("listening pipe")
+                .connect()
+                .await
+            {
+                self.current.take();
+                return Err(err);
+            }
+            let server = self.current.take().expect("connected pipe");
             // Replenish the next listening instance before handing the accepted
             // connection to the caller (P26-7 section 2 item 2).
             if !self.closed {
@@ -759,5 +769,63 @@ mod unix_impl {
         Ok(LocalPipeStream {
             inner: StreamInner::Unix(stream),
         })
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CANCEL_TEST_NONCE: AtomicU64 = AtomicU64::new(0);
+
+    #[tokio::test]
+    async fn accept_is_cancel_safe_across_timeout() {
+        let id = format!(
+            "{}-{}",
+            std::process::id(),
+            CANCEL_TEST_NONCE.fetch_add(1, Ordering::Relaxed)
+        );
+        let name = build_pipe_name("cancel", &id).unwrap();
+        let mut listener = LocalPipeListener::bind(&name, 2).unwrap();
+
+        let timed_out = tokio::time::timeout(Duration::from_millis(25), listener.accept()).await;
+        assert!(timed_out.is_err(), "accept should have timed out");
+
+        let client_name = name.clone();
+        let client = tokio::spawn(async move {
+            let stream = LocalPipeClient::connect(&client_name, Duration::from_secs(2))
+                .await
+                .unwrap();
+            client_exchange_line(
+                stream,
+                b"ping",
+                DEFAULT_MAX_LINE_BYTES,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap()
+        });
+
+        let mut server = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let req = read_line_bounded(&mut server, DEFAULT_MAX_LINE_BYTES, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(req, b"ping");
+        server_finish_response(
+            server,
+            b"pong",
+            DEFAULT_MAX_LINE_BYTES,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        let resp = client.await.unwrap();
+        assert_eq!(resp, b"pong");
+        listener.close();
     }
 }

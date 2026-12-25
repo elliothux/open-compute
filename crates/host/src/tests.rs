@@ -753,3 +753,18 @@ fn is_private_service_permissions_rejects_invalid_and_non_private_files() {
     assert!(is_private_permissions(&private_file).unwrap());
     assert!(!crate::is_private_service_permissions(&private_file, service_account).unwrap());
 }
+
+#[cfg(windows)]
+#[test]
+fn set_service_account_permissions_reports_not_found_for_unmapped_account() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("probe.txt");
+    fs::write(&file, b"probe").unwrap();
+    let err = crate::set_service_account_permissions(
+        &file,
+        r"NT SERVICE\OpenComputeNonexistentSidProbe99999",
+        false,
+    )
+    .expect_err("unmapped account SID lookup must fail");
+    assert_eq!(err.kind(), io::ErrorKind::NotFound, "unexpected err: {err}");
+}

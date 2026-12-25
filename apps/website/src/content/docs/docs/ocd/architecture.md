@@ -41,4 +41,6 @@ The shared verified runtime package is cached once under `<OCD_DIR>/cache/packag
 
 See [Instances](/docs/ocd/instances/) for registration and lifecycle commands, [Configuration](/docs/ocd/configuration/) for TOML fields, [Gateway](/docs/gateway/) for ingress and TLS, and [Extensions](/docs/extension/) for native extensions.
 
+For single-instance embedding without an OS service or global `ocd.toml` registry, `ocd portable --data-dir /absolute/path/to/compute` runs one foreground loopback-only instance inside an isolated private root (`portable.json`, `ocd.lock`, `compute.toml`, `data/`, `extensions/`, `cache/`, `run/`, and `tmp/`). See [CLI portable mode](/docs/cli/#portable-mode).
+
 Optional Browser Run has an instance-configured backend: managed mode starts one supervised browser process group on demand with temporary session contexts; external CDP processes remain operator-owned. Terminal history lives in instance SQLite; temporary profiles and downloads are not backed up. Browser binaries are not embedded or downloaded automatically. See [Browser Run](/docs/browser-run/).

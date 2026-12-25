@@ -644,7 +644,7 @@ fn duplicate_data_or_identity_is_rejected() {
         "[[instances]]\nconfig = {first:?}\nautostart = true\n\n[[instances]]\nconfig = {:?}\nautostart = false\n",
         second.to_string_lossy()
     );
-    ensure_ocd_root(root).unwrap();
+    ensure_ocd_root(root, ServiceScope::User, false).unwrap();
     fs::write(root.join(MANIFEST_NAME), body).unwrap();
     fs::set_permissions(root.join(MANIFEST_NAME), fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(
@@ -663,7 +663,7 @@ fn duplicate_config_and_overlapping_data_are_rejected() {
         &root.join("instances/a/data"),
     );
     let first_text = first.to_string_lossy();
-    ensure_ocd_root(root).unwrap();
+    ensure_ocd_root(root, ServiceScope::User, false).unwrap();
     let manifest = root.join(MANIFEST_NAME);
     fs::write(
         &manifest,
@@ -878,4 +878,55 @@ fn inspect_scope_entries_classifies_healthy_missing_data_and_invalid() {
     assert_eq!(registry.list_scope(scope).unwrap(), vec![healthy]);
     assert!(healthy_config.exists() && healthy_data.join("control.sqlite").exists());
     assert!(missing_dir_config.exists() && missing_db_config.exists() && invalid_config.exists());
+}
+
+#[test]
+fn validate_unique_records_respects_volume_case_sensitivity() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let probe = base.join("CaseProbe");
+    fs::create_dir(&probe).unwrap();
+    let probe_file = open_compute_host::open_dir_nofollow(&probe).unwrap();
+    let probe_id = open_compute_host::file_identity(&probe_file).unwrap();
+    let case_insensitive = open_compute_host::open_dir_nofollow(&base.join("caseprobe"))
+        .and_then(|file| open_compute_host::file_identity(&file))
+        .is_ok_and(|id| id == probe_id);
+
+    let upper = base.join("Data");
+    fs::create_dir(&upper).unwrap();
+    let lower = base.join("data");
+    if !case_insensitive {
+        fs::create_dir(&lower).unwrap();
+    }
+    assert_eq!(
+        paths_overlap(&upper, &lower.join("nested")),
+        case_insensitive
+    );
+    assert_eq!(
+        paths_overlap(&base.join("MissingCafé"), &base.join("missingcafé/nested")),
+        case_insensitive
+    );
+
+    let make_record = |id: &str, config: &str, data: &Path| InstanceRecord {
+        instance_id: id.to_owned(),
+        name: None,
+        canonical_config_path: base.join(config).to_string_lossy().into_owned(),
+        data_path: data.to_string_lossy().into_owned(),
+        object_authority: RegisteredObjectAuthority::Local,
+        public_base_domain: None,
+        external_hostnames: Vec::new(),
+        service_scope: ServiceScope::User,
+        created_at: 1,
+        autostart: true,
+    };
+    let left = make_record("inst-a", "a.toml", &upper);
+    let right = make_record("inst-b", "b.toml", &lower);
+    if case_insensitive {
+        assert_eq!(
+            validate_unique_records(&[left, right]).unwrap_err().code(),
+            ErrorCode::InstanceRegistryInvalid
+        );
+    } else {
+        assert!(validate_unique_records(&[left, right]).is_ok());
+    }
 }

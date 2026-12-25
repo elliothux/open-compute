@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "sourceDigest": "969ed09db15dabb11e4be92cb0f99bacdfdc93ea563a97bf12121443512b155d",
+  "sourceDigest": "e73e0a0a5053946d3f08e8289d0c8429d459b5b383afb8cffdd4f3ccf3d9f8c0",
   "sourceDigestScope": "tracked production, test, toolchain, manifest, and embedded runbook inputs; excludes rule files, .agents/**, .claude/**, other docs, generated Python caches, and test/conformance/baseline.json",
-  "workerdLockSha256": "32abfdc1b63069e37c0edab42837d1ff4c3fba02011e65b5f4adde8dce62ac74",
+  "workerdLockSha256": "00e6a2a9b58e90a7694f990f8bcfe6bb362cd21b4fbb9977c01b09a5d11694f2",
   "workerd": {
-    "release": "v1.20261201.1-open-compute-r27.976935249",
-    "revision": "976935249a14daf08ef8bcc846695ae215611c12",
+    "release": "v1.20261201.1-open-compute-r28.6c573ed5a",
+    "revision": "6c573ed5afeddc47c6f00960a22037a157288f3c",
     "expectedVersionOutput": "workerd 2026-12-01",
     "treeDigestAlgorithm": "sha256(git-ls-tree-r-full-tree)"
   },

@@ -4871,7 +4871,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "open-compute-artifacts"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "aws-credential-types",
  "aws-sdk-s3",
@@ -4909,7 +4909,7 @@ dependencies = [
 
 [[package]]
 name = "open-compute-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "croner",
@@ -4935,7 +4935,7 @@ dependencies = [
 
 [[package]]
 name = "open-compute-document-parser"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "astral-tl",
  "base64 0.22.1",
@@ -4960,7 +4960,7 @@ dependencies = [
 
 [[package]]
 name = "open-compute-host"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "file-guard",
  "fs4",
@@ -4975,7 +4975,7 @@ dependencies = [
 
 [[package]]
 name = "open-compute-images"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "image",
  "open-compute-core",
@@ -4993,7 +4993,7 @@ dependencies = [
 
 [[package]]
 name = "open-compute-runtime"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "capnp",
@@ -5024,7 +5024,7 @@ dependencies = [
 
 [[package]]
 name = "open-compute-search"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5032,7 +5032,7 @@ dependencies = [
 
 [[package]]
 name = "open-compute-service"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5102,7 +5102,7 @@ dependencies = [
 
 [[package]]
 name = "open-compute-storage"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -5133,7 +5133,7 @@ dependencies = [
 
 [[package]]
 name = "open-compute-vendor-schema"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "open-compute-artifacts",
  "open-compute-core",
@@ -5145,7 +5145,7 @@ dependencies = [
 
 [[package]]
 name = "open-compute-win32-ipc"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "tempfile",
  "tokio",
@@ -5154,7 +5154,7 @@ dependencies = [
 
 [[package]]
 name = "open-compute-workers"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",

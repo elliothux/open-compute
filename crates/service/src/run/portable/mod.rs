@@ -6,6 +6,7 @@ use super::{
 };
 use open_compute_core::config::SecretReference;
 use open_compute_core::{DaemonServerConfig, ErrorCode, PlatformError};
+use root::EphemeralRunGuard;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -60,6 +61,7 @@ async fn run_portable_with_shutdown(
     let canonical_root = root::preflight_root(&args.data_dir)?;
     root::ensure_root_exists_private(&canonical_root)?;
     let _daemon_lock = DaemonLock::acquire(&canonical_root)?;
+    let mut ephemeral_guard = EphemeralRunGuard::new(&canonical_root);
 
     // Bind and retain the loopback listener before initializing storage or rotating credentials.
     let public_listener = http::bind(listen_addr).await?;
@@ -72,7 +74,7 @@ async fn run_portable_with_shutdown(
     let origin = format_origin(bound_addr);
     let api_base_url = format!("{origin}/client/v4");
 
-    let prepared = root::prepare_locked_root(&canonical_root)?;
+    let prepared = root::prepare_locked_root(&canonical_root, &mut ephemeral_guard)?;
     let mut loaded = prepared.loaded;
     loaded.config.artifacts.public_origin = origin.clone();
     loaded.config.observability.external_control_origin = origin.clone();
@@ -224,7 +226,7 @@ async fn run_portable_with_shutdown(
         }
     }
 
-    root::cleanup_ephemeral_run_files(&canonical_root);
+    drop(ephemeral_guard);
     drop(_daemon_lock);
     run_result
 }

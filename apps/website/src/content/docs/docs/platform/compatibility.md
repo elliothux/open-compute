@@ -26,7 +26,7 @@ Browser Run supports configured CDP and managed backends with explicit client an
 
 ## Runtime and project contract
 
-The release embeds a checksum-verified `elliothux/workerd` fork selected by the formal runtime lock. Production startup remains offline. Projects use standard `cloudflare.config.ts` and project-local cf. The exact binary validates each Version's unchanged compatibility date and flags; its reflected catalog is exposed for discovery and is not a second admission policy.
+The release embeds a checksum-verified `elliothux/workerd` fork selected by the formal runtime lock. Production startup remains offline. Formal binaries cover 4 official platforms: macOS ARM64, Linux x64/ARM64 (glibc 2.34 or newer), and Windows x64 (`ocd-v0.5.0-windows-x64.exe`, static CRT, no VC++ Redistributable required). macOS Intel remains a manual source build, and Windows Authenticode signing is pending pre-GA. `ocd portable` runs the same single-node contract inside a standalone foreground root. Projects use standard `cloudflare.config.ts` and project-local cf. The exact binary validates each Version's unchanged compatibility date and flags; its reflected catalog is exposed for discovery and is not a second admission policy.
 
 Dynamic Worker Loader support is native and enforces the documented local CPU, memory, subrequest, startup, and simultaneous-connection ceilings. The two experimental trust/tail members remain blocked, so this is not a claim of the complete Workers for Platforms product.
 

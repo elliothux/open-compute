@@ -3,7 +3,7 @@ title: "快速开始"
 description: "安装 open-compute、启动一个本机实例并部署 TypeScript Worker。"
 ---
 
-这条路径安装当前正式版本，启动一个本机 instance，并部署最小 Worker。正式二进制支持 Apple silicon macOS、ARM64 Linux、x86-64 Linux 和 x86-64 Windows。Linux 二进制要求 glibc 2.34 或更高版本，例如 RHEL、Rocky Linux 或 AlmaLinux 9、Ubuntu 22.04 和 Debian 12；主机版本更低时，安装器在下载二进制前停止。
+这条路径安装当前正式版本，启动一个本机 instance，并部署最小 Worker。正式二进制覆盖 4 个官方平台：Apple silicon macOS、ARM64 Linux、x86-64 Linux 和 x86-64 Windows（`ocd-v0.5.0-windows-x64.exe`，静态 CRT，无需 VC++ 运行库）。Linux 二进制要求 glibc 2.34 或更高版本，例如 RHEL、Rocky Linux 或 AlmaLinux 9、Ubuntu 22.04 和 Debian 12；主机版本更低时，安装器在下载二进制前停止。macOS Intel 仍需手动从源码构建；Windows Authenticode 签名将于 GA 前完成。
 
 ## 让 AI coding agent 完成安装
 
@@ -50,12 +50,22 @@ ocd dashboard
 
 这会创建一个作用域 daemon 及其第一个隔离实例。之后可用 `ocd instance setup --name staging --yes` 添加实例，再用 `--instance staging` 选择实例级命令的目标。详见[实例](/zh/docs/ocd/instances/)。
 
-user service 会在下次登录时启动，但注销后可能停止。需要登录前启动的整机 service 时，显式安装并初始化 system scope：
+user service 会在下次登录时启动，但注销后可能停止（Windows 下用户级注册为 per-user Task Scheduler 任务）。需要登录前启动的整机 service 时，显式安装并初始化 system scope（Windows 下 `--system` 注册为 Windows SCM 服务 `NT SERVICE\OpenCompute`）：
 
 ```sh
 curl -fsSL https://open-compute.dev/install.sh | sudo sh
 sudo ocd setup --system --yes
 ```
+
+在 Windows x64 的管理员 PowerShell 中：
+
+```powershell
+Invoke-WebRequest -Uri https://open-compute.dev/install.ps1 -OutFile install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -System
+ocd setup --system --yes
+```
+
+如需在不注册 OS 服务、不访问全局 registry 的前提下运行单个独立前台实例，可使用 `ocd portable --data-dir /absolute/path/to/compute`。详见 [CLI Portable 独立模式](/zh/docs/cli/#portable-独立模式)。
 
 ## 3. 创建 Worker 项目
 

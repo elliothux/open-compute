@@ -1,46 +1,46 @@
 {
   "schemaVersion": 2,
-  "release": "v2.11.9-open-compute.1",
+  "release": "v2.11.9-open-compute.2",
   "expectedVersionOutput": "v2.11.9 h1:bhZtcRKQOq0fuLvEgCdPYvUxXyGn9kzjG4lh2332DTE=",
   "targets": {
     "darwin-arm64": {
       "archiveName": "caddy-darwin-arm64.gz",
-      "archiveUrl": "https://github.com/elliothux/open-compute-caddy/releases/download/v2.11.9-open-compute.1/caddy-darwin-arm64.gz",
-      "archiveSha256": "cad093832207f6e13f49babd046c65d4d9110d02dbaa7d45e98eb8abc761ecfd",
-      "binarySha256": "4c258b703be937eed6f58410cd2ba101c87d3787c5560d9a9b5973d102f640e0"
+      "archiveUrl": "https://github.com/elliothux/open-compute-caddy/releases/download/v2.11.9-open-compute.2/caddy-darwin-arm64.gz",
+      "archiveSha256": "d30f75e66fa8c81d578d10703e18928f7d2fe7b4801cf807cf3d84a06df6cf90",
+      "binarySha256": "6fa3447c504d58742bcd38c26739bb1bf40c722b008ea0e71993ecd62fa417b1"
     },
     "darwin-x64": {
       "archiveName": "caddy-darwin-x64.gz",
-      "archiveUrl": "https://github.com/elliothux/open-compute-caddy/releases/download/v2.11.9-open-compute.1/caddy-darwin-x64.gz",
-      "archiveSha256": "b4b7f35e411c15abb7b5a1ae8f343f50b3f72627a94b434265d651b68cc82c18",
-      "binarySha256": "34de7872356d183eb58b9aeb701f8e153efbfa340f217f0066e9010ff1988368"
+      "archiveUrl": "https://github.com/elliothux/open-compute-caddy/releases/download/v2.11.9-open-compute.2/caddy-darwin-x64.gz",
+      "archiveSha256": "d9240f0eaf1e7a45f5fb87f776fe70b910e77e3aea4420b5356dac69b1572464",
+      "binarySha256": "e4f88c8a121f80d419c2170d4917a0586f599de2ead8f6b87fecde24e847fdd6"
     },
     "linux-arm64": {
       "archiveName": "caddy-linux-arm64.gz",
-      "archiveUrl": "https://github.com/elliothux/open-compute-caddy/releases/download/v2.11.9-open-compute.1/caddy-linux-arm64.gz",
-      "archiveSha256": "0c20ea3eac54a20b98026c95cfb8b2aca78ca47bdf461c5771a79afa6d4faa44",
-      "binarySha256": "f0322da8e081898b1df6bb92366369f068856ce171dec193b6efb00025cc6b67"
+      "archiveUrl": "https://github.com/elliothux/open-compute-caddy/releases/download/v2.11.9-open-compute.2/caddy-linux-arm64.gz",
+      "archiveSha256": "938518464ed67c3b7430b812bc1b01aa95a75a753b4e0bb74696502416622d74",
+      "binarySha256": "9ca7cf68b1620a30d544530c1e1254aba61b619b5a45d30e3cf9f09aca083d22"
     },
     "linux-x64": {
       "archiveName": "caddy-linux-x64.gz",
-      "archiveUrl": "https://github.com/elliothux/open-compute-caddy/releases/download/v2.11.9-open-compute.1/caddy-linux-x64.gz",
-      "archiveSha256": "02b0d12f6107249be1313c7d9af58cc0479c1dfeaa1f144655db25611235cde8",
-      "binarySha256": "5f2f614d23bcc77c820f3f30926cd28757ac3b0c0b701b381657f43f4c37bc07"
+      "archiveUrl": "https://github.com/elliothux/open-compute-caddy/releases/download/v2.11.9-open-compute.2/caddy-linux-x64.gz",
+      "archiveSha256": "d0b8e72188275630d032d8ec0743d7acc48639fe9e8b1235695c65f4bd94a13a",
+      "binarySha256": "23afa18042afb2f73914c6f185ff5251e13cc627d459c9a74d32006a6c6bde4f"
     },
     "windows-x64": {
       "archiveName": "caddy-windows-x64.gz",
-      "archiveUrl": "https://github.com/elliothux/open-compute-caddy/releases/download/v2.11.9-open-compute.1/caddy-windows-x64.gz",
-      "archiveSha256": "6fd4c324157d40ba5f108c684a5bb83ace2333f8a809d0633709dc1fdd2d91ba",
-      "binarySha256": "f83c9b9d2b6431e0445a39a5519b743b4d7f704dc5c312807836328f31238ff6"
+      "archiveUrl": "https://github.com/elliothux/open-compute-caddy/releases/download/v2.11.9-open-compute.2/caddy-windows-x64.gz",
+      "archiveSha256": "5ca7941af15fd72229a352fe58ab916b7fe0e824eb827eaa632ebd2ff263bd6f",
+      "binarySha256": "0420ea1bef33c37fca1aa3b4b2d9ebd6ae19163670961a7bd343ee2f387d41dd"
     }
   },
   "source": {
     "repository": "https://github.com/elliothux/open-compute-caddy",
-    "revision": "ff6ab6d0a2021c2be0006e79c1650f96a62a5650",
+    "revision": "5e56482b8b8f5fc4f5085b9ddc09182c167731a3",
     "caddyVersion": "v2.11.9",
     "goVersion": "1.26.4",
     "builderImage": "golang:1.26.4-bookworm@sha256:b305420a68d0f229d91eb3b3ed9e519fcf2cf5461da4bef997bf927e8c0bfd2b",
     "build": "CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags=-s\\ -w\\ -buildid=",
-    "workflowRun": "https://github.com/elliothux/open-compute-caddy/actions/runs/47055997110"
+    "workflowRun": "https://github.com/elliothux/open-compute-caddy/actions/runs/51807589067"
   }
 }
