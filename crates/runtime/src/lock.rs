@@ -351,6 +351,7 @@ impl RuntimeTarget {
             "darwin-x64" => "workerd-darwin-64.gz",
             "linux-x64" => "workerd-linux-64.gz",
             "linux-arm64" => "workerd-linux-arm64.gz",
+            "windows-x64" => "workerd-windows-64.gz",
             _ => "",
         };
         if self.archive_name != expected_archive {
@@ -532,7 +533,7 @@ fn valid_gregorian_date(year: i32, month: u32, day: u32) -> bool {
 
 fn validate_target_name(name: &str) -> Result<(), PlatformError> {
     match name {
-        "darwin-arm64" | "darwin-x64" | "linux-x64" | "linux-arm64" => Ok(()),
+        "darwin-arm64" | "darwin-x64" | "linux-x64" | "linux-arm64" | "windows-x64" => Ok(()),
         _ => Err(PlatformError::new(
             ErrorCode::RuntimeInvalid,
             "unknown workerd lock target name",
@@ -546,6 +547,7 @@ fn current_target_name() -> Result<&'static str, PlatformError> {
         ("macos", "x86_64") => Ok("darwin-x64"),
         ("linux", "x86_64") => Ok("linux-x64"),
         ("linux", "aarch64") => Ok("linux-arm64"),
+        ("windows", "x86_64") => Ok("windows-x64"),
         _ => Err(PlatformError::new(
             ErrorCode::RuntimeInvalid,
             "current OS/arch is not a supported workerd target",

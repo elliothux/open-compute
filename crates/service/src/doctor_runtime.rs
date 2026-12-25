@@ -204,25 +204,6 @@ pub(super) async fn run_full_extras(
         Redactor::new(),
     )
     .with_durable_objects_config(loaded.config.durable_objects.clone());
-    let runtime_source_addr = sockets.join("doctor-source.sock");
-    let binding_backend_addr = sockets.join("doctor-bindings.sock");
-    let listeners = (|| {
-        let source = crate::http::PrivateUnixListener::bind(runtime_source_addr.clone())?;
-        let binding = crate::http::PrivateUnixListener::bind(binding_backend_addr.clone())?;
-        let external = vec![
-            ExternalServiceAddress::unix("runtime-source", &runtime_source_addr)?,
-            ExternalServiceAddress::unix("binding-backend", &binding_backend_addr)?,
-            ExternalServiceAddress::unix("observability-backend", &binding_backend_addr)?,
-        ];
-        Ok::<_, PlatformError>((source, binding, external))
-    })();
-    let (runtime_source, binding_backend, external) = match listeners {
-        Ok(listeners) => listeners,
-        Err(error) => {
-            checks.push(failed("runtime_cycle", error.code(), error.message(), None));
-            return;
-        }
-    };
     let do_storage = match inspect_durable_object_storage(
         &loaded.config.data.path,
         &instance_id.to_string(),
@@ -241,18 +222,105 @@ pub(super) async fn run_full_extras(
             return;
         }
     };
-    let supervisor = WorkerdSupervisor::new(
-        WorkerdSupervisorOptions {
-            runtime,
-            compiler,
-            config: loaded.config.runtime.clone(),
-            clock: Arc::new(SystemClock),
-            jitter: Arc::new(OsJitter),
-            lease_path: Some(lease_path),
-        },
-        external,
-        vec![directory],
-    );
+    #[cfg(unix)]
+    let (supervisor, _listeners_guard) = {
+        let runtime_source_addr = sockets.join("doctor-source.sock");
+        let binding_backend_addr = sockets.join("doctor-bindings.sock");
+        let observability_backend_addr = sockets.join("doctor-observability.sock");
+        let listeners = (|| {
+            let source = crate::http::PrivateUnixListener::bind(runtime_source_addr.clone())?;
+            let binding = crate::http::PrivateUnixListener::bind(binding_backend_addr.clone())?;
+            let observability =
+                crate::http::PrivateUnixListener::bind(observability_backend_addr.clone())?;
+            let external = vec![
+                ExternalServiceAddress::unix("runtime-source", &runtime_source_addr)?,
+                ExternalServiceAddress::unix("binding-backend", &binding_backend_addr)?,
+                ExternalServiceAddress::unix("observability-backend", &observability_backend_addr)?,
+            ];
+            Ok::<_, PlatformError>((source, binding, observability, external))
+        })();
+        let (runtime_source, binding_backend, observability_backend, external) = match listeners {
+            Ok(listeners) => listeners,
+            Err(error) => {
+                checks.push(failed("runtime_cycle", error.code(), error.message(), None));
+                return;
+            }
+        };
+        let supervisor = WorkerdSupervisor::new(
+            WorkerdSupervisorOptions {
+                runtime,
+                compiler,
+                config: loaded.config.runtime.clone(),
+                clock: Arc::new(SystemClock),
+                jitter: Arc::new(OsJitter),
+                lease_path: Some(lease_path),
+            },
+            external,
+            vec![directory],
+        );
+        (
+            supervisor,
+            (runtime_source, binding_backend, observability_backend),
+        )
+    };
+    #[cfg(windows)]
+    let (supervisor, _listeners_guard) = {
+        let setup = (|| {
+            let mtls = Arc::new(open_compute_runtime::mtls::GenerationMtls::generate()?);
+            let source = crate::http::LoopbackMtlsListener::bind(
+                mtls.callback_server_config_runtime_source(),
+            )?;
+            let binding = crate::http::LoopbackMtlsListener::bind(
+                mtls.callback_server_config_binding_backend(),
+            )?;
+            let observability = crate::http::LoopbackMtlsListener::bind(
+                mtls.callback_server_config_observability_backend(),
+            )?;
+            let external = vec![
+                ExternalServiceAddress::loopback_https(
+                    "runtime-source",
+                    source.local_addr(),
+                    open_compute_runtime::mtls::RUNTIME_SOURCE_DNS_SAN,
+                )?,
+                ExternalServiceAddress::loopback_https(
+                    "binding-backend",
+                    binding.local_addr(),
+                    open_compute_runtime::mtls::BINDING_BACKEND_DNS_SAN,
+                )?,
+                ExternalServiceAddress::loopback_https(
+                    "observability-backend",
+                    observability.local_addr(),
+                    open_compute_runtime::mtls::OBSERVABILITY_BACKEND_DNS_SAN,
+                )?,
+            ];
+            Ok::<_, PlatformError>((mtls, source, binding, observability, external))
+        })();
+        let (mtls, runtime_source, binding_backend, observability_backend, external) = match setup {
+            Ok(values) => values,
+            Err(error) => {
+                checks.push(failed("runtime_cycle", error.code(), error.message(), None));
+                return;
+            }
+        };
+        let supervisor = WorkerdSupervisor::new_with_mtls(
+            WorkerdSupervisorOptions {
+                runtime,
+                compiler,
+                config: loaded.config.runtime.clone(),
+                clock: Arc::new(SystemClock),
+                jitter: Arc::new(OsJitter),
+                lease_path: Some(lease_path),
+            },
+            external,
+            vec![directory],
+            Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
+            mtls,
+        );
+        (
+            supervisor,
+            (runtime_source, binding_backend, observability_backend),
+        )
+    };
     supervisor.start();
     let deadline = tokio::time::Instant::now()
         + Duration::from_millis(loaded.config.runtime.startup_timeout_ms);
@@ -277,7 +345,7 @@ pub(super) async fn run_full_extras(
     }
     supervisor.begin_drain();
     supervisor.shutdown().await;
-    drop((runtime_source, binding_backend));
+    drop(_listeners_guard);
     if ready {
         checks.push(ok(
             "runtime_cycle",

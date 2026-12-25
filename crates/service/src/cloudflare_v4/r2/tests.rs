@@ -59,11 +59,11 @@ fn bucket_create_accepts_the_fetch_string_json_content_type() {
 }
 
 struct Fixture {
-    _temp: tempfile::TempDir,
-    _mock: MockS3,
     storage: Arc<PlatformStorage>,
     state: HttpState,
     account_id: InstanceId,
+    _mock: MockS3,
+    _temp: tempfile::TempDir,
 }
 
 async fn fixture() -> Fixture {
@@ -84,11 +84,19 @@ async fn fixture() -> Fixture {
         .expect("platform storage"),
     );
     let mock = MockS3::spawn("open-compute").await;
+    let (data_path, master_key) = if cfg!(windows) {
+        (r"C:\open-compute", r"C:\open-compute\keys\master.key")
+    } else {
+        (
+            "/var/lib/open-compute",
+            "/var/lib/open-compute/keys/master.key",
+        )
+    };
     let s3 = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = '{data_path}'
+master_key_file = '{master_key}'
 
 [storage]
 backend = "s3"

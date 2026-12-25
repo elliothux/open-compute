@@ -29,7 +29,7 @@ config = "instances/default/compute.toml"
 autostart = true
 ```
 
-受管实例必须在 `<OCD_DIR>/ocd.toml` 中显式登记。其 `[server]` 配置共享的 `public_bind` 和可选 `admin_bind`；`[artifacts].max_concurrent_requests`（默认 16）限制所有实例的 Git 在途请求，`[metrics].max_series`（默认 1024）限制 daemon 对外暴露的 metric series。每个 `[[instances]]` 条目只包含 `config` 与 `autostart`；身份、数据路径、digest 与进程状态不会复制进清单。用户 OCD 目录由运行 UID 的系统账户 home 加 `.open-compute` 确定，不受覆盖的 `HOME` 影响；系统 OCD 目录是 `/var/lib/open-compute`。
+受管实例必须在 `<OCD_DIR>/ocd.toml` 中显式登记。其 `[server]` 配置共享的 `public_bind` 和可选 `admin_bind`；`[artifacts].max_concurrent_requests`（默认 16）限制所有实例的 Git 在途请求，`[metrics].max_series`（默认 1024）限制 daemon 对外暴露的 metric series。每个 `[[instances]]` 条目只包含 `config` 与 `autostart`；身份、数据路径、digest 与进程状态不会复制进清单。在 macOS/Linux 上，用户 OCD 目录由运行 UID 的系统账户 home 加 `.open-compute` 确定（不受覆盖的 `HOME` 影响），系统 OCD 目录是 `/var/lib/open-compute`；在 Windows 上，用户 OCD 目录是 `%LOCALAPPDATA%\OpenCompute`，系统 OCD 目录是 `%ProgramData%\OpenCompute`。
 
 `<OCD_DIR>/instances/` 只是 setup 建议的默认位置。运行时不扫描该目录，不据此登记或启动实例，也不从目录名推导身份或数据位置；外置配置和数据目录仍然支持。
 
@@ -56,7 +56,7 @@ operator-owned AI、target、release 与远程 S3 请求在 `ocd` 启动时选�
 HTTPS_PROXY → https_proxy → ALL_PROXY → all_proxy → HTTP_PROXY → http_proxy → direct
 ```
 
-选中值必须是无 credential 的 canonical `http://host:port` URL。`NO_PROXY` 优先于 `no_proxy`，支持 `*`、exact IP、IP CIDR、exact domain 与 domain suffix；loopback destination 始终直连。不支持 macOS System Settings、PAC/WPAD、SOCKS、proxy authentication、interception CA 或 OS proxy discovery。必须把变量写入实际启动 `ocd` 的 shell、launchd unit 或 service environment；显式 proxy 无效或不可达时 fail closed。tenant Worker egress 与 public Git import 不使用该策略。
+选中值必须是无 credential 的 canonical `http://host:port` URL。`NO_PROXY` 优先于 `no_proxy`，支持 `*`、exact IP、IP CIDR、exact domain 与 domain suffix；loopback destination 始终直连。不支持 macOS System Settings、PAC/WPAD、SOCKS、proxy authentication、interception CA 或 OS proxy discovery。必须把变量写入实际启动 `ocd` 的 shell、launchd unit、systemd unit 或 Windows service environment；显式 proxy 无效或不可达时 fail closed。tenant Worker egress 与 public Git import 不使用该策略。
 
 `GET /client/v4/open-compute/system/status` 只报告 `direct`、`proxy` 或 `invalid`；有效 proxy 还会报告命中的变量名和无 credential 的 origin。
 
@@ -265,7 +265,9 @@ Browser Run 不默认启用，backend 与容量字段见 [Browser Run](/zh/docs/
 
 #### 从 v0.4.0 升级
 
-v0.4.0 的 `setup` 即使生成默认实例配置，也会写入 `disk_stop_writes_percent` 和 `disk_high_watermark_percent`。运行 `ocd upgrade` 前，从实例实际使用的 `compute.toml` 中移除这两个字段。省略两项后，v0.4.0 仍使用 95% 的停止阈值和 85% 的降级阈值，升级后则使用 2 GiB 的停止预留和 10 GiB 的降级预留。
+运行 `ocd upgrade` 前，检查每个实例实际使用的 `compute.toml` 中的 `[durable_objects]`。如果存在 `disk_high_watermark_percent` 或 `disk_stop_writes_percent`，移除找到的字段。如果两个字段都没有，跳过这项修改。
+
+v0.4.0 的 `ocd setup` 使用默认配置时，也会写入这两个字段。省略字段后，v0.4.0 仍在磁盘使用率达到 85% 时降级，在达到 95% 时停止创建新对象。升级后，服务使用上表中的可用空间预留值。
 
 如果使用自定义阈值，请显式选择以字节计的新预留值。切换到新版二进制后，设置 `disk_stop_writes_free_bytes` 和 `disk_degraded_free_bytes`，再运行 `config check`。升级时不会自动换算百分比。
 

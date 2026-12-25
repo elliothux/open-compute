@@ -124,13 +124,8 @@ fn p1_schema_inspection_checks_current_kv_and_d1_files_without_mutation() {
         .join(account.to_string())
         .join(vectorize.id.to_string());
     fs::create_dir_all(&vectorize_root).unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
     fs::write(vectorize_root.join("data.sqlite"), b"").unwrap();
-    fs::set_permissions(
-        vectorize_root.join("data.sqlite"),
-        fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
+    sfs::chmod(&vectorize_root.join("data.sqlite"), 0o600).unwrap();
     let mut vectorize_connection = Connection::open(vectorize_root.join("data.sqlite")).unwrap();
     crate::schema_migrations::migrate_to_for_test(
         &mut vectorize_connection,
@@ -180,11 +175,7 @@ fn p1_schema_inspection_checks_current_kv_and_d1_files_without_mutation() {
         .join(ai_search.id.to_string());
     fs::create_dir_all(&ai_search_root).unwrap();
     fs::write(ai_search_root.join("data.sqlite"), b"").unwrap();
-    fs::set_permissions(
-        ai_search_root.join("data.sqlite"),
-        fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
+    sfs::chmod(&ai_search_root.join("data.sqlite"), 0o600).unwrap();
     let mut ai_search_connection = Connection::open(ai_search_root.join("data.sqlite")).unwrap();
     crate::schema_migrations::migrate_to_for_test(
         &mut ai_search_connection,
@@ -314,7 +305,7 @@ fn p1_schema_inspection_checks_current_kv_and_d1_files_without_mutation() {
     );
     reject_resource_restore_faults(
         &prepared,
-        &fs::canonicalize(tmp.path()).unwrap(),
+        &sfs::canonicalize_local(tmp.path()).unwrap(),
         key.fingerprint(),
         &root,
     );

@@ -892,6 +892,29 @@ async fn prepared_publication_fences_the_sql_commit_after_upload_and_retained_re
     );
 }
 
+/// Canonicalize `path` while stripping Windows `\\?\` verbatim disk prefixes so results
+/// match standard `C:\...` paths accepted by storage validation.
+fn canonicalize_local(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let canonical = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    {
+        use std::path::{Component, PathBuf, Prefix};
+        let mut components = canonical.components();
+        if let Some(Component::Prefix(prefix)) = components.next()
+            && let Prefix::VerbatimDisk(drive) = prefix.kind()
+        {
+            let mut normalized = PathBuf::from(format!("{}:\\", char::from(drive)));
+            for component in components {
+                if !matches!(component, Component::RootDir) {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            return Ok(normalized);
+        }
+    }
+    Ok(canonical)
+}
+
 mod binding_lifecycle;
 mod publication;
 mod recovery;

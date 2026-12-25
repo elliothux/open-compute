@@ -4,7 +4,64 @@ use open_compute_core::error::ReadinessReason;
 use open_compute_core::ids::StartupId;
 use serde::Serialize;
 use std::fmt::{Debug, Formatter};
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::SystemTime;
+
+/// Typed private ingress endpoint for a running workerd generation.
+#[derive(Clone)]
+pub enum IngressEndpoint {
+    /// Absolute private Unix domain socket (Unix).
+    #[cfg(unix)]
+    Unix(std::path::PathBuf),
+    /// Ephemeral loopback HTTPS endpoint with per-generation mTLS (Windows / loopback).
+    LoopbackHttps {
+        /// Loopback socket address reported via `--control-handle`.
+        addr: SocketAddr,
+        /// Per-generation mTLS client configuration.
+        tls_client_config: Arc<rustls::ClientConfig>,
+        /// Expected certificate DNS SAN (`ingress.open-compute.internal`).
+        server_name: rustls::pki_types::ServerName<'static>,
+    },
+}
+
+impl PartialEq for IngressEndpoint {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            #[cfg(unix)]
+            (Self::Unix(a), Self::Unix(b)) => a == b,
+            (
+                Self::LoopbackHttps {
+                    addr: a_addr,
+                    tls_client_config: a_cfg,
+                    server_name: a_name,
+                },
+                Self::LoopbackHttps {
+                    addr: b_addr,
+                    tls_client_config: b_cfg,
+                    server_name: b_name,
+                },
+            ) => a_addr == b_addr && a_name == b_name && Arc::ptr_eq(a_cfg, b_cfg),
+            #[cfg(unix)]
+            _ => false,
+        }
+    }
+}
+
+impl Eq for IngressEndpoint {}
+
+impl Debug for IngressEndpoint {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(_) => f.debug_tuple("Unix").field(&"[REDACTED]").finish(),
+            Self::LoopbackHttps { addr, .. } => f
+                .debug_struct("LoopbackHttps")
+                .field("port", &addr.port())
+                .finish_non_exhaustive(),
+        }
+    }
+}
 
 /// Documented workerd supervisor states.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize)]
@@ -14,15 +71,15 @@ pub enum SupervisorState {
     Stopped,
     /// Spawn and readiness handshake in progress.
     Starting,
-    /// Control-fd listen and Unix probe succeeded.
+    /// Control-fd listen and probe succeeded.
     Running,
     /// Waiting to retry after a retryable failure.
     BackingOff,
     /// Restart budget exhausted or a permanent dependency failure.
     Failed,
-    /// Drain window before SIGTERM.
+    /// Drain window before shutdown escalation.
     Draining,
-    /// SIGTERM/SIGKILL in progress.
+    /// Graceful drain / forced termination in progress.
     Stopping,
 }
 
@@ -74,7 +131,7 @@ pub struct SupervisorSnapshot {
     pub next_retry_at: Option<SystemTime>,
     /// Child PID while a process exists.
     pub pid: Option<i32>,
-    /// Child process group while a process exists.
+    /// Child process group (Unix) or PID (Windows) while a process exists.
     pub pgid: Option<i32>,
     /// Build-time binary pin.
     pub binary_digest: String,
@@ -88,6 +145,9 @@ pub struct SupervisorSnapshot {
     /// Private Unix ingress endpoint, omitted from public status and Debug.
     #[serde(skip)]
     pub ingress_socket: Option<std::path::PathBuf>,
+    /// Private typed ingress endpoint (Unix socket or loopback mTLS HTTPS).
+    #[serde(skip)]
+    pub ingress_endpoint: Option<IngressEndpoint>,
 }
 
 impl Debug for SupervisorSnapshot {
@@ -126,6 +186,7 @@ impl SupervisorSnapshot {
             startup_id: None,
             last_suspicion: None,
             ingress_socket: None,
+            ingress_endpoint: None,
         }
     }
 }

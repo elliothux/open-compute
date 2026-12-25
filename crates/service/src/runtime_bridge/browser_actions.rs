@@ -18,7 +18,7 @@ impl WorkerdTransport {
             ))
             .map_err(|_| crate::browser::invalid())?;
         let response = self
-            .request(&endpoint.socket_path, request)
+            .request_endpoint(&endpoint.ingress, request)
             .await
             .map_err(|_| runtime_unavailable())?;
         let status = response.status();

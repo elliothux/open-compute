@@ -43,7 +43,9 @@ struct Asset {
 #[derive(Debug)]
 pub struct BrowserFrontend {
     pub(super) sha256: String,
+    #[cfg_attr(windows, allow(dead_code))]
     product: String,
+    #[cfg_attr(windows, allow(dead_code))]
     revision: String,
     protocol: Value,
     assets: BTreeMap<String, Asset>,
@@ -180,6 +182,7 @@ impl BrowserFrontend {
         &self.protocol
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub(super) fn matches_version(&self, reply: &Value) -> bool {
         reply.pointer("/result/product").and_then(Value::as_str) == Some(self.product.as_str())
             && reply.pointer("/result/revision").and_then(Value::as_str)
@@ -225,6 +228,6 @@ fn invalid() -> PlatformError {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "frontend_tests.rs"]
 mod tests;

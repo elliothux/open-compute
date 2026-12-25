@@ -137,7 +137,11 @@ TIMING = {
         'frameworks::p21_python_flask_framework_http_smoke',
         'frameworks::p21_python_fastapi_framework_http_smoke',
     ),
-    'daemon': ('p0_1_process_gate', 'round_drop_recovers_orphan_without_platform_handle'),
+    'daemon': (
+        'p0_1_process_gate',
+        'portable_daemon_isolation',
+        'round_drop_recovers_orphan_without_platform_handle',
+    ),
     # Cohesive real-runtime matrices also own concurrent requests, stream cleanup,
     # generation changes or drain assertions. Do not demote the entire matrix.
     'workers': (
@@ -195,8 +199,11 @@ TIMING = {
         'compile_failure_does_not_inherit_prior_exit',
         'control_faults_reap_pid_and_pgid',
         'controlled_generation_rotation',
+        'drain_times_out_when_work_guard_is_stuck',
+        'drain_waits_for_held_work_guard_then_stops_immediately',
         'drop_does_not_signal_or_double_wait_reaped_pid',
         'drop_reaps_child',
+        'idle_drain_completes_immediately_without_sleeping_timeout',
         'ignore_term_then_kill',
         'isolated_python_preparation_owner_lifecycle',
         'isolated_python_preparation_owner_rejection_matrix',
@@ -222,9 +229,76 @@ TIMING = {
     ),
     'single-binary': (
         'one_daemon_starts_two_isolated_instance_children',
+        'portable::portable_fault_matrix_and_lifecycle_boundaries',
+        'portable::portable_isolated_concurrency_products_and_reopen',
         'single_file_first_start_restart_orphan_recovery_and_corruption_failure',
     ),
 }
+
+
+PLATFORM_ONCE = {
+    'win32': {
+        'runtime': (
+            'windows_suite::invalid_compile_does_not_retry',
+            'windows_suite::shutdown_before_start_acks_and_is_idempotent',
+        ),
+        'single-binary': (
+            'readonly_commands_need_only_the_single_executable',
+            'external_ingress::external_proxy_origins_route_exact_hostnames_without_gateway',
+        ),
+    },
+}
+
+PLATFORM_TIMING = {
+    'win32': {
+        'runtime': (
+            'windows_suite::python_preparation_rejection_matrix',
+            'windows_suite::real_workerd_drop_reaps_child',
+            'windows_suite::real_workerd_mtls_control_probe_rotate_drain_reap',
+            'windows_suite::real_workerd_python_preparation_mtls_lifecycle',
+        ),
+        'single-binary': (
+            'one_daemon_starts_two_isolated_instance_children',
+            'portable::portable_fault_matrix_and_lifecycle_boundaries',
+            'portable::portable_isolated_concurrency_products_and_reopen',
+            'single_file_first_start_restart_orphan_recovery_and_corruption_failure',
+        ),
+    },
+}
+
+
+PLATFORM_SERVICE_PROCESS_CASES = {
+    'win32': (
+        'doctor::tests::doctor_report_full_with_available_lock_runs_extras',
+        'doctor::tests::full_runtime_checks_require_exclusive_authority_and_skip_missing_remotes',
+        'tests::fail_after_stages_release_lock_and_ports::fail_after_stages_release_lock_and_ports',
+        'tests::full_doctor_reports_object_storage_canary_failure_without_leaking_objects::full_doctor_reports_object_storage_canary_failure_without_leaking_objects',
+        'tests::full_doctor_uses_embedded_workerd::full_doctor_uses_embedded_workerd',
+        'tests::run_startup_failure_matrix_releases_owned_resources::run_startup_failure_matrix_releases_owned_resources',
+    ),
+}
+
+
+def service_process_cases(platform_name=None):
+    """Return the workspace service-process cases for `platform_name` (defaults to host)."""
+    key = sys.platform if platform_name is None else platform_name
+    return PLATFORM_SERVICE_PROCESS_CASES.get(key, SERVICE_PROCESS_CASES)
+
+
+def target_once(name, platform_name=None):
+    """Return the audited ONCE cases for `name` on `platform_name` (defaults to host)."""
+    key = sys.platform if platform_name is None else platform_name
+    if key in PLATFORM_ONCE and (name in PLATFORM_ONCE[key] or name in PLATFORM_TIMING.get(key, {})):
+        return PLATFORM_ONCE[key].get(name, ())
+    return ONCE.get(name, ())
+
+
+def target_timing(name, platform_name=None):
+    """Return the audited TIMING cases for `name` on `platform_name` (defaults to host)."""
+    key = sys.platform if platform_name is None else platform_name
+    if key in PLATFORM_TIMING and (name in PLATFORM_TIMING[key] or name in PLATFORM_ONCE.get(key, {})):
+        return PLATFORM_TIMING[key].get(name, ())
+    return TIMING.get(name, ())
 
 
 def validate_registry(target_names):
@@ -232,6 +306,14 @@ def validate_registry(target_names):
     if (not SERVICE_PROCESS_CASES
             or len(SERVICE_PROCESS_CASES) != len(set(SERVICE_PROCESS_CASES))):
         raise ValueError('duplicate or empty workspace case partition')
+    for key, cases in PLATFORM_SERVICE_PROCESS_CASES.items():
+        if not cases or len(cases) != len(set(cases)):
+            raise ValueError(f'duplicate or empty platform workspace case partition ({key})')
+        if not set(cases) <= set(SERVICE_PROCESS_CASES):
+            raise ValueError(
+                f'unknown platform workspace case partition entries ({key}): '
+                f'{sorted(set(cases) - set(SERVICE_PROCESS_CASES))}'
+            )
     if SERVICE_PROCESS_TARGET in target_names:
         raise ValueError('workspace case partition collides with a product Gate target')
     if ONCE.keys() | TIMING.keys() != set(target_names):
@@ -240,6 +322,14 @@ def validate_registry(target_names):
         cases = ONCE.get(name, ()) + TIMING.get(name, ())
         if not cases or len(cases) != len(set(cases)):
             raise ValueError(f'duplicate or empty Gate case registration: {name}')
+    for key in PLATFORM_ONCE.keys() | PLATFORM_TIMING.keys():
+        overrides = PLATFORM_ONCE.get(key, {}).keys() | PLATFORM_TIMING.get(key, {}).keys()
+        if not overrides <= set(target_names):
+            raise ValueError(f'unknown platform Gate target override for {key}: {sorted(overrides - set(target_names))}')
+        for name in overrides:
+            cases = target_once(name, key) + target_timing(name, key)
+            if not cases or len(cases) != len(set(cases)):
+                raise ValueError(f'duplicate or empty platform Gate case registration ({key}): {name}')
 
 
 def registered_case_ids():

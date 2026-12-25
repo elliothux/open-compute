@@ -14,8 +14,13 @@ LAYERS = {'application/vnd.oci.image.layer.v1.tar',
           'application/vnd.oci.image.layer.v1.tar+gzip',
           'application/vnd.oci.image.layer.v1.tar+zstd'}
 LIMIT = 1 << 30
-FIELDS = ('st_dev', 'st_ino', 'st_mode', 'st_nlink', 'st_uid', 'st_gid',
-          'st_size', 'st_mtime_ns', 'st_ctime_ns')
+FIELDS = (
+    ('st_dev', 'st_ino', 'st_mode', 'st_nlink', 'st_uid', 'st_gid',
+     'st_size', 'st_mtime_ns', 'st_ctime_ns')
+    if os.name != 'nt'
+    else ('st_dev', 'st_ino', 'st_mode', 'st_nlink', 'st_uid', 'st_gid',
+          'st_size', 'st_mtime_ns')
+)
 
 
 def require(condition, code):
@@ -35,9 +40,19 @@ def identity(value):
     return tuple(getattr(value, key) for key in FIELDS)
 
 
+def open_readonly_nofollow(path):
+    if os.name != 'nt':
+        return os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    info = path.lstat()
+    require(not (getattr(info, 'st_file_attributes', 0)
+                 & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)),
+            'NONCANONICAL_PATH')
+    return os.open(path, os.O_RDONLY | os.O_BINARY | getattr(os, 'O_NOINHERIT', 0))
+
+
 def regular(path, limit, contents=False):
     require(path.is_absolute() and path.resolve() == path, 'NONCANONICAL_PATH')
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = open_readonly_nofollow(path)
     with os.fdopen(fd, 'rb') as source:
         before = os.fstat(source.fileno())
         require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= limit,

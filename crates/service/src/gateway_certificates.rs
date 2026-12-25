@@ -3,6 +3,7 @@
 use open_compute_core::{ErrorCode, PlatformError, PublicGatewayConfig};
 use sha2::{Digest, Sha256};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -130,10 +131,15 @@ fn validate_site(site: &Path) -> Result<(), PlatformError> {
 
 fn validate_dir(path: &Path) -> Result<(), PlatformError> {
     let meta = fs::symlink_metadata(path).map_err(|_| incomplete())?;
-    if !meta.is_dir()
-        || meta.uid() != rustix::process::getuid().as_raw()
-        || meta.permissions().mode() & 0o077 != 0
-    {
+    if !meta.is_dir() || open_compute_host::is_reparse_point(&meta) {
+        return Err(incomplete());
+    }
+    #[cfg(unix)]
+    if meta.uid() != rustix::process::getuid().as_raw() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(incomplete());
+    }
+    #[cfg(windows)]
+    if !open_compute_host::is_private_permissions(path).map_err(|_| incomplete())? {
         return Err(incomplete());
     }
     Ok(())
@@ -173,6 +179,7 @@ fn incomplete() -> PlatformError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -229,6 +236,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn certified_marker_permissions_and_symlink_fail_closed() {
         let temp = tempfile::tempdir().unwrap();

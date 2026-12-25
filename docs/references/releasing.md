@@ -6,7 +6,7 @@
 目标位置、网络/权限影响和排除的无关改动；同一范围的已有授权不重复询问。
 发布前按 [Day1 迁移规则](../../AGENTS.md#invariants)核对已发布 SQL 的文件名、顺序与字节，资格检查拒绝漂移。
 
-open-compute 只发布标准稳定版本和三个正式平台的原生单文件 `ocd`。版本使用不带预发布或构建后缀的
+open-compute 只发布标准稳定版本和四个正式平台的原生单文件 `ocd`。版本使用不带预发布或构建后缀的
 SemVer：Cargo 版本写作 `X.Y.Z`，Git tag 写作 `vX.Y.Z`。不使用 `alpha`、`beta`、`rc`、
 `alpha.1` 或浮动的 nightly 版本。
 
@@ -15,12 +15,14 @@ GitHub Releases 是公开二进制的唯一权威来源。每个 release 固定�
 - `ocd-vX.Y.Z-darwin-arm64`；
 - `ocd-vX.Y.Z-linux-arm64`；
 - `ocd-vX.Y.Z-linux-x64`；
+- `ocd-vX.Y.Z-windows-x64.exe`；
 - `release.json`：版本、Git revision、正式 workerd pin/lock 摘要和逐目标文件身份；
 - `test-report.html` 与 `test-report.json`：带 open-compute 品牌的详细资格报告与机器可读指标；
-- `SHA256SUMS`：三个二进制、`release.json` 和两份测试报告的 SHA-256。
+- `SHA256SUMS`：四个二进制、`release.json` 和两份测试报告的 SHA-256。
 
-Windows 和 macOS Intel 不提供官方二进制、CI package 或 GitHub Release asset。需要在目标机器上使用自己的
+macOS Intel 不提供官方二进制、CI package 或 GitHub Release asset。需要在目标机器上使用自己的
 Rust/Bun/Bazel 工具链，从源码手动编译，并显式提供与正式 lock 匹配的 workerd 输入；该路径不属于正式发布资格。
+Windows Authenticode 签名仍为 GA 前待办项（见 [P26](../implemented/p26-windows-native-support.md)），当前 workflow 不配置占位证书秘密。
 
 不发布 Rust crate、sidecar 布局、外部 workerd、安装器或自动更新通道。npm 发布仅限
 `@open-compute/sdk` 一个 public scoped package，且只使用 `NPM_ACCESS_TOKEN` secret
@@ -39,25 +41,23 @@ submodule 仓库构建并发布四目标 Release，再同步 gitlink、lock 和�
 ## 三条工作流
 
 `.github/workflows/ci.yml` 只在 `main` push 和以 `main` 为 base 的 pull request 上执行静态资格：
-所有变更先在同一个只读 `failfast` job 中完成路径分类、`sourceDigest` 和 release-tool contracts；通过后再按路径选择
+所有变更先在同一个只读 `failfast` job 中完成路径分类、baseline 身份和 release-tool contracts；通过后再按路径选择
 runtime/tooling build 与 typecheck、快速 JS/Python 测试、format、clippy、no-default-features、
 Rust 1.100.1 workspace/all-targets check、production hygiene、metadata 和依赖边界。普通 CI 不执行完整
 workspace Gate、coverage 或发行打包。
 full scope 将 core checks、Clippy 与 production executable hygiene 分成三个并行 matrix leg；每个 Cargo leg
 都先执行完整 `bun run build`，汇总 `ci` 只有在三者全部成功后才通过。
 只修改 release/recovery workflow、本地 Docker release 诊断、release assembler/test 和随附文档时使用 `release-tooling`
-scope，只执行 TypeScript、format、文档与 release contract；修改 `ci.yml`、共享 setup action、Rust/runtime
-或未明确归属的路径仍执行 full scope。baseline 只有 `sourceDigest` 字段变化时是随附身份更新，不会单独扩大
-owning change 的 scope；若它作为修复提交单独 push，分类器会回溯到上一次 baseline revision，并对期间所有
-owning files 重新分类。baseline 任何其他字段变化或无法证明来源时仍 fail closed 到 full scope。文档与 frontend
+scope，只执行 TypeScript、format、文档与 release contract；修改 `ci.yml`、共享 setup action、Rust/runtime、
+`baseline.json` 或未明确归属的路径仍执行 full scope。文档与 frontend
 混合时执行对应 frontend build 和文档检查，不为此启动 Rust。
 release PR 复用其 main head 已通过的 push check，不再重复执行相同检查；tag 触发的 release workflow
 会校验 release merge commit 对应的 main source commit 已通过该 pre-check。各 PR 与分支使用独立
 concurrency group，取消过期运行；汇总 job `ci` 是 `release` 分支的 required check。
 `main` 是无分支保护的开发分支，`release` 是受保护的版本发布分支；默认分支仍为 `main`。
 
-`.github/workflows/release.yml` 的手动入口验证指定完整 commit 的 Linux x64 或 macOS ARM64 候选。
-Linux x64 入口复用同 commit 的 main CI 中已成功构建的 amd64 镜像。
+`.github/workflows/release.yml` 的手动入口验证指定完整 commit 的 Linux x64、macOS ARM64 或 Windows x64 候选。
+Linux x64 和 Windows x64 入口复用同 commit 的 main CI 中已成功构建的 amd64 镜像。
 macOS 入口先在 `container-images.yml` 的手动入口为同一候选构建原生 ARM64 镜像。
 两个手动 run 使用同一工作流 revision，并逐项核对候选 commit、Git tree、镜像来源和 OCI 图。
 工作流执行原生 package 和对应 OS 安装；Linux x64 另执行完整压力测试。
@@ -82,21 +82,21 @@ macOS 入口先在 `container-images.yml` 的手动入口为同一候选构建�
 上述规则由唯一的 `failfast` job 持有，所有 coverage、package 和 SDK package job 都只在它
 成功后启动。该 job 绑定 `release` environment，并只做秒级检查：tag/release/source identity、版本与干净
 checkout、main CI 证据、release notes 章节和占位符、Workerd 章节的精确 gitlink 或
-`submodule revision is unchanged` 句子、Thanks、`sourceDigest`、release-tool 单元契约、
+`submodule revision is unchanged` 句子、Thanks、baseline 身份、release-tool 单元契约、
 `NPM_ACCESS_TOKEN`/`npm whoami` 以及目标 npm 版本尚未发布。SDK report 由 packaging 与 assembler 共用同一个
-parser，producer 在写报告前即调用 consumer parser；schema 漂移不再等到三平台产物完成后才发现。
+parser，producer 在写报告前即调用 consumer parser；schema 漂移不再等到四平台产物完成后才发现。
 `failfast` 不拉取 LFS、不构建 Rust/workerd、不跑 coverage 或完整 Gate。
 
-三个正式平台在校验后并行打包。`package-linux-x64` 构建 Linux x64，`package-other` 用同一步骤构建 Darwin ARM64 和 Linux ARM64。
-打包任务以 `release-<target>` 上传结束。`upgrade-driver` 在 `failfast` 后独立构建三平台测试驱动；候选 dispatch 只构建所选平台。
-`package-gate-linux-x64` 等待 `package-linux-x64`，`package-gate-other` 等待 `package-other`，再下载对应包执行 `single-binary`；Linux ARM64 另执行 Dashboard e2e。
-`install-lifecycle` 等待 `package` 和 `upgrade-driver`，`stress` 只等待 `package`；`assemble` 应等待全部包、package Gate、安装、stress、coverage 和现有 provider/SDK 检查，`publish` 等待 `assemble` 与现有检查。
-`package` 在 tag push 时等待三个平台，候选 dispatch 时只等待所选平台。
+四个正式平台在校验后并行打包。`package-linux-x64` 构建 Linux x64，`package-other` 用同一步骤构建 Darwin ARM64 和 Linux ARM64，`package-windows-x64` 在 `windows-2025` 上通过 `bun scripts/package-release.ts --download` 构建 Windows x64。
+打包任务以 `release-<target>` 上传结束。`upgrade-driver` 在 `failfast` 后独立构建四平台测试驱动（Windows 为 `install-upgrade-fixture.exe`）；候选 dispatch 只构建所选平台。
+`package-gate-linux-x64` 等待 `package-linux-x64`，`package-gate-other` 等待 `package-other`，`package-gate-windows-x64` 等待 `package-windows-x64`，再下载对应包执行 `single-binary`；Linux ARM64 另执行 Dashboard e2e。
+`install-lifecycle` 等待 `package` 和 `upgrade-driver`（当前仅覆盖 POSIX 五个环境；由于首个 Windows 正式发行前不存在上一个官方 `ocd-vX.Y.Z-windows-x64.exe` 资产，且 `test/install-lifecycle/run.py` 仍为 POSIX 实现，Windows `install-lifecycle` 升级验证将在首个 Windows 版本发布后加入 `installEvidence`）。`stress` 只等待 `package`；`assemble` 应等待全部包、全部 package Gate、安装、stress、coverage 和现有 provider/SDK 检查，`publish` 等待 `assemble` 与现有检查。
+`package` 在 tag push 时等待四个平台，候选 dispatch 时只等待所选平台。
 六个 coverage shard 与 package 并行，只依赖 `failfast` 和 `fixture-images`；候选 dispatch 在各片下载前独立验证 fixture run 来源。
 只有含 `containers` 的第二片在 coverage 环境与 target 目录中先执行 Gate 的完整 workspace `cargo test --no-run` 构建，得到本提交的 test-support Broker，再进入 Linux engine；四片都在受控 egress 中执行 workspace 子集。
 `coverage` 合并六片的原始 profile 和各片的精确 object 集合，再检查 90.00% 行覆盖率；release report 要求六片各有一份成功的 Gate 报告。
 静态资格直接复用 release source commit 已通过的 main `ci`，不在 tag workflow 重跑。
-三个原生 runner 使用正式 workerd lock 打包自己的 `ocd`，并以 `OPEN_COMPUTE_TEST_OCD` 跑单文件隔离、
+四个正式目标在对应原生 runner 上使用正式 workerd lock 打包各自的 `ocd`，并以 `OPEN_COMPUTE_TEST_OCD` 跑单文件隔离、
 首启、重启和损坏拒绝测试。Linux ARM64 package 还对 production binary 执行精确的 embedded Dashboard
 smoke：未认证 shell、admin session、account discovery、顶层 reload 和真实 Worker 创建/删除。完整 Dashboard
 E2E 依赖专用多实例与可选产品 fixture，不在干净的 production package scope 中冒充发行资格。
@@ -113,7 +113,7 @@ npm 发布以 `npm publish` 成功退出为完成信号，成功后不轮询 reg
 只有 `npm publish` 返回失败时才做一次只读身份查询：若同版本已经存在且 tarball shasum/integrity 与已验证
 artifact 完全一致，则把它视为此前调用结果未知但发布已完成；否则立即失败并交给 `release-recovery`，不自动重发。
 
-只读 `assemble` job 只接受三个精确命名的二进制和对应 package report；它重新核对版本、revision、workerd pin、
+只读 `assemble` job 只接受四个精确命名的二进制和对应 package report；它重新核对版本、revision、workerd pin、
 lock SHA-256、文件大小与文件 SHA-256。组装还必须等待 coverage、gateway、AI/S3 provider、安装生命周期和 stress 全部成功，读取各 job 的同提交证据生成品牌 HTML 与 JSON 报告，将报告摘要和大小写入 `release.json`，并加入 `SHA256SUMS`。
 
 `stress` 使用已打包的 Linux x64 候选，在独立 Compose project 中实际限制 2 CPU / 4 GiB，在 40 分钟预算内依次执行 smoke、P0、scenario、P1 peak 和恢复 soak。每个峰值负载档持续 60 秒，原并发、速率和 SLO 保持。soak 固定以 600 秒为目标，轮换上限 60 秒、重启间隔 150 秒，完成 3 次重启和恢复核验。轮换包含 readiness 耗时，并为剩余 stack 分配重启开销；每个 stack 都必须有样本。
@@ -124,7 +124,7 @@ lock SHA-256、文件大小与文件 SHA-256。组装还必须等待 coverage、
 工作流的默认权限
 是只读，只有 `release` environment 中的最后一个 job 获得 `contents: write`。该 job 只使用随 tag 提交并通过上述结构
 校验的版本说明，不使用 GitHub 自动生成的 PR 标题列表。它先创建 Draft
-GitHub Release，上传七个公开 assets，再全部下载回来逐字节比较并执行 `sha256sum --check`；全部通过
+GitHub Release，上传八个公开 assets，再全部下载回来逐字节比较并执行 `sha256sum --check`；全部通过
 后才把 Draft 变成正式 latest release。任一目标或回读校验失败时，不会出现部分公开 release。
 
 `./scripts/release-dry-run.sh` 是本地 Docker 隔离的 Linux ARM64 package 诊断，不是第二套远端发布资格。
@@ -164,8 +164,7 @@ vinext/Next.js 端到端或 hosted Cloudflare differential。其冻结摘要和�
    git lfs push origin --all
    ```
 
-4. 按[测试说明](testing.md#按输入选择测试)刷新 baseline 的 `sourceDigest` 并核对身份。完成
-   [完整静态检查、coverage 和最终单轮 Gate](testing.md#完整检查与最终验收)后才能 push/tag；
+4. 完成[完整静态检查、coverage 和最终单轮 Gate](testing.md#完整检查与最终验收)后才能 push/tag；
    冻结源码已有同输入成功证据时直接复用。需要额外验证 Linux ARM64 package 路径时，经授权运行一次
    `./scripts/release-dry-run.sh`；本地诊断不替代 tag workflow 的独立 runner 资格。
 5. 新建 `docs/releases/X.Y.Z.md` 并加入 `docs/releases/README.md`。该文件是 GitHub Release 的正文片段，
@@ -186,10 +185,10 @@ vinext/Next.js 端到端或 hosted Cloudflare differential。其冻结摘要和�
    维护者自己提出的 issue 写进 Fixed 或 What's new 即可，不要感谢自己。若这段时间没有外部提出者的已完成 issue，
    本章必须写精确句子 `No external issue reports were closed in this release.`，不能省略章节或留空。
 
-6. 提交版本变更与 release notes 到 `main`，等待 main 的静态 `ci` 通过。main CI 先完成 `sourceDigest` 与
+6. 提交版本变更与 release notes 到 `main`，等待 main 的静态 `ci` 通过。main CI 先完成 baseline 身份与
    release-tool contract fail-fast，再完成 build、快速
    JS/Python、fmt、clippy、no-default-features、Rust 1.100.1 workspace check、production hygiene、metadata
-   和边界检查；coverage、完整 workspace Gate、Linux egress、三个正式平台打包和发布验证由 tag
+   和边界检查；coverage、完整 workspace Gate、Linux egress、四个正式平台打包和发布验证由 tag
    触发的 release workflow 负责；
 7. 以 `main` 为 head、`release` 为 base 创建并合并一个 version PR。`release` 受保护，不能直接
    推送，也不能通过按版本创建临时分支绕过 PR；
@@ -212,10 +211,10 @@ git push origin vX.Y.Z
 
 每个 coverage shard 显式构建资产并准备锁定依赖，与 package 独立运行。Broker 来自本提交的完整插桩构建，Gate 复用相同 feature graph、普通二进制与测试产物，只重复 Cargo 的 fresh 检查；包仍由自己的 `single-binary` Gate、安装生命周期和 stress 验证。
 原始 profile 与精确 object 使用 `zstd -T0` 归档，上传关闭二次压缩，merge 解包后保持相同输入集合。
-merge 等待所有 shard；publish 等待三个正式平台包与完整成功证据。任务依赖见 [CI 构建性能](ci-build-performance.md#当前执行分工)。
+merge 等待所有 shard；publish 等待四个正式平台包与完整成功证据。任务依赖见 [CI 构建性能](ci-build-performance.md#当前执行分工)。
 
 push tag 是唯一发布触发器。随后在 GitHub Actions 的 `release` workflow 中确认所有 qualification、
-三个正式目标 package、package Gate 和 `publish` job 成功，并在 GitHub Release 页面核对七个 assets。仓库已配置以下设置（2026-09-06 按用户要求迁移）：
+四个正式目标 package、package Gate 和 `publish` job 成功，并在 GitHub Release 页面核对八个 assets。仓库已配置以下设置（2026-09-06 按用户要求迁移）：
 
 - main 分支不启用分支保护；版本从 main 推进到唯一的 release 分支；release 分支要求 PR、最新 required `ci` 成功和讨论解决，禁止强推/删除；管理员同样受检查约束；
 - `Release tags` ruleset 限制 `v*` tag 创建/更新/删除，仅 repository admin maintainer 可 bypass；

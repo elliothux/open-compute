@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { JsonRecord } from "../adapters/types.ts";
@@ -137,14 +137,46 @@ export function inventoryMemberEvidence(): void {
   }
 }
 
+function pythonCommand(env: NodeJS.ProcessEnv): string {
+  for (const candidate of ["python3", "python"]) {
+    const probe = spawnSync(candidate, ["-c", ""], {
+      env,
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    if (!probe.error && probe.status === 0) return candidate;
+  }
+  return "python3";
+}
+
 export function caseRegistryMapping(): void {
+  const env: NodeJS.ProcessEnv =
+    process.platform === "win32"
+      ? {
+          PATH: process.env.PATH,
+          ...(process.env.SYSTEMROOT
+            ? { SYSTEMROOT: process.env.SYSTEMROOT }
+            : {}),
+          ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
+          ...(process.env.COMSPEC ? { COMSPEC: process.env.COMSPEC } : {}),
+          ...(process.env.PATHEXT ? { PATHEXT: process.env.PATHEXT } : {}),
+          ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
+          ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
+          ...(process.env.USERPROFILE
+            ? { USERPROFILE: process.env.USERPROFILE }
+            : {}),
+          ...(process.env.LOCALAPPDATA
+            ? { LOCALAPPDATA: process.env.LOCALAPPDATA }
+            : {}),
+        }
+      : { PATH: process.env.PATH };
   const output = execFileSync(
-    "python3",
+    pythonCommand(env),
     [join(ROOT, "test/gate_cases.py"), "--json"],
     {
       cwd: ROOT,
       encoding: "utf8",
-      env: { PATH: process.env.PATH },
+      env,
       timeout: 10_000,
     },
   );

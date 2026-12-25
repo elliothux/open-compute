@@ -13,6 +13,29 @@ pub(super) async fn native_fixture(workspace: &Path) -> (PersistentHostProcess, 
         .await
         .unwrap();
     let profile = workspace.join("profile");
+    #[cfg(unix)]
+    let environment = vec![("HOME".into(), workspace.as_os_str().to_owned())];
+    #[cfg(windows)]
+    let environment = {
+        let tmp = workspace.join("tmp");
+        let local_app_data = workspace.join("local");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&local_app_data).unwrap();
+        let mut env = Vec::new();
+        for key in ["SystemRoot", "WINDIR", "SYSTEMDRIVE"] {
+            if let Some(val) = std::env::var_os(key) {
+                env.push((key.into(), val));
+            }
+        }
+        env.extend([
+            ("HOME".into(), workspace.as_os_str().to_owned()),
+            ("USERPROFILE".into(), workspace.as_os_str().to_owned()),
+            ("LOCALAPPDATA".into(), local_app_data.into_os_string()),
+            ("TEMP".into(), tmp.as_os_str().to_owned()),
+            ("TMP".into(), tmp.into_os_string()),
+        ]);
+        env
+    };
     let process = PersistentHostProcess::spawn(
         installation.launch_image_for_test(),
         PersistentHostProcessSpec {
@@ -26,9 +49,16 @@ pub(super) async fn native_fixture(workspace: &Path) -> (PersistentHostProcess, 
                 format!("--user-data-dir={}", profile.display()).into(),
                 "about:blank".into(),
             ],
-            environment: vec![("HOME".into(), workspace.as_os_str().to_owned())],
+            environment,
             working_directory: workspace.to_owned(),
+            #[cfg(unix)]
             private_fds: Vec::new(),
+            #[cfg(windows)]
+            stdin_handle: None,
+            #[cfg(windows)]
+            private_handles: Vec::new(),
+            #[cfg(windows)]
+            drain_handle_env: None,
             lease_path: workspace.join("chrome.lease"),
             redactor: Redactor::new(),
         },

@@ -7,7 +7,6 @@ use open_compute_core::{RequestId, SystemClock};
 use open_compute_storage::resources::{
     ReserveResourceCreate, ResourceCreateReservation, ResourceRepository,
 };
-use std::os::unix::fs::PermissionsExt as _;
 
 fn storage_fixture() -> (tempfile::TempDir, PlatformStorage, ResourceRecord) {
     let temp = tempfile::tempdir().unwrap();
@@ -206,7 +205,7 @@ async fn driver_creates_reconciles_refuses_nonempty_and_recovers_force_delete() 
 
     let staging = storage.data_dir().root().join("r2-test-upload");
     std::fs::write(&staging, b"value").unwrap();
-    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600)).unwrap();
+    open_compute_host::set_private_file_permissions(&staging).unwrap();
     let source = R2UploadSource {
         path: staging,
         length: 5,

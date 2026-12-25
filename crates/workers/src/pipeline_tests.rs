@@ -464,11 +464,19 @@ async fn binding_preparation_rejects_stale_or_cross_authority_inputs() {
         .unwrap()
         .0;
     let mock = MockS3::spawn("open-compute").await;
+    let (data_path, key_path) = if cfg!(windows) {
+        (r"C:\open-compute", r"C:\open-compute\keys\master.key")
+    } else {
+        (
+            "/var/lib/open-compute",
+            "/var/lib/open-compute/keys/master.key",
+        )
+    };
     let s3 = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = '{data_path}'
+master_key_file = '{key_path}'
 
 [storage]
 backend = "s3"
@@ -726,11 +734,19 @@ async fn worker_validation_publishes_reserved_workflow_before_ready() {
         },
     );
     let mock = MockS3::spawn("open-compute").await;
+    let (data_path, key_path) = if cfg!(windows) {
+        (r"C:\open-compute", r"C:\open-compute\keys\master.key")
+    } else {
+        (
+            "/var/lib/open-compute",
+            "/var/lib/open-compute/keys/master.key",
+        )
+    };
     let s3 = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = '{data_path}'
+master_key_file = '{key_path}'
 
 [storage]
 backend = "s3"

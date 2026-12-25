@@ -109,9 +109,9 @@ fn interrupted_compile_cleanup_removes_only_owned_staging() {
 #[test]
 fn unpack_rejects_invalid_archives_and_oversized_payloads() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(unpack_payload(b"not gzip", &dir.path().join("bad-gzip"), 1024, Mode::RUSR,).is_err());
+    assert!(unpack_payload(b"not gzip", &dir.path().join("bad-gzip"), 1024, false,).is_err());
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(b"not the pinned executable").unwrap();
     let archive = encoder.finish().unwrap();
-    assert!(unpack_payload(&archive, &dir.path().join("oversized"), 1, Mode::RUSR,).is_err());
+    assert!(unpack_payload(&archive, &dir.path().join("oversized"), 1, false,).is_err());
 }

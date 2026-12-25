@@ -410,7 +410,8 @@ class GateTests(unittest.TestCase):
             archive = root / 'explicit.gz'
             archive.write_bytes(b'archive fixture')
             arch = {'aarch64': 'arm64', 'arm64': 'arm64', 'x86_64': 'x64', 'AMD64': 'x64'}[gate.platform.machine()]
-            target = f'{sys.platform}-{arch}'
+            os_name = 'windows' if sys.platform == 'win32' else sys.platform
+            target = f'{os_name}-{arch}'
             entry = {'binarySha256': gate.digest(binary), 'archiveSha256': gate.digest(archive),
                      'archiveName': 'workerd.gz'}
             (runtime / 'workerd.lock.json').write_text(json.dumps({
@@ -711,7 +712,7 @@ class GateTests(unittest.TestCase):
             self.assertEqual({p.name for p in root.iterdir()}, {'gate.py', 'gate_cases.py'})
 
     def test_long_report_paths_do_not_break_unix_sockets_or_discard_leftovers(self):
-        with tempfile.TemporaryDirectory(dir='/tmp') as temp, \
+        with tempfile.TemporaryDirectory(dir='/tmp' if sys.platform != 'win32' else None) as temp, \
              patch.object(gate, 'ROOT', Path(temp)):
             parent = Path(temp) / ('long-report-name-' * 8)
             parent.mkdir()
@@ -720,9 +721,10 @@ class GateTests(unittest.TestCase):
             def execute(command, **kwargs):
                 scratch = Path(kwargs['env']['TMPDIR'])
                 temporary_paths.append(scratch)
-                with tempfile.TemporaryDirectory(dir=scratch) as nested, \
-                     socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-                    listener.bind(str(Path(nested)/'socket'))
+                if hasattr(socket, 'AF_UNIX'):
+                    with tempfile.TemporaryDirectory(dir=scratch) as nested, \
+                         socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                        listener.bind(str(Path(nested)/'socket'))
                 return SimpleNamespace(returncode=0)
             with patch.object(gate.subprocess, 'run', side_effect=execute):
                 result = gate.execute_target('workers', '/compiled/test', parent/'pass', target)
@@ -737,7 +739,7 @@ class GateTests(unittest.TestCase):
             self.assertEqual((parent/'leak/tmp/evidence').read_text(), 'preserve')
 
     def test_target_temp_uses_configured_filesystem_and_retains_cross_device_evidence(self):
-        with tempfile.TemporaryDirectory(dir='/tmp') as temp:
+        with tempfile.TemporaryDirectory(dir='/tmp' if sys.platform != 'win32' else None) as temp:
             root = Path(temp).resolve()
             local = root / 'local-data'
             local.mkdir()
@@ -764,7 +766,8 @@ class GateTests(unittest.TestCase):
             self.assertEqual(result['exit_code'], 1)
             retained = root / 'failure/tmp'
             self.assertEqual((retained/'evidence').read_bytes(), b'retained fixture bytes')
-            self.assertEqual((retained/'evidence').stat().st_mode & 0o777, 0o600)
+            if sys.platform != 'win32':
+                self.assertEqual((retained/'evidence').stat().st_mode & 0o777, 0o600)
             self.assertEqual((retained/'link').readlink(), Path('evidence'))
             original = Path(result['retained_temporary'])
             self.assertEqual(original.parent, local)
@@ -833,7 +836,7 @@ class GateTests(unittest.TestCase):
         self.assertTrue(targets['workers'].exclusive)
         self.assertTrue(gate.CARGO_TARGETS['r2'][2])
         self.assertTrue(targets['open-compute-service.test.new_test'].exclusive)
-        self.assertTrue(all(target.cwd == '/repo/crates/service'
+        self.assertTrue(all(target.cwd == str(Path('/repo/crates/service'))
                             for target in targets.values() if target.package_id == 'service'))
         with patch.object(gate.subprocess, 'check_output', return_value=json.dumps(metadata)):
             with self.assertRaisesRegex(ValueError, 'missing registered Gate targets'):
@@ -1002,9 +1005,43 @@ class GateTests(unittest.TestCase):
             log.write_text('0 tests, 0 benchmarks\n')
             self.assertEqual(gate.discovered_cases(log), ())
 
+    def test_runtime_case_inventory_is_platform_specific(self):
+        win_once = (
+            'windows_suite::invalid_compile_does_not_retry',
+            'windows_suite::shutdown_before_start_acks_and_is_idempotent',
+        )
+        win_timing = (
+            'windows_suite::python_preparation_rejection_matrix',
+            'windows_suite::real_workerd_drop_reaps_child',
+            'windows_suite::real_workerd_mtls_control_probe_rotate_drain_reap',
+            'windows_suite::real_workerd_python_preparation_mtls_lifecycle',
+        )
+        self.assertEqual(gate.target_once('runtime', 'win32'), win_once)
+        self.assertEqual(gate.target_timing('runtime', 'win32'), win_timing)
+        self.assertEqual(gate.target_once('runtime', 'linux'), gate.ONCE['runtime'])
+        self.assertEqual(gate.target_timing('runtime', 'linux'), gate.TIMING['runtime'])
+        self.assertEqual(len(gate.target_once('runtime', 'linux')) + len(gate.target_timing('runtime', 'linux')), 36)
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp)/'list.log'
+            targets = self.targets(['runtime'])
+            win_cases = (*win_once, *win_timing)
+            log.write_text('\n'.join(f'{name}: test' for name in win_cases)
+                           + f'\n\n{len(win_cases)} tests, 0 benchmarks\n')
+            with patch.object(gate.sys, 'platform', 'win32'):
+                found = gate.verify_case_inventory(targets, [{'target': 'runtime', 'log': str(log)}])
+                self.assertEqual(found['runtime'].cases, tuple(sorted(win_cases)))
+                planned = gate.round_plan(found, 3)
+                self.assertEqual(len(planned), 3)
+                self.assertEqual(planned[1]['runtime'].cases, tuple(sorted(win_timing)))
+            with patch.object(gate.sys, 'platform', 'linux'):
+                with self.assertRaisesRegex(ValueError, 'registry mismatch'):
+                    gate.verify_case_inventory(targets, [{'target': 'runtime', 'log': str(log)}])
+
     def test_service_library_inventory_is_partitioned_once_before_execution(self):
         ordinary_cases = tuple(f'ordinary::case_{index}' for index in range(64))
-        cases = (*gate.SERVICE_PROCESS_CASES, *ordinary_cases)
+        self.assertEqual(gate.service_process_cases('linux'), gate.SERVICE_PROCESS_CASES)
+        self.assertEqual(len(gate.service_process_cases('win32')), 6)
+        cases = (*gate.service_process_cases(), *ordinary_cases)
         parts = gate.CASE_PARTS[gate.SERVICE_LIB_TARGET]
         last = parts[-1]
         targets = {
@@ -1027,7 +1064,7 @@ class GateTests(unittest.TestCase):
             self.assertTrue(all(split))
             self.assertEqual(set().union(*split), set(ordinary_cases))
             self.assertEqual(sum(map(len, split)), len(ordinary_cases))
-            self.assertEqual(process, set(gate.SERVICE_PROCESS_CASES))
+            self.assertEqual(process, set(gate.service_process_cases()))
 
             # A coverage shard holding one partition derives the same cases.
             alone = gate.verify_case_inventory(
@@ -1115,20 +1152,24 @@ class GateTests(unittest.TestCase):
 
     def test_process_gate_requires_lsof_before_runtime_checks_or_build(self):
         targets = self.targets(['daemon'])
-        with patch.object(gate.shutil, 'which', return_value=None), \
+        with patch.object(gate.sys, 'platform', 'linux'), \
+             patch.object(gate.shutil, 'which', return_value=None), \
              patch.object(gate, 'verify_inputs') as runtime:
             with self.assertRaisesRegex(ValueError, 'daemon requires lsof'):
                 gate.verify_selected_inputs(targets)
             runtime.assert_not_called()
         for executable in ('/usr/sbin/lsof', 'lsof'):
-            with patch.object(gate.shutil, 'which', side_effect=lambda name: name if name == executable else None), \
+            with patch.object(gate.sys, 'platform', 'linux'), \
+                 patch.object(gate.shutil, 'which', side_effect=lambda name: name if name == executable else None), \
                  patch.object(gate, 'verify_inputs', return_value={'verified': True}):
                 self.assertEqual(gate.verify_selected_inputs(targets), {'verified': True})
-        with patch.object(gate.shutil, 'which') as tool, \
+        with patch.object(gate.sys, 'platform', 'linux'), \
+             patch.object(gate.shutil, 'which') as tool, \
              patch.object(gate, 'verify_inputs', return_value={'verified': True}):
             self.assertEqual(gate.verify_selected_inputs(self.targets(['workers'])), {'verified': True})
             tool.assert_not_called()
 
+    @unittest.skipIf(sys.platform == 'win32', 'coverage.sh is a POSIX shell harness')
     def test_coverage_rejects_extra_rounds_before_tool_checks_or_cleanup(self):
         source = (gate.ROOT/'test/coverage.sh').read_text()
         self.assertIn(
@@ -1139,6 +1180,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('coverage runs exactly once', result.stderr.decode())
 
+    @unittest.skipIf(sys.platform == 'win32', 'coverage.sh is a POSIX shell harness')
     def test_coverage_rejects_invalid_html_mode_before_tool_checks(self):
         result = subprocess.run([str(gate.ROOT/'test/coverage.sh')], capture_output=True,
                                 env={'OPEN_COMPUTE_COVERAGE_HTML': 'false',
@@ -1147,6 +1189,7 @@ class GateTests(unittest.TestCase):
         self.assertIn('OPEN_COMPUTE_COVERAGE_HTML must be 0 or 1',
                       result.stderr.decode())
 
+    @unittest.skipIf(sys.platform == 'win32', 'coverage.sh is a POSIX shell harness')
     def test_coverage_run_keeps_old_profiles_and_reports_out_of_current_inputs(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -1250,6 +1293,7 @@ if '--list' not in sys.argv:
                                         env=environment, timeout=10)
                 self.assertEqual(result.returncode, 1)
 
+    @unittest.skipIf(sys.platform == 'win32', 'coverage.sh is a POSIX shell harness')
     def test_coverage_ci_broker_shares_flags_target_and_wrapper_only_on_its_shard(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -1597,6 +1641,234 @@ exec env FIXTURE_BROKER=1 "$@"
             contract = json.loads((root / 'contract-report.json').read_text())
             self.assertEqual(contract['cloudflareDifferential'], 'qualified')
             self.assertEqual(contract['platformVerdict'], 'go')
+
+    def test_windows_target_normalization_in_verify_inputs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            runtime = root / 'packages/runtime'
+            (runtime / 'dist').mkdir(parents=True)
+            (runtime / 'dist/manifest.json').write_text('{}')
+            binary = root / 'workerd.exe'
+            binary.write_bytes(b'win binary')
+            archive = root / 'workerd-windows-x64.gz'
+            archive.write_bytes(b'win archive')
+            entry = {'binarySha256': gate.digest(binary), 'archiveSha256': gate.digest(archive),
+                     'archiveName': 'workerd-windows-x64.gz'}
+            (runtime / 'workerd.lock.json').write_text(json.dumps({
+                'release': 'fixture', 'targets': {'windows-x64': entry},
+            }))
+            bundled = root / '.temp/workerd-build/windows-x64' / entry['archiveSha256'] / entry['archiveName']
+            bundled.parent.mkdir(parents=True)
+            bundled.write_bytes(archive.read_bytes())
+            with patch.object(gate, 'ROOT', root), \
+                 patch.object(gate.sys, 'platform', 'win32'), \
+                 patch.object(gate.platform, 'machine', return_value='AMD64'), \
+                 patch.dict(os.environ, {'OPEN_COMPUTE_TEST_WORKERD': str(binary)}, clear=True):
+                result = gate.verify_inputs(probe_version=False)
+            self.assertEqual(result['target'], 'windows-x64')
+            self.assertEqual(result['archiveSha256'], entry['archiveSha256'])
+
+    def test_daemon_skips_lsof_requirement_on_windows(self):
+        with patch.object(gate.sys, 'platform', 'win32'), \
+             patch.object(gate.shutil, 'which') as which, \
+             patch.object(gate, 'verify_inputs', return_value={'verified': True}):
+            self.assertEqual(gate.verify_selected_inputs(self.targets(['daemon'])), {'verified': True})
+            which.assert_not_called()
+
+    def test_failure_report_path_rewriting_handles_windows_backslashes(self):
+        old = r'C:\tmp\run'
+        new = r'C:\tmp\failed\run'
+        report = {
+            'log': r'C:\tmp\run\workers\output.log',
+            'nested': [{'cwd': r'C:\tmp\run\runtime'}],
+            'unrelated': r'D:\other\path',
+        }
+        rewritten = json.loads(json.dumps(report).replace(
+            json.dumps(old)[1:-1],
+            json.dumps(new)[1:-1],
+        ))
+        self.assertEqual(rewritten['log'], r'C:\tmp\failed\run\workers\output.log')
+        self.assertEqual(rewritten['nested'][0]['cwd'], r'C:\tmp\failed\run\runtime')
+        self.assertEqual(rewritten['unrelated'], r'D:\other\path')
+
+        # Also exercise gate.main() failure evidence retention with backslash paths.
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.object(gate, 'ROOT', Path(temp)), \
+             patch.object(gate, 'verify_inputs', return_value={}), \
+             patch.object(gate, 'validate_contract_case_mapping'), \
+             patch.object(gate, 'write_contract_report'), \
+             patch.object(gate, 'source_identity', return_value='unchanged'), \
+             patch.object(gate, 'resolve_targets', return_value=self.targets(['workers'])), \
+             patch.object(gate, 'build_targets', return_value=({}, {'invocations': 1})), \
+             patch.object(gate, 'verify_case_inventory', side_effect=ValueError('inventory boom')), \
+             patch.object(gate.platform, 'platform', return_value='test-host'), \
+             patch.object(gate.subprocess, 'check_output', return_value='revision'), \
+             patch.object(gate.sys, 'argv', ['gate.py', 'workers']), \
+             patch.dict(os.environ, OPEN_COMPUTE_GATE_ROUNDS='1'), \
+             patch.object(gate, 'run_round', side_effect=lambda targets, artifacts, directory, jobs, execute: [
+                 {'target': 'workers', 'exit_code': 0, 'log': str(directory / 'workers/output.log')},
+             ]):
+            self.assertEqual(gate.main(), 1)
+            report_path = next(Path(temp).rglob('report.json'))
+            self.assertIn('failed', report_path.parts)
+            saved = json.loads(report_path.read_text())
+            retained_log = Path(saved['preparation']['targets'][0]['log'])
+            self.assertEqual(retained_log, report_path.parent / 'prepare/workers/output.log')
+
+    def test_child_cpu_seconds_accumulates_when_resource_is_none(self):
+        with patch.object(gate, 'resource', None), \
+             patch.object(gate, '_CHILD_CPU_SECONDS', 0.0):
+            self.assertEqual(gate.child_cpu_seconds(), 0.0)
+            gate._record_child_cpu_seconds(1.25)
+            gate._record_child_cpu_seconds(0.5)
+            self.assertAlmostEqual(gate.child_cpu_seconds(), 1.75)
+
+        if sys.platform == 'win32':
+            with tempfile.TemporaryDirectory() as temp:
+                output_path = Path(temp) / 'out.log'
+                with patch.object(gate, 'resource', None), \
+                     output_path.open('x') as output:
+                    before = gate.child_cpu_seconds()
+                    result = gate.run_subprocess(
+                        [sys.executable, '-c', 'sum(range(200000))'],
+                        cwd=temp,
+                        env=dict(os.environ),
+                        stdout=output,
+                        stderr=subprocess.STDOUT,
+                    )
+                    after = gate.child_cpu_seconds()
+                self.assertEqual(result.returncode, 0)
+                self.assertGreaterEqual(after - before, 0.0)
+        else:
+            class FakeHandle:
+                def __int__(self):
+                    return 42
+
+            class FakePopen:
+                def __init__(self, *args, **kwargs):
+                    self._handle = FakeHandle()
+                    self.returncode = 0
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+                def communicate(self, timeout=None):
+                    return (None, None)
+
+            with patch.object(gate, 'resource', None), \
+                 patch.object(gate.sys, 'platform', 'win32'), \
+                 patch.object(gate, '_CHILD_CPU_SECONDS', 0.0), \
+                 patch.object(gate.subprocess, 'Popen', FakePopen), \
+                 patch.object(gate, '_windows_process_cpu_seconds', return_value=2.5) as probe:
+                before = gate.child_cpu_seconds()
+                result = gate.run_subprocess(['fake'], cwd=None, env=None, stdout=None, stderr=None)
+                after = gate.child_cpu_seconds()
+            self.assertEqual(result.returncode, 0)
+            probe.assert_called_once()
+            self.assertAlmostEqual(after - before, 2.5)
+
+    def test_execute_target_handles_windows_cross_volume_winerror_17(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            local = root / 'local-data'
+            local.mkdir()
+            repository = root / 'shared-source'
+            repository.mkdir()
+            target = self.targets(['workers'])['workers']
+
+            def execute(command, **kwargs):
+                scratch = Path(kwargs['env']['TMPDIR'])
+                (scratch / 'evidence').write_bytes(b'winerror17 bytes')
+                return SimpleNamespace(returncode=1)
+
+            cross_volume = OSError(22, 'cannot move across drives')
+            cross_volume.winerror = 17
+            with patch.object(gate, 'ROOT', repository), \
+                 patch.object(gate.tempfile, 'tempdir', str(local)), \
+                 patch.object(gate.subprocess, 'run', side_effect=execute), \
+                 patch.object(gate.os, 'rename', side_effect=cross_volume):
+                result = gate.execute_target('workers', '/compiled/test', root / 'failure', target)
+            self.assertEqual(result['exit_code'], 1)
+            self.assertEqual((root / 'failure/tmp/evidence').read_bytes(), b'winerror17 bytes')
+            self.assertEqual(Path(result['retained_temporary']).parent, local)
+
+    def test_single_binary_windows_override_excludes_unix_only_evidence_test(self):
+        gate.validate_registry(gate.TARGETS)
+        self.assertEqual(
+            gate.target_once('single-binary', 'win32'),
+            (
+                'readonly_commands_need_only_the_single_executable',
+                'external_ingress::external_proxy_origins_route_exact_hostnames_without_gateway',
+            ),
+        )
+        self.assertEqual(
+            gate.target_timing('single-binary', 'win32'),
+            (
+                'one_daemon_starts_two_isolated_instance_children',
+                'portable::portable_fault_matrix_and_lifecycle_boundaries',
+                'portable::portable_isolated_concurrency_products_and_reopen',
+                'single_file_first_start_restart_orphan_recovery_and_corruption_failure',
+            ),
+        )
+        self.assertIn(
+            'evidence::failure_evidence_copy_preserves_files_modes_and_symlinks',
+            gate.target_once('single-binary', 'linux'),
+        )
+        self.assertEqual(
+            gate.target_timing('single-binary', 'linux'),
+            gate.TIMING['single-binary'],
+        )
+
+    def test_typed_target_windows_system_env_vars_without_changing_unix(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = gate.TypedTarget(
+                None, 'contract', 'bun-test', temp, False, ('first',),
+                '/usr/bin/bun', ('/repo/check.ts',), ('--list',), ('PATH',),
+                30, 'light', 'contract-checker')
+            base_env = {
+                'PATH': r'C:\bin',
+                'SYSTEMROOT': r'C:\Windows',
+                'WINDIR': r'C:\Windows',
+                'COMSPEC': r'C:\Windows\System32\cmd.exe',
+                'PATHEXT': '.COM;.EXE',
+                'TEMP': r'C:\global-temp',
+                'TMP': r'C:\global-tmp',
+                'USERPROFILE': r'C:\Users\Test',
+                'LOCALAPPDATA': r'C:\Users\Test\AppData\Local',
+                'SECRET': 'must-not-pass',
+            }
+            captured = {}
+
+            def execute(command, **kwargs):
+                captured['env'] = kwargs['env']
+                return SimpleNamespace(returncode=0)
+
+            with patch.object(gate.sys, 'platform', 'win32'), \
+                 patch.dict(os.environ, base_env, clear=True), \
+                 patch.object(gate.subprocess, 'run', side_effect=execute):
+                gate.execute_target('contract', '/usr/bin/bun', Path(temp) / 'win', target,
+                                    list_only=True)
+            win_env = captured['env']
+            for key in ('SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'USERPROFILE', 'LOCALAPPDATA'):
+                self.assertEqual(win_env[key], base_env[key])
+            self.assertNotEqual(win_env['TEMP'], base_env['TEMP'])
+            self.assertNotEqual(win_env['TMP'], base_env['TMP'])
+            self.assertEqual(win_env['TEMP'], win_env['TMP'])
+            self.assertNotIn('SECRET', win_env)
+
+            captured.clear()
+            with patch.object(gate.sys, 'platform', 'linux'), \
+                 patch.dict(os.environ, base_env, clear=True), \
+                 patch.object(gate.subprocess, 'run', side_effect=execute):
+                gate.execute_target('contract', '/usr/bin/bun', Path(temp) / 'unix', target,
+                                    list_only=True)
+            unix_env = captured['env']
+            for key in ('SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'USERPROFILE', 'LOCALAPPDATA'):
+                self.assertNotIn(key, unix_env)
+            self.assertNotIn('SECRET', unix_env)
 
 
 if __name__ == '__main__':

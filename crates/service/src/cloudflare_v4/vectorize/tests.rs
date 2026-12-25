@@ -18,11 +18,11 @@ use std::time::Duration;
 use tower::ServiceExt as _;
 
 struct Fixture {
-    _temp: tempfile::TempDir,
     storage: Arc<PlatformStorage>,
     state: HttpState,
     account: String,
     pins: ResourcePins,
+    _temp: tempfile::TempDir,
 }
 
 fn fixture() -> Fixture {

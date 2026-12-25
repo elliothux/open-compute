@@ -184,12 +184,11 @@ pub(super) async fn stage_upload(
     maximum: u64,
 ) -> Result<StagedUpload, PlatformError> {
     let result = async {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|_| unavailable())?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(&path).map_err(|_| unavailable())?;
         let mut file = tokio::fs::File::from_std(file);
         let mut framing = Vec::new();
         let mut header_length = None;

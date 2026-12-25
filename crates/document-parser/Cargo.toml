@@ -16,6 +16,7 @@ cfb.workspace = true
 flate2.workspace = true
 image.workspace = true
 lopdf.workspace = true
+open-compute-host = { path = "../host" }
 resvg.workspace = true
 serde.workspace = true
 serde_json.workspace = true

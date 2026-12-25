@@ -7,15 +7,10 @@ async fn dry_run_rejects_unstable_current_version() {
     let http = FixtureReleaseHttp::default();
     let target = host_target();
     let tag = "v0.1.8";
-    let filename = format!("ocd-{tag}-{target}");
+    let filename = format!("ocd-{tag}-{target}{}", binary_ext());
     let next = fake_binary("0.1.8");
     let digest = hex::encode(Sha256::digest(&next));
-    let (os, arch) = match target {
-        "darwin-arm64" => ("darwin", "arm64"),
-        "linux-x64" => ("linux", "x64"),
-        "linux-arm64" => ("linux", "arm64"),
-        _ => ("darwin", "arm64"),
-    };
+    let (os, arch) = target_os_arch(target);
     let manifest = serde_json::json!({
         "schemaVersion": 1,
         "tag": tag,

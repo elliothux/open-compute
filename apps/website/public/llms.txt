@@ -13,6 +13,12 @@ Install the latest formal release for the current user:
 curl -fsSL https://open-compute.dev/install.sh | sh
 ```
 
+On Windows x64 (PowerShell):
+
+```powershell
+irm https://open-compute.dev/install.ps1 | iex
+```
+
 Installation only places the `ocd` binary on the machine. Set up the platform separately:
 
 ```sh
@@ -23,6 +29,9 @@ ocd dashboard
 
 Use `curl -fsSL https://open-compute.dev/install.sh | sudo sh` followed by
 `sudo ocd setup --system --yes` only for an explicit host-wide, boot-level service.
+On Windows, run `iex "& { $(irm https://open-compute.dev/install.ps1) } -System"` followed by `ocd setup --system --yes` from an elevated PowerShell prompt.
+
+For an isolated foreground instance without service registration or global state, use `ocd portable --data-dir /absolute/path/to/compute [--listen 127.0.0.1:0] [--lifetime-stdin]`.
 
 `ocd status` should report ready. `ocd dashboard` opens a one-time Dashboard login URL.
 

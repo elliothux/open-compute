@@ -4,7 +4,6 @@ import { format } from "prettier";
 import { canonicalJson } from "../adapters/observations.ts";
 import { CF_VERSION } from "../adapters/runtime-contract.ts";
 import type { JsonRecord, PortableFixture } from "../adapters/types.ts";
-import { sourceIdentity } from "../checks/context.ts";
 import { runFixture } from "./fixture-runner.ts";
 import { prepareRun, safeAlias } from "./run-context.ts";
 
@@ -44,7 +43,6 @@ export async function runDifferential(
           {
             schemaVersion: 1,
             revision: context.revision,
-            workingTreeSha256: context.workingTreeSha256,
             results,
             cleanup,
             error: failed,
@@ -74,7 +72,6 @@ export async function runDifferential(
     })),
     differential: {
       revision: context.revision,
-      workingTreeSha256: context.workingTreeSha256,
       accountAlias: context.accountAlias,
       prefix: context.prefix,
       results,
@@ -148,7 +145,6 @@ export async function refreshRecordings(
     cfVersion: CF_VERSION,
     accountAlias,
   };
-  baseline.sourceDigest = sourceIdentity();
   const content = await format(JSON.stringify(baseline), {
     parser: "json",
     filepath: baselinePath,

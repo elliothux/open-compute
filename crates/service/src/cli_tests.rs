@@ -1745,3 +1745,81 @@ async fn caddy_tools_fail_closed_without_required_inputs() {
         );
     }
 }
+
+#[test]
+fn instance_remove_accepts_selector_or_config_and_rejects_both_or_neither() {
+    let by_selector = parse_from(["ocd", "instance", "remove", TEST_INSTANCE_ID]).unwrap();
+    assert!(by_selector.config.is_none());
+    assert!(matches!(
+        by_selector.command,
+        Command::Instance {
+            command: InstanceCommand::Remove { selector: Some(_) }
+        }
+    ));
+
+    let by_config =
+        parse_from(["ocd", "--config", "/tmp/compute.toml", "instance", "remove"]).unwrap();
+    assert_eq!(
+        by_config.config.as_deref(),
+        Some(Path::new("/tmp/compute.toml"))
+    );
+    assert!(matches!(
+        by_config.command,
+        Command::Instance {
+            command: InstanceCommand::Remove { selector: None }
+        }
+    ));
+
+    let by_trailing_config =
+        parse_from(["ocd", "instance", "remove", "--config", "/tmp/compute.toml"]).unwrap();
+    assert_eq!(
+        by_trailing_config.config.as_deref(),
+        Some(Path::new("/tmp/compute.toml"))
+    );
+    assert!(matches!(
+        by_trailing_config.command,
+        Command::Instance {
+            command: InstanceCommand::Remove { selector: None }
+        }
+    ));
+
+    for args in [
+        vec!["ocd", "--no-update-check", "instance", "remove"],
+        vec![
+            "ocd",
+            "--no-update-check",
+            "--config",
+            "/tmp/compute.toml",
+            "instance",
+            "remove",
+            TEST_INSTANCE_ID,
+        ],
+        vec![
+            "ocd",
+            "--no-update-check",
+            "instance",
+            "remove",
+            "--config",
+            "/tmp/compute.toml",
+            TEST_INSTANCE_ID,
+        ],
+        vec![
+            "ocd",
+            "--no-update-check",
+            "instance",
+            "remove",
+            "--instance",
+            TEST_INSTANCE_ID,
+        ],
+        vec![
+            "ocd",
+            "--no-update-check",
+            "--instance",
+            TEST_INSTANCE_ID,
+            "instance",
+            "remove",
+        ],
+    ] {
+        assert!(parse_from(args.clone()).is_err(), "{args:?}");
+    }
+}

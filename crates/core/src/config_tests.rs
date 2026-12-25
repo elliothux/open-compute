@@ -3,6 +3,48 @@ use crate::SchedulerKind;
 use crate::redact::Redactor;
 use crate::secret::SecretString;
 
+#[cfg(not(windows))]
+mod fixtures {
+    pub(super) const ROOT: &str = "/";
+    pub(super) const VAR_LIB: &str = "/var/lib/open-compute";
+    pub(super) const SRV_CONFIG_NESTED: &str = "/srv/open-compute/config/nested";
+    pub(super) const SRV_CONFIG: &str = "/srv/config";
+    pub(super) const SRV_CONFIG_SHORT_NESTED: &str = "/srv/config/nested";
+    pub(super) const SRV_STATE: &str = "/srv/open-compute/state";
+    pub(super) const SRV_EXT_FILES: &str = "/srv/open-compute/extensions/files";
+    pub(super) const SRV_SITES_TEAM: &str = "/srv/open-compute/config/sites/team.caddyfile";
+    pub(super) const SRV_CRED_ACCESS: &str = "/srv/open-compute/config/credentials/access";
+    pub(super) const SRV_CRED_SECRET: &str = "/srv/open-compute/config/credentials/secret";
+    pub(super) const SRV_SECRET_INVENTORY: &str = "/srv/config/secrets/inventory";
+    pub(super) const OPT_EXTENSIONS: &str = "/opt/extensions";
+    pub(super) const OPT_EXT_FILES: &str = "/opt/extensions/files";
+    pub(super) const TMP_SECRET: &str = "/tmp/secret";
+    pub(super) const LITERAL_SECRET_FILE: &str = "~/literal-$HOME-*.key";
+    pub(super) const RESOLVED_LITERAL_SECRET_FILE: &str =
+        "/srv/open-compute/config/nested/~/literal-$HOME-*.key";
+}
+
+#[cfg(windows)]
+mod fixtures {
+    pub(super) const ROOT: &str = r"C:\";
+    pub(super) const VAR_LIB: &str = r"C:\var\lib\open-compute";
+    pub(super) const SRV_CONFIG_NESTED: &str = r"C:\srv\open-compute\config\nested";
+    pub(super) const SRV_CONFIG: &str = r"C:\srv\config";
+    pub(super) const SRV_CONFIG_SHORT_NESTED: &str = r"C:\srv\config\nested";
+    pub(super) const SRV_STATE: &str = r"C:\srv\open-compute\state";
+    pub(super) const SRV_EXT_FILES: &str = r"C:\srv\open-compute\extensions\files";
+    pub(super) const SRV_SITES_TEAM: &str = r"C:\srv\open-compute\config\sites\team.caddyfile";
+    pub(super) const SRV_CRED_ACCESS: &str = r"C:\srv\open-compute\config\credentials\access";
+    pub(super) const SRV_CRED_SECRET: &str = r"C:\srv\open-compute\config\credentials\secret";
+    pub(super) const SRV_SECRET_INVENTORY: &str = r"C:\srv\config\secrets\inventory";
+    pub(super) const OPT_EXTENSIONS: &str = r"C:\opt\extensions";
+    pub(super) const OPT_EXT_FILES: &str = r"C:\opt\extensions\files";
+    pub(super) const TMP_SECRET: &str = r"C:\tmp\secret";
+    pub(super) const LITERAL_SECRET_FILE: &str = "literal-$HOME-key";
+    pub(super) const RESOLVED_LITERAL_SECRET_FILE: &str =
+        r"C:\srv\open-compute\config\nested\literal-$HOME-key";
+}
+
 fn parse_ok(toml: &str) -> PlatformConfig {
     PlatformConfig::from_toml_str(&complete_config(toml)).unwrap_or_else(|err| panic!("{err}"))
 }
@@ -14,9 +56,9 @@ fn parse_err(toml: &str) -> PlatformError {
 fn complete_config(toml: &str) -> String {
     let mut source = String::new();
     if !toml.contains("[data]") {
-        source.push_str(
-            "[data]\npath = \"/var/lib/open-compute/instances/default/data\"\nmaster_key_file = \"/var/lib/open-compute/instances/default/data/keys/master.key\"\n\n",
-        );
+        source.push_str(&format!(
+            "[data]\npath = {DEFAULT_DATA_DIR:?}\nmaster_key_file = {DEFAULT_MASTER_KEY_FILE:?}\n\n"
+        ));
     }
     if !toml.contains("[storage]") {
         source.push_str("[storage]\nbackend = \"local\"\n\n");
@@ -41,10 +83,7 @@ fn documented_defaults_validate() {
         DaemonServerConfig::default().admin_auth.env.as_deref(),
         Some("OPEN_COMPUTE_ADMIN_TOKEN")
     );
-    assert_eq!(
-        config.data.path,
-        PathBuf::from("/var/lib/open-compute/instances/default/data")
-    );
+    assert_eq!(config.data.path, PathBuf::from(DEFAULT_DATA_DIR));
     assert_eq!(config.data.sqlite_busy_timeout_ms, 5_000);
     assert_eq!(config.object_storage.prefix(), "system/");
     assert_eq!(config.object_storage.r2_prefix(), "tenant/r2/");
@@ -52,7 +91,7 @@ fn documented_defaults_validate() {
     assert_eq!(config.object_storage.kind(), ObjectStorageKind::Local);
     assert_eq!(
         config.data.data_lock_path(),
-        PathBuf::from("/var/lib/open-compute/instances/default/data/platform.lock")
+        Path::new(DEFAULT_DATA_DIR).join("platform.lock")
     );
     assert_eq!(config.runtime.startup_timeout_ms, 20_000);
     assert_eq!(config.runtime.shutdown_grace_ms, 10_000);
@@ -81,7 +120,21 @@ fn instance_name_is_optional_and_never_a_listener_or_storage_identity() {
 #[test]
 fn checked_in_default_config_matches_the_current_schema() {
     let source = include_str!("../../../share/default-config.toml");
-    let config: PlatformConfig = toml::from_str(source).expect("checked-in default config");
+    #[cfg(not(windows))]
+    let config = PlatformConfig::from_toml_str(source).expect("checked-in default config");
+    #[cfg(windows)]
+    let config = {
+        assert_eq!(
+            PlatformConfig::from_toml_str(source).unwrap_err().code(),
+            ErrorCode::PathInvalid
+        );
+        let mut config = PlatformConfig::parse_default_template_draft(source)
+            .expect("checked-in default config");
+        config.data.path = PathBuf::from(DEFAULT_DATA_DIR);
+        config.data.master_key_file = PathBuf::from(DEFAULT_MASTER_KEY_FILE);
+        config.set_local_object_root();
+        config
+    };
     config
         .validate()
         .expect("checked-in default config validates");
@@ -185,31 +238,37 @@ fn artifacts_origin_and_capacity_are_validated() {
 
 #[test]
 fn data_and_object_storage_sections_are_required() {
+    let data_path = Path::new(fixtures::VAR_LIB);
+    let master_key = data_path.join("keys").join("master.key");
+    let objects = data_path.join("objects");
     assert!(toml::from_str::<PlatformConfig>("").is_err());
     assert!(
-        toml::from_str::<PlatformConfig>(
-            "[data]\npath = \"/var/lib/open-compute\"\nmaster_key_file = \"/var/lib/open-compute/keys/master.key\"\n"
-        )
+        toml::from_str::<PlatformConfig>(&format!(
+            "[data]\npath = {data_path:?}\nmaster_key_file = {master_key:?}\n"
+        ))
         .is_err()
     );
     assert!(
-        toml::from_str::<PlatformConfig>(
-            "[storage]\nbackend = \"local\"\npath = \"/var/lib/open-compute/objects\"\n"
-        )
+        toml::from_str::<PlatformConfig>(&format!(
+            "[storage]\nbackend = \"local\"\npath = {objects:?}\n"
+        ))
         .is_err()
     );
     assert_eq!(
-        parse_err("[data]\nmaster_key_file = \"/var/lib/open-compute/keys/master.key\"\n").code(),
+        parse_err(&format!("[data]\nmaster_key_file = {master_key:?}\n")).code(),
         ErrorCode::ConfigParseFailed
     );
 }
 
 #[test]
 fn example_config_from_design_parses() {
-    let toml = r#"
+    let data_path = Path::new(fixtures::VAR_LIB);
+    let master_key = data_path.join("keys").join("master.key");
+    let toml = format!(
+        r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = {data_path:?}
+master_key_file = {master_key:?}
 
 [storage]
 backend = "s3"
@@ -227,16 +286,20 @@ shutdown_grace_ms = 10000
 [cache]
 max_bytes = 10737418240
 low_watermark_ratio = 0.80
-"#;
-    let config = parse_ok(toml);
+"#
+    );
+    let config = parse_ok(&toml);
     assert_eq!(s3(&config).bucket, "open-compute");
 }
 
 #[test]
 fn relative_and_parent_paths_are_rejected() {
+    let data_path = Path::new(fixtures::VAR_LIB);
+    let master_rel_case =
+        format!("[data]\npath = {data_path:?}\nmaster_key_file = \"./master.key\"\n");
     let cases = [
         "[data]\npath = \"relative/data\"\n",
-        "[data]\npath = \"/var/lib/open-compute\"\nmaster_key_file = \"./master.key\"\n",
+        master_rel_case.as_str(),
         "[storage]\nbackend = \"s3\"\naccess_key_id_file = \"creds\"\naccess_key_id_env = \"S3_ACCESS_KEY_ID\"\n",
     ];
     for toml in cases {
@@ -247,9 +310,10 @@ fn relative_and_parent_paths_are_rejected() {
 
 #[test]
 fn config_relative_host_paths_resolve_once_without_shell_expansion() {
-    let base = Path::new("/srv/open-compute/config/nested");
+    let base = Path::new(fixtures::SRV_CONFIG_NESTED);
     let local = PlatformConfig::from_toml_str_at(
-        r#"
+        &format!(
+            r#"
 [data]
 path = "../../state"
 master_key_file = "../../state/keys/master.key"
@@ -260,42 +324,49 @@ backend = "local"
 [ai.backends.example]
 protocol = "openai_embeddings_v1"
 endpoint = "http://127.0.0.1:8123/v1/embeddings"
-auth = { kind = "bearer", secret = { file = "~/literal-$HOME-*.key" } }
+auth = {{ kind = "bearer", secret = {{ file = {:?} }} }}
 
 [extensions.local-files]
 path = "../../extensions/files"
 "#,
+            fixtures::LITERAL_SECRET_FILE
+        ),
         base,
     )
     .unwrap();
-    assert_eq!(local.data.path, Path::new("/srv/open-compute/state"));
+    assert_eq!(local.data.path, Path::new(fixtures::SRV_STATE));
     assert_eq!(
         local.data.master_key_file,
-        Path::new("/srv/open-compute/state/keys/master.key")
+        Path::new(fixtures::SRV_STATE)
+            .join("keys")
+            .join("master.key")
     );
     let mut server: DaemonServerConfig =
         toml::from_str("admin_auth = { file = './secrets/admin' }").unwrap();
     server.resolve_paths(base).unwrap();
     assert_eq!(
         server.admin_auth.file.as_deref(),
-        Some(Path::new("/srv/open-compute/config/nested/secrets/admin"))
+        Some(
+            Path::new(fixtures::SRV_CONFIG_NESTED)
+                .join("secrets")
+                .join("admin")
+        )
+        .as_deref()
     );
     assert_eq!(
         local.object_storage.as_local().unwrap().path,
-        Path::new("/srv/open-compute/state/objects")
+        Path::new(fixtures::SRV_STATE).join("objects")
     );
     assert_eq!(
         local.extensions["local-files"].path,
-        Path::new("/srv/open-compute/extensions/files")
+        Path::new(fixtures::SRV_EXT_FILES)
     );
     let AiAuthConfig::Bearer { secret } = &local.ai.backends["example"].auth else {
         panic!("expected bearer auth");
     };
     assert_eq!(
         secret.file.as_deref(),
-        Some(Path::new(
-            "/srv/open-compute/config/nested/~/literal-$HOME-*.key"
-        ))
+        Some(Path::new(fixtures::RESOLVED_LITERAL_SECRET_FILE))
     );
 
     let s3 = PlatformConfig::from_toml_str_at(
@@ -318,7 +389,7 @@ secret_access_key_file = "../credentials/secret"
             .unwrap()
             .access_key_id_file
             .as_deref(),
-        Some(Path::new("/srv/open-compute/config/credentials/access"))
+        Some(Path::new(fixtures::SRV_CRED_ACCESS))
     );
     assert_eq!(
         s3.object_storage
@@ -326,7 +397,7 @@ secret_access_key_file = "../credentials/secret"
             .unwrap()
             .secret_access_key_file
             .as_deref(),
-        Some(Path::new("/srv/open-compute/config/credentials/secret"))
+        Some(Path::new(fixtures::SRV_CRED_SECRET))
     );
 }
 
@@ -339,7 +410,7 @@ base_domain = "Compute.Example.COM."
 ingress_ipv4 = ["203.0.113.10"]
 "#,
     );
-    assert!(PlatformConfig::from_toml_str_at(&source, Path::new("/srv/config")).is_err());
+    assert!(PlatformConfig::from_toml_str_at(&source, Path::new(fixtures::SRV_CONFIG)).is_err());
     let mut shared: DaemonGatewayConfig = toml::from_str(
         r#"
 ingress_ipv4 = ["203.0.113.10"]
@@ -351,22 +422,23 @@ caddy_file = "../sites/team.caddyfile"
     )
     .unwrap();
     shared
-        .resolve_paths(Path::new("/srv/open-compute/config/nested"))
+        .resolve_paths(Path::new(fixtures::SRV_CONFIG_NESTED))
         .unwrap();
     assert_eq!(
         shared.caddy[0].caddy_file,
-        Path::new("/srv/open-compute/config/sites/team.caddyfile")
+        Path::new(fixtures::SRV_SITES_TEAM)
     );
 }
 
 #[test]
 fn local_extensions_reject_non_slug_names_unknown_fields_and_unresolved_paths() {
+    let ext_files = fixtures::OPT_EXT_FILES;
     for input in [
-        "[extensions.Bad_Name]\npath = \"/opt/extensions/files\"\n",
-        "[extensions.local-files]\npath = \"relative\"\n",
-        "[extensions.local-files]\npath = \"/opt/extensions/files\"\nversion = \"1\"\n",
+        format!("[extensions.Bad_Name]\npath = {ext_files:?}\n"),
+        "[extensions.local-files]\npath = \"relative\"\n".to_owned(),
+        format!("[extensions.local-files]\npath = {ext_files:?}\nversion = \"1\"\n"),
     ] {
-        assert!(PlatformConfig::from_toml_str(&complete_config(input)).is_err());
+        assert!(PlatformConfig::from_toml_str(&complete_config(&input)).is_err());
     }
 }
 
@@ -377,7 +449,7 @@ fn local_extensions_have_a_bounded_process_ceiling() {
         config.extensions.insert(
             format!("extension-{index}"),
             LocalExtensionConfig {
-                path: PathBuf::from(format!("/opt/extensions/{index}")),
+                path: Path::new(fixtures::OPT_EXTENSIONS).join(index.to_string()),
             },
         );
     }
@@ -403,7 +475,8 @@ allow = [{ account_id = "018f47a23b4c7def8abc0123456789ab", worker_id = "018f47a
 "#,
     );
     let config =
-        PlatformConfig::from_toml_str_at(&source, Path::new("/srv/config/nested")).unwrap();
+        PlatformConfig::from_toml_str_at(&source, Path::new(fixtures::SRV_CONFIG_SHORT_NESTED))
+            .unwrap();
     assert_eq!(
         config.private_services["inventory"]
             .credential
@@ -411,7 +484,7 @@ allow = [{ account_id = "018f47a23b4c7def8abc0123456789ab", worker_id = "018f47a
             .unwrap()
             .file
             .as_deref(),
-        Some(Path::new("/srv/config/secrets/inventory"))
+        Some(Path::new(fixtures::SRV_SECRET_INVENTORY))
     );
 
     for invalid in [
@@ -420,7 +493,11 @@ allow = [{ account_id = "018f47a23b4c7def8abc0123456789ab", worker_id = "018f47a
         source.replace("credential_header = \"x-api-key\"\n", ""),
     ] {
         assert!(
-            PlatformConfig::from_toml_str_at(&invalid, Path::new("/srv/config/nested")).is_err()
+            PlatformConfig::from_toml_str_at(
+                &invalid,
+                Path::new(fixtures::SRV_CONFIG_SHORT_NESTED)
+            )
+            .is_err()
         );
     }
 }
@@ -469,16 +546,18 @@ fn secret_refs_must_be_mutually_valid() {
     assert_eq!(err.code(), ErrorCode::SecretRefInvalid);
     let err = parse_err("[storage]\nbackend = \"s3\"\naccess_key_id_env = \"lowercase\"\n");
     assert_eq!(err.code(), ErrorCode::SecretRefInvalid);
-    let both = parse_ok(
+    let access_key = Path::new(fixtures::VAR_LIB).join("keys").join("s3-access");
+    let secret_key = Path::new(fixtures::VAR_LIB).join("keys").join("s3-secret");
+    let both = parse_ok(&format!(
         r#"
 [storage]
 backend = "s3"
 access_key_id_env = "S3_ACCESS_KEY_ID"
-access_key_id_file = "/var/lib/open-compute/keys/s3-access"
+access_key_id_file = {access_key:?}
 secret_access_key_env = "S3_SECRET_ACCESS_KEY"
-secret_access_key_file = "/var/lib/open-compute/keys/s3-secret"
-"#,
-    );
+secret_access_key_file = {secret_key:?}
+"#
+    ));
     assert!(s3(&both).access_key_id_file.is_some());
 }
 
@@ -662,9 +741,10 @@ fn runtime_and_storage_timeout_bounds() {
         ErrorCode::LimitInvalid
     );
     assert_eq!(
-        parse_err(
-            "[data]\npath = \"/var/lib/open-compute\"\nfree_space_hard_bytes = 99\nfree_space_soft_bytes = 1\n",
-        )
+        parse_err(&format!(
+            "[data]\npath = {:?}\nfree_space_hard_bytes = 99\nfree_space_soft_bytes = 1\n",
+            fixtures::VAR_LIB
+        ))
         .code(),
         ErrorCode::LimitInvalid
     );
@@ -720,7 +800,7 @@ fn durable_object_legacy_disk_keys_report_the_replacement_and_unit() {
         ("disk_high_watermark_percent", "disk_degraded_free_bytes"),
     ] {
         let source = complete_config(&format!("[durable_objects]\n{old} = 95\n"));
-        let err = PlatformConfig::from_toml_str_at(&source, Path::new("/")).unwrap_err();
+        let err = PlatformConfig::from_toml_str_at(&source, Path::new(fixtures::ROOT)).unwrap_err();
         assert_eq!(err.code(), ErrorCode::ConfigParseFailed);
         assert!(err.message().contains(old));
         assert!(err.message().contains(new));
@@ -748,14 +828,20 @@ secret_access_key_env = "S3_SECRET_ACCESS_KEY"
 
 #[test]
 fn file_only_s3_credentials_drop_implicit_default_env_names() {
-    let config = parse_ok(
+    let access_key = Path::new(fixtures::VAR_LIB)
+        .join("keys")
+        .join("s3-access.key");
+    let secret_key = Path::new(fixtures::VAR_LIB)
+        .join("keys")
+        .join("s3-secret.key");
+    let config = parse_ok(&format!(
         r#"
 [storage]
 backend = "s3"
-access_key_id_file = "/var/lib/open-compute/keys/s3-access.key"
-secret_access_key_file = "/var/lib/open-compute/keys/s3-secret.key"
-"#,
-    );
+access_key_id_file = {access_key:?}
+secret_access_key_file = {secret_key:?}
+"#
+    ));
     assert!(s3(&config).access_key_id_env.is_none());
     assert!(s3(&config).secret_access_key_env.is_none());
 }
@@ -802,9 +888,17 @@ fn injected_credentials_never_appear_in_debug_display_json_or_redaction() {
 
 #[test]
 fn remaining_authority_and_worker_limit_boundaries_fail_closed() {
+    let bad_env = format!(
+        "[data]\npath = {:?}\nmaster_key_env = \"9BAD\"\n",
+        fixtures::VAR_LIB
+    );
+    let zero_timeout = format!(
+        "[data]\npath = {:?}\nsqlite_busy_timeout_ms = 0\n",
+        fixtures::VAR_LIB
+    );
     for input in [
-        "[data]\npath = \"/var/lib/open-compute\"\nmaster_key_env = \"9BAD\"\n",
-        "[data]\npath = \"/var/lib/open-compute\"\nsqlite_busy_timeout_ms = 0\n",
+        bad_env.as_str(),
+        zero_timeout.as_str(),
         "[storage]\nbackend = \"s3\"\nregion = \"\"\n",
         "[storage]\nbackend = \"s3\"\nbucket = \"\"\n",
         "[runtime]\nrestart_backoff_initial_ms = 0\n",
@@ -849,10 +943,15 @@ fn private_config_helpers_cover_single_source_boundaries() {
         validate_secret_pair(None, None, "test").unwrap_err().code(),
         ErrorCode::SecretRefInvalid
     );
-    assert!(validate_secret_pair(None, Some(Path::new("/tmp/secret")), "test").is_ok());
+    assert!(validate_secret_pair(None, Some(Path::new(fixtures::TMP_SECRET)), "test").is_ok());
     assert!(validate_secret_pair(Some("TEST_SECRET"), None, "test").is_ok());
     assert!(
-        validate_secret_pair(Some("TEST_SECRET"), Some(Path::new("/tmp/secret")), "test").is_ok()
+        validate_secret_pair(
+            Some("TEST_SECRET"),
+            Some(Path::new(fixtures::TMP_SECRET)),
+            "test"
+        )
+        .is_ok()
     );
 }
 
@@ -979,7 +1078,12 @@ fn p1_hardening_and_remaining_static_error_paths_are_validated() {
     };
     assert!(config.admin_addr().is_err());
     assert!(
-        validate_secret_pair(Some("bad-name"), Some(Path::new("/tmp/secret")), "test").is_err()
+        validate_secret_pair(
+            Some("bad-name"),
+            Some(Path::new(fixtures::TMP_SECRET)),
+            "test"
+        )
+        .is_err()
     );
 }
 
@@ -1080,4 +1184,158 @@ fn product_and_storage_validation_reports_the_conflicting_policy() {
         let error = config.validate().expect_err(field);
         assert_eq!((error.code(), error.message()), (code, message), "{field}");
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_paths_preserve_unicode_and_derive_omitted_master_key() {
+    let unicode_data = r"D:\OC Data\生产";
+    let config = PlatformConfig::from_toml_str(&format!(
+        "[data]\npath = '{unicode_data}'\n[storage]\nbackend = \"local\"\n"
+    ))
+    .unwrap();
+    assert_eq!(config.data.path, Path::new(unicode_data));
+    assert_eq!(
+        config.data.master_key_file,
+        Path::new(r"D:\OC Data\生产\keys\master.key")
+    );
+    assert_eq!(
+        config.object_storage.as_local().unwrap().path,
+        Path::new(r"D:\OC Data\生产\objects")
+    );
+
+    let err = PlatformConfig::from_toml_str(&format!(
+        "[data]\npath = '{unicode_data}'\nmaster_key_file = \"\"\n[storage]\nbackend = \"local\"\n"
+    ))
+    .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PathInvalid);
+
+    let base = Path::new(r"C:\OC Instances\Default");
+    let relative = PlatformConfig::from_toml_str_at(
+        r#"
+[data]
+path = "data"
+
+[storage]
+backend = "local"
+"#,
+        base,
+    )
+    .unwrap();
+    assert_eq!(
+        relative.data.path,
+        Path::new(r"C:\OC Instances\Default\data")
+    );
+    assert_eq!(
+        relative.data.master_key_file,
+        Path::new(r"C:\OC Instances\Default\data\keys\master.key")
+    );
+
+    let explicit_rel = PlatformConfig::from_toml_str_at(
+        r#"
+[data]
+path = "data"
+master_key_file = "keys/Custom.Key"
+
+[storage]
+backend = "local"
+"#,
+        base,
+    )
+    .unwrap();
+    assert_eq!(
+        explicit_rel.data.master_key_file,
+        Path::new(r"C:\OC Instances\Default\keys\Custom.Key")
+    );
+
+    let empty_rel = PlatformConfig::from_toml_str_at(
+        r#"
+[data]
+path = "data"
+master_key_file = ""
+
+[storage]
+backend = "local"
+"#,
+        base,
+    )
+    .unwrap_err();
+    assert_eq!(empty_rel.code(), ErrorCode::PathInvalid);
+
+    let dotted_empty = PlatformConfig::from_toml_str_at(
+        r#"
+data.path = "data"
+data.master_key_file = ""
+
+[storage]
+backend = "local"
+"#,
+        base,
+    )
+    .unwrap_err();
+    assert_eq!(dotted_empty.code(), ErrorCode::PathInvalid);
+
+    for invalid in [
+        "C:foo",
+        r"\foo",
+        r"\\.\pipe\x",
+        r"\\?\C:\a",
+        r"\\server\share\a",
+        r"C:\a\b:ads",
+        r"C:\a\CON",
+        r"C:\a\nul.txt",
+        r"C:\a\COM1.log",
+        r"C:\a\lpt9",
+        r"C:\a\foo.",
+        r"C:\a\foo ",
+        r"%TEMP%\x",
+        "~/x",
+        r"~\x",
+        r"C:\a\bad*name",
+    ] {
+        let abs_toml = format!("[data]\npath = {invalid:?}\n[storage]\nbackend = \"local\"\n");
+        assert_eq!(
+            PlatformConfig::from_toml_str(&abs_toml).unwrap_err().code(),
+            ErrorCode::PathInvalid,
+            "expected from_toml_str rejection for {invalid:?}"
+        );
+        assert_eq!(
+            PlatformConfig::from_toml_str_at(&abs_toml, base)
+                .unwrap_err()
+                .code(),
+            ErrorCode::PathInvalid,
+            "expected from_toml_str_at rejection for {invalid:?}"
+        );
+    }
+
+    assert_eq!(
+        PlatformConfig::from_toml_str(
+            "[data]\npath = \"C:\\\\a\\\\bad\\u0000name\"\n[storage]\nbackend = \"local\"\n",
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::PathInvalid
+    );
+    assert_eq!(
+        require_absolute(Path::new("C:\\a\\bad\0name"), "data.path")
+            .unwrap_err()
+            .code(),
+        ErrorCode::PathInvalid
+    );
+    assert_eq!(
+        resolve_host_path(base, Path::new("bad\0name"))
+            .unwrap_err()
+            .code(),
+        ErrorCode::PathInvalid
+    );
+
+    assert_eq!(
+        PlatformConfig::from_toml_str_at(
+            "[data]\npath = 'C:\\..\\escape'\n[storage]\nbackend = \"local\"\n",
+            base,
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::PathInvalid
+    );
 }

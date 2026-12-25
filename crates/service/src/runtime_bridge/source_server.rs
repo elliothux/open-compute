@@ -10,6 +10,7 @@ struct SourceState {
 }
 
 /// Bind the private `RuntimeSource` endpoint to a private Unix socket.
+#[cfg(unix)]
 pub async fn bind_runtime_source(
     path: &Path,
 ) -> Result<crate::http::PrivateUnixListener, PlatformError> {
@@ -18,7 +19,7 @@ pub async fn bind_runtime_source(
 
 /// Serve `RuntimeSource` without the public HTTP logging/body middleware.
 pub async fn serve_runtime_source(
-    mut listener: crate::http::PrivateUnixListener,
+    #[cfg_attr(windows, allow(unused_mut))] mut listener: crate::http::InternalListener,
     source: RuntimeSource,
     containers: Option<Arc<crate::ContainerService>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -41,15 +42,22 @@ pub async fn serve_runtime_source(
             post(container_begin_stop),
         )
         .with_state(state);
-    axum::serve(listener.take_listener()?, router.into_make_service())
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|_| {
-            PlatformError::new(
-                ErrorCode::RuntimeUnavailable,
-                "private RuntimeSource listener failed",
-            )
-        })
+    #[cfg(unix)]
+    {
+        axum::serve(listener.take_listener()?, router.into_make_service())
+            .with_graceful_shutdown(shutdown)
+            .await
+            .map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::RuntimeUnavailable,
+                    "private RuntimeSource listener failed",
+                )
+            })
+    }
+    #[cfg(windows)]
+    {
+        listener.serve(router, shutdown).await
+    }
 }
 
 async fn container_resolve(State(state): State<SourceState>, request: Request) -> Response {
@@ -293,6 +301,6 @@ fn source_error(code: ErrorCode, status: StatusCode) -> Response {
     response
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "source_server_tests.rs"]
 mod tests;

@@ -114,7 +114,7 @@ class ImageWorkflowTests(unittest.TestCase):
         linux = job(source, 'package-linux-x64')
         self.assertIn('target: linux-x64', linux)
         self.assertIn('steps: *package-steps', linux)
-        self.assertIn('needs: [failfast, package-linux-x64, package-other]', job(source, 'package'))
+        self.assertIn('needs: [failfast, package-linux-x64, package-other, package-windows-x64]', job(source, 'package'))
 
 if __name__ == '__main__':
     unittest.main()

@@ -12,7 +12,10 @@ use open_compute_runtime::{
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::worker_repository::{VersionState, WorkerRepository};
 use open_compute_workers::python_artifact::{PreparedPythonIdentity, publish_prepared_python};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream as StdUnixStream;
+#[cfg(windows)]
+use std::os::windows::io::IntoRawHandle as _;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -111,7 +114,10 @@ impl PythonPreparation {
         }
         let runtime_dir = self.storage.data_dir().runtime_dir();
         let redactor = open_compute_core::Redactor::new();
+        #[cfg(unix)]
         let ingress_socket = endpoint.socket_path.with_file_name("prepare.sock");
+        #[cfg(windows)]
+        let ingress_socket = runtime_dir.join("prepare.sock");
         let runtime = self
             .package
             .verify(
@@ -142,33 +148,97 @@ impl PythonPreparation {
         self.with_generation(&transport, generation, || {
             ensure_not_cancelled(&mut cancelled)
         })?;
-        let (server, child) = StdUnixStream::pair().map_err(|_| runtime_unavailable())?;
-        server
-            .set_nonblocking(true)
+        #[cfg(unix)]
+        let (process, mut brokers) = {
+            let (server, child) = StdUnixStream::pair().map_err(|_| runtime_unavailable())?;
+            server
+                .set_nonblocking(true)
+                .map_err(|_| runtime_unavailable())?;
+            let server =
+                tokio::net::UnixStream::from_std(server).map_err(|_| runtime_unavailable())?;
+            let broker = self.broker.clone();
+            let mut brokers = JoinSet::new();
+            brokers.spawn(async move { broker.serve_generation(server).await });
+            let mut services = self.services.to_vec();
+            services.push(ExternalServiceAddress::unix(
+                "do-router",
+                &endpoint.socket_path,
+            )?);
+            let process = PythonPreparationProcess::start(PythonPreparationOptions {
+                runtime,
+                compiled,
+                startup_timeout: remaining(deadline)?.min(Duration::from_millis(
+                    self.runtime_config.startup_timeout_ms,
+                )),
+                lease_path: runtime_dir.join("python-prepare.lease"),
+                external_services: services,
+                host_extension_fd: Some(child.into()),
+            })
+            .await?;
+            (process, brokers)
+        };
+        #[cfg(windows)]
+        let (process, mut brokers) = {
+            let sddl = crate::host_extension_broker::owner_private_pipe_sddl()
+                .map_err(|_| runtime_unavailable())?;
+            let pipe_name = open_compute_host::build_pipe_name(
+                "hostext-prep",
+                &format!("{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()),
+            )
             .map_err(|_| runtime_unavailable())?;
-        let server = tokio::net::UnixStream::from_std(server).map_err(|_| runtime_unavailable())?;
-        let broker = self.broker.clone();
-        let mut brokers = JoinSet::new();
-        brokers.spawn(async move { broker.serve_generation(server).await });
-        let mut services = self.services.to_vec();
-        services.push(ExternalServiceAddress::unix(
-            "do-router",
-            &endpoint.socket_path,
-        )?);
-        let process = PythonPreparationProcess::start(PythonPreparationOptions {
-            runtime,
-            compiled,
-            startup_timeout: remaining(deadline)?.min(Duration::from_millis(
-                self.runtime_config.startup_timeout_ms,
-            )),
-            lease_path: runtime_dir.join("python-prepare.lease"),
-            external_services: services,
-            host_extension_fd: Some(child.into()),
-        })
-        .await?;
+            let (server, child) =
+                open_compute_host::create_unregistered_overlapped_pipe_pair(&pipe_name, &sddl)
+                    .map_err(|_| runtime_unavailable())?;
+            let server = open_compute_host::adopt_overlapped_pipe_client(server.into_raw_handle()
+                as usize
+                as u64)
+            .map_err(|_| runtime_unavailable())?;
+            let broker = self.broker.clone();
+            let mut brokers = JoinSet::new();
+            brokers
+                .spawn(async move { broker.serve_generation_windows_stream(server, None).await });
+            let main_mtls = transport.current_mtls()?;
+            let prep_client_kp = main_mtls.issue_preparation_client_keypair()?;
+            let do_router_addr = match &endpoint.ingress {
+                open_compute_runtime::IngressEndpoint::LoopbackHttps { addr, .. } => *addr,
+            };
+            let mut services = self.services.to_vec();
+            services.push(ExternalServiceAddress::loopback_https(
+                "do-router",
+                do_router_addr,
+                open_compute_runtime::mtls::DO_ROUTER_DNS_SAN,
+            )?);
+            let process = PythonPreparationProcess::start(PythonPreparationOptions {
+                runtime,
+                compiled,
+                startup_timeout: remaining(deadline)?.min(Duration::from_millis(
+                    self.runtime_config.startup_timeout_ms,
+                )),
+                lease_path: runtime_dir.join("python-prepare.lease"),
+                external_services: services,
+                host_extension_fd: Some(child),
+                // Reuse the running generation's mTLS bundle so callback listeners
+                // (runtime-source, binding-backend, observability-backend) trust this
+                // preparation process's client certificate and vice versa.
+                mtls: Some(main_mtls.clone()),
+                do_router_client_mtls: Some((
+                    main_mtls.ingress_server_ca_pem().to_owned(),
+                    prep_client_kp,
+                )),
+            })
+            .await?;
+            (process, brokers)
+        };
+        #[cfg(unix)]
+        let prep_endpoint =
+            open_compute_runtime::IngressEndpoint::Unix(process.ingress_socket().to_owned());
+        #[cfg(windows)]
+        let prep_endpoint = process
+            .ingress_endpoint()
+            .cloned()
+            .ok_or_else(runtime_unavailable)?;
         let response =
-            Self::request_snapshot(&transport, process.ingress_socket(), &candidate, deadline)
-                .await;
+            Self::request_snapshot(&transport, &prep_endpoint, &candidate, deadline).await;
         // Always reap before either returning the request error or committing a snapshot.
         process
             .shutdown(
@@ -215,7 +285,7 @@ impl PythonPreparation {
 
     async fn request_snapshot(
         transport: &WorkerdTransport,
-        socket: &Path,
+        endpoint: &open_compute_runtime::IngressEndpoint,
         candidate: &ValidationCandidate,
         deadline: Instant,
     ) -> Result<SecretBytes, PlatformError> {
@@ -243,7 +313,7 @@ impl PythonPreparation {
             .map_err(|_| runtime_unavailable())?;
         tokio::time::timeout(remaining(deadline)?, async {
             let response = transport
-                .request(socket, request)
+                .request_endpoint(endpoint, request)
                 .await
                 .map_err(|_| runtime_unavailable())?;
             collect_snapshot(response.map(Body::new)).await
@@ -339,10 +409,10 @@ async fn collect_snapshot(response: Response) -> Result<SecretBytes, PlatformErr
     Ok(SecretBytes::new(std::mem::take(&mut *buffer)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "python_preparation_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "python_preparation_native_tests.rs"]
 mod native_tests;

@@ -120,6 +120,39 @@ jobs:
         if: always() && env.RUSTC_WRAPPER == 'sccache'
         run: sccache --show-stats
 
+  windows-check:
+    needs: [failfast, fixture-images]
+    if: needs.failfast.outputs.scope == 'full'
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: true
+      - uses: ./.github/actions/setup-open-compute
+        with:
+          sccache: "true"
+          rust-cache-key: windows-check
+      - uses: ./.github/actions/prepare-container-fixture-images
+      - name: Build and typecheck current runtime and tooling assets
+        shell: bash
+        run: bun run build
+      - name: Windows distribution contract tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          node --test test/windows-distribution.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Windows workspace compile check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo check --locked --workspace --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Show compiler cache statistics
+        if: always() && env.RUSTC_WRAPPER == 'sccache'
+        shell: pwsh
+        run: sccache --show-stats
+
   product-gates:
     needs: [failfast, fixture-images]
     if: needs.failfast.outputs.gate_targets != ''
@@ -268,6 +301,7 @@ jobs:
         failfast,
         fixture-images,
         checks,
+        windows-check,
         product-gates,
         frontend-checks,
         docs-checks,
@@ -292,6 +326,7 @@ jobs:
             full)
               test "${{ needs.fixture-images.result }}" = success
               test "${{ needs.checks.result }}" = success
+              test "${{ needs.windows-check.result }}" = success
               ;;
             frontend) test "${{ needs.frontend-checks.result }}" = success ;;
             docs) test "${{ needs.docs-checks.result }}" = success ;;

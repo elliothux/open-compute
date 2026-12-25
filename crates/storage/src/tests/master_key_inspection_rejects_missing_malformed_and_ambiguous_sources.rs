@@ -4,10 +4,10 @@ use super::*;
 fn master_key_inspection_rejects_missing_malformed_and_ambiguous_sources() {
     let (_tmp, root) = unique_root();
     fs::create_dir(&root).unwrap();
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    sfs::chmod(&root, 0o700).unwrap();
     let keys = root.join("keys");
     fs::create_dir(&keys).unwrap();
-    fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
+    sfs::chmod(&keys, 0o700).unwrap();
     let mut config = storage_config(&root);
     assert_eq!(
         master_key::inspect_existing(&config).unwrap_err().code(),
@@ -26,7 +26,7 @@ fn master_key_inspection_rejects_missing_malformed_and_ambiguous_sources() {
         "ocmk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
     ] {
         fs::write(&config.master_key_file, value).unwrap();
-        fs::set_permissions(&config.master_key_file, fs::Permissions::from_mode(0o600)).unwrap();
+        sfs::chmod(&config.master_key_file, 0o600).unwrap();
         assert_eq!(
             master_key::inspect_existing(&config).unwrap_err().code(),
             ErrorCode::MasterKeyMismatch

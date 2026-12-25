@@ -13,10 +13,11 @@ use crate::instance_registry::{InstanceRegistry, ServiceScope};
 use crate::metrics::MetricsRegistry;
 use crate::run::run_platform;
 use crate::service_manager::{ServiceManager, host_service_manager};
-use crate::support_bundle::create_support_bundle;
+use crate::support_bundle::create_support_bundle_for_scope;
 use crate::target_http::{LiveTargetHttp, TargetHttp};
 use crate::target_registry::TargetRegistry;
-use clap::{Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser, Subcommand};
 use open_compute_core::{
     ErrorCode, GatewayDnsRecordKind, InstanceSelector, PlatformError, PublicGatewayConfig,
 };
@@ -41,7 +42,7 @@ mod support;
 use loaded::run_loaded;
 pub use model::*;
 pub use support::load_checked;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use support::offline_interrupted;
 use support::{
     interruptible_offline, io_failed, require_operator_deps, resolve_loaded_config,
@@ -54,7 +55,31 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    Cli::try_parse_from(iter)
+    let cli = Cli::try_parse_from(iter)?;
+    if let Command::Instance {
+        command: InstanceCommand::Remove { selector },
+    } = &cli.command
+    {
+        if cli.instance.is_some() {
+            return Err(Cli::command().error(
+                ErrorKind::ArgumentConflict,
+                "instance remove does not accept --instance",
+            ));
+        }
+        if selector.is_none() && cli.config.is_none() {
+            return Err(Cli::command().error(
+                ErrorKind::MissingRequiredArgument,
+                "instance remove requires either <selector> or --config <exact-path>",
+            ));
+        }
+        if selector.is_some() && cli.config.is_some() {
+            return Err(Cli::command().error(
+                ErrorKind::ArgumentConflict,
+                "instance remove selector conflicts with --config",
+            ));
+        }
+    }
+    Ok(cli)
 }
 
 /// Injectable registry/manager dependencies for operator commands.
@@ -90,6 +115,29 @@ pub fn execute<'a>(
 ) -> std::pin::Pin<Box<dyn Future<Output = ExitCode> + 'a>> {
     Box::pin(async move {
         let result = async {
+            if let Command::Portable {
+                data_dir,
+                listen,
+                lifetime_stdin,
+            } = cli.command
+            {
+                if cli.system || cli.instance.is_some() || cli.config.is_some() {
+                    return Err(PlatformError::new(
+                        ErrorCode::ConfigInvalid,
+                        "`ocd portable` does not accept --system, --instance, or --config",
+                    ));
+                }
+                Box::pin(crate::run::portable::run_portable(
+                    crate::run::portable::PortableArgs {
+                        data_dir,
+                        listen,
+                        lifetime_stdin,
+                    },
+                    stdout,
+                ))
+                .await?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let startup_cwd = std::env::current_dir().map_err(|_| {
                 PlatformError::new(
                     ErrorCode::ConfigPathInvalid,
@@ -154,7 +202,7 @@ fn operator_deps_required(cli: &Cli) -> bool {
 }
 
 /// Test entry that injects registry/manager and a fixed startup cwd.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn execute_with_deps(
     cli: Cli,
     stdout: &mut impl Write,
@@ -229,8 +277,8 @@ async fn run(
         return run_upgrade_preflight(&cli, stdout, startup_cwd);
     }
 
-    if run_project_command(&cli, stdout, stderr, startup_cwd, deps).await? {
-        return Ok(ExitCode::from(ExitClass::Ok.code()));
+    if let Some(code) = run_project_command(&cli, stdout, stderr, startup_cwd, deps).await? {
+        return Ok(code);
     }
 
     if let Command::Upgrade {
@@ -371,7 +419,7 @@ async fn run(
                     "`ocd setup` does not accept --config or --instance; use `ocd instance setup` for a chosen instance path",
                 ));
             }
-            validate_setup_scope(rustix::process::getuid().is_root(), cli.system)?;
+            validate_setup_scope(current_user_is_elevated()?, cli.system)?;
             let deps = require_operator_deps(deps)?;
             let (mut roots, config_path, scope) = crate::setup::SetupRoots::production(cli.system)?;
             roots.system_registry_root = deps.registry.root_for(ServiceScope::System).to_owned();
@@ -499,13 +547,29 @@ fn run_upgrade_preflight(
     Ok(ExitCode::SUCCESS)
 }
 
+fn current_user_is_elevated() -> Result<bool, PlatformError> {
+    #[cfg(unix)]
+    {
+        Ok(rustix::process::getuid().is_root())
+    }
+    #[cfg(windows)]
+    {
+        open_compute_host::is_elevated().map_err(|_| {
+            PlatformError::new(
+                ErrorCode::PlatformUnavailable,
+                "failed to determine current user elevation state",
+            )
+        })
+    }
+}
+
 async fn run_project_command(
     cli: &Cli,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     startup_cwd: &Path,
     deps: Option<&OperatorDeps>,
-) -> Result<bool, PlatformError> {
+) -> Result<Option<ExitCode>, PlatformError> {
     if let Command::Target { command } = &cli.command {
         if cli.config.is_some() || cli.instance.is_some() {
             return Err(PlatformError::new(
@@ -548,7 +612,7 @@ async fn run_project_command(
                 crate::target_cli::remove_target(&deps.targets, name, stdout)?;
             }
         }
-        return Ok(true);
+        return Ok(Some(ExitCode::from(ExitClass::Ok.code())));
     }
 
     if let Command::Cf {
@@ -577,13 +641,12 @@ async fn run_project_command(
             stderr,
         )
         .await?;
-        launch.exec(stderr)?;
-        unreachable!("successful Cf launch replaces the ocd process");
+        return Ok(Some(launch.exec(stderr)?));
     }
 
-    Ok(false)
+    Ok(None)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "cli_tests.rs"]
 mod tests;

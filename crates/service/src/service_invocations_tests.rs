@@ -14,7 +14,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 struct Fixture {
-    _temp: tempfile::TempDir,
     storage: Arc<PlatformStorage>,
     caller_worker: WorkerId,
     caller_version: VersionId,
@@ -22,6 +21,7 @@ struct Fixture {
     caller_digest: [u8; 32],
     target_digest: [u8; 32],
     caller_props: serde_json::Value,
+    _temp: tempfile::TempDir,
 }
 
 fn fixture() -> Fixture {

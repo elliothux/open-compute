@@ -5,7 +5,7 @@ fn filesystem_and_lock_helpers_reject_missing_special_and_escaping_paths() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("root");
     fs::create_dir(&root).unwrap();
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    sfs::chmod(&root, 0o700).unwrap();
 
     let parent_file = root.join("parent-file");
     fs::write(&parent_file, b"x").unwrap();

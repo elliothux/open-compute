@@ -3,10 +3,11 @@ import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { APIError } from "cloudflare";
 import { createOpenComputeClient } from "../src/index.ts";
 
-const repoRoot = new URL("../../..", import.meta.url).pathname;
+const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 
 async function mockClient(overrides = {}) {
   const requests = [];
@@ -846,9 +847,11 @@ test(
   "unsupported surface stays unreachable in compiled consumers",
   { timeout: 300_000 },
   () => {
-    const tsc =
-      process.env.OPEN_COMPUTE_SDK_TSC ??
-      join(repoRoot, "node_modules", ".bin", "tsc");
+    const customTsc = process.env.OPEN_COMPUTE_SDK_TSC;
+    const tscCommand = customTsc ?? process.execPath;
+    const tscPrefix = customTsc
+      ? []
+      : [join(repoRoot, "node_modules", "typescript", "bin", "tsc")];
     const fixtures = [
       { file: "unsupported-top-level.ts", symbol: "aiGateway" },
       { file: "unsupported-sibling.ts", symbol: "search" },
@@ -857,8 +860,9 @@ test(
     ];
     for (const { file, symbol } of fixtures) {
       const result = spawnSync(
-        tsc,
+        tscCommand,
         [
+          ...tscPrefix,
           "--ignoreConfig",
           "--noEmit",
           "--strict",
@@ -871,7 +875,7 @@ test(
           "--allowImportingTsExtensions",
           "--types",
           "node",
-          `${repoRoot}packages/sdk/tests/negative/${file}`,
+          join(repoRoot, "packages/sdk/tests/negative", file),
         ],
         { cwd: repoRoot, encoding: "utf8" },
       );
@@ -894,12 +898,15 @@ test(
   "signature overrides compile without consumer casts",
   { timeout: 300_000 },
   () => {
-    const tsc =
-      process.env.OPEN_COMPUTE_SDK_TSC ??
-      join(repoRoot, "node_modules", ".bin", "tsc");
+    const customTsc = process.env.OPEN_COMPUTE_SDK_TSC;
+    const tscCommand = customTsc ?? process.execPath;
+    const tscPrefix = customTsc
+      ? []
+      : [join(repoRoot, "node_modules", "typescript", "bin", "tsc")];
     const result = spawnSync(
-      tsc,
+      tscCommand,
       [
+        ...tscPrefix,
         "--ignoreConfig",
         "--noEmit",
         "--strict",
@@ -912,7 +919,7 @@ test(
         "--allowImportingTsExtensions",
         "--types",
         "node",
-        `${repoRoot}packages/sdk/tests/positive/signature-overrides.ts`,
+        join(repoRoot, "packages/sdk/tests/positive/signature-overrides.ts"),
       ],
       { cwd: repoRoot, encoding: "utf8" },
     );

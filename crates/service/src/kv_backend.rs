@@ -609,8 +609,8 @@ pub(crate) fn ensure_storage_headroom(
     storage: &PlatformStorage,
     additional_bytes: usize,
 ) -> Result<(), PlatformError> {
-    let stat = rustix::fs::statvfs(storage.data_dir().root()).map_err(|_| staged_unavailable())?;
-    let available = stat.f_bavail.saturating_mul(stat.f_frsize);
+    let (available, _total) = open_compute_host::filesystem_space(storage.data_dir().root())
+        .map_err(|_| staged_unavailable())?;
     let required = storage
         .free_space_hard_bytes()
         .checked_add(additional_bytes as u64)

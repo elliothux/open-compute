@@ -8,12 +8,14 @@ use open_compute_storage::fs::ensure_dir_secure;
 use open_compute_storage::inspect::{inspect_control_db, inspect_external_hostnames};
 use serde::{Deserialize, Serialize};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::time::SystemTime;
 
 /// System-scoped OCD directory.
+#[cfg(unix)]
 pub const SYSTEM_REGISTRY_ROOT: &str = "/var/lib/open-compute";
 const MANIFEST_NAME: &str = "ocd.toml";
 const INSTANCES_DIR_NAME: &str = "instances";
@@ -61,6 +63,20 @@ pub enum RegisteredObjectAuthority {
         prefix: String,
         /// Tenant R2 key prefix.
         r2_prefix: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum RegisteredEntryInspection {
+    Healthy(InstanceRecord),
+    MissingData {
+        config_path: PathBuf,
+        name: Option<String>,
+        data_path: PathBuf,
+    },
+    Invalid {
+        config_path: PathBuf,
+        error: PlatformError,
     },
 }
 
@@ -195,10 +211,24 @@ impl InstanceRegistry {
             }
             return Ok(Self::with_roots(root.join("system"), root.join("user")));
         }
-        Ok(Self {
-            system_root: PathBuf::from(SYSTEM_REGISTRY_ROOT),
-            user_root: default_user_ocd_root()?,
-        })
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                system_root: PathBuf::from(SYSTEM_REGISTRY_ROOT),
+                user_root: default_user_ocd_root()?,
+            })
+        }
+        #[cfg(windows)]
+        {
+            let system_root = open_compute_host::system_data_root()
+                .map_err(|_| manifest_invalid("system OCD_DIR environment root is unavailable"))?;
+            let user_root = open_compute_host::user_data_root()
+                .map_err(|_| manifest_invalid("user OCD_DIR environment root is unavailable"))?;
+            Ok(Self {
+                system_root,
+                user_root,
+            })
+        }
     }
 
     /// Test or fixture registry with explicit OCD roots.
@@ -372,7 +402,8 @@ impl InstanceRegistry {
                 Err(_) => return Err(manifest_invalid("failed to inspect ocd.toml")),
             }
         }
-        ensure_ocd_root(root)?;
+        let allow_unmapped_service_account = server.is_some();
+        ensure_ocd_root(root, scope, allow_unmapped_service_account)?;
         let canonical_root = canonical_existing_dir(root)?;
         let record = load_record(&canonical_root, canonical_config_path, scope, autostart)?;
         let mut manifest = read_manifest(&canonical_root)?;
@@ -394,19 +425,82 @@ impl InstanceRegistry {
             config: record.config_path().to_owned(),
             autostart,
         });
-        write_manifest(&canonical_root, &manifest)?;
+        write_manifest(
+            &canonical_root,
+            scope,
+            &manifest,
+            allow_unmapped_service_account,
+        )?;
         Ok(record)
     }
 
     /// Remove the exact manifest entry represented by an already validated record.
     pub(crate) fn remove_record(&self, record: &InstanceRecord) -> Result<(), PlatformError> {
-        let root = self.root_for(record.service_scope);
+        self.remove_config_path(record.service_scope, record.config_path())
+    }
+
+    /// Inspect every manifest entry in `scope` without letting one missing-data entry mask others.
+    pub(crate) fn inspect_scope_entries(
+        &self,
+        scope: ServiceScope,
+    ) -> Result<Vec<RegisteredEntryInspection>, PlatformError> {
+        let root = self.root_for(scope);
+        let manifest = read_manifest(root)?;
+        let mut entries = Vec::with_capacity(manifest.instances.len());
+        for registration in manifest.instances {
+            let config_path = match resolve_registered_config(root, &registration.config) {
+                Ok(path) => path,
+                Err(error) => {
+                    entries.push(RegisteredEntryInspection::Invalid {
+                        config_path: registration.config,
+                        error,
+                    });
+                    continue;
+                }
+            };
+            match load_record(root, &config_path, scope, registration.autostart) {
+                Ok(record) => entries.push(RegisteredEntryInspection::Healthy(record)),
+                Err(error) => {
+                    if let Ok(loaded) = crate::config_load::load_platform_config_from(
+                        &config_path,
+                        config_base_dir(&config_path, root),
+                    ) && let Ok(data_path) =
+                        validate_instance_data_path(root, &loaded.config.data.path)
+                        && (matches!(
+                            fs::symlink_metadata(&data_path),
+                            Err(io) if io.kind() == std::io::ErrorKind::NotFound
+                        ) || matches!(
+                            fs::symlink_metadata(data_path.join("control.sqlite")),
+                            Err(io) if io.kind() == std::io::ErrorKind::NotFound
+                        ))
+                    {
+                        entries.push(RegisteredEntryInspection::MissingData {
+                            config_path: loaded.path,
+                            name: loaded.config.instance.name.map(|name| name.to_string()),
+                            data_path,
+                        });
+                    } else {
+                        entries.push(RegisteredEntryInspection::Invalid { config_path, error });
+                    }
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Remove the exact manifest entry resolved to `exact_config_path` without reading instance storage.
+    pub(crate) fn remove_config_path(
+        &self,
+        scope: ServiceScope,
+        exact_config_path: &Path,
+    ) -> Result<(), PlatformError> {
+        let root = self.root_for(scope);
         let canonical_root = canonical_existing_dir(root)?;
         let mut manifest = read_manifest(&canonical_root)?;
         let before = manifest.instances.len();
         manifest.instances.retain(|entry| {
             resolve_registered_config(&canonical_root, &entry.config)
-                .map_or(true, |path| path != record.config_path())
+                .map_or(true, |path| path != exact_config_path)
         });
         if manifest.instances.len() == before {
             return Err(PlatformError::new(
@@ -414,7 +508,7 @@ impl InstanceRegistry {
                 "requested instance is not registered",
             ));
         }
-        write_manifest(&canonical_root, &manifest)?;
+        write_manifest(&canonical_root, scope, &manifest, false)?;
         Ok(())
     }
 
@@ -441,8 +535,10 @@ impl InstanceRegistry {
         scope: ServiceScope,
         canonical_config_path: &Path,
     ) -> Result<PathBuf, PlatformError> {
-        let loaded =
-            crate::config_load::load_platform_config_from(canonical_config_path, Path::new("/"))?;
+        let loaded = crate::config_load::load_platform_config_from(
+            canonical_config_path,
+            config_base_dir(canonical_config_path, self.root_for(scope)),
+        )?;
         validate_instance_data_path(self.root_for(scope), &loaded.config.data.path)
     }
 }
@@ -459,8 +555,11 @@ fn load_record(
             "instance configuration path must be absolute",
         ));
     }
-    let loaded = crate::config_load::load_platform_config_from(config_path, Path::new("/"))
-        .map_err(|_| manifest_invalid("registered instance config is unavailable or invalid"))?;
+    let loaded = crate::config_load::load_platform_config_from(
+        config_path,
+        config_base_dir(config_path, ocd_root),
+    )
+    .map_err(|_| manifest_invalid("registered instance config is unavailable or invalid"))?;
     let data_path = validate_instance_data_path(ocd_root, &loaded.config.data.path)?;
     let (_, identity) = inspect_control_db(
         &data_path.join("control.sqlite"),
@@ -530,7 +629,7 @@ fn resolve_registered_config(root: &Path, path: &Path) -> Result<PathBuf, Platfo
     let parent = candidate
         .parent()
         .ok_or_else(|| manifest_invalid("registered config path has no parent"))?;
-    let parent = fs::canonicalize(parent)
+    let parent = crate::config_load::canonicalize_path(parent)
         .map_err(|_| manifest_invalid("registered config parent is unavailable"))?;
     let leaf = candidate
         .file_name()
@@ -538,10 +637,10 @@ fn resolve_registered_config(root: &Path, path: &Path) -> Result<PathBuf, Platfo
     Ok(parent.join(leaf))
 }
 
-fn validate_unique_records(records: &[InstanceRecord]) -> Result<(), PlatformError> {
+pub(crate) fn validate_unique_records(records: &[InstanceRecord]) -> Result<(), PlatformError> {
     for (index, left) in records.iter().enumerate() {
         for right in &records[index + 1..] {
-            if left.config_path() == right.config_path() {
+            if paths_equal_or_alias(left.config_path(), right.config_path(), false) {
                 return Err(manifest_invalid(
                     "ocd.toml contains the same instance config more than once",
                 ));
@@ -614,9 +713,8 @@ fn validate_unique_records(records: &[InstanceRecord]) -> Result<(), PlatformErr
             }
             let left_data = Path::new(&left.data_path);
             let right_data = Path::new(&right.data_path);
-            if left_data == right_data
-                || left_data.starts_with(right_data)
-                || right_data.starts_with(left_data)
+            if paths_equal_or_alias(left_data, right_data, true)
+                || paths_overlap(left_data, right_data)
             {
                 return Err(manifest_invalid(
                     "registered instance data directories overlap",
@@ -644,15 +742,17 @@ pub fn validate_instance_data_path(
     }
     let normalized_ocd = normalize_real_path(ocd_root)?;
     let normalized_data = normalize_real_path(data_path)?;
-    if normalized_data.starts_with(&normalized_ocd) {
+    if path_has_prefix(&normalized_data, &normalized_ocd) {
         let instances = normalized_ocd.join(INSTANCES_DIR_NAME);
-        if normalized_data == instances || !normalized_data.starts_with(&instances) {
+        if path_equal(&normalized_data, &instances)
+            || !path_has_prefix(&normalized_data, &instances)
+        {
             return Err(PlatformError::new(
                 ErrorCode::PathInvalid,
                 "instance data inside OCD_DIR must be a strict child of OCD_DIR/instances",
             ));
         }
-    } else if normalized_ocd.starts_with(&normalized_data) {
+    } else if path_has_prefix(&normalized_ocd, &normalized_data) {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
             "instance data directory must not contain OCD_DIR",
@@ -689,13 +789,14 @@ pub(crate) fn normalize_real_path(path: &Path) -> Result<PathBuf, PlatformError>
                     continue;
                 }
                 match fs::symlink_metadata(&normalized) {
-                    Ok(metadata) if metadata.file_type().is_symlink() => {
-                        normalized = fs::canonicalize(&normalized).map_err(|_| {
-                            PlatformError::new(
-                                ErrorCode::PathInvalid,
-                                "failed to resolve instance path",
-                            )
-                        })?;
+                    Ok(metadata) if open_compute_host::is_reparse_point(&metadata) => {
+                        normalized =
+                            crate::config_load::canonicalize_path(&normalized).map_err(|_| {
+                                PlatformError::new(
+                                    ErrorCode::PathInvalid,
+                                    "failed to resolve instance path",
+                                )
+                            })?;
                     }
                     Ok(_) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing = true,
@@ -712,7 +813,13 @@ pub(crate) fn normalize_real_path(path: &Path) -> Result<PathBuf, PlatformError>
     Ok(normalized)
 }
 
-fn ensure_ocd_root(root: &Path) -> Result<(), PlatformError> {
+fn ensure_ocd_root(
+    root: &Path,
+    scope: ServiceScope,
+    allow_unmapped_service_account: bool,
+) -> Result<(), PlatformError> {
+    #[cfg(unix)]
+    let _ = allow_unmapped_service_account;
     if !root.is_absolute() {
         return Err(manifest_invalid("OCD_DIR must be absolute"));
     }
@@ -720,18 +827,301 @@ fn ensure_ocd_root(root: &Path) -> Result<(), PlatformError> {
         fs::create_dir_all(parent)
             .map_err(|_| manifest_invalid("failed to create OCD_DIR parent"))?;
     }
+    #[cfg(windows)]
+    let root_existed = match fs::symlink_metadata(root) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(manifest_invalid("failed to inspect OCD_DIR")),
+    };
     ensure_dir_secure(root).map_err(|_| manifest_invalid("failed to secure OCD_DIR"))?;
-    fs::create_dir_all(root.join(INSTANCES_DIR_NAME))
-        .map_err(|_| manifest_invalid("failed to create OCD_DIR/instances"))?;
-    fs::set_permissions(
-        root.join(INSTANCES_DIR_NAME),
-        fs::Permissions::from_mode(0o700),
-    )
-    .map_err(|_| manifest_invalid("failed to secure OCD_DIR/instances"))
+    #[cfg(windows)]
+    if !root_existed && scope == ServiceScope::System {
+        apply_system_service_acl(
+            root,
+            true,
+            allow_unmapped_service_account,
+            "failed to secure OCD_DIR",
+        )?;
+    }
+    let instances = root.join(INSTANCES_DIR_NAME);
+    match fs::symlink_metadata(&instances) {
+        Ok(meta) => {
+            if open_compute_host::is_reparse_point(&meta) || !meta.is_dir() {
+                return Err(manifest_invalid("OCD_DIR/instances must be a directory"));
+            }
+            #[cfg(unix)]
+            {
+                let _ = scope;
+                set_private_dir_perms(&instances)
+                    .map_err(|_| manifest_invalid("failed to secure OCD_DIR/instances"))?;
+            }
+            #[cfg(windows)]
+            match scope {
+                ServiceScope::System => {
+                    // Leave an existing system-scope `instances` ACL untouched
+                    // to preserve service-account and admin ACEs during offline
+                    // manifest updates without risking non-elevated ACL-rewrite errors.
+                }
+                ServiceScope::User => {
+                    set_private_dir_perms(&instances)
+                        .map_err(|_| manifest_invalid("failed to secure OCD_DIR/instances"))?;
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure_dir_secure(&instances)
+                .map_err(|_| manifest_invalid("failed to secure OCD_DIR/instances"))?;
+            #[cfg(windows)]
+            if scope == ServiceScope::System {
+                apply_system_service_acl(
+                    &instances,
+                    true,
+                    allow_unmapped_service_account,
+                    "failed to secure OCD_DIR/instances",
+                )?;
+            }
+        }
+        Err(_) => return Err(manifest_invalid("failed to inspect OCD_DIR/instances")),
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn apply_system_service_acl(
+    path: &Path,
+    is_dir: bool,
+    allow_unmapped_service_account: bool,
+    err_msg: &'static str,
+) -> Result<bool, PlatformError> {
+    match open_compute_host::set_service_account_permissions(
+        path,
+        r"NT SERVICE\OpenCompute",
+        is_dir,
+    ) {
+        Ok(()) => Ok(true),
+        // Before `manager.install` registers the service (or in unprivileged
+        // unit tests), `NT SERVICE\OpenCompute` is not yet mapped. `windows-acl 0.3.0`
+        // reports unmapped lookup failures as `error 0`, so match `NotFound` plus the message.
+        Err(error)
+            if allow_unmapped_service_account
+                && error.kind() == std::io::ErrorKind::NotFound
+                && error.to_string().contains("failed to resolve SID") =>
+        {
+            Ok(false)
+        }
+        Err(_) => Err(manifest_invalid(err_msg)),
+    }
+}
+
+fn set_private_dir_perms(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(windows)]
+    {
+        open_compute_host::set_private_dir_permissions(path)
+    }
+}
+
+fn config_base_dir<'a>(config_path: &'a Path, fallback: &'a Path) -> &'a Path {
+    #[cfg(unix)]
+    {
+        let _ = (config_path, fallback);
+        Path::new("/")
+    }
+    #[cfg(windows)]
+    {
+        config_path.parent().unwrap_or(fallback)
+    }
+}
+
+fn path_equal(left: &Path, right: &Path) -> bool {
+    path_has_prefix(left, right) && path_has_prefix(right, left)
+}
+
+pub(crate) fn paths_overlap(left: &Path, right: &Path) -> bool {
+    path_has_prefix(left, right) || path_has_prefix(right, left)
+}
+
+pub(crate) fn path_has_prefix(path: &Path, prefix: &Path) -> bool {
+    if let Some((_, prefix_id, prefix_tail)) = split_existing(prefix)
+        && let Some((path_existing, path_id, path_tail)) = split_existing(path)
+    {
+        let mut current = path_existing.as_path();
+        let mut current_id = Some(path_id);
+        let mut between_rev = Vec::new();
+        loop {
+            if let Some(id) = current_id
+                && id == prefix_id
+            {
+                if prefix_tail.is_empty() {
+                    return true;
+                }
+                between_rev.reverse();
+                let mut remaining = between_rev;
+                remaining.extend(path_tail);
+                let case_insensitive = anchor_is_case_insensitive(current, id);
+                return components_start_with(&remaining, &prefix_tail, case_insensitive);
+            }
+            let Some(parent) = current.parent() else {
+                break;
+            };
+            if parent == current {
+                break;
+            }
+            let Some(last) = current.components().next_back() else {
+                break;
+            };
+            between_rev.push(last);
+            current = parent;
+            current_id = path_identity(current);
+        }
+        return false;
+    }
+    let path_parts = path.components().collect::<Vec<_>>();
+    let prefix_parts = prefix.components().collect::<Vec<_>>();
+    components_start_with(&path_parts, &prefix_parts, cfg!(windows))
+}
+
+fn split_existing(path: &Path) -> Option<(PathBuf, (u64, u64), Vec<Component<'_>>)> {
+    let mut current = path;
+    let mut tail_rev = Vec::new();
+    loop {
+        if let Some(id) = path_identity(current) {
+            tail_rev.reverse();
+            return Some((current.to_owned(), id, tail_rev));
+        }
+        let parent = current.parent()?;
+        if parent == current {
+            return None;
+        }
+        tail_rev.push(current.components().next_back()?);
+        current = parent;
+    }
+}
+
+fn path_identity(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if open_compute_host::is_reparse_point(&meta) {
+        return None;
+    }
+    let file = if meta.is_dir() {
+        open_compute_host::open_dir_nofollow(path).ok()?
+    } else if meta.is_file() {
+        open_compute_host::open_regular_nofollow(path, false, false, false).ok()?
+    } else {
+        return None;
+    };
+    open_compute_host::file_identity(&file).ok()
+}
+
+fn anchor_is_case_insensitive(anchor: &Path, anchor_id: (u64, u64)) -> bool {
+    if let Ok(entries) = fs::read_dir(anchor) {
+        for entry in entries.take(32).flatten() {
+            let name = entry.file_name();
+            let Some(flipped_name) = flip_first_ascii_case(&name) else {
+                continue;
+            };
+            let child_path = entry.path();
+            let Some(child_id) = path_identity(&child_path) else {
+                continue;
+            };
+            return path_identity(&anchor.join(flipped_name)) == Some(child_id);
+        }
+    }
+
+    let mut current = anchor;
+    let mut current_id = anchor_id;
+    while let Some(parent) = current.parent() {
+        if parent == current {
+            break;
+        }
+        let Some(parent_id) = path_identity(parent) else {
+            break;
+        };
+        if parent_id.0 != anchor_id.0 {
+            break;
+        }
+        if let Some(name) = current.file_name()
+            && let Some(flipped_name) = flip_first_ascii_case(name)
+        {
+            return path_identity(&parent.join(flipped_name)) == Some(current_id);
+        }
+        current = parent;
+        current_id = parent_id;
+    }
+
+    cfg!(windows)
+}
+
+fn flip_first_ascii_case(name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut bytes = name.as_bytes().to_vec();
+        let idx = bytes.iter().position(u8::is_ascii_alphabetic)?;
+        bytes[idx] ^= 0x20;
+        Some(std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let mut units = name.encode_wide().collect::<Vec<_>>();
+        let idx = units
+            .iter()
+            .position(|&unit| matches!(unit, 0x41..=0x5A | 0x61..=0x7A))?;
+        units[idx] ^= 0x20;
+        Some(std::ffi::OsString::from_wide(&units))
+    }
+}
+
+fn components_start_with(
+    path: &[Component<'_>],
+    prefix: &[Component<'_>],
+    case_insensitive: bool,
+) -> bool {
+    path.len() >= prefix.len()
+        && path
+            .iter()
+            .zip(prefix.iter())
+            .all(|(left, right)| component_eq(*left, *right, case_insensitive))
+}
+
+fn component_eq(left: Component<'_>, right: Component<'_>, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        left.as_os_str().to_string_lossy().to_lowercase()
+            == right.as_os_str().to_string_lossy().to_lowercase()
+    } else {
+        left == right
+    }
+}
+
+fn paths_equal_or_alias(left: &Path, right: &Path, is_dir: bool) -> bool {
+    if path_equal(left, right) {
+        return true;
+    }
+    let open = |path: &Path| {
+        if is_dir {
+            open_compute_host::open_dir_nofollow(path)
+        } else {
+            open_compute_host::open_regular_nofollow(path, false, false, false)
+        }
+    };
+    if let (Ok(left_file), Ok(right_file)) = (open(left), open(right))
+        && let (Ok(left_id), Ok(right_id)) = (
+            open_compute_host::file_identity(&left_file),
+            open_compute_host::file_identity(&right_file),
+        )
+    {
+        return left_id == right_id;
+    }
+    false
 }
 
 fn canonical_existing_dir(path: &Path) -> Result<PathBuf, PlatformError> {
-    fs::canonicalize(path).map_err(|_| manifest_invalid("OCD_DIR is unavailable"))
+    crate::config_load::canonicalize_path(path)
+        .map_err(|_| manifest_invalid("OCD_DIR is unavailable"))
 }
 
 pub(crate) fn current_binary_path() -> Result<PathBuf, PlatformError> {
@@ -741,9 +1131,10 @@ pub(crate) fn current_binary_path() -> Result<PathBuf, PlatformError> {
             "failed to resolve the current ocd executable path",
         )
     })?;
-    Ok(path.canonicalize().unwrap_or(path))
+    Ok(crate::config_load::canonicalize_path(&path).unwrap_or(path))
 }
 
+#[cfg(unix)]
 fn default_user_ocd_root() -> Result<PathBuf, PlatformError> {
     Ok(user_home_for_uid()?.join(".open-compute"))
 }
@@ -752,5 +1143,177 @@ fn manifest_invalid(message: &'static str) -> PlatformError {
     PlatformError::new(ErrorCode::InstanceRegistryInvalid, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn run_icacls(args: &[&std::ffi::OsStr]) -> String {
+        let output = Command::new("icacls").args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "icacls failed: status={} stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn grant_authenticated_users(path: &Path) {
+        let _ = run_icacls(&[
+            path.as_os_str(),
+            std::ffi::OsStr::new("/grant"),
+            std::ffi::OsStr::new("*S-1-5-11:(OI)(CI)(M)"),
+        ]);
+    }
+
+    fn dir_is_case_insensitive(base: &Path) -> bool {
+        let probe = base.join("CaseProbe");
+        fs::create_dir(&probe).unwrap();
+        let probe_file = open_compute_host::open_dir_nofollow(&probe).unwrap();
+        let probe_id = open_compute_host::file_identity(&probe_file).unwrap();
+        open_compute_host::open_dir_nofollow(&base.join("caseprobe"))
+            .and_then(|file| open_compute_host::file_identity(&file))
+            .is_ok_and(|id| id == probe_id)
+    }
+
+    #[test]
+    fn ensure_ocd_root_preserves_existing_system_instances_acl_and_secures_user_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let sys_root = temp.path().join("system");
+        let user_root = temp.path().join("user");
+        let registry = InstanceRegistry::with_roots(sys_root.clone(), user_root.clone());
+
+        let sys_instances = sys_root.join(INSTANCES_DIR_NAME);
+        let inst_a = sys_instances.join("a");
+        let inst_b = sys_instances.join("b");
+        fs::create_dir_all(&inst_a).unwrap();
+        fs::create_dir_all(&inst_b).unwrap();
+        let config_a = canonical_existing_dir(&inst_a)
+            .unwrap()
+            .join("compute.toml");
+        let config_b = canonical_existing_dir(&inst_b)
+            .unwrap()
+            .join("compute.toml");
+        let manifest = OcdManifest {
+            instances: vec![
+                InstanceRegistration {
+                    config: config_a.clone(),
+                    autostart: true,
+                },
+                InstanceRegistration {
+                    config: config_b,
+                    autostart: true,
+                },
+            ],
+            ..Default::default()
+        };
+        fs::write(
+            sys_root.join(MANIFEST_NAME),
+            toml::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let original_manifest = fs::read(sys_root.join(MANIFEST_NAME)).unwrap();
+        grant_authenticated_users(&sys_instances);
+        assert!(!open_compute_host::is_private_permissions(&sys_instances).unwrap());
+        let before_acl = run_icacls(&[sys_instances.as_os_str()]);
+
+        ensure_ocd_root(&sys_root, ServiceScope::System, false).unwrap();
+        assert_eq!(run_icacls(&[sys_instances.as_os_str()]), before_acl);
+
+        let service_account_unmapped = matches!(
+            open_compute_host::is_private_service_permissions(
+                &sys_instances,
+                r"NT SERVICE\OpenCompute",
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+        if service_account_unmapped {
+            let err = registry
+                .remove_config_path(ServiceScope::System, &config_a)
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InstanceRegistryInvalid);
+            assert_eq!(
+                fs::read(sys_root.join(MANIFEST_NAME)).unwrap(),
+                original_manifest
+            );
+            assert!(
+                fs::read_dir(&sys_root)
+                    .unwrap()
+                    .flatten()
+                    .all(|entry| !entry.file_name().to_string_lossy().starts_with(".tmp-"))
+            );
+            assert_eq!(run_icacls(&[sys_instances.as_os_str()]), before_acl);
+
+            write_manifest(&sys_root, ServiceScope::System, &manifest, true).unwrap();
+            assert!(
+                open_compute_host::is_private_permissions(&sys_root.join(MANIFEST_NAME)).unwrap()
+            );
+            assert_eq!(run_icacls(&[sys_instances.as_os_str()]), before_acl);
+        } else {
+            registry
+                .remove_config_path(ServiceScope::System, &config_a)
+                .unwrap();
+            assert_eq!(run_icacls(&[sys_instances.as_os_str()]), before_acl);
+        }
+
+        assert!(!open_compute_host::is_private_permissions(&sys_instances).unwrap());
+
+        let user_instances = user_root.join(INSTANCES_DIR_NAME);
+        fs::create_dir_all(&user_instances).unwrap();
+        grant_authenticated_users(&user_instances);
+        assert!(!open_compute_host::is_private_permissions(&user_instances).unwrap());
+        ensure_ocd_root(&user_root, ServiceScope::User, false).unwrap();
+        assert!(open_compute_host::is_private_permissions(&user_instances).unwrap());
+    }
+
+    #[test]
+    fn validate_unique_records_respects_volume_case_sensitivity() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = canonical_existing_dir(temp.path()).unwrap();
+        let case_insensitive = dir_is_case_insensitive(&base);
+
+        let upper = base.join("Data");
+        fs::create_dir(&upper).unwrap();
+        let lower = base.join("data");
+        if !case_insensitive {
+            fs::create_dir(&lower).unwrap();
+        }
+        assert_eq!(
+            paths_overlap(&upper, &lower.join("nested")),
+            case_insensitive
+        );
+        assert_eq!(
+            paths_overlap(&base.join("MissingCafé"), &base.join("missingcafé/nested")),
+            case_insensitive
+        );
+
+        let make_record = |id: &str, config: &str, data: &Path| InstanceRecord {
+            instance_id: id.to_owned(),
+            name: None,
+            canonical_config_path: base.join(config).to_string_lossy().into_owned(),
+            data_path: data.to_string_lossy().into_owned(),
+            object_authority: RegisteredObjectAuthority::Local,
+            public_base_domain: None,
+            external_hostnames: Vec::new(),
+            service_scope: ServiceScope::User,
+            created_at: 1,
+            autostart: true,
+        };
+        let left = make_record("inst-a", "a.toml", &upper);
+        let right = make_record("inst-b", "b.toml", &lower);
+        if case_insensitive {
+            assert_eq!(
+                validate_unique_records(&[left, right]).unwrap_err().code(),
+                ErrorCode::InstanceRegistryInvalid
+            );
+        } else {
+            assert!(validate_unique_records(&[left, right]).is_ok());
+        }
+    }
+}

@@ -30,7 +30,6 @@ use open_compute_storage::scheduler::{
 };
 use open_compute_workers::{CreateQueueOutcome, CreateQueueRequest, QueueController};
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;

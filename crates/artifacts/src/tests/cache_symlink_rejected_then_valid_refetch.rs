@@ -19,7 +19,18 @@ async fn cache_symlink_rejected_then_valid_refetch() {
     write_mode(&outside, "do-not-touch", 0o600);
     let dest = cache_entry_path(tmp.path(), &digest);
     fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&outside, &dest).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&dest)
+            .arg(tmp.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
     let cache = ArtifactCache::open(
         tmp.path().to_path_buf(),
         cache_config(4096),

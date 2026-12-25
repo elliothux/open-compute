@@ -6,7 +6,7 @@ async fn opened_file_sources_require_exact_length() {
     let key = ObjectKey::new("system/source/value").unwrap();
     let path = fixture.config.path.parent().unwrap().join("source");
     fs::write(&path, b"source").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_file(&path);
     let mismatched = OpenOptions::new().read(true).open(&path).unwrap();
     assert_eq!(
         fixture
@@ -33,6 +33,7 @@ async fn anonymous_verified_file_publication_uses_the_local_backend() {
     let store = crate::ArtifactStore::new(fixture.backend.clone());
     let payload = b"anonymous-local-artifact";
     let mut file = tempfile::tempfile().unwrap();
+    #[cfg(unix)]
     file.set_permissions(fs::Permissions::from_mode(0o600))
         .unwrap();
     file.write_all(payload).unwrap();

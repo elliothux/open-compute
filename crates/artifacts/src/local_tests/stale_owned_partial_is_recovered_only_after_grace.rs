@@ -16,7 +16,7 @@ async fn stale_owned_partial_is_recovered_only_after_grace() {
     let parent = fixture.object_file(&key).parent().unwrap().to_owned();
     let partial = parent.join(format!(".partial-{}", uuid::Uuid::now_v7()));
     fs::write(&partial, b"owned-crash-remnant").unwrap();
-    fs::set_permissions(&partial, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_file(&partial);
     OpenOptions::new()
         .write(true)
         .open(&partial)

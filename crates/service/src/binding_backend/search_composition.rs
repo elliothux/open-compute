@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 /// Serve every product plane, including version-scoped Markdown Conversion.
 pub async fn serve_binding_backend_with_document_parser(
-    listener: crate::http::PrivateUnixListener,
+    listener: crate::http::InternalListener,
     storage: Arc<PlatformStorage>,
     pins: ResourcePins,
     executor: Arc<dyn KvBindingExecutor>,
@@ -61,7 +61,7 @@ pub async fn serve_binding_backend_with_document_parser(
 /// for an isolated environment without retained platform snapshots.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn serve_binding_backend_with_ai_search(
-    listener: crate::http::PrivateUnixListener,
+    listener: crate::http::InternalListener,
     storage: Arc<PlatformStorage>,
     pins: ResourcePins,
     executor: Arc<dyn KvBindingExecutor>,
@@ -125,7 +125,7 @@ pub async fn serve_binding_backend_with_ai_search(
 
 /// Production AI Search composition with authenticated snapshot pins.
 pub(crate) async fn serve_binding_backend_with_ai_search_and_snapshot_pins(
-    listener: crate::http::PrivateUnixListener,
+    listener: crate::http::InternalListener,
     storage: Arc<PlatformStorage>,
     pins: ResourcePins,
     executor: Arc<dyn KvBindingExecutor>,

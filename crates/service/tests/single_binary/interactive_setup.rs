@@ -1,12 +1,19 @@
 //! Interactive setup through a PTY without acquiring the controlling terminal.
 
+#[cfg(unix)]
 use super::package_scope;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
-use std::process::{Output, Stdio};
+use std::process::Output;
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 pub(super) async fn interactive_instance_setup(
     binary: &Path,
     config: &Path,

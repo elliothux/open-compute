@@ -28,7 +28,9 @@ runs:
           ARM64) architecture=arm64 ;;
           *) echo 'Unsupported Container fixture host architecture' >&2; exit 1 ;;
         esac
-        directory="$(python3 -c 'import os; print(os.path.realpath(os.environ["RUNNER_TEMP"]))')/p23-fixture-images"
+        python_bin="$(command -v python3 || command -v python || true)"
+        test -n "$python_bin"
+        directory="$("$python_bin" -c 'import os; print(os.path.realpath(os.environ["RUNNER_TEMP"]))')/p23-fixture-images"
         test ! -e "$directory"
         echo "architecture=$architecture" >> "$GITHUB_OUTPUT"
         echo "directory=$directory" >> "$GITHUB_OUTPUT"
@@ -49,7 +51,9 @@ runs:
         umask 077
         input="$IMAGE_DIRECTORY/build-input.json"
         test ! -e "$input"
-        python3 -I -B test/containers-fixture/consume-images.py \
+        python_bin="$(command -v python3 || command -v python || true)"
+        test -n "$python_bin"
+        "$python_bin" -I -B test/containers-fixture/consume-images.py \
           --directory "$IMAGE_DIRECTORY" --architecture "$IMAGE_ARCHITECTURE" > "$input"
         echo "OPEN_COMPUTE_TEST_CONTAINERS_INPUT=$input" >> "$GITHUB_ENV"
         echo "input=$input" >> "$GITHUB_OUTPUT"

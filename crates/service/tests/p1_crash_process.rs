@@ -18,9 +18,7 @@ use open_compute_storage::resources::{
 };
 use open_compute_workers::{D1ResourceDriver, KvResourceDriver, ResourceDriver};
 use std::fs;
-use std::fs::OpenOptions;
 use std::net::{SocketAddr, TcpListener};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -53,8 +51,7 @@ fn unused_addr() -> SocketAddr {
 }
 
 fn write_mode(path: &Path, bytes: &[u8], mode: u32) {
-    fs::write(path, bytes).expect("write fixture");
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("fixture mode");
+    common::write_file_mode(path, bytes, mode);
 }
 
 fn write_config(root: &Path, path: &Path, mock: &MockS3) -> PathBuf {
@@ -79,14 +76,14 @@ fn write_config(root: &Path, path: &Path, mock: &MockS3) -> PathBuf {
             r#"
 [auth]
 [auth.deployer_auth]
-file = "{deployer_token}"
+file = {deployer_token}
 
 [auth.read_only_auth]
-file = "{read_only_token}"
+file = {read_only_token}
 
 [data]
-path = "{data_dir}"
-master_key_file = "{master_key}"
+path = {data_dir}
+master_key_file = {master_key}
 free_space_soft_bytes = 134217728
 free_space_hard_bytes = 67108864
 
@@ -96,8 +93,8 @@ endpoint = "{endpoint}"
 region = "us-east-1"
 bucket = "open-compute"
 force_path_style = true
-access_key_id_file = "{access_key}"
-secret_access_key_file = "{secret_key}"
+access_key_id_file = {access_key}
+secret_access_key_file = {secret_key}
 prefix = "system/"
 max_retries = 1
 retry_backoff_ms = 10
@@ -117,13 +114,13 @@ emergency_reserve_bytes = 16777216
 enabled = true
 max_label_value_bytes = 64
 "#,
-            data_dir = path.display(),
-            master_key = path.join("keys/master.key").display(),
+            data_dir = common::toml_path(path),
+            master_key = common::toml_path(&path.join("keys/master.key")),
             endpoint = mock.endpoint,
-            access_key = access_key.display(),
-            secret_key = secret_key.display(),
-            deployer_token = deployer_token.display(),
-            read_only_token = read_only_token.display(),
+            access_key = common::toml_path(&access_key),
+            secret_key = common::toml_path(&secret_key),
+            deployer_token = common::toml_path(&deployer_token),
+            read_only_token = common::toml_path(&read_only_token),
         ),
     )
     .expect("config");
@@ -131,12 +128,7 @@ max_label_value_bytes = 64
 }
 
 fn spawn_ocd(config: &Path, home: &Path, log: &Path) -> Child {
-    let stderr = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(log)
-        .expect("open bounded process log");
+    let stderr = common::open_private_append(log);
     let mut command = Command::new(env!("CARGO_BIN_EXE_ocd"));
     command
         .arg("run")
@@ -154,11 +146,46 @@ fn spawn_ocd(config: &Path, home: &Path, log: &Path) -> Child {
 }
 
 fn signal(child: &Child, name: &str) {
-    let status = Command::new("/bin/kill")
-        .args([name, &child.id().to_string()])
-        .status()
-        .expect("signal ocd");
-    assert!(status.success(), "signal {name} failed");
+    #[cfg(unix)]
+    {
+        let status = Command::new("/bin/kill")
+            .args([name, &child.id().to_string()])
+            .status()
+            .expect("signal ocd");
+        assert!(status.success(), "signal {name} failed");
+    }
+    #[cfg(windows)]
+    {
+        let _ = name;
+        common::force_kill_pid(child.id());
+    }
+}
+
+#[cfg(windows)]
+async fn request_daemon_shutdown(ocd_root: &Path) {
+    let hash = blake3::hash(ocd_root.to_string_lossy().as_bytes()).to_hex();
+    let role = format!("test-{}", &hash[..16]);
+    let pipe_name =
+        open_compute_host::build_pipe_name(&role, "daemon").expect("daemon control pipe name");
+    let stream = open_compute_host::LocalPipeClient::connect(&pipe_name, Duration::from_secs(3))
+        .await
+        .expect("connect daemon control pipe");
+    let payload = serde_json::to_vec(&serde_json::json!({ "op": "shutdown_daemon" }))
+        .expect("encode shutdown_daemon request");
+    let response_bytes = open_compute_host::client_exchange_line(
+        stream,
+        &payload,
+        256 * 1024,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("exchange shutdown_daemon request");
+    let response: serde_json::Value =
+        serde_json::from_slice(&response_bytes).expect("decode daemon control response");
+    assert_eq!(
+        response["ok"], true,
+        "daemon rejected shutdown_daemon: {response}"
+    );
 }
 
 async fn wait_ready(address: SocketAddr, child: &mut Child, log: &Path) {
@@ -363,11 +390,16 @@ async fn p1_ocd_sigkill_reclaims_orphan_and_restarts_cleanly() {
         .map(PathBuf::from)
         .expect("OPEN_COMPUTE_TEST_WORKERD");
     assert!(workerd.is_file(), "stock workerd is missing");
-    let temp = tempfile::Builder::new()
-        .prefix("oc-p1-")
-        .tempdir_in("/tmp")
-        .expect("bounded temp");
-    let root = fs::canonicalize(temp.path()).expect("canonical temp");
+    let temp = {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("oc-p1-");
+        #[cfg(unix)]
+        let dir = builder.tempdir_in("/tmp");
+        #[cfg(windows)]
+        let dir = builder.tempdir();
+        dir.expect("bounded temp")
+    };
+    let root = common::canonicalize_local(temp.path()).expect("canonical temp");
     let data_dir = root.join("data");
     let mock = MockS3::spawn("open-compute").await;
     let public = unused_addr();
@@ -378,14 +410,14 @@ async fn p1_ocd_sigkill_reclaims_orphan_and_restarts_cleanly() {
     let resources = seed_resource_recovery(&loaded.config);
     let home = root.join("home");
     fs::create_dir(&home).expect("test home");
-    let ocd_root = home.join("test-ocd/user");
+    let ocd_root = home.join("test-ocd").join("user");
     fs::create_dir_all(&ocd_root).expect("create OCD root");
     write_mode(
         &ocd_root.join("ocd.toml"),
         format!("[server]\npublic_bind = \"{public}\"\nadmin_bind = \"{admin}\"\nadmin_auth = {{ file = {:?} }}\n", root.join("admin-token").display().to_string()).as_bytes(),
         0o600,
     );
-    InstanceRegistry::with_roots(home.join("test-ocd/system"), ocd_root)
+    InstanceRegistry::with_roots(home.join("test-ocd").join("system"), ocd_root.clone())
         .register(&loaded.path, ServiceScope::User, SystemTime::now())
         .expect("register crash-test instance");
 
@@ -399,7 +431,10 @@ async fn p1_ocd_sigkill_reclaims_orphan_and_restarts_cleanly() {
     let mut second = ChildGuard(spawn_ocd(&config, &home, &process_log));
     wait_ready(admin, second.child_mut(), &process_log).await;
     wait_recovered_resources(&data_dir, &resources, second.child_mut(), &process_log).await;
+    #[cfg(unix)]
     signal(second.child(), "-TERM");
+    #[cfg(windows)]
+    request_daemon_shutdown(&ocd_root).await;
     let second_status = wait_exit(second.child_mut(), Duration::from_secs(20), &process_log).await;
     assert!(
         second_status.success(),

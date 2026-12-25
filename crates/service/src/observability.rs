@@ -227,7 +227,9 @@ impl ObservabilityService {
     }
 
     fn spawn_writer(self: &Arc<Self>, mut receiver: mpsc::Receiver<NewObservabilityInvocation>) {
-        let store = self.store.clone();
+        // Hold weak handles so the background writer never outlives the service
+        // or pins SQLite files open after shutdown/drop (critical on Windows).
+        let store = self.store.as_ref().map(Arc::downgrade);
         let storage = Arc::downgrade(&self.storage);
         let metrics = self.metrics.clone();
         let batch_limit = usize::try_from(self.config.ingest_batch_events)
@@ -244,7 +246,8 @@ impl ObservabilityService {
                 let first = tokio::select! {
                     value = receiver.recv() => value,
                     _ = maintenance.tick() => {
-                        let Some(store) = store.clone() else { continue; };
+                        let Some(weak_store) = store.as_ref() else { continue; };
+                        let Some(store) = weak_store.upgrade() else { break; };
                         let now = now_ms();
                         let maintenance_store = store.clone();
                         let result = tokio::task::spawn_blocking(move || {
@@ -268,8 +271,11 @@ impl ObservabilityService {
                 let Some(first) = first else {
                     break;
                 };
-                let Some(store) = store.clone() else {
+                let Some(weak_store) = store.as_ref() else {
                     continue;
+                };
+                let Some(store) = weak_store.upgrade() else {
+                    break;
                 };
                 let mut batch = Vec::with_capacity(batch_limit);
                 batch.push(first);

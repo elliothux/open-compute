@@ -215,7 +215,10 @@ async fn typed_store_round_trips_ssec_storage_class_and_multipart() {
     {
         let part_path = temp.path().join(format!("part-{index}"));
         std::fs::write(&part_path, body).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&part_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(windows)]
+        open_compute_host::set_private_file_permissions(&part_path).unwrap();
         parts.push(
             store
                 .upload_part(

@@ -7,7 +7,7 @@ description: "按任务查询 open-compute daemon、开发 launcher、诊断和�
 
 ## 安装与运行
 
-- `setup`、`run`
+- `setup`、`run`、`portable`
 - `start`、`stop`、`restart`、`status`、`logs`
 - `instances`、`instance setup|add|start|stop|restart|remove`、`purge`
 - `dashboard`
@@ -58,6 +58,27 @@ Backup 和 scheduler recovery 必须满足 help 与[运维指南](/zh/docs/opera
 `ocd instance setup --name dev --yes` 通过运行中的 daemon 创建全新实例。`--config` 和 `--data-dir` 独立指定配置路径与显式 `[data].path`；`--autostart=false`、`--start=false` 可关闭两项默认启动选择。不带 `--yes` 时需要交互确认；已有配置或未知非空数据不会被覆盖。
 
 `ocd cf` 成功后会替换 launcher process，因此最终 stdout、stderr、信号和退出码由 cf 拥有。
+
+## Portable 独立模式
+
+`ocd portable --data-dir /absolute/path/to/compute [--listen 127.0.0.1:0] [--lifetime-stdin]` 运行一个由独立私有根目录承载的单前台实例。它不注册 OS 服务（systemd、launchd、Windows SCM 或 Task Scheduler），也不读写全局 user 或 system registry，并拒绝 `--system`、`--instance` 和 `--config`。
+
+- **仅回环监听：** `--listen` 默认为 `127.0.0.1:0`，仅接受 `127.0.0.1:<port>` 或 `[::1]:<port>`。端口 `0` 由内核分配；指定端口已被占用时直接失败。
+- **生命周期：** 默认不读取 stdin，由终止信号（SIGTERM、Ctrl+C 或 Windows 控制事件）触发优雅停机。启用 `--lifetime-stdin` 时，启动者独占 stdin 管道写端，关闭写端（EOF）触发优雅停机；拒绝终端和普通文件。
+- **就绪事件：** 实例可部署后，`ocd portable` 向 stdout 写入一行 UTF-8 JSON（最多 4 KiB）并 flush，诊断输出到 stderr：
+
+```json
+{
+  "v": 1,
+  "event": "ready",
+  "instanceId": "01934eab02817b35a55213213d5c6e47",
+  "apiBaseUrl": "http://127.0.0.1:51324/client/v4",
+  "origin": "http://127.0.0.1:51324"
+}
+```
+
+- **凭据交接：** 每次启动在 `ready` 前生成全新令牌，并以仅当前账户可读写的权限写入（Unix `0600`，Windows 受保护 DACL）。收到 `ready` 后，部署端读取 `<root>/run/keys/deployer.token`。临时令牌在退出时删除，并在下次启动时轮换。
+- **隔离根目录布局：** `<root>` 包含 `portable.json`、`ocd.lock`、`compute.toml`、`data/`、`extensions/`、`cache/`、`run/` 和 `tmp/`。持久化状态（`data/` 与实例身份）跨重启保留；临时令牌、端口和运行期文件在每次启动时重建。
 
 ## Container Broker
 

@@ -1,8 +1,11 @@
 use crate::{DocumentErrorCode, DocumentParserError, error, sha256_hex};
 use flate2::read::GzDecoder;
-use std::fs::{self, DirBuilder, OpenOptions};
+use open_compute_host::{
+    atomic_replace_file, create_dir_private, is_private_permissions, is_reparse_point,
+    open_regular_nofollow, set_private_dir_permissions, sync_dir,
+};
+use std::fs;
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 /// SHA-256 of the canonical tessdata lock used by this build.
@@ -79,6 +82,7 @@ pub fn verify_tessdata_dir(path: &Path) -> Result<(), DocumentParserError> {
                         .metadata()
                         .map_err(|_| error(DocumentErrorCode::DocumentOcrUnavailable))?;
                     if !metadata.is_file()
+                        || is_reparse_point(&metadata)
                         || entry.file_type().map_or(true, |kind| kind.is_symlink())
                     {
                         return Err(error(DocumentErrorCode::DocumentOcrUnavailable));
@@ -142,11 +146,7 @@ fn materialize_asset(destination: &Path, asset: &Asset) -> Result<(), DocumentPa
     }
     let bytes = decompress(asset)?;
     let temporary = destination.join(format!(".{}.{}.tmp", asset.name, std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
+    let mut file = open_regular_nofollow(&temporary, true, true, true)
         .map_err(|_| error(DocumentErrorCode::DocumentOcrUnavailable))?;
     let result = (|| {
         file.write_all(&bytes)
@@ -154,7 +154,7 @@ fn materialize_asset(destination: &Path, asset: &Asset) -> Result<(), DocumentPa
         file.sync_all()
             .map_err(|_| error(DocumentErrorCode::DocumentOcrUnavailable))?;
         drop(file);
-        fs::rename(&temporary, &final_path)
+        atomic_replace_file(&temporary, &final_path)
             .map_err(|_| error(DocumentErrorCode::DocumentOcrUnavailable))?;
         sync_directory(destination)?;
         verify_asset(&final_path, asset)
@@ -181,13 +181,14 @@ fn verify_asset(path: &Path, asset: &Asset) -> Result<(), DocumentParserError> {
     let metadata =
         fs::symlink_metadata(path).map_err(|_| error(DocumentErrorCode::DocumentOcrUnavailable))?;
     if !metadata.is_file()
-        || metadata.file_type().is_symlink()
-        || metadata.permissions().mode() & 0o077 != 0
+        || is_reparse_point(&metadata)
+        || !is_private_permissions(path)
+            .map_err(|_| error(DocumentErrorCode::DocumentOcrUnavailable))?
     {
         return Err(error(DocumentErrorCode::DocumentOcrUnavailable));
     }
     let mut bytes = Vec::with_capacity(asset.size);
-    fs::File::open(path)
+    open_regular_nofollow(path, false, false, false)
         .and_then(|mut file| file.read_to_end(&mut bytes))
         .map_err(|_| error(DocumentErrorCode::DocumentOcrUnavailable))?;
     if bytes.len() != asset.size || sha256_hex(&bytes) != asset.sha256 {
@@ -198,18 +199,17 @@ fn verify_asset(path: &Path, asset: &Asset) -> Result<(), DocumentParserError> {
 
 fn ensure_private_directory(path: &Path) -> Result<(), DocumentParserError> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-            if metadata.permissions().mode() & 0o077 != 0 {
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        Ok(metadata) if metadata.is_dir() && !is_reparse_point(&metadata) => {
+            if !is_private_permissions(path)
+                .map_err(|_| error(DocumentErrorCode::DocumentOcrUnavailable))?
+            {
+                set_private_dir_permissions(path)
                     .map_err(|_| error(DocumentErrorCode::DocumentOcrUnavailable))?;
             }
         }
         Ok(_) => return Err(error(DocumentErrorCode::DocumentOcrUnavailable)),
         Err(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => {
-            let mut builder = DirBuilder::new();
-            builder.mode(0o700);
-            builder
-                .create(path)
+            create_dir_private(path)
                 .map_err(|_| error(DocumentErrorCode::DocumentOcrUnavailable))?;
         }
         Err(_) => return Err(error(DocumentErrorCode::DocumentOcrUnavailable)),
@@ -219,12 +219,10 @@ fn ensure_private_directory(path: &Path) -> Result<(), DocumentParserError> {
 
 fn is_regular_directory(path: &Path) -> Result<bool, DocumentParserError> {
     fs::symlink_metadata(path)
-        .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+        .map(|metadata| metadata.is_dir() && !is_reparse_point(&metadata))
         .map_err(|_| error(DocumentErrorCode::DocumentOcrUnavailable))
 }
 
 fn sync_directory(path: &Path) -> Result<(), DocumentParserError> {
-    fs::File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| error(DocumentErrorCode::DocumentOcrUnavailable))
+    sync_dir(path).map_err(|_| error(DocumentErrorCode::DocumentOcrUnavailable))
 }

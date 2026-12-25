@@ -1,0 +1,44 @@
+[package]
+name = "open-compute-win32-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Minimal audited Win32 FFI leaf wrappers for handle duplication, named-pipe identity, SDDL pipe creation, and exclusive socket binding"
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tokio = { workspace = true, features = ["net"] }
+windows-sys = { workspace = true, features = ["Win32_System_Console", "Win32_System_Diagnostics_ToolHelp"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
+
+[lints.rust]
+elided_lifetimes_in_paths = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+unreachable_pub = "deny"
+unsafe_code = "deny"
+unused_must_use = "deny"
+unused_qualifications = "deny"
+
+[lints.clippy]
+cloned_instead_of_copied = "deny"
+dbg_macro = "deny"
+doc_markdown = "deny"
+explicit_iter_loop = "deny"
+manual_let_else = "deny"
+map_unwrap_or = "deny"
+match_same_arms = "allow"
+redundant_closure_for_method_calls = "deny"
+semicolon_if_nothing_returned = "deny"
+trivially_copy_pass_by_ref = "deny"
+uninlined_format_args = "deny"
+too_many_arguments = "allow"
+too_many_lines = "deny"
+type_complexity = "allow"
+large_futures = "deny"
+large_stack_arrays = "deny"
+large_stack_frames = "deny"

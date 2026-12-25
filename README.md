@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/runtime-verified%20workerd%20fork-f38020" alt="verified workerd fork" />
   <img src="https://img.shields.io/badge/API%20inventory-2%2C256%20members-success" alt="2256 stable members and overloads" />
   <img src="https://img.shields.io/badge/rust-1.100.1-orange" alt="Rust 1.100.1" />
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="macOS | Linux" />
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey" alt="macOS | Linux | Windows" />
 </p>
 
 <p align="center">
@@ -99,6 +99,8 @@ Read https://open-compute.dev/llms.txt and install the current open-compute rele
 
 ### Set up manually
 
+Formal release binaries cover 4 official platforms: macOS ARM64, Linux x64/ARM64 (glibc ≥ 2.34), and Windows x64 (`ocd-v0.5.0-windows-x64.exe`, static CRT, no VC++ Redistributable required). macOS Intel remains a manual source build, and Windows Authenticode signing is pending pre-GA.
+
 Install the release binary for your user, create the default user-owned instance, and start its login-scoped service:
 
 ```sh
@@ -108,12 +110,37 @@ ocd status
 ocd dashboard
 ```
 
-For a host-wide service that starts before login, explicitly choose system scope:
+On Windows x64 (PowerShell):
+
+```powershell
+irm https://open-compute.dev/install.ps1 | iex
+ocd setup --yes
+ocd status
+ocd dashboard
+```
+
+For a host-wide service that starts before login, explicitly choose system scope (systemd/launchd on Linux/macOS; Windows SCM `NT SERVICE\OpenCompute` on Windows, versus per-user Task Scheduler for user scope):
 
 ```sh
 curl -fsSL https://open-compute.dev/install.sh | sudo sh
 sudo ocd setup --system --yes
 ```
+
+On Windows x64 from an elevated PowerShell prompt:
+
+```powershell
+Invoke-WebRequest -Uri https://open-compute.dev/install.ps1 -OutFile install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -System
+ocd setup --system --yes
+```
+
+To run one isolated, loopback-only foreground instance without service registration or global registry access, use `ocd portable`:
+
+```sh
+ocd portable --data-dir /absolute/path/to/compute
+```
+
+It emits one JSON `ready` line on stdout (`v`, `event`, `instanceId`, `apiBaseUrl`, `origin`), rotates a private deployer token at `<root>/run/keys/deployer.token` per launch, and keeps all state inside the private root. See [CLI portable mode](https://open-compute.dev/docs/cli/#portable-mode).
 
 Use `cloudflare.config.ts` and the official cf + Vite plugin v2 workflow. Node.js 22.18+ runs cf; `ocd cf` selects the deployment target. CI pins cf 1.0.0-rc.7; user versions outside 1.0.x only warn:
 

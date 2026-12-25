@@ -19,11 +19,21 @@ export function hostTarget(): string {
       ? "darwin"
       : process.platform === "linux"
         ? "linux"
-        : "";
+        : process.platform === "win32"
+          ? "windows"
+          : "";
   const arch =
     process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "x64" : "";
   if (!os || !arch) throw new Error("unsupported release host");
   return `${os}-${arch}`;
+}
+
+/** Resolve a native runtime binary file name for the selected target. */
+export function targetExecutableName(
+  name: string,
+  target = hostTarget(),
+): string {
+  return target.startsWith("windows-") ? `${name}.exe` : name;
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -53,7 +63,13 @@ async function formalLock(): Promise<{
 
 export async function loadPin(target = hostTarget()) {
   if (
-    !["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"].includes(target)
+    ![
+      "darwin-arm64",
+      "darwin-x64",
+      "linux-arm64",
+      "linux-x64",
+      "windows-x64",
+    ].includes(target)
   ) {
     throw new Error("unsupported workerd target");
   }
@@ -175,7 +191,7 @@ export async function absoluteDestination(path: string): Promise<string> {
   if (
     !isAbsolute(path) ||
     /[\r\n]/.test(path) ||
-    path.split("/").includes("..") ||
+    path.split(/[\\/]/).includes("..") ||
     parse(path).root === path
   ) {
     throw new Error(
@@ -284,7 +300,10 @@ export async function prepareWorkerd(
   if (sha256(binary) !== pin.binarySha256)
     throw new Error("binary SHA-256 does not match the formal pin");
   const outputArchive = join(directory, pin.archiveName);
-  const outputBinary = join(directory, "workerd");
+  const outputBinary = join(
+    directory,
+    targetExecutableName("workerd", pin.target),
+  );
   for (const [path, bytes, mode] of [
     [outputArchive, archive, 0o400],
     [outputBinary, binary, 0o500],
@@ -292,7 +311,7 @@ export async function prepareWorkerd(
     const file = await open(path, "wx", 0o600);
     try {
       await file.writeFile(bytes);
-      await file.chmod(mode);
+      if (process.platform !== "win32") await file.chmod(mode);
       await file.sync();
     } finally {
       await file.close();

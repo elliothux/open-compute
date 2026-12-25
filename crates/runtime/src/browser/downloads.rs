@@ -121,6 +121,6 @@ fn denied() -> PlatformError {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "downloads_tests.rs"]
 mod tests;

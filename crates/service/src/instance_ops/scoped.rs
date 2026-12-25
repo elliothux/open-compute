@@ -1,9 +1,12 @@
 //! Online instance changes through the daemon-owned control socket.
 
 use super::*;
-use crate::run::daemon_control::{ControlRequest, InstanceView, exchange};
+use crate::instance_registry::{RegisteredEntryInspection, validate_unique_records};
+use crate::run::daemon_control::{ControlRequest, InstanceView, RegisteredConfigView, exchange};
 use open_compute_storage::lock::InspectLock;
 use std::io::{BufRead, IsTerminal};
+use std::path::PathBuf;
+use std::str::FromStr;
 
 /// Create a fresh instance through the running daemon after showing exact paths.
 pub async fn setup_instance(
@@ -202,22 +205,137 @@ pub(crate) fn read_daemon(root: &Path) -> Result<Option<Vec<InstanceView>>, Plat
             ErrorCode::RuntimeUnavailable,
             "daemon rejected instance listing",
         )),
-        Err(_) => {
-            let lock = root.join("ocd.lock");
-            match std::fs::symlink_metadata(&lock) {
-                Ok(_) if InspectLock::try_acquire(&lock)?.is_none() => Err(PlatformError::new(
-                    ErrorCode::RuntimeUnavailable,
-                    "OCD scope is locked but daemon control is unavailable",
-                )),
-                Ok(_) => Ok(None),
-                Err(io) if io.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(_) => Err(PlatformError::new(
-                    ErrorCode::PathInvalid,
-                    "failed to inspect the OCD scope lock",
-                )),
+        Err(_) => offline_if_unlocked(root),
+    }
+}
+
+pub(crate) fn read_daemon_registrations(
+    root: &Path,
+) -> Result<Option<Vec<RegisteredConfigView>>, PlatformError> {
+    match exchange(root, &ControlRequest::ListRegistrations) {
+        Ok(response) if response.ok => Ok(Some(response.registrations.unwrap_or_default())),
+        Ok(_) => Err(PlatformError::new(
+            ErrorCode::RuntimeUnavailable,
+            "daemon rejected instance registration listing",
+        )),
+        Err(_) => offline_if_unlocked(root),
+    }
+}
+
+fn offline_if_unlocked<T>(root: &Path) -> Result<Option<T>, PlatformError> {
+    let lock = root.join("ocd.lock");
+    match std::fs::symlink_metadata(&lock) {
+        Ok(_) if InspectLock::try_acquire(&lock)?.is_none() => Err(PlatformError::new(
+            ErrorCode::RuntimeUnavailable,
+            "OCD scope is locked but daemon control is unavailable",
+        )),
+        Ok(_) => Ok(None),
+        Err(io) if io.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(PlatformError::new(
+            ErrorCode::PathInvalid,
+            "failed to inspect the OCD scope lock",
+        )),
+    }
+}
+
+pub(crate) fn stale_unregister_command(scope: ServiceScope, config_path: &Path) -> String {
+    let config = quote_cli_path(config_path);
+    match scope {
+        ServiceScope::System => format!("ocd --system --config {config} instance remove"),
+        ServiceScope::User => format!("ocd --config {config} instance remove"),
+    }
+}
+
+fn quote_cli_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    #[cfg(unix)]
+    {
+        let is_plain = !text.is_empty()
+            && text.chars().all(|ch| {
+                ch.is_ascii_alphanumeric()
+                    || matches!(ch, '/' | '.' | '_' | '-' | ':' | '@' | '+' | '=')
+            });
+        if is_plain {
+            text
+        } else {
+            format!("'{}'", text.replace('\'', "'\\''"))
+        }
+    }
+    #[cfg(windows)]
+    {
+        let is_plain = !text.is_empty()
+            && text.chars().all(|ch| {
+                ch.is_ascii_alphanumeric()
+                    || matches!(ch, '\\' | '/' | '.' | '_' | '-' | ':' | '@' | '+')
+            });
+        if is_plain {
+            text
+        } else {
+            let escaped = text.replace('"', "\\\"");
+            if escaped.ends_with('\\') {
+                format!("\"{escaped}\\\"")
+            } else {
+                format!("\"{escaped}\"")
             }
         }
     }
+}
+
+pub(crate) fn write_missing_data_diagnosis(
+    scope: ServiceScope,
+    config_path: &Path,
+    data_path: &Path,
+    out: &mut impl Write,
+) -> PlatformError {
+    if config_path.to_string_lossy().chars().any(char::is_control)
+        || data_path.to_string_lossy().chars().any(char::is_control)
+    {
+        return PlatformError::new(
+            ErrorCode::PathInvalid,
+            "registered instance path contains control characters",
+        );
+    }
+    let command = stale_unregister_command(scope, config_path);
+    if writeln!(
+        out,
+        "INSTANCE_DATA_MISSING config={} data={} unregister=`{command}`",
+        config_path.display(),
+        data_path.display(),
+    )
+    .is_err()
+    {
+        return io_failed();
+    }
+    PlatformError::new(
+        ErrorCode::InstanceRegistryInvalid,
+        "registered instance data is missing; run the reported instance remove command to unregister the stale entry without deleting files",
+    )
+}
+
+pub(crate) fn resolve_exact_config_path(
+    startup_cwd: &Path,
+    config: &Path,
+) -> Result<PathBuf, PlatformError> {
+    let exact = crate::config_load::lexical_absolute(startup_cwd, config)?;
+    let parent = exact.parent().ok_or_else(|| {
+        PlatformError::new(
+            ErrorCode::ConfigPathInvalid,
+            "configuration path has no parent",
+        )
+    })?;
+    let leaf = exact.file_name().ok_or_else(|| {
+        PlatformError::new(
+            ErrorCode::ConfigPathInvalid,
+            "configuration path is invalid",
+        )
+    })?;
+    let parent = crate::config_load::canonicalize_path(parent).map_err(|_| {
+        PlatformError::new(
+            ErrorCode::ConfigPathInvalid,
+            "configuration parent directory is unavailable",
+        )
+    })?;
+    Ok(parent.join(leaf))
 }
 
 /// Apply an online instance action without changing its autostart intent.
@@ -302,18 +420,178 @@ pub async fn remove_registered_instance(
     selector: &InstanceSelector,
     out: &mut impl Write,
 ) -> Result<(), PlatformError> {
-    let record = registry.get_scope(scope, selector)?;
-    let id = record.instance_id()?;
-    let root = registry.root_for(scope);
-    let state = state(root, &id)?;
-    if matches!(state.as_str(), "starting" | "running") {
-        send(root, &ControlRequest::Stop { instance_id: id })?;
+    let entries = registry.inspect_scope_entries(scope)?;
+    let mut healthy = Vec::new();
+    let mut missing = Vec::new();
+    let mut invalid = Vec::new();
+    for entry in entries {
+        match entry {
+            RegisteredEntryInspection::Healthy(record) => healthy.push(record),
+            RegisteredEntryInspection::MissingData {
+                config_path,
+                name,
+                data_path,
+            } => missing.push((config_path, name, data_path)),
+            RegisteredEntryInspection::Invalid { error, .. } => invalid.push(error),
+        }
     }
-    if matches!(state.as_str(), "starting" | "running" | "stopping") {
+    validate_unique_records(&healthy)?;
+    let root = registry.root_for(scope);
+    let healthy_match = healthy.into_iter().find(|record| {
+        record.instance_id == selector.as_str() || record.name.as_deref() == Some(selector.as_str())
+    });
+    let daemon_regs = read_daemon_registrations(root).ok().flatten();
+    let matching_missing = missing
+        .iter()
+        .filter(|(config_path, name, _)| {
+            name.as_deref() == Some(selector.as_str())
+                || daemon_regs.as_ref().is_some_and(|regs| {
+                    regs.iter().any(|reg| {
+                        reg.instance_id == selector.as_str() && &reg.config_path == config_path
+                    })
+                })
+        })
+        .collect::<Vec<_>>();
+    if let Some(record) = healthy_match {
+        if !matching_missing.is_empty() {
+            return Err(PlatformError::new(
+                ErrorCode::InstanceRegistryInvalid,
+                "selector ambiguously matches both healthy and missing-data registrations",
+            ));
+        }
+        let id = record.instance_id()?;
+        let state = state(root, &id)?;
+        stop_and_remove_runtime(root, id, &state).await?;
+        return writeln!(out, "INSTANCE_REMOVED {id}").map_err(|_| io_failed());
+    }
+    if matching_missing.len() == 1 {
+        let (config_path, _, data_path) = matching_missing[0];
+        return Err(write_missing_data_diagnosis(
+            scope,
+            config_path,
+            data_path,
+            out,
+        ));
+    }
+    if matching_missing.len() > 1 {
+        return Err(PlatformError::new(
+            ErrorCode::InstanceRegistryInvalid,
+            "multiple missing-data registrations match the requested selector",
+        ));
+    }
+    if let Some(error) = invalid.into_iter().next() {
+        return Err(error);
+    }
+    Err(PlatformError::new(
+        ErrorCode::InstanceNotFound,
+        "instance is not registered",
+    ))
+}
+
+/// Stop (when running) and remove one registration identified by its exact config path,
+/// preserving both config and data files.
+pub async fn remove_registered_instance_by_config(
+    registry: &InstanceRegistry,
+    manager: &dyn ServiceManager,
+    scope: ServiceScope,
+    config: &Path,
+    startup_cwd: &Path,
+    out: &mut impl Write,
+) -> Result<(), PlatformError> {
+    let exact_path = resolve_exact_config_path(startup_cwd, config)?;
+    if exact_path.to_string_lossy().chars().any(char::is_control) {
+        return Err(PlatformError::new(
+            ErrorCode::PathInvalid,
+            "instance config path contains control characters",
+        ));
+    }
+    let entries = registry.inspect_scope_entries(scope)?;
+    let registered = entries.iter().any(|entry| match entry {
+        RegisteredEntryInspection::Healthy(record) => record.config_path() == exact_path,
+        RegisteredEntryInspection::MissingData { config_path, .. }
+        | RegisteredEntryInspection::Invalid { config_path, .. } => config_path == &exact_path,
+    });
+    if !registered {
+        return Err(PlatformError::new(
+            ErrorCode::InstanceNotFound,
+            "instance configuration is not registered in this OCD scope",
+        ));
+    }
+    let root = registry.root_for(scope);
+    match read_daemon_registrations(root)? {
+        Some(registrations) => {
+            let mut matches = registrations
+                .into_iter()
+                .filter(|entry| entry.config_path == exact_path);
+            let Some(entry) = matches.next() else {
+                return Err(PlatformError::new(
+                    ErrorCode::InstanceRegistryInvalid,
+                    "scoped daemon does not hold a verified runtime for this config; stop the daemon before removing the stale registration",
+                ));
+            };
+            if matches.next().is_some() {
+                return Err(PlatformError::new(
+                    ErrorCode::InstanceRegistryInvalid,
+                    "multiple daemon runtimes match the requested config path",
+                ));
+            }
+            let id = open_compute_core::InstanceId::from_str(&entry.instance_id)?;
+            stop_and_remove_runtime(root, id, &entry.state).await?;
+            writeln!(out, "INSTANCE_REMOVED {id}").map_err(|_| io_failed())
+        }
+        None => {
+            if manager.is_active(scope)? {
+                return Err(PlatformError::new(
+                    ErrorCode::InstanceRegistryInvalid,
+                    "scoped daemon service is active; stop it or reach its control endpoint before removing the stale registration",
+                ));
+            }
+            let _lock = crate::run::DaemonLock::acquire(root)?;
+            registry.remove_config_path(scope, &exact_path)?;
+            writeln!(out, "INSTANCE_REMOVED_CONFIG {}", exact_path.display())
+                .map_err(|_| io_failed())
+        }
+    }
+}
+
+async fn stop_and_remove_runtime(
+    root: &Path,
+    id: open_compute_core::InstanceId,
+    initial_state: &str,
+) -> Result<(), PlatformError> {
+    let mut wait_for_stop = initial_state == "stopping";
+    let mut retry_remove = wait_for_stop;
+    if matches!(initial_state, "starting" | "running" | "failed") {
+        match send(root, &ControlRequest::Stop { instance_id: id }) {
+            Ok(()) => {
+                wait_for_stop = true;
+                retry_remove = true;
+            }
+            Err(err)
+                if initial_state == "failed"
+                    && err.code() == ErrorCode::InstanceRegistryInvalid => {}
+            Err(err) => return Err(err),
+        }
+    }
+    if wait_for_stop {
         wait_state(root, &id, "stopped", INSTANCE_STOP_TIMEOUT, true).await?;
     }
-    send(root, &ControlRequest::Remove { instance_id: id })?;
-    writeln!(out, "INSTANCE_REMOVED {id}").map_err(|_| io_failed())
+    if !retry_remove {
+        return send(root, &ControlRequest::Remove { instance_id: id });
+    }
+    let deadline = Instant::now() + INSTANCE_STOP_TIMEOUT;
+    loop {
+        match send(root, &ControlRequest::Remove { instance_id: id }) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if err.code() == ErrorCode::InstanceRegistryInvalid
+                    && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn send(root: &Path, request: &ControlRequest) -> Result<(), PlatformError> {
@@ -328,6 +606,7 @@ fn send(root: &Path, request: &ControlRequest) -> Result<(), PlatformError> {
         Some("CONFIG_PATH_INVALID") => ErrorCode::ConfigPathInvalid,
         Some("CONFIG_INVALID") => ErrorCode::ConfigInvalid,
         Some("PATH_INVALID") => ErrorCode::PathInvalid,
+        Some("MIGRATION_FAILED") => ErrorCode::MigrationFailed,
         _ => ErrorCode::RuntimeUnavailable,
     };
     Err(PlatformError::new(
@@ -382,6 +661,7 @@ async fn wait_state(
 #[cfg(test)]
 mod prompt_tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
@@ -414,7 +694,10 @@ mod prompt_tests {
         std::fs::create_dir(&root).unwrap();
         let lock_path = root.join("ocd.lock");
         std::fs::write(&lock_path, b"").unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(windows)]
+        let _ = open_compute_host::set_private_file_permissions(&lock_path);
         let lock = InspectLock::try_acquire(&lock_path).unwrap().unwrap();
         assert_eq!(
             read_daemon(&root).err().unwrap().code(),
@@ -464,6 +747,6 @@ mod prompt_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "scoped_tests.rs"]
 mod tests;

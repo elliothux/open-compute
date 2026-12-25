@@ -6,10 +6,11 @@ GitHub Releases 是发布状态和二进制的权威来源。本目录保存作�
 
 正文只写三段：改了什么、怎么升级、是否有破坏性变更。不写面向谁、为什么值得用之类的价值陈述。
 
-本次候选为 [0.4.1](0.4.1.md)。正式发布状态见 GitHub Releases。
+本次候选为 [0.5.0](0.5.0.md)。正式发布状态见 GitHub Releases。
 
 | Version | Published  | Notes                      | GitHub                                                                    |
 | ------- | ---------- | -------------------------- | ------------------------------------------------------------------------- |
+| 0.4.1   | 2026-12-06 | [Release notes](0.4.1.md)  | [v0.4.1](https://github.com/elliothux/open-compute/releases/tag/v0.4.1)   |
 | 0.4.0   | 2026-10-31 | [Release notes](0.4.0.md)  | [v0.4.0](https://github.com/elliothux/open-compute/releases/tag/v0.4.0)   |
 | 0.3.0   | 2026-10-10 | [Release notes](0.3.0.md)  | [v0.3.0](https://github.com/elliothux/open-compute/releases/tag/v0.3.0)   |
 | 0.2.4   | 2026-10-05 | [Release notes](0.2.4.md)  | [v0.2.4](https://github.com/elliothux/open-compute/releases/tag/v0.2.4)   |

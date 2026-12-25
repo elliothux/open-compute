@@ -2,11 +2,24 @@ use super::*;
 use open_compute_core::PlatformConfig;
 
 fn catalog() -> AiConfig {
-    PlatformConfig::from_toml_str(
+    let (data_path, master_key, tokenizer_path) = if cfg!(windows) {
+        (
+            r"C:\tmp\open-compute-ai-config-data",
+            r"C:\tmp\open-compute-ai-config-data\keys\master.key",
+            r"C:\opt\open-compute\models\qwen3\tokenizer.json",
+        )
+    } else {
+        (
+            "/tmp/open-compute-ai-config-data",
+            "/tmp/open-compute-ai-config-data/keys/master.key",
+            "/opt/open-compute/models/qwen3/tokenizer.json",
+        )
+    };
+    PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/tmp/open-compute-ai-config-data"
-master_key_file = "/tmp/open-compute-ai-config-data/keys/master.key"
+path = '{data_path}'
+master_key_file = '{master_key}'
 
 [storage]
 backend = "local"
@@ -19,17 +32,17 @@ default_reranking_model = "@cf/baai/bge-reranker-base"
 [ai.backends.fixture]
 protocol = "openai_embeddings_v1"
 endpoint = "http://127.0.0.1:8080/v1/embeddings"
-auth = { kind = "none" }
+auth = {{ kind = "none" }}
 
 [ai.backends.rerank]
 protocol = "cohere_rerank_v2"
 endpoint = "http://127.0.0.1:8080/v2/rerank"
-auth = { kind = "none" }
+auth = {{ kind = "none" }}
 
 [ai.embedding_profiles."fixture/qwen3"]
 dimensions = 1024
 max_input_tokens = 8192
-tokenizer = { kind = "qwen3", revision = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3", artifact = { path = "/opt/open-compute/models/qwen3/tokenizer.json", sha256 = "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a" } }
+tokenizer = {{ kind = "qwen3", revision = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3", artifact = {{ path = '{tokenizer_path}', sha256 = "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a" }} }}
 
 [ai.embedding_models."@cf/qwen/qwen3-embedding-0.6b"]
 backend = "fixture"
@@ -41,8 +54,8 @@ profile = "fixture/qwen3"
 backend = "rerank"
 remote_model = "rerank-v4.0-fast"
 provider_revision = "2026-09-01"
-"#,
-    )
+"#
+    ))
     .unwrap()
     .ai
 }

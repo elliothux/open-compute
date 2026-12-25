@@ -39,9 +39,16 @@ pub use public_gateway::{
 pub use scheduler::{SchedulerConfig, SchedulerPoolConfig, SchedulerPoolsConfig};
 
 const DEFAULT_PUBLIC_BIND: &str = "127.0.0.1:8787";
+#[cfg(not(windows))]
 const DEFAULT_DATA_DIR: &str = "/var/lib/open-compute/instances/default/data";
+#[cfg(not(windows))]
 const DEFAULT_MASTER_KEY_FILE: &str =
     "/var/lib/open-compute/instances/default/data/keys/master.key";
+#[cfg(windows)]
+const DEFAULT_DATA_DIR: &str = r"C:\ProgramData\OpenCompute\instances\default\data";
+#[cfg(windows)]
+const DEFAULT_MASTER_KEY_FILE: &str =
+    r"C:\ProgramData\OpenCompute\instances\default\data\keys\master.key";
 const DEFAULT_S3_ENDPOINT: &str = "https://s3.example.com";
 const DEFAULT_S3_REGION: &str = "auto";
 const DEFAULT_S3_BUCKET: &str = "open-compute";
@@ -223,9 +230,27 @@ fn platform_toml_error(source: &str) -> PlatformError {
 }
 
 impl PlatformConfig {
+    /// Deserialize the embedded default config template before replacing platform paths.
+    ///
+    /// External inputs must use [`Self::from_toml_str`] or [`Self::from_toml_str_at`].
+    /// Callers must replace host paths and call [`Self::validate`] before using the result.
+    pub fn parse_default_template_draft(toml: &str) -> Result<Self, PlatformError> {
+        let mut config: Self = toml::from_str(toml).map_err(|_| platform_toml_error(toml))?;
+        if let Some(gateway) = &mut config.public_gateway {
+            gateway.normalize()?;
+        }
+        config.set_local_object_root();
+        config.object_storage.normalize_implicit_env_defaults();
+        Ok(config)
+    }
+
     /// Parse TOML without resolving secrets or reading the environment.
     pub fn from_toml_str(toml: &str) -> Result<Self, PlatformError> {
         let mut config: Self = toml::from_str(toml).map_err(|_| platform_toml_error(toml))?;
+        #[cfg(windows)]
+        if data_master_key_file_omitted(toml) {
+            config.data.master_key_file = config.data.path.join("keys").join("master.key");
+        }
         if let Some(gateway) = &mut config.public_gateway {
             gateway.normalize()?;
         }
@@ -242,7 +267,11 @@ impl PlatformConfig {
         if let Some(gateway) = &mut config.public_gateway {
             gateway.normalize()?;
         }
-        config.resolve_paths(config_base)?;
+        #[cfg(windows)]
+        let derive_master_key = data_master_key_file_omitted(toml);
+        #[cfg(not(windows))]
+        let derive_master_key = false;
+        config.resolve_paths(config_base, derive_master_key)?;
         config.object_storage.normalize_implicit_env_defaults();
         config.validate()?;
         Ok(config)
@@ -327,9 +356,13 @@ impl PlatformConfig {
         Ok(())
     }
 
-    fn resolve_paths(&mut self, base: &Path) -> Result<(), PlatformError> {
+    fn resolve_paths(&mut self, base: &Path, derive_master_key: bool) -> Result<(), PlatformError> {
         self.data.path = resolve_host_path(base, &self.data.path)?;
-        self.data.master_key_file = resolve_host_path(base, &self.data.master_key_file)?;
+        if derive_master_key {
+            self.data.master_key_file = self.data.path.join("keys").join("master.key");
+        } else {
+            self.data.master_key_file = resolve_host_path(base, &self.data.master_key_file)?;
+        }
         resolve_secret_path(base, &mut self.auth.deployer_auth)?;
         resolve_secret_path(base, &mut self.auth.read_only_auth)?;
         self.object_storage.resolve_paths(base)?;
@@ -662,6 +695,11 @@ fn resolve_host_path(base: &Path, configured: &Path) -> Result<PathBuf, Platform
             "configured filesystem path is invalid",
         ));
     }
+    #[cfg(windows)]
+    {
+        validate_windows_path(base, false)?;
+        validate_windows_path(configured, true)?;
+    }
     let candidate = if configured.is_absolute() {
         configured.to_path_buf()
     } else {
@@ -690,7 +728,124 @@ fn resolve_host_path(base: &Path, configured: &Path) -> Result<PathBuf, Platform
             "configured filesystem path did not resolve to an absolute path",
         ));
     }
+    #[cfg(windows)]
+    validate_windows_path(&normalized, false)?;
     Ok(normalized)
+}
+
+#[cfg(windows)]
+fn data_master_key_file_omitted(source: &str) -> bool {
+    toml::from_str::<toml::Table>(source)
+        .ok()
+        .is_some_and(|table| {
+            table
+                .get("data")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|data| !data.contains_key("master_key_file"))
+        })
+}
+
+#[cfg(windows)]
+fn validate_windows_path(path: &Path, allow_relative: bool) -> Result<(), PlatformError> {
+    let invalid = || {
+        PlatformError::new(
+            ErrorCode::PathInvalid,
+            "configured filesystem path is invalid",
+        )
+    };
+    let Some(raw) = path.to_str() else {
+        return Err(invalid());
+    };
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(invalid());
+    }
+    if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") || has_percent_env_ref(raw) {
+        return Err(invalid());
+    }
+    let bytes = raw.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let rest = if has_drive_prefix {
+        // Reject drive-relative paths (`C:foo`) and alternate data streams after the drive prefix.
+        if bytes.len() < 3 || !matches!(bytes[2], b'\\' | b'/') {
+            return Err(invalid());
+        }
+        &raw[3..]
+    } else {
+        // Reject root-relative (`\foo`, `/foo`), device namespaces (`\\.\`, `\\?\`), UNC paths,
+        // and any colon (alternate data streams or invalid drive syntax).
+        if matches!(bytes[0], b'\\' | b'/') || raw.contains(':') || !allow_relative {
+            return Err(invalid());
+        }
+        raw
+    };
+    if rest.contains(':') {
+        return Err(invalid());
+    }
+    for component in path.components() {
+        if let Component::Prefix(prefix) = component
+            && !matches!(prefix.kind(), std::path::Prefix::Disk(letter) if letter.is_ascii_alphabetic())
+        {
+            return Err(invalid());
+        }
+    }
+    for segment in rest.split(['\\', '/']) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            continue;
+        }
+        if segment.ends_with(['.', ' '])
+            || segment
+                .chars()
+                .any(|ch| ch.is_ascii_control() || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*'))
+            || is_windows_reserved_name(segment)
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn has_percent_env_ref(raw: &str) -> bool {
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        let after_start = &rest[start + 1..];
+        let Some(end) = after_start.find('%') else {
+            return false;
+        };
+        let name = &after_start[..end];
+        if !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return true;
+        }
+        rest = &after_start[end..];
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches(' ');
+    let bytes = stem.as_bytes();
+    match bytes.len() {
+        3 => {
+            stem.eq_ignore_ascii_case("CON")
+                || stem.eq_ignore_ascii_case("PRN")
+                || stem.eq_ignore_ascii_case("AUX")
+                || stem.eq_ignore_ascii_case("NUL")
+        }
+        4 => {
+            (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+                && matches!(bytes[3], b'1'..=b'9')
+        }
+        _ => false,
+    }
 }
 
 fn validate_secret_pair(
@@ -728,6 +883,12 @@ fn require_env_name(name: &str, _field: &'static str) -> Result<(), PlatformErro
 }
 
 fn require_absolute(path: &Path, _field: &'static str) -> Result<(), PlatformError> {
+    if path.as_os_str().is_empty() {
+        return Err(PlatformError::new(
+            ErrorCode::PathInvalid,
+            "configured path must be non-empty",
+        ));
+    }
     if !path.is_absolute() {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
@@ -740,12 +901,8 @@ fn require_absolute(path: &Path, _field: &'static str) -> Result<(), PlatformErr
             "configured path must not contain '..'",
         ));
     }
-    if path.as_os_str().is_empty() {
-        return Err(PlatformError::new(
-            ErrorCode::PathInvalid,
-            "configured path must be non-empty",
-        ));
-    }
+    #[cfg(windows)]
+    validate_windows_path(path, false)?;
     Ok(())
 }
 

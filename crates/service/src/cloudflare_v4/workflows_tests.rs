@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex};
 use tower::ServiceExt as _;
 
 struct Fixture {
-    _temp: tempfile::TempDir,
     app: Router,
     public_account: String,
     account: InstanceId,
@@ -27,6 +26,7 @@ struct Fixture {
     scheduler: Arc<SchedulerStore>,
     workflow_id: WorkflowId,
     workflow_version: open_compute_core::WorkflowVersionId,
+    _temp: tempfile::TempDir,
 }
 
 fn fixture() -> Fixture {

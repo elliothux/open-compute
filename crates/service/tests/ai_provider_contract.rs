@@ -226,7 +226,12 @@ async fn client(
                 kind: AiTokenizer::Qwen3,
                 revision: "fixture-tokenizer-revision".into(),
                 artifact: AiTokenizerArtifactConfig {
-                    path: "/opt/open-compute/models/qwen3/tokenizer.json".into(),
+                    path: if cfg!(windows) {
+                        r"C:\opt\open-compute\models\qwen3\tokenizer.json"
+                    } else {
+                        "/opt/open-compute/models/qwen3/tokenizer.json"
+                    }
+                    .into(),
                     sha256: "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a"
                         .into(),
                 },

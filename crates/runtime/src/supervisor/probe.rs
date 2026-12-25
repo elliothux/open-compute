@@ -1,9 +1,12 @@
-//! Unix socket readiness probe against the formal system worker.
+//! Readiness probe against the formal system worker over Unix socket (Unix)
+//! or loopback mTLS HTTPS (Windows).
 
+use super::IngressEndpoint;
 use open_compute_core::{ErrorCode, PlatformError};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
@@ -13,54 +16,107 @@ pub const READY_PATH: &str = "/internal/ready";
 const MAX_RESPONSE: usize = 8 * 1024;
 const MAX_HEADER: usize = 4 * 1024;
 
+/// Probe `/internal/ready` on a Unix socket (Unix).
+#[cfg(unix)]
 pub async fn probe_ready(socket: &Path, deadline: Duration) -> Result<(), PlatformError> {
     probe_path(socket, READY_PATH, deadline).await
 }
 
+/// Probe `/internal/ready` on a Unix socket (unsupported on Windows; use `probe_ready_endpoint`).
+#[cfg(windows)]
+pub async fn probe_ready(_socket: &Path, _deadline: Duration) -> Result<(), PlatformError> {
+    Err(probe_err(
+        "Windows runtime ingress requires loopback mTLS via probe_ready_endpoint",
+    ))
+}
+
+/// Probe `/internal/ready` against a typed [`IngressEndpoint`].
+pub async fn probe_ready_endpoint(
+    endpoint: &IngressEndpoint,
+    deadline: Duration,
+) -> Result<(), PlatformError> {
+    probe_endpoint_path(endpoint, READY_PATH, deadline).await
+}
+
 /// One private GET against a Unix socket internal path, expecting 204 with no body.
+#[cfg(unix)]
 pub(super) async fn probe_path(
     socket: &Path,
     path: &str,
     deadline: Duration,
 ) -> Result<(), PlatformError> {
-    timeout(deadline, probe_once(socket, path))
+    timeout(deadline, probe_unix_once(socket, path))
         .await
-        .map_err(|_| {
-            PlatformError::new(
-                ErrorCode::RuntimeExitedBeforeReady,
-                "runtime readiness probe timed out",
-            )
-        })?
+        .map_err(|_| probe_err("runtime readiness probe timed out"))?
 }
 
-async fn probe_once(socket: &Path, path: &str) -> Result<(), PlatformError> {
-    let mut stream = UnixStream::connect(socket).await.map_err(|_| {
-        PlatformError::new(
-            ErrorCode::RuntimeExitedBeforeReady,
-            "runtime readiness probe could not connect",
-        )
-    })?;
+/// One private GET against a typed [`IngressEndpoint`], expecting 204 with no body.
+pub(super) async fn probe_endpoint_path(
+    endpoint: &IngressEndpoint,
+    path: &str,
+    deadline: Duration,
+) -> Result<(), PlatformError> {
+    match endpoint {
+        #[cfg(unix)]
+        IngressEndpoint::Unix(socket) => probe_path(socket, path, deadline).await,
+        IngressEndpoint::LoopbackHttps {
+            addr,
+            tls_client_config,
+            server_name,
+        } => {
+            let addr = *addr;
+            let cfg = tls_client_config.clone();
+            let name = server_name.clone();
+            timeout(deadline, probe_https_once(addr, cfg, name, path))
+                .await
+                .map_err(|_| probe_err("runtime readiness probe timed out"))?
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn probe_unix_once(socket: &Path, path: &str) -> Result<(), PlatformError> {
+    let mut stream = UnixStream::connect(socket)
+        .await
+        .map_err(|_| probe_err("runtime readiness probe could not connect"))?;
+    send_and_check(&mut stream, path).await
+}
+
+async fn probe_https_once(
+    addr: std::net::SocketAddr,
+    tls_config: std::sync::Arc<rustls::ClientConfig>,
+    server_name: rustls::pki_types::ServerName<'static>,
+    path: &str,
+) -> Result<(), PlatformError> {
+    let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|_| probe_err("runtime readiness probe could not connect"))?;
+    let connector = tokio_rustls::TlsConnector::from(tls_config);
+    let mut tls = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|_| probe_err("runtime readiness probe TLS handshake failed"))?;
+    send_and_check(&mut tls, path).await
+}
+
+async fn send_and_check<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    path: &str,
+) -> Result<(), PlatformError> {
     let req = format!("GET {path} HTTP/1.1\r\nHost: runtime\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).await.map_err(|_| {
-        PlatformError::new(
-            ErrorCode::RuntimeExitedBeforeReady,
-            "runtime readiness probe write failed",
-        )
-    })?;
-    stream.flush().await.map_err(|_| {
-        PlatformError::new(
-            ErrorCode::RuntimeExitedBeforeReady,
-            "runtime readiness probe write failed",
-        )
-    })?;
-    let parsed = read_http_response(&mut stream, Duration::from_secs(5)).await?;
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|_| probe_err("runtime readiness probe write failed"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|_| probe_err("runtime readiness probe write failed"))?;
+    let parsed = read_http_response(stream, Duration::from_secs(5)).await?;
     if parsed.status == 204 {
         Ok(())
     } else {
-        Err(PlatformError::new(
-            ErrorCode::RuntimeExitedBeforeReady,
-            "runtime readiness probe was rejected",
-        ))
+        Err(probe_err("runtime readiness probe was rejected"))
     }
 }
 
@@ -68,8 +124,8 @@ struct ParsedResponse {
     status: u16,
 }
 
-async fn read_http_response(
-    stream: &mut UnixStream,
+async fn read_http_response<S: AsyncRead + Unpin>(
+    stream: &mut S,
     deadline: Duration,
 ) -> Result<ParsedResponse, PlatformError> {
     let deadline = Instant::now() + deadline;
@@ -218,6 +274,100 @@ fn parse_http_response_for_test(buf: &[u8]) -> Result<Option<u16>, PlatformError
     Ok(try_parse_http(buf, true)?.map(|p| p.status))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "probe_tests.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::mtls::GenerationMtls;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn http_parser_accepts_204_and_rejects_malformed() {
+        assert_eq!(
+            parse_http_response_for_test(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .unwrap(),
+            Some(204)
+        );
+        assert!(
+            parse_http_response_for_test(b"HTTP/1.1 204 No Content\r\nContent-Length: 1\r\n\r\n")
+                .is_err()
+        );
+        assert!(
+            parse_http_response_for_test(
+                b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_mtls_probe_ready_succeeds_and_rejects_missing_client_cert() {
+        let mtls = GenerationMtls::generate().unwrap();
+        let server_cfg = mtls
+            .issue_callback_server_config(crate::mtls::INGRESS_DNS_SAN)
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_cfg_clone = server_cfg.clone();
+        let server = tokio::spawn(async move {
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg_clone);
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tls.read(&mut buf).await.unwrap();
+            tls.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tls.shutdown().await;
+        });
+
+        let client_cfg = {
+            let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in rustls::pki_types::CertificateDer::pem_slice_iter(
+                mtls.callback_server_ca_pem().as_bytes(),
+            ) {
+                roots.add(cert.unwrap()).unwrap();
+            }
+            let certs = rustls::pki_types::CertificateDer::pem_slice_iter(
+                mtls.callback_client_keypair()
+                    .certificate_chain_pem()
+                    .as_bytes(),
+            )
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+            let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(
+                mtls.callback_client_keypair().private_key_pem().as_bytes(),
+            )
+            .unwrap();
+            std::sync::Arc::new(
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_client_auth_cert(certs, key)
+                    .unwrap(),
+            )
+        };
+        use rustls::pki_types::pem::PemObject;
+        let endpoint = IngressEndpoint::LoopbackHttps {
+            addr,
+            tls_client_config: client_cfg,
+            server_name: GenerationMtls::ingress_server_name().unwrap(),
+        };
+        probe_ready_endpoint(&endpoint, Duration::from_secs(5))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        // Plaintext Unix probe API rejects on Windows.
+        assert!(
+            probe_ready(Path::new(r"C:\missing.sock"), Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+    }
+}

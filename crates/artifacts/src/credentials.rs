@@ -1,10 +1,14 @@
 //! Secret-safe S3 credential resolution.
 
 use open_compute_core::{ErrorCode, PlatformError, S3Config, SecretString};
+#[cfg(unix)]
 use rustix::fs::{Mode, OFlags, open};
+#[cfg(unix)]
 use rustix::io::read;
 use std::fmt::{Debug, Display, Formatter};
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -169,13 +173,24 @@ fn read_credential_file(path: &Path) -> Result<String, PlatformError> {
             "s3 credential file must be an absolute path",
         ));
     }
-    let fd = open(path, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty()).map_err(|_| {
-        PlatformError::new(
-            ErrorCode::SecretRefInvalid,
-            "s3 credential file could not be opened without following links",
-        )
-    })?;
-    let file = File::from(fd);
+    #[cfg(unix)]
+    let file = {
+        let fd = open(path, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty()).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::SecretRefInvalid,
+                "s3 credential file could not be opened without following links",
+            )
+        })?;
+        File::from(fd)
+    };
+    #[cfg(windows)]
+    let mut file =
+        open_compute_host::open_regular_nofollow(path, false, false, false).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::SecretRefInvalid,
+                "s3 credential file could not be opened without following links",
+            )
+        })?;
     let meta = file.metadata().map_err(|_| {
         PlatformError::new(
             ErrorCode::SecretRefInvalid,
@@ -188,16 +203,32 @@ fn read_credential_file(path: &Path) -> Result<String, PlatformError> {
             "s3 credential file must be a regular file",
         ));
     }
+    #[cfg(unix)]
     if meta.permissions().mode() & 0o777 != 0o600 {
         return Err(PlatformError::new(
             ErrorCode::SecretRefInvalid,
             "s3 credential file must have mode 0600",
         ));
     }
+    #[cfg(windows)]
+    if !open_compute_host::is_private_permissions(path).unwrap_or(false) {
+        return Err(PlatformError::new(
+            ErrorCode::SecretRefInvalid,
+            "s3 credential file must have private permissions",
+        ));
+    }
     let mut bytes = Vec::new();
     let mut chunk = [0_u8; 4096];
     loop {
+        #[cfg(unix)]
         let n = read(&file, &mut chunk).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::SecretRefInvalid,
+                "s3 credential file could not be read",
+            )
+        })?;
+        #[cfg(windows)]
+        let n = std::io::Read::read(&mut file, &mut chunk).map_err(|_| {
             PlatformError::new(
                 ErrorCode::SecretRefInvalid,
                 "s3 credential file could not be read",

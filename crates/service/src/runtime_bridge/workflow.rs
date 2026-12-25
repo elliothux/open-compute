@@ -316,6 +316,6 @@ fn workflow_unavailable() -> PlatformError {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "workflow_tests.rs"]
 mod tests;

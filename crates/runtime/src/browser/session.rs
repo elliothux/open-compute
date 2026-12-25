@@ -167,6 +167,6 @@ async fn dispose(
 fn unavailable() -> PlatformError {
     PlatformError::new(ErrorCode::RuntimeUnavailable, "browser session unavailable")
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "session_tests.rs"]
 mod tests;

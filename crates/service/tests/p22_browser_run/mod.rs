@@ -2,6 +2,8 @@
 
 #![cfg(feature = "test-support")]
 
+#[path = "../common/mod.rs"]
+mod common;
 mod connections;
 mod devtools;
 mod downloads;
@@ -315,7 +317,7 @@ url = "{endpoint}"
         project.join("cloudflare.config.ts"),
     )
     .unwrap();
-    std::os::unix::fs::symlink(repo().join("node_modules"), project.join("node_modules")).unwrap();
+    common::link_dir(&repo().join("node_modules"), &project.join("node_modules"));
     let state = root.join("client-config");
     cf(
         &project,

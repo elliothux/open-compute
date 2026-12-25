@@ -1,10 +1,16 @@
 import { createHash } from "node:crypto";
 import { lstat, open, readdir, readFile } from "node:fs/promises";
-import { basename, isAbsolute, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkGlibcBaseline, LINUX_GLIBC_BASELINE } from "./glibc-baseline.ts";
+import { checkPeX64 } from "./pe-check.ts";
 import { releaseTestReport } from "./release-test-report.ts";
-import { command, repository, sha256 } from "./workerd-archive.ts";
+import {
+  command,
+  repository,
+  sha256,
+  targetExecutableName,
+} from "./workerd-archive.ts";
 
 const CLOUDFLARE_SDK_LOCK_PATH = `${repository}openapi/upstream/cloudflare-openapi.lock.json`;
 
@@ -12,7 +18,10 @@ export const releaseTargets = [
   "darwin-arm64",
   "linux-arm64",
   "linux-x64",
+  "windows-x64",
 ] as const;
+
+export const packageTargets = [...releaseTargets] as const;
 
 export interface ReleaseIdentity {
   /** Workspace version without the tag's `v` prefix. */
@@ -212,12 +221,12 @@ export async function verifyPackageArtifact(
   target: string,
   identity: ReleaseIdentity,
 ): Promise<{ report: PackageReport; bytes: Buffer }> {
-  if (!releaseTargets.some((supported) => supported === target))
+  if (!packageTargets.some((supported) => supported === target))
     throw new Error("unsupported package target");
   const tag = `v${identity.version}`;
-  const filename = `ocd-${tag}-${target}`;
-  const path = `${directory}/${filename}`;
-  const reportPath = `${directory}/release-report-${target}.json`;
+  const filename = targetExecutableName(`ocd-${tag}-${target}`, target);
+  const path = join(directory, filename);
+  const reportPath = join(directory, `release-report-${target}.json`);
   const binaryMetadata = await lstat(path);
   if (!binaryMetadata.isFile())
     throw new Error(`${filename} is not a regular file`);
@@ -280,7 +289,7 @@ export async function assembleRelease(
 
   const expected = new Set(
     releaseTargets.flatMap((target) => [
-      `ocd-${tag}-${target}`,
+      targetExecutableName(`ocd-${tag}-${target}`, target),
       `release-report-${target}.json`,
     ]),
   );
@@ -290,13 +299,13 @@ export async function assembleRelease(
     names.some((name) => !expected.has(name))
   ) {
     throw new Error(
-      "release input directory does not contain the exact three binaries and reports",
+      "release input directory does not contain the exact four binaries and reports",
     );
   }
 
   const artifacts = [];
   for (const target of releaseTargets) {
-    const filename = `ocd-${tag}-${target}`;
+    const filename = targetExecutableName(`ocd-${tag}-${target}`, target);
     const { report, bytes } = await verifyPackageArtifact(
       directory,
       target,
@@ -305,6 +314,7 @@ export async function assembleRelease(
     const [os, arch] = target.split("-") as [string, string];
     // Published Linux artifacts claim the baseline that install.sh enforces.
     if (os === "linux") checkGlibcBaseline(bytes, filename);
+    if (os === "windows") checkPeX64(bytes, filename);
     artifacts.push({
       target,
       os,

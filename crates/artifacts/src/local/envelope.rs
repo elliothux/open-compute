@@ -229,16 +229,16 @@ pub(super) fn valid_envelope_header(header: &EnvelopeHeader) -> bool {
 }
 
 pub(super) fn read_header(
-    parent: &OwnedFd,
+    parent: &DirHandle,
     name: &str,
     key: &ObjectKey,
 ) -> Result<EnvelopeHeader, BackendError> {
-    let fd = open_regular(parent, name)?;
-    read_header_from_file(&mut File::from(fd), key)
+    let mut file = open_regular(parent, name)?;
+    read_header_from_file(&mut file, key)
 }
 
 pub(super) fn read_optional_header(
-    parent: &OwnedFd,
+    parent: &DirHandle,
     name: &str,
     key: &ObjectKey,
 ) -> Result<Option<EnvelopeHeader>, BackendError> {

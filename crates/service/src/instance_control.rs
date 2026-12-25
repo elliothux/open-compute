@@ -6,8 +6,11 @@ use open_compute_core::{ErrorCode, InstanceId, PlatformError, StartupId};
 use open_compute_storage::fs::{atomic_write, ensure_dir_secure};
 use serde::{Deserialize, Serialize};
 use std::fs;
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -83,7 +86,12 @@ pub(crate) struct ControlResponse {
 /// Live control endpoint owned by a running `ocd run` process.
 pub struct InstanceControl {
     root: PathBuf,
+    #[cfg(unix)]
     listener: UnixListener,
+    #[cfg(windows)]
+    listener: open_compute_host::LocalPipeListener,
+    #[cfg(windows)]
+    expected_sid: String,
     descriptor: GenerationDescriptor,
     shutdown: tokio::sync::watch::Sender<bool>,
     dashboard_auth: Arc<DashboardAuth>,
@@ -100,7 +108,7 @@ impl std::fmt::Debug for InstanceControl {
 }
 
 impl InstanceControl {
-    /// Publish a descriptor and bind `control.sock` under `runtime_root`.
+    /// Publish a descriptor and bind the private instance control endpoint under `runtime_root`.
     pub fn publish(
         runtime_root: &Path,
         descriptor: GenerationDescriptor,
@@ -110,37 +118,71 @@ impl InstanceControl {
     ) -> Result<Self, PlatformError> {
         ensure_runtime_root(runtime_root)?;
         let descriptor_path = runtime_root.join("descriptor.json");
-        let socket_path = control_socket_path(runtime_root)?;
-        if socket_path.exists() {
-            let _ = fs::remove_file(&socket_path);
+        #[cfg(unix)]
+        {
+            let socket_path = control_socket_path(runtime_root)?;
+            if socket_path.exists() {
+                let _ = fs::remove_file(&socket_path);
+            }
+            write_descriptor(&descriptor_path, &descriptor)?;
+            let listener = UnixListener::bind(&socket_path).map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::InstanceRegistryInvalid,
+                    "failed to bind instance control socket",
+                )
+            })?;
+            fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::InstanceRegistryInvalid,
+                    "failed to set control socket permissions",
+                )
+            })?;
+            listener.set_nonblocking(true).map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::InstanceRegistryInvalid,
+                    "failed to configure control socket",
+                )
+            })?;
+            Ok(Self {
+                root: runtime_root.to_path_buf(),
+                listener,
+                descriptor,
+                shutdown,
+                dashboard_auth,
+                dashboard_enabled,
+            })
         }
-        write_descriptor(&descriptor_path, &descriptor)?;
-        let listener = UnixListener::bind(&socket_path).map_err(|_| {
-            PlatformError::new(
-                ErrorCode::InstanceRegistryInvalid,
-                "failed to bind instance control socket",
-            )
-        })?;
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map_err(|_| {
-            PlatformError::new(
-                ErrorCode::InstanceRegistryInvalid,
-                "failed to set control socket permissions",
-            )
-        })?;
-        listener.set_nonblocking(true).map_err(|_| {
-            PlatformError::new(
-                ErrorCode::InstanceRegistryInvalid,
-                "failed to configure control socket",
-            )
-        })?;
-        Ok(Self {
-            root: runtime_root.to_path_buf(),
-            listener,
-            descriptor,
-            shutdown,
-            dashboard_auth,
-            dashboard_enabled,
-        })
+        #[cfg(windows)]
+        {
+            let pipe_name = pipe_name_for_runtime_dir(
+                runtime_root,
+                descriptor.service_scope,
+                &descriptor.instance_id,
+            )?;
+            let expected_sid = open_compute_host::current_user_sid().map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::InstanceRegistryInvalid,
+                    "failed to resolve control pipe owner SID",
+                )
+            })?;
+            write_descriptor(&descriptor_path, &descriptor)?;
+            let listener =
+                open_compute_host::LocalPipeListener::bind(&pipe_name, 8).map_err(|_| {
+                    PlatformError::new(
+                        ErrorCode::InstanceRegistryInvalid,
+                        "failed to bind instance control named pipe",
+                    )
+                })?;
+            Ok(Self {
+                root: runtime_root.to_path_buf(),
+                listener,
+                expected_sid,
+                descriptor,
+                shutdown,
+                dashboard_auth,
+                dashboard_enabled,
+            })
+        }
     }
 
     /// Current published descriptor.
@@ -159,7 +201,8 @@ impl InstanceControl {
         Ok(())
     }
 
-    /// Serve one accepted control connection if available.
+    /// Serve one accepted control connection if available (Unix).
+    #[cfg(unix)]
     pub fn poll_once(&mut self) -> Result<(), PlatformError> {
         match self.listener.accept() {
             Ok((mut stream, _)) => {
@@ -204,6 +247,66 @@ impl InstanceControl {
                 "failed to accept control connection",
             )),
         }
+    }
+
+    /// Await one incoming control connection on the Windows named pipe.
+    #[cfg(windows)]
+    pub async fn accept_stream(
+        &mut self,
+    ) -> Result<open_compute_host::LocalPipeStream, PlatformError> {
+        self.listener.accept().await.map_err(|_| {
+            PlatformError::new(
+                ErrorCode::InstanceRegistryInvalid,
+                "failed to accept control pipe connection",
+            )
+        })
+    }
+
+    /// Serve one accepted control connection on the Windows named pipe.
+    #[cfg(windows)]
+    pub async fn serve_stream(
+        &self,
+        mut stream: open_compute_host::LocalPipeStream,
+    ) -> Result<(), PlatformError> {
+        // Read first request line before peer_sid() (Win32 ImpersonateNamedPipeClient contract).
+        let bytes =
+            open_compute_host::read_line_bounded(&mut stream, 16 * 1024, Duration::from_secs(2))
+                .await
+                .map_err(|_| {
+                    PlatformError::new(
+                        ErrorCode::InstanceRegistryInvalid,
+                        "failed to read control request",
+                    )
+                })?;
+        let peer_sid = stream.peer_sid().map_err(|_| {
+            PlatformError::new(
+                ErrorCode::InstanceRegistryInvalid,
+                "control pipe peer SID is unavailable",
+            )
+        })?;
+        if peer_sid != self.expected_sid
+            && peer_sid != "S-1-5-18"
+            && peer_sid != "S-1-5-32-544"
+            && !stream.peer_is_builtin_admin().unwrap_or(false)
+        {
+            let _ = stream.disconnect_server();
+            return Err(PlatformError::new(
+                ErrorCode::InstanceRegistryInvalid,
+                "control pipe peer SID does not match the instance owner",
+            ));
+        }
+        let line = std::str::from_utf8(&bytes).unwrap_or("");
+        let response = self.handle_line(line);
+        let body = serde_json::to_vec(&response)
+            .unwrap_or_else(|_| br#"{"schema_version":1,"ok":false,"error":"INTERNAL"}"#.to_vec());
+        open_compute_host::server_finish_response(stream, &body, 64 * 1024, Duration::from_secs(2))
+            .await
+            .map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::InstanceRegistryInvalid,
+                    "failed to write control response",
+                )
+            })
     }
 
     fn handle_line(&self, line: &str) -> ControlResponse {
@@ -278,7 +381,10 @@ impl InstanceControl {
 
 impl Drop for InstanceControl {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let _ = fs::remove_file(self.root.join("control.sock"));
+        #[cfg(windows)]
+        self.listener.close();
         let _ = fs::remove_file(self.root.join("descriptor.json"));
         let _ = fs::remove_dir(&self.root);
     }
@@ -340,88 +446,134 @@ pub fn read_descriptor(runtime_dir: &Path) -> Result<Option<GenerationDescriptor
     Ok(Some(descriptor))
 }
 
-/// Probe whether a control socket answers `status`.
+/// Probe whether a control endpoint answers `status`.
 pub fn probe_status(runtime_dir: &Path) -> Result<Option<GenerationDescriptor>, PlatformError> {
-    let socket = runtime_dir.join("control.sock");
-    if !socket.exists() {
-        return Ok(None);
-    }
-    if !unix_socket_path_is_valid(&socket) {
-        return Err(PlatformError::new(
-            ErrorCode::InstanceRegistryInvalid,
-            "instance control socket path is invalid",
-        ));
-    }
-    let mut stream = UnixStream::connect(&socket).map_err(|_| {
-        PlatformError::new(
-            ErrorCode::InstanceRegistryInvalid,
-            "failed to connect to instance control socket",
-        )
-    })?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
-    writeln!(stream, "{}", serde_json::json!({"op":"status"})).map_err(|_| {
-        PlatformError::new(
-            ErrorCode::InstanceRegistryInvalid,
-            "failed to write control status request",
-        )
-    })?;
-    let mut body = String::new();
-    let mut byte = [0u8; 1];
-    loop {
-        match stream.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => {
-                body.push(byte[0] as char);
-                if byte[0] == b'\n' {
-                    break;
+    #[cfg(unix)]
+    {
+        let socket = runtime_dir.join("control.sock");
+        if !socket.exists() {
+            return Ok(None);
+        }
+        if !unix_socket_path_is_valid(&socket) {
+            return Err(PlatformError::new(
+                ErrorCode::InstanceRegistryInvalid,
+                "instance control socket path is invalid",
+            ));
+        }
+        let mut stream = UnixStream::connect(&socket).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::InstanceRegistryInvalid,
+                "failed to connect to instance control socket",
+            )
+        })?;
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
+        writeln!(stream, "{}", serde_json::json!({"op":"status"})).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::InstanceRegistryInvalid,
+                "failed to write control status request",
+            )
+        })?;
+        let mut body = String::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    body.push(byte[0] as char);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    if body.len() > 64 * 1024 {
+                        break;
+                    }
                 }
-                if body.len() > 64 * 1024 {
-                    break;
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == std::io::ErrorKind::TimedOut => break,
+                Err(_) => {
+                    return Err(PlatformError::new(
+                        ErrorCode::InstanceRegistryInvalid,
+                        "failed to read control status response",
+                    ));
                 }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => break,
-            Err(_) => {
-                return Err(PlatformError::new(
-                    ErrorCode::InstanceRegistryInvalid,
-                    "failed to read control status response",
-                ));
             }
         }
+        if body.trim().is_empty() {
+            return Ok(None);
+        }
+        let response: ControlResponse = serde_json::from_str(body.lines().next().unwrap_or(""))
+            .map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::InstanceRegistryInvalid,
+                    "control status response is not valid JSON",
+                )
+            })?;
+        if !response.ok {
+            return Ok(None);
+        }
+        Ok(response.descriptor)
     }
-    if body.trim().is_empty() {
-        return Ok(None);
-    }
-    let response: ControlResponse = serde_json::from_str(body.lines().next().unwrap_or(""))
-        .map_err(|_| {
+    #[cfg(windows)]
+    {
+        let Some(descriptor) = read_descriptor(runtime_dir)? else {
+            return Ok(None);
+        };
+        let pipe_name = pipe_name_for_runtime_dir(
+            runtime_dir,
+            descriptor.service_scope,
+            &descriptor.instance_id,
+        )?;
+        let Ok(bytes) = pipe_round_trip(&pipe_name, &serde_json::json!({"op":"status"})) else {
+            return Ok(None);
+        };
+        let response: ControlResponse = serde_json::from_slice(&bytes).map_err(|_| {
             PlatformError::new(
                 ErrorCode::InstanceRegistryInvalid,
                 "control status response is not valid JSON",
             )
         })?;
-    if !response.ok {
-        return Ok(None);
+        if !response.ok {
+            return Ok(None);
+        }
+        Ok(response.descriptor)
     }
-    Ok(response.descriptor)
 }
 
-/// Request graceful shutdown through the control socket.
+/// Request graceful shutdown through the control endpoint.
 pub fn request_shutdown(runtime_dir: &Path) -> Result<(), PlatformError> {
-    let socket = control_socket_path(runtime_dir)?;
-    let mut stream = UnixStream::connect(&socket).map_err(|_| {
-        PlatformError::new(
-            ErrorCode::InstanceNotFound,
-            "instance control socket is not available",
-        )
-    })?;
-    writeln!(stream, "{}", serde_json::json!({"op":"shutdown"})).map_err(|_| {
-        PlatformError::new(
-            ErrorCode::InstanceRegistryInvalid,
-            "failed to write control shutdown request",
-        )
-    })?;
-    Ok(())
+    #[cfg(unix)]
+    {
+        let socket = control_socket_path(runtime_dir)?;
+        let mut stream = UnixStream::connect(&socket).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::InstanceNotFound,
+                "instance control socket is not available",
+            )
+        })?;
+        writeln!(stream, "{}", serde_json::json!({"op":"shutdown"})).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::InstanceRegistryInvalid,
+                "failed to write control shutdown request",
+            )
+        })?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let descriptor = read_descriptor(runtime_dir)?.ok_or_else(|| {
+            PlatformError::new(
+                ErrorCode::InstanceNotFound,
+                "instance control pipe is not available",
+            )
+        })?;
+        let pipe_name = pipe_name_for_runtime_dir(
+            runtime_dir,
+            descriptor.service_scope,
+            &descriptor.instance_id,
+        )?;
+        let _ = pipe_round_trip(&pipe_name, &serde_json::json!({"op":"shutdown"}))?;
+        Ok(())
+    }
 }
 
 /// Issue a one-time Dashboard login code through the control socket.
@@ -455,51 +607,174 @@ fn control_round_trip(
     runtime_dir: &Path,
     request: &serde_json::Value,
 ) -> Result<ControlResponse, PlatformError> {
-    let socket = control_socket_path(runtime_dir)?;
-    let mut stream = UnixStream::connect(&socket).map_err(|_| {
-        PlatformError::new(
-            ErrorCode::InstanceNotFound,
-            "instance control socket is not available",
-        )
-    })?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
-    writeln!(stream, "{request}").map_err(|_| {
-        PlatformError::new(
-            ErrorCode::InstanceRegistryInvalid,
-            "failed to write control request",
-        )
-    })?;
-    let mut body = String::new();
-    let mut byte = [0u8; 1];
-    loop {
-        match stream.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => {
-                body.push(byte[0] as char);
-                if byte[0] == b'\n' {
-                    break;
+    #[cfg(unix)]
+    {
+        let socket = control_socket_path(runtime_dir)?;
+        let mut stream = UnixStream::connect(&socket).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::InstanceNotFound,
+                "instance control socket is not available",
+            )
+        })?;
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
+        writeln!(stream, "{request}").map_err(|_| {
+            PlatformError::new(
+                ErrorCode::InstanceRegistryInvalid,
+                "failed to write control request",
+            )
+        })?;
+        let mut body = String::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    body.push(byte[0] as char);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    if body.len() > 64 * 1024 {
+                        break;
+                    }
                 }
-                if body.len() > 64 * 1024 {
-                    break;
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == std::io::ErrorKind::TimedOut => break,
+                Err(_) => {
+                    return Err(PlatformError::new(
+                        ErrorCode::InstanceRegistryInvalid,
+                        "failed to read control response",
+                    ));
                 }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => break,
-            Err(_) => {
-                return Err(PlatformError::new(
-                    ErrorCode::InstanceRegistryInvalid,
-                    "failed to read control response",
-                ));
             }
         }
+        serde_json::from_str(body.lines().next().unwrap_or("")).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::InstanceRegistryInvalid,
+                "control response is not valid JSON",
+            )
+        })
     }
-    serde_json::from_str(body.lines().next().unwrap_or("")).map_err(|_| {
+    #[cfg(windows)]
+    {
+        let descriptor = read_descriptor(runtime_dir)?.ok_or_else(|| {
+            PlatformError::new(
+                ErrorCode::InstanceNotFound,
+                "instance control pipe is not available",
+            )
+        })?;
+        let pipe_name = pipe_name_for_runtime_dir(
+            runtime_dir,
+            descriptor.service_scope,
+            &descriptor.instance_id,
+        )?;
+        let bytes = pipe_round_trip(&pipe_name, request)?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::InstanceRegistryInvalid,
+                "control response is not valid JSON",
+            )
+        })
+    }
+}
+
+#[cfg(windows)]
+fn pipe_round_trip(pipe_name: &str, request: &serde_json::Value) -> Result<Vec<u8>, PlatformError> {
+    let pipe_name = pipe_name.to_owned();
+    let payload = serde_json::to_vec(request).map_err(|_| {
         PlatformError::new(
             ErrorCode::InstanceRegistryInvalid,
-            "control response is not valid JSON",
+            "failed to encode control request",
         )
+    })?;
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::InstanceRegistryInvalid,
+                    "failed to create control IPC runtime",
+                )
+            })?;
+        rt.block_on(async move {
+            let stream =
+                open_compute_host::LocalPipeClient::connect(&pipe_name, Duration::from_secs(2))
+                    .await
+                    .map_err(|_| {
+                        PlatformError::new(
+                            ErrorCode::InstanceNotFound,
+                            "instance control pipe is not available",
+                        )
+                    })?;
+            open_compute_host::client_exchange_line(
+                stream,
+                &payload,
+                64 * 1024,
+                Duration::from_secs(2),
+            )
+            .await
+            .map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::InstanceRegistryInvalid,
+                    "failed to exchange control request",
+                )
+            })
+        })
     })
+    .join()
+    .map_err(|_| {
+        PlatformError::new(
+            ErrorCode::InstanceRegistryInvalid,
+            "control IPC thread failed",
+        )
+    })?
+}
+
+#[cfg(windows)]
+fn pipe_name_for_runtime_dir(
+    runtime_dir: &Path,
+    scope: ServiceScope,
+    instance_id: &str,
+) -> Result<String, PlatformError> {
+    let scope_key = if scope == ServiceScope::System
+        && open_compute_host::system_data_root()
+            .ok()
+            .is_some_and(|sys| same_path(&sys.join("run").join(instance_id), runtime_dir))
+    {
+        "system".to_owned()
+    } else if scope == ServiceScope::User
+        && open_compute_host::user_data_root()
+            .ok()
+            .is_some_and(|usr| same_path(&usr.join("run").join(instance_id), runtime_dir))
+    {
+        let sid = open_compute_host::current_user_sid().map_err(|_| {
+            PlatformError::new(
+                ErrorCode::InstanceRegistryInvalid,
+                "failed to resolve current Windows user SID",
+            )
+        })?;
+        format!("user-{sid}")
+    } else {
+        let hash = blake3::hash(runtime_dir.to_string_lossy().as_bytes()).to_hex();
+        format!("test-{}", &hash[..16])
+    };
+    open_compute_host::build_pipe_name(&scope_key, &format!("instance-{instance_id}")).map_err(
+        |_| {
+            PlatformError::new(
+                ErrorCode::InstanceRegistryInvalid,
+                "instance control pipe name is invalid",
+            )
+        },
+    )
+}
+
+#[cfg(windows)]
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
 }
 
 /// Build a descriptor from known startup identity fields.
@@ -569,10 +844,12 @@ fn ensure_runtime_root(path: &Path) -> Result<(), PlatformError> {
 }
 
 /// Return whether an absolute filesystem Unix socket path fits every supported host.
+#[cfg(unix)]
 pub(crate) fn unix_socket_path_is_valid(path: &Path) -> bool {
     path.is_absolute() && path.as_os_str().as_encoded_bytes().len() <= 103
 }
 
+#[cfg(unix)]
 fn control_socket_path(runtime_dir: &Path) -> Result<PathBuf, PlatformError> {
     let path = runtime_dir.join("control.sock");
     if unix_socket_path_is_valid(&path) {
@@ -585,6 +862,7 @@ fn control_socket_path(runtime_dir: &Path) -> Result<PathBuf, PlatformError> {
     }
 }
 
+#[cfg(unix)]
 fn authorize_peer(stream: &UnixStream) -> Result<(), PlatformError> {
     let peer_uid = peer_uid(stream).map_err(|_| {
         PlatformError::new(
@@ -614,5 +892,5 @@ fn peer_uid(stream: &UnixStream) -> Result<u32, nix::errno::Errno> {
         .map(|credentials| credentials.uid())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

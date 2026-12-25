@@ -60,3 +60,13 @@ ocd instance remove staging
 实例范围命令接受 `--instance <id-or-name>` 或精确的 `--config <path>`。两者均未提供时，只会选择作用域内唯一的已登记实例；零个或多个实例必须显式选择。`ocd start`、`stop`、`restart`、`status`、`logs` 等 daemon 命令作用于整个所选作用域。
 
 继续阅读[架构与职责边界](/zh/docs/ocd/architecture/)、[配置](/zh/docs/ocd/configuration/)、[Dashboard](/zh/docs/ocd/dashboard/)和 [CLI 指南](/zh/docs/cli/)。
+
+## 独立 Portable 实例
+
+如需在不写入 `ocd.toml`、不安装 OS 服务的前提下运行单个隔离前台实例：
+
+```sh
+ocd portable --data-dir /absolute/path/to/compute --listen 127.0.0.1:0 --lifetime-stdin
+```
+
+Portable 模式仅监听回环地址（`127.0.0.1:<port>` 或 `[::1]:<port>`），在 stdout 输出一行 JSON `ready` 事件（`v`、`event`、`instanceId`、`apiBaseUrl`、`origin`），每次启动轮换 `<root>/run/keys/deployer.token`（退出时删除），并将 `portable.json`、`compute.toml`、`data/`、`extensions/`、`cache/`、`run/` 与 `tmp/` 保存在私有根目录内。完整合同见 [CLI Portable 独立模式](/zh/docs/cli/#portable-独立模式)。

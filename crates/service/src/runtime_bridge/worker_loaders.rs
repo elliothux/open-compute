@@ -28,7 +28,7 @@ impl WorkerdTransport {
                     .map_err(|_| runtime_unavailable())?;
                 let response = match tokio::time::timeout(
                     RESPONSE_HEADER_TIMEOUT,
-                    self.request(&endpoint.socket_path, request),
+                    self.request_endpoint(&endpoint.ingress, request),
                 )
                 .await
                 {
@@ -77,6 +77,6 @@ impl WorkerdTransport {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "worker_loader_tests.rs"]
 mod tests;

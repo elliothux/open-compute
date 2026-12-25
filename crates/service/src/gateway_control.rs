@@ -4,11 +4,14 @@ use open_compute_core::{DaemonGatewayConfig, ErrorCode, PlatformError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::fs;
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
+#[cfg(unix)]
 use std::time::Duration;
 
 const MAX_ADMIN_RESPONSE: u64 = 8 * 1024 * 1024;
@@ -310,6 +313,7 @@ pub(crate) fn confirmed_snapshot(
     Some(snapshot)
 }
 
+#[cfg(unix)]
 fn admin_request(
     socket: &Path,
     method: &str,
@@ -345,6 +349,76 @@ fn admin_request(
             return Err(control_error("managed Caddy response exceeded its bound"));
         }
     }
+    parse_admin_response(&response)
+}
+
+#[cfg(windows)]
+fn admin_request(
+    pipe: &Path,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<Vec<u8>, PlatformError> {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let raw = pipe.to_string_lossy();
+    let pipe_name = raw.strip_prefix("npipe/").unwrap_or(&raw).to_owned();
+    open_compute_host::validate_pipe_name(&pipe_name)
+        .map_err(|_| control_error("managed Caddy admin pipe name is invalid"))?;
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(body);
+    let response = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| control_error("failed to create Caddy admin IPC runtime"))?;
+        rt.block_on(async move {
+            let mut stream =
+                open_compute_host::LocalPipeClient::connect(&pipe_name, Duration::from_secs(5))
+                    .await
+                    .map_err(|_| control_error("managed Caddy admin pipe is unavailable"))?;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                stream
+                    .write_all(&request)
+                    .await
+                    .map_err(|_| control_error("failed to write managed Caddy request"))?;
+                stream
+                    .flush()
+                    .await
+                    .map_err(|_| control_error("failed to flush managed Caddy request"))?;
+                let mut response = Vec::new();
+                let mut chunk = [0_u8; 8192];
+                loop {
+                    let read = stream
+                        .read(&mut chunk)
+                        .await
+                        .map_err(|_| control_error("failed to read managed Caddy response"))?;
+                    if read == 0 {
+                        break;
+                    }
+                    response.extend_from_slice(&chunk[..read]);
+                    if response.len() as u64 > MAX_ADMIN_RESPONSE {
+                        return Err(control_error("managed Caddy response exceeded its bound"));
+                    }
+                }
+                Ok::<Vec<u8>, PlatformError>(response)
+            })
+            .await
+            .map_err(|_| control_error("managed Caddy admin request timed out"))?
+        })
+    })
+    .join()
+    .map_err(|_| control_error("managed Caddy admin IPC thread failed"))??;
+    parse_admin_response(&response)
+}
+
+fn parse_admin_response(response: &[u8]) -> Result<Vec<u8>, PlatformError> {
     let split = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -431,7 +505,7 @@ fn control_error(message: &'static str) -> PlatformError {
     PlatformError::new(ErrorCode::RuntimeInvalid, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use open_compute_core::PublicGatewayConfig;

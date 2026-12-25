@@ -4,9 +4,11 @@ use crate::ai_search_coordinator::AiSearchTokenCounter;
 use open_compute_core::{
     AiConfig, ErrorCode, PlatformError, ResolvedEmbeddingModelContract, ResolvedTokenizerContract,
 };
+#[cfg(unix)]
 use rustix::fs::{Mode, OFlags};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap};
+#[cfg(unix)]
 use std::fs::File;
 use std::io::Read as _;
 use std::sync::Arc;
@@ -148,13 +150,19 @@ impl AiSearchTokenCounter for FrozenAiTokenizer {
 }
 
 fn read_artifact(path: &std::path::Path) -> Result<Vec<u8>, PlatformError> {
-    let fd = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )
-    .map_err(|_| unavailable())?;
-    let file = File::from(fd);
+    #[cfg(unix)]
+    let file = {
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|_| unavailable())?;
+        File::from(fd)
+    };
+    #[cfg(windows)]
+    let file = open_compute_host::open_regular_nofollow(path, false, false, false)
+        .map_err(|_| unavailable())?;
     let metadata = file.metadata().map_err(|_| unavailable())?;
     if !metadata.file_type().is_file()
         || metadata.len() == 0

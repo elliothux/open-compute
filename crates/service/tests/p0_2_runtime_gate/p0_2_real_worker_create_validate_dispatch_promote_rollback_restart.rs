@@ -7,7 +7,7 @@ pub(super) async fn run() {
     let root = repo_root();
     let lock = root.join("packages/runtime/workerd.lock.json");
     let assets = root.join("packages/runtime");
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = common::short_tempdir();
     let storage = Arc::new(
         PlatformStorage::bootstrap(&storage_config(&temp.path().join("data")), &SystemClock)
             .unwrap(),
@@ -27,17 +27,20 @@ pub(super) async fn run() {
         .await
         .expect("formal pinned runtime");
 
-    let source_listener =
-        bind_runtime_source(&storage.data_dir().runtime_dir().join("source.sock"))
-            .await
-            .unwrap();
+    let listeners = common::TestInternalListeners::bind(storage.data_dir().runtime_dir()).await;
+    let source_listener = listeners.source_listener;
+    let binding_listener = listeners.binding_listener;
+    let external_services = listeners.external_services;
+    #[cfg(unix)]
     let source_addr = source_listener.path().to_owned();
-
-    let binding_listener =
-        bind_binding_backend(&storage.data_dir().runtime_dir().join("binding.sock"))
-            .await
-            .unwrap();
+    #[cfg(unix)]
     let binding_addr = binding_listener.path().to_owned();
+    #[cfg(windows)]
+    let source_addr = PathBuf::from(source_listener.local_addr().to_string());
+    #[cfg(windows)]
+    let binding_addr = PathBuf::from(binding_listener.local_addr().to_string());
+    #[cfg(windows)]
+    let mtls = listeners.mtls;
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let mut binding_shutdown_rx = shutdown_tx.subscribe();
     let source_task = tokio::spawn({
@@ -101,6 +104,7 @@ pub(super) async fn run() {
             runtime.version_output(),
         )
         .unwrap();
+    #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
         WorkerdSupervisorOptions {
             runtime,
@@ -110,12 +114,23 @@ pub(super) async fn run() {
             jitter: Arc::new(OsJitter),
             lease_path: Some(storage.data_dir().runtime_dir().join("p0-2-gate.lease")),
         },
-        vec![
-            ExternalServiceAddress::unix("runtime-source", &source_addr).unwrap(),
-            ExternalServiceAddress::unix("binding-backend", &binding_addr).unwrap(),
-            ExternalServiceAddress::unix("observability-backend", &binding_addr).unwrap(),
-        ],
+        external_services,
         vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+    ));
+    #[cfg(windows)]
+    let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
+        WorkerdSupervisorOptions {
+            runtime,
+            compiler,
+            config: runtime_config(),
+            clock: Arc::new(SystemClock),
+            jitter: Arc::new(OsJitter),
+            lease_path: Some(storage.data_dir().runtime_dir().join("p0-2-gate.lease")),
+        },
+        external_services,
+        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
+        mtls,
     ));
     *supervisor_slot.lock().unwrap() = Some(supervisor.clone());
     supervisor.start();
@@ -477,117 +492,19 @@ pub(super) async fn run() {
         Some(b.id)
     );
 
-    let egress_fixture = egress_fixture_from_env();
-    if let Some(fixture) = egress_fixture.as_ref() {
-        run_tls_fixture(&workerd, &root, fixture).await;
-    }
-    let egress = deploy_egress(
+    verify_egress_and_postgres(
         &controller,
+        &storage,
+        &transport,
+        &supervisor,
         account,
         worker.id,
-        egress_fixture.as_ref(),
-        &[
-            source_addr,
-            binding_addr,
-            storage.data_dir().runtime_dir().join("ingress.sock"),
-        ],
+        &workerd,
+        &root,
+        source_addr,
+        binding_addr,
     )
     .await;
-    let response = dispatch(&storage, &transport, account, worker.id, &egress, None, "").await;
-    assert_eq!(
-        response.status,
-        200,
-        "egress response: {response:?}; diagnostics: {:?}",
-        supervisor.last_diagnostics()
-    );
-    let egress_result: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-    assert_eq!(egress_result["unreachable"], UNREACHABLE_TARGETS.len());
-    assert_eq!(
-        egress_result["unixDenied"], 6,
-        "tenant fetch and connect must reject every internal Unix socket: {egress_result}"
-    );
-    let allowed = egress_result["allowed"].as_array().unwrap();
-    assert_eq!(allowed.len(), egress_fixture.as_ref().map_or(0, |_| 5));
-    assert!(allowed.iter().all(|value| value == "fixture-ok"));
-    assert_eq!(
-        egress_result["ctxExports"]["ok"], true,
-        "ctx.exports connect: {}",
-        egress_result["ctxExports"]
-    );
-    assert_eq!(egress_result["ctxExports"]["bytes"], 96 * 1024);
-    assert_eq!(
-        egress_result["ctxExports"]["localAddress"],
-        "loopback.invalid:7000"
-    );
-    assert_eq!(
-        egress_result["ctxExports"]["remoteAddress"],
-        serde_json::Value::Null
-    );
-    assert!(
-        egress_result["ctxExports"]["chunks"]
-            .as_u64()
-            .is_some_and(|chunks| chunks > 1),
-        "ctx.exports socket echo must cross stream chunks: {}",
-        egress_result["ctxExports"]
-    );
-    if let Some(egress_fixture) = &egress_fixture {
-        assert_raw_tcp_fixture(&egress_result["rawTcp"], egress_fixture);
-        let event_message = QueueMessageId::generate();
-        let event_queue = transport
-            .dispatch_queue(
-                &dispatch_target(&storage, account, worker.id, &egress, None),
-                &QueueDispatchRequest {
-                    queue_name: "raw-tcp-event-source".to_owned(),
-                    messages: vec![QueueDispatchMessage {
-                        id: event_message.to_string(),
-                        timestamp_ms: 1_787_700_000_010,
-                        attempts: 1,
-                        content_type: QueueContentType::Text,
-                        body_base64: base64::engine::general_purpose::STANDARD.encode("socket"),
-                    }],
-                    metadata: Default::default(),
-                },
-                Duration::from_secs(10),
-            )
-            .await
-            .expect("Queue raw TCP event source");
-        assert_eq!(event_queue.outcome, "ok");
-        assert!(event_queue.ack_all);
-        let event_scheduled = transport
-            .dispatch_scheduled(
-                &dispatch_target(&storage, account, worker.id, &egress, None),
-                &ScheduledDispatchRequest {
-                    scheduled_time_ms: 1_787_700_060_000,
-                    cron: "3 * * * *".to_owned(),
-                    scheduled_handler: true,
-                    workflow_bindings: Vec::new(),
-                },
-                Duration::from_secs(10),
-            )
-            .await
-            .expect("scheduled raw TCP event source");
-        assert_eq!(event_scheduled.outcome, "ok");
-        assert!(event_scheduled.no_retry);
-    } else {
-        assert_eq!(egress_result["rawTcp"], serde_json::Value::Null);
-    }
-    let postgres_fixture = postgres::spawn().await;
-    let postgres = deploy_postgres(&controller, account, worker.id, postgres_fixture.address).await;
-    let postgres_response = dispatch(
-        &storage, &transport, account, worker.id, &postgres, None, "",
-    )
-    .await;
-    assert_eq!(
-        postgres_response.status,
-        200,
-        "PostgreSQL driver response: {postgres_response:?}; diagnostics: {:?}",
-        supervisor.last_diagnostics()
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&postgres_response.body).unwrap(),
-        serde_json::json!({ "committed": 41, "rolledBack": 42 })
-    );
-    postgres_fixture.finish().await;
     let node = deploy_node(&controller, account, worker.id).await;
     let node_response = dispatch(&storage, &transport, account, worker.id, &node, None, "").await;
     assert_eq!(node_response.status, 200);
@@ -831,4 +748,128 @@ pub(super) async fn run() {
     source_task.await.unwrap().unwrap();
     binding_task.await.unwrap().unwrap();
     assert!(supervisor.snapshot().pid.is_none());
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_egress_and_postgres(
+    controller: &VersionController<'_>,
+    storage: &Arc<PlatformStorage>,
+    transport: &WorkerdTransport,
+    supervisor: &WorkerdSupervisor,
+    account: open_compute_core::InstanceId,
+    worker_id: open_compute_core::WorkerId,
+    workerd: &Path,
+    root: &Path,
+    source_addr: PathBuf,
+    binding_addr: PathBuf,
+) {
+    let egress_fixture = egress_fixture_from_env();
+    if let Some(fixture) = egress_fixture.as_ref() {
+        run_tls_fixture(workerd, root, fixture).await;
+    }
+    let egress = deploy_egress(
+        controller,
+        account,
+        worker_id,
+        egress_fixture.as_ref(),
+        &[
+            source_addr,
+            binding_addr,
+            storage.data_dir().runtime_dir().join("ingress.sock"),
+        ],
+    )
+    .await;
+    let response = dispatch(storage, transport, account, worker_id, &egress, None, "").await;
+    assert_eq!(
+        response.status,
+        200,
+        "egress response: {response:?}; diagnostics: {:?}",
+        supervisor.last_diagnostics()
+    );
+    let egress_result: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(egress_result["unreachable"], UNREACHABLE_TARGETS.len());
+    assert_eq!(
+        egress_result["unixDenied"], 6,
+        "tenant fetch and connect must reject every internal Unix socket: {egress_result}"
+    );
+    let allowed = egress_result["allowed"].as_array().unwrap();
+    assert_eq!(allowed.len(), egress_fixture.as_ref().map_or(0, |_| 5));
+    assert!(allowed.iter().all(|value| value == "fixture-ok"));
+    assert_eq!(
+        egress_result["ctxExports"]["ok"], true,
+        "ctx.exports connect: {}",
+        egress_result["ctxExports"]
+    );
+    assert_eq!(egress_result["ctxExports"]["bytes"], 96 * 1024);
+    assert_eq!(
+        egress_result["ctxExports"]["localAddress"],
+        "loopback.invalid:7000"
+    );
+    assert_eq!(
+        egress_result["ctxExports"]["remoteAddress"],
+        serde_json::Value::Null
+    );
+    assert!(
+        egress_result["ctxExports"]["chunks"]
+            .as_u64()
+            .is_some_and(|chunks| chunks > 1),
+        "ctx.exports socket echo must cross stream chunks: {}",
+        egress_result["ctxExports"]
+    );
+    if let Some(egress_fixture) = &egress_fixture {
+        assert_raw_tcp_fixture(&egress_result["rawTcp"], egress_fixture);
+        let event_message = QueueMessageId::generate();
+        let event_queue = transport
+            .dispatch_queue(
+                &dispatch_target(storage, account, worker_id, &egress, None),
+                &QueueDispatchRequest {
+                    queue_name: "raw-tcp-event-source".to_owned(),
+                    messages: vec![QueueDispatchMessage {
+                        id: event_message.to_string(),
+                        timestamp_ms: 1_787_700_000_010,
+                        attempts: 1,
+                        content_type: QueueContentType::Text,
+                        body_base64: base64::engine::general_purpose::STANDARD.encode("socket"),
+                    }],
+                    metadata: Default::default(),
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("Queue raw TCP event source");
+        assert_eq!(event_queue.outcome, "ok");
+        assert!(event_queue.ack_all);
+        let event_scheduled = transport
+            .dispatch_scheduled(
+                &dispatch_target(storage, account, worker_id, &egress, None),
+                &ScheduledDispatchRequest {
+                    scheduled_time_ms: 1_787_700_060_000,
+                    cron: "3 * * * *".to_owned(),
+                    scheduled_handler: true,
+                    workflow_bindings: Vec::new(),
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("scheduled raw TCP event source");
+        assert_eq!(event_scheduled.outcome, "ok");
+        assert!(event_scheduled.no_retry);
+    } else {
+        assert_eq!(egress_result["rawTcp"], serde_json::Value::Null);
+    }
+    let postgres_fixture = postgres::spawn().await;
+    let postgres = deploy_postgres(controller, account, worker_id, postgres_fixture.address).await;
+    let postgres_response =
+        dispatch(storage, transport, account, worker_id, &postgres, None, "").await;
+    assert_eq!(
+        postgres_response.status,
+        200,
+        "PostgreSQL driver response: {postgres_response:?}; diagnostics: {:?}",
+        supervisor.last_diagnostics()
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&postgres_response.body).unwrap(),
+        serde_json::json!({ "committed": 41, "rolledBack": 42 })
+    );
+    postgres_fixture.finish().await;
 }

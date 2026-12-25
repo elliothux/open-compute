@@ -19,7 +19,7 @@ use std::time::Duration;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_d1_schema_migrations_preserve_rows_across_daemon_restart() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = crate::common::short_tempdir();
     let root = temp.path();
     let mock = MockS3::spawn("open-compute").await;
     let (public, admin) = platform_process::distinct_addresses();

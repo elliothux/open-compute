@@ -1,6 +1,9 @@
 //! P0.1 process-level Gate: one fresh-process scenario against the
 //! real `ocd` binary, pinned stock workerd, and a local `SigV4` S3 server.
 
+#[path = "../common/mod.rs"]
+mod common;
+
 use bytes::Bytes;
 use futures::stream;
 use open_compute_artifacts::{
@@ -12,13 +15,11 @@ use open_compute_runtime::{RuntimeLock, load_runtime_lock, recover_orphan_for_te
 use open_compute_service::config_load::load_platform_config;
 use open_compute_service::instance_registry::{InstanceRegistry, ServiceScope};
 use open_compute_storage::PlatformStorage;
-use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -85,6 +86,13 @@ mod round_drop_recovers_orphan_without_platform_handle;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn round_drop_recovers_orphan_without_platform_handle() {
     round_drop_recovers_orphan_without_platform_handle::run().await;
+}
+
+mod portable_daemon_isolation;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn portable_daemon_isolation() {
+    portable_daemon_isolation::run().await;
 }
 
 mod round_flow;

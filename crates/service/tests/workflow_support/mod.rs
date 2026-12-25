@@ -1,5 +1,8 @@
 //! Shared real-runtime fixture for Workflow Gates; all scenario data stays here.
 
+#[path = "../common/mod.rs"]
+mod common;
+
 use base64::Engine as _;
 use open_compute_artifacts::{
     ArtifactCache, ArtifactStore, MapEnv, MockS3, ObjectBackend, resolve_s3_credentials_with,
@@ -8,12 +11,11 @@ use open_compute_core::clock::SystemClock;
 use open_compute_core::config::{CacheConfig, DataConfig, PlatformConfig, RuntimeConfig};
 use open_compute_core::{Redactor, RequestId, StartupId};
 use open_compute_runtime::{
-    DirectoryServicePath, ExternalServiceAddress, OsJitter, PlatformReleaseMeta,
-    StaticConfigCompiler, SupervisorState, WorkerdSupervisor, WorkerdSupervisorOptions,
-    verify_runtime_binary,
+    DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
+    WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
 };
 use open_compute_service::runtime_bridge::{
-    DispatchTarget, WorkerdTransport, bind_runtime_source, serve_runtime_source,
+    DispatchTarget, WorkerdTransport, serve_runtime_source,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::worker_repository::WorkerRepository;
@@ -146,7 +148,7 @@ pub(crate) struct Harness {
     pub transport: WorkerdTransport,
     pub supervisor: Arc<WorkerdSupervisor>,
 
-    pub binding_listener: Option<open_compute_service::http::PrivateUnixListener>,
+    pub binding_listener: Option<open_compute_service::http::InternalListener>,
     pub shutdown: tokio::sync::watch::Sender<bool>,
     source_task: Option<tokio::task::JoinHandle<Result<(), open_compute_core::PlatformError>>>,
     // The hard-Gate binary only needs ownership to keep S3 alive; restore/process Gates reuse it.
@@ -157,6 +159,28 @@ pub(crate) struct Harness {
     pub(crate) mock: Arc<MockS3>,
     pub(crate) temp: Option<tempfile::TempDir>,
     _sockets: tempfile::TempDir,
+    // Placed last so failed-run diagnostics and directory moves run only after
+    // storage, cache, supervisor, and task handles inside `temp` have dropped.
+    _failed_temp: Option<FailedTemp>,
+}
+
+struct FailedTemp {
+    path: PathBuf,
+    diagnostics: String,
+}
+
+impl Drop for FailedTemp {
+    fn drop(&mut self) {
+        let Some(parent) = self.path.parent() else {
+            return;
+        };
+        let failed = parent.join("failed");
+        let _ = std::fs::create_dir_all(&failed);
+        let _ = std::fs::write(self.path.join("diagnostics.txt"), &self.diagnostics);
+        if let Some(name) = self.path.file_name() {
+            let _ = std::fs::rename(&self.path, failed.join(name));
+        }
+    }
 }
 
 impl Harness {
@@ -184,8 +208,8 @@ impl Harness {
         let config = PlatformConfig::from_toml_str(&format!(
             r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = "{data_path}"
+master_key_file = "{data_path}/keys/master.key"
 
 [storage]
 backend = "s3"
@@ -201,7 +225,8 @@ retry_backoff_ms = 10
 connect_timeout_ms = 500
 request_timeout_ms = 3000
 "#,
-            mock.endpoint
+            mock.endpoint,
+            data_path = common::DUMMY_DATA_PATH
         ))
         .unwrap()
         .object_storage
@@ -243,16 +268,13 @@ request_timeout_ms = 3000
                 .unwrap();
 
         // Socket names must stay short even when retained database evidence has a long path.
-        let sockets = tempfile::tempdir_in("/tmp").unwrap();
-        let source_listener = bind_runtime_source(&sockets.path().join("source.sock"))
-            .await
-            .unwrap();
-        let source_addr = source_listener.path().to_owned();
-
-        let binding_listener = bind_runtime_source(&sockets.path().join("binding.sock"))
-            .await
-            .unwrap();
-        let binding_addr = binding_listener.path().to_owned();
+        let sockets = common::short_tempdir();
+        let listeners = common::TestInternalListeners::bind(sockets.path()).await;
+        let source_listener = listeners.source_listener;
+        let binding_listener = listeners.binding_listener;
+        let external_services = listeners.external_services;
+        #[cfg(windows)]
+        let mtls = listeners.mtls;
         let (shutdown, mut receiver) = tokio::sync::watch::channel(false);
         let cache = Arc::new(
             ArtifactCache::open(
@@ -306,6 +328,7 @@ request_timeout_ms = 3000
                 runtime.version_output(),
             )
             .unwrap();
+        #[cfg(unix)]
         let supervisor = Arc::new(WorkerdSupervisor::new(
             WorkerdSupervisorOptions {
                 runtime,
@@ -324,12 +347,32 @@ request_timeout_ms = 3000
                 jitter: Arc::new(OsJitter),
                 lease_path: Some(storage.data_dir().runtime_dir().join("workflow.lease")),
             },
-            vec![
-                ExternalServiceAddress::unix("runtime-source", &source_addr).unwrap(),
-                ExternalServiceAddress::unix("binding-backend", &binding_addr).unwrap(),
-                ExternalServiceAddress::unix("observability-backend", &binding_addr).unwrap(),
-            ],
+            external_services,
             vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        ));
+        #[cfg(windows)]
+        let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
+            WorkerdSupervisorOptions {
+                runtime,
+                compiler,
+                config: RuntimeConfig {
+                    startup_timeout_ms: 20000,
+                    shutdown_grace_ms: 500,
+                    drain_timeout_ms: 100,
+                    kill_timeout_ms: 500,
+                    restart_budget: 5,
+                    restart_window_ms: 60000,
+                    restart_backoff_initial_ms: 10,
+                    restart_backoff_max_ms: 100,
+                },
+                clock: Arc::new(SystemClock),
+                jitter: Arc::new(OsJitter),
+                lease_path: Some(storage.data_dir().runtime_dir().join("workflow.lease")),
+            },
+            external_services,
+            vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+            Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
+            mtls,
         ));
         *supervisor_slot.lock().unwrap() = Some(supervisor.clone());
         supervisor.start();
@@ -347,6 +390,7 @@ request_timeout_ms = 3000
             mock,
             temp: Some(temp),
             _sockets: sockets,
+            _failed_temp: None,
         }
     }
 
@@ -460,48 +504,52 @@ request_timeout_ms = 3000
             task.await.unwrap().unwrap();
         }
     }
-
-    pub(crate) async fn stop(mut self) {
-        self.quiesce().await;
-    }
 }
 
 impl Drop for Harness {
     fn drop(&mut self) {
         let mut cleanup_failed = false;
+        let _ = self.shutdown.send(true);
         if let Some(source_task) = self.source_task.take() {
             // Keep the multi-thread test runtime alive until its process owner has reaped
             // the child. Moving the data directory first would strand its lease path.
-            let runtime = tokio::runtime::Handle::current();
-            let supervisor = self.supervisor.clone();
-            let shutdown = self.shutdown.clone();
-            let cleanup = std::thread::spawn(move || {
-                runtime.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(10), async move {
-                        supervisor.shutdown().await;
-                        let _ = shutdown.send(true);
-                        source_task.await
+            let runtime = tokio::runtime::Handle::try_current().ok();
+            if let Some(runtime) = runtime {
+                let supervisor = self.supervisor.clone();
+                let shutdown = self.shutdown.clone();
+                let abort = source_task.abort_handle();
+                let cleanup = std::thread::spawn(move || {
+                    runtime.block_on(async {
+                        let result = tokio::time::timeout(Duration::from_secs(10), async move {
+                            supervisor.shutdown().await;
+                            let _ = shutdown.send(true);
+                            source_task.await
+                        })
+                        .await;
+                        if result.is_err() {
+                            abort.abort();
+                        }
+                        result
                     })
-                    .await
                 })
-            })
-            .join();
-            if !matches!(cleanup, Ok(Ok(Ok(Ok(()))))) {
+                .join();
+                if !matches!(cleanup, Ok(Ok(Ok(Ok(()))))) {
+                    cleanup_failed = true;
+                    eprintln!("Workflow Gate process cleanup did not complete; lease retained");
+                }
+            } else {
+                source_task.abort();
                 cleanup_failed = true;
-                eprintln!("Workflow Gate process cleanup did not complete; lease retained");
+                eprintln!("Workflow Gate runtime unavailable during drop; lease retained");
             }
         }
         if (std::thread::panicking() || cleanup_failed)
             && let Some(temp) = self.temp.take()
         {
-            let path = temp.keep();
-            let failed = path.parent().unwrap().join("failed");
-            let _ = std::fs::create_dir_all(&failed);
-            let _ = std::fs::write(
-                path.join("diagnostics.txt"),
-                format!("{:?}", self.supervisor.last_diagnostics()),
-            );
-            let _ = std::fs::rename(&path, failed.join(path.file_name().unwrap()));
+            self._failed_temp = Some(FailedTemp {
+                path: temp.keep(),
+                diagnostics: format!("{:?}", self.supervisor.last_diagnostics()),
+            });
         }
         assert!(
             !cleanup_failed || std::thread::panicking(),

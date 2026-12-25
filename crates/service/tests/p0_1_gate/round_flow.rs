@@ -63,20 +63,26 @@ pub(super) async fn run_round(n: u32, s3: &MockS3, _lock: &RuntimeLock) {
 
     wait_path(&round.data.join("runtime/child.lease"), 10);
     let workerd_pid = leased_workerd_pid(&round.data, pid as i32);
-    assert!(
-        listen_ports(workerd_pid).is_empty(),
-        "workerd must not expose internal TCP listeners"
-    );
-    let socket = round
-        ._dir
-        .path()
-        .join("home/test-ocd/user/run")
-        .join(instance_id(&round.data))
-        .join("ingress.sock");
-    assert!(
-        probe_workerd(&socket),
-        "credential-free Unix readiness must succeed"
-    );
+    #[cfg(unix)]
+    let socket = {
+        assert!(
+            listen_ports(workerd_pid).is_empty(),
+            "workerd must not expose internal TCP listeners"
+        );
+        let socket = round
+            ._dir
+            .path()
+            .join("home/test-ocd/user/run")
+            .join(instance_id(&round.data))
+            .join("ingress.sock");
+        assert!(
+            probe_workerd(&socket),
+            "credential-free Unix readiness must succeed"
+        );
+        socket
+    };
+    #[cfg(windows)]
+    assert_workerd_loopback_mtls_only(workerd_pid);
     note_tree(&mut round, pid as i32);
     if let Some(p) = public_port {
         round.tracked_ports.push(p);
@@ -128,7 +134,7 @@ pub(super) async fn run_round(n: u32, s3: &MockS3, _lock: &RuntimeLock) {
         .into_iter()
         .find(|&p| p != platform_pid)
         .expect("workerd");
-    let _ = kill_process(Pid::from_raw(wpid).unwrap(), Signal::KILL);
+    signal_kill(wpid);
     let crash_deadline = Instant::now() + Duration::from_secs(15);
     let mut saw_runtime_unready = false;
     while Instant::now() < crash_deadline {
@@ -161,8 +167,13 @@ pub(super) async fn run_round(n: u32, s3: &MockS3, _lock: &RuntimeLock) {
         .find(|&p| p != platform_pid)
         .expect("restarted workerd");
     assert_ne!(new_wpid, wpid, "restart must use a new PID");
-    assert!(listen_ports(new_wpid).is_empty());
-    assert!(probe_workerd(&socket));
+    #[cfg(unix)]
+    {
+        assert!(listen_ports(new_wpid).is_empty());
+        assert!(probe_workerd(&socket));
+    }
+    #[cfg(windows)]
+    assert_workerd_loopback_mtls_only(new_wpid);
 
     rapid_crash_budget(&mut round, bin, &env_id, &env_secret);
     term_ignore_kill_deadline(&mut round, bin, &env_id, &env_secret);
@@ -173,4 +184,24 @@ pub(super) async fn run_round(n: u32, s3: &MockS3, _lock: &RuntimeLock) {
     assert_no_leaks(&round, s3);
     round.ok = true;
     eprintln!("P0.1 gate scenario {n} core and crash assertions complete");
+}
+
+#[cfg(windows)]
+fn assert_workerd_loopback_mtls_only(workerd_pid: i32) {
+    let addrs = listen_addrs(workerd_pid);
+    assert!(
+        !addrs.is_empty(),
+        "Windows workerd must bind a loopback mTLS ingress listener"
+    );
+    for (host, port) in &addrs {
+        assert!(
+            is_loopback_host(host),
+            "workerd exposed non-loopback TCP listener {host}:{port}"
+        );
+        let status = http_status_addr(host, *port, "/internal/ready");
+        assert!(
+            !matches!(status, Some(200 | 204)),
+            "unauthenticated plain HTTP probe succeeded with {status:?} on {host}:{port}"
+        );
+    }
 }

@@ -119,12 +119,13 @@ mod tests {
     use crate::PlatformStorage;
     use open_compute_core::{DataConfig, SystemClock};
     use std::fs;
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
     #[test]
     fn cleanup_removes_only_old_canonical_flat_snapshot_staging() {
         let temp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(temp.path()).unwrap().join("data");
+        let root = crate::fs::canonicalize_local(temp.path())
+            .unwrap()
+            .join("data");
         let config = DataConfig {
             path: root.clone(),
             master_key_file: root.join("keys/master.key"),
@@ -138,14 +139,9 @@ mod tests {
         let snapshot = uuid::Uuid::now_v7().hyphenated().to_string();
         let owned = backup_root.join(format!("platform-{snapshot}"));
         fs::create_dir(&owned).unwrap();
-        fs::set_permissions(&owned, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::fs::chmod(&owned, 0o700).unwrap();
         let file = owned.join("000000.bin");
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&file)
-            .unwrap();
+        drop(open_compute_host::open_regular_nofollow(&file, true, true, true).unwrap());
         fs::write(&file, b"owned").unwrap();
         let unknown = backup_root.join("operator-retained");
         fs::create_dir(&unknown).unwrap();
@@ -161,7 +157,9 @@ mod tests {
     #[test]
     fn cleanup_refuses_symlink_or_noncanonical_content_in_owned_layout() {
         let temp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(temp.path()).unwrap().join("data");
+        let root = crate::fs::canonicalize_local(temp.path())
+            .unwrap()
+            .join("data");
         let config = DataConfig {
             path: root.clone(),
             master_key_file: root.join("keys/master.key"),
@@ -177,8 +175,8 @@ mod tests {
             .backup_staging_dir()
             .join(format!("platform-{snapshot}"));
         fs::create_dir(&owned).unwrap();
-        fs::set_permissions(&owned, fs::Permissions::from_mode(0o700)).unwrap();
-        std::os::unix::fs::symlink(temp.path(), owned.join("000000.bin")).unwrap();
+        crate::fs::chmod(&owned, 0o700).unwrap();
+        crate::fs::create_dir_link_for_test(temp.path(), &owned.join("000000.bin"));
 
         assert_eq!(
             cleanup_stale_snapshot_staging(storage.data_dir(), SystemTime::now())

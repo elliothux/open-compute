@@ -1,14 +1,20 @@
 //! Explicit, fail-closed removal of registered local instance state.
 
-use crate::config_load::{lexical_absolute, load_platform_config_from};
+use crate::config_load::load_platform_config_from;
+use crate::instance_ops::{
+    read_daemon_registrations, resolve_exact_config_path, stale_unregister_command,
+    write_missing_data_diagnosis,
+};
 use crate::instance_registry::{
-    InstanceRecord, InstanceRegistry, RegisteredObjectAuthority, ServiceScope,
+    InstanceRecord, InstanceRegistry, RegisteredEntryInspection, RegisteredObjectAuthority,
+    ServiceScope, path_has_prefix, paths_overlap, validate_unique_records,
 };
 use crate::service_manager::ServiceManager;
 use open_compute_core::{ErrorCode, InstanceSelector, PlatformError};
 use open_compute_storage::lock::InspectLock;
 use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -32,7 +38,7 @@ pub(crate) fn run_selected_purge(
     dry_run: bool,
     out: &mut impl Write,
 ) -> Result<(), PlatformError> {
-    let record = select_record(config, instance, startup_cwd, registry, scope)?;
+    let record = select_record(config, instance, startup_cwd, registry, scope, out)?;
     purge_records(&[record], registry, manager, yes, dry_run, out)
 }
 
@@ -94,6 +100,20 @@ pub(crate) fn purge_records(
         return Ok(());
     }
     let _guards = offline_guards(&plans, registry, manager)?;
+    let verified = build_plans(records, registry, true)?;
+    let unchanged = plans.len() == verified.len()
+        && plans.iter().zip(verified.iter()).all(|(before, after)| {
+            before.record.instance_id == after.record.instance_id
+                && before.config_path == after.config_path
+                && before.data_dir == after.data_dir
+                && before.external_authority == after.external_authority
+        });
+    if !unchanged {
+        return Err(PlatformError::new(
+            ErrorCode::InstanceRegistryInvalid,
+            "instance registration changed during purge confirmation",
+        ));
+    }
     for plan in &plans {
         if let Err(error) = delete_state_roots(plan, out) {
             write_remaining(&plans, out)?;
@@ -116,12 +136,46 @@ pub(crate) fn purge_records(
     Ok(())
 }
 
+struct InspectedScope {
+    healthy: Vec<InstanceRecord>,
+    missing: Vec<(PathBuf, Option<String>, PathBuf)>,
+    invalid: Vec<(PathBuf, PlatformError)>,
+}
+
+fn inspect_scope(
+    registry: &InstanceRegistry,
+    scope: ServiceScope,
+) -> Result<InspectedScope, PlatformError> {
+    let mut healthy = Vec::new();
+    let mut missing = Vec::new();
+    let mut invalid = Vec::new();
+    for entry in registry.inspect_scope_entries(scope)? {
+        match entry {
+            RegisteredEntryInspection::Healthy(record) => healthy.push(record),
+            RegisteredEntryInspection::MissingData {
+                config_path,
+                name,
+                data_path,
+            } => missing.push((config_path, name, data_path)),
+            RegisteredEntryInspection::Invalid { config_path, error } => {
+                invalid.push((config_path, error));
+            }
+        }
+    }
+    Ok(InspectedScope {
+        healthy,
+        missing,
+        invalid,
+    })
+}
+
 fn select_record(
     config: Option<&Path>,
     instance: Option<&InstanceSelector>,
     startup_cwd: &Path,
     registry: &InstanceRegistry,
     scope: ServiceScope,
+    out: &mut impl Write,
 ) -> Result<InstanceRecord, PlatformError> {
     match (config, instance) {
         (None, None) => Err(PlatformError::new(
@@ -132,20 +186,132 @@ fn select_record(
             ErrorCode::ConfigPathInvalid,
             "--instance and --config are mutually exclusive",
         )),
-        (None, Some(selector)) => registry.get_scope(scope, selector),
-        (Some(config), None) => {
-            let exact = lexical_absolute(startup_cwd, config)?;
-            let loaded = load_platform_config_from(&exact, startup_cwd)?;
-            registry
-                .list_scope(scope)?
-                .into_iter()
-                .find(|record| record.config_path() == loaded.path)
-                .ok_or_else(|| {
-                    PlatformError::new(
-                        ErrorCode::InstanceNotFound,
-                        "the exact purge configuration is not registered",
-                    )
+        (None, Some(selector)) => {
+            let inspected = inspect_scope(registry, scope)?;
+            validate_unique_records(&inspected.healthy)?;
+            let healthy_match = inspected.healthy.into_iter().find(|record| {
+                record.instance_id == selector.as_str()
+                    || record.name.as_deref() == Some(selector.as_str())
+            });
+            let daemon_regs = read_daemon_registrations(registry.root_for(scope))
+                .ok()
+                .flatten();
+            let matched_missing = inspected
+                .missing
+                .iter()
+                .filter(|(config_path, name, _)| {
+                    name.as_deref() == Some(selector.as_str())
+                        || daemon_regs.as_ref().is_some_and(|regs| {
+                            regs.iter().any(|reg| {
+                                reg.instance_id == selector.as_str()
+                                    && &reg.config_path == config_path
+                            })
+                        })
                 })
+                .collect::<Vec<_>>();
+            if let Some(record) = healthy_match {
+                if !matched_missing.is_empty() {
+                    return Err(PlatformError::new(
+                        ErrorCode::InstanceRegistryInvalid,
+                        "selector ambiguously matches both healthy and missing-data registrations",
+                    ));
+                }
+                return Ok(record);
+            }
+            if matched_missing.len() == 1 {
+                let (config_path, _, data_path) = matched_missing[0];
+                return Err(write_missing_data_diagnosis(
+                    scope,
+                    config_path,
+                    data_path,
+                    out,
+                ));
+            }
+            if matched_missing.len() > 1 {
+                return Err(PlatformError::new(
+                    ErrorCode::InstanceRegistryInvalid,
+                    "multiple missing-data registrations match the requested selector",
+                ));
+            }
+            if !inspected.missing.is_empty() {
+                for (config_path, _, data_path) in &inspected.missing {
+                    if config_path.to_string_lossy().chars().any(char::is_control)
+                        || data_path.to_string_lossy().chars().any(char::is_control)
+                    {
+                        return Err(PlatformError::new(
+                            ErrorCode::PathInvalid,
+                            "registered instance path contains control characters",
+                        ));
+                    }
+                }
+                for (config_path, _, data_path) in &inspected.missing {
+                    let command = stale_unregister_command(scope, config_path);
+                    writeln!(
+                        out,
+                        "INSTANCE_DATA_MISSING config={} data={} unregister=`{command}`",
+                        config_path.display(),
+                        data_path.display(),
+                    )
+                    .map_err(|_| io_failed())?;
+                }
+                return Err(PlatformError::new(
+                    ErrorCode::InstanceRegistryInvalid,
+                    "registered instance data is missing and the selector cannot be verified safely; inspect the reported entries",
+                ));
+            }
+            if !inspected.invalid.is_empty() {
+                return Err(PlatformError::new(
+                    ErrorCode::InstanceRegistryInvalid,
+                    "registered instance manifest contains an invalid entry",
+                ));
+            }
+            Err(PlatformError::new(
+                ErrorCode::InstanceNotFound,
+                "instance is not registered",
+            ))
+        }
+        (Some(config), None) => {
+            let exact = resolve_exact_config_path(startup_cwd, config)?;
+            let inspected = inspect_scope(registry, scope)?;
+            if let Some((config_path, _, data_path)) = inspected
+                .missing
+                .iter()
+                .find(|(config_path, _, _)| config_path == &exact)
+            {
+                return Err(write_missing_data_diagnosis(
+                    scope,
+                    config_path,
+                    data_path,
+                    out,
+                ));
+            }
+            if let Some((_, error)) = inspected
+                .invalid
+                .into_iter()
+                .find(|(config_path, _)| config_path == &exact)
+            {
+                return Err(error);
+            }
+            validate_unique_records(&inspected.healthy)?;
+            if let Some(record) = inspected
+                .healthy
+                .iter()
+                .find(|record| record.config_path() == exact)
+            {
+                return Ok(record.clone());
+            }
+            if let Ok(loaded) = load_platform_config_from(&exact, startup_cwd)
+                && let Some(record) = inspected
+                    .healthy
+                    .into_iter()
+                    .find(|record| record.config_path() == loaded.path)
+            {
+                return Ok(record);
+            }
+            Err(PlatformError::new(
+                ErrorCode::InstanceNotFound,
+                "the exact purge configuration is not registered",
+            ))
         }
     }
 }
@@ -165,14 +331,19 @@ fn build_plans(
             "purge cannot span OCD scopes",
         ));
     }
-    let all_records = match scope {
-        Some(scope) => registry.list_scope(scope)?,
-        None => Vec::new(),
+    let inspected = match scope {
+        Some(scope) => inspect_scope(registry, scope)?,
+        None => InspectedScope {
+            healthy: Vec::new(),
+            missing: Vec::new(),
+            invalid: Vec::new(),
+        },
     };
+    validate_unique_records(&inspected.healthy)?;
     let mut plans = Vec::with_capacity(records.len());
     for record in records {
         record.instance_id()?;
-        if !all_records.contains(record) {
+        if !inspected.healthy.contains(record) {
             return Err(PlatformError::new(
                 ErrorCode::InstanceRegistryInvalid,
                 "selected instance no longer matches the OCD manifest",
@@ -199,7 +370,18 @@ fn build_plans(
         plans.push(plan);
     }
     if destructive {
-        validate_no_overlaps(&plans, &all_records)?;
+        if !inspected.invalid.is_empty() {
+            return Err(PlatformError::new(
+                ErrorCode::InstanceRegistryInvalid,
+                "cannot safely verify non-selected instance paths because ocd.toml contains an invalid entry",
+            ));
+        }
+        let missing_protected = inspected
+            .missing
+            .into_iter()
+            .map(|(config_path, _, data_path)| (config_path, data_path))
+            .collect::<Vec<_>>();
+        validate_no_overlaps(&plans, &inspected.healthy, &missing_protected)?;
         for plan in &plans {
             validate_delete_tree(&plan.data_dir)?;
         }
@@ -225,10 +407,13 @@ fn validate_printable_plan(plan: &PurgePlan) -> Result<(), PlatformError> {
 }
 
 fn validate_plan_paths(plan: &PurgePlan) -> Result<(), PlatformError> {
+    #[cfg(unix)]
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
     for path in [&plan.config_path, &plan.data_dir] {
         if !path.is_absolute()
-            || path == Path::new("/")
+            || path.parent().is_none()
             || home.as_deref() == Some(path.as_path())
             || path
                 .components()
@@ -240,7 +425,7 @@ fn validate_plan_paths(plan: &PurgePlan) -> Result<(), PlatformError> {
             ));
         }
         if let Ok(meta) = fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
+            && open_compute_host::is_reparse_point(&meta)
         {
             return Err(PlatformError::new(
                 ErrorCode::PathInvalid,
@@ -250,14 +435,14 @@ fn validate_plan_paths(plan: &PurgePlan) -> Result<(), PlatformError> {
         validate_no_symlink_ancestors(path)?;
     }
     if let Ok(meta) = fs::symlink_metadata(&plan.config_path)
-        && (!meta.is_file() || meta.nlink() != 1)
+        && (!meta.is_file() || link_count(&plan.config_path, &meta)? != 1)
     {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
             "purge config must be a uniquely owned regular file",
         ));
     }
-    if plan.config_path.starts_with(&plan.data_dir) {
+    if path_has_prefix(&plan.config_path, &plan.data_dir) {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
             "purge config and data roots must not overlap",
@@ -269,6 +454,7 @@ fn validate_plan_paths(plan: &PurgePlan) -> Result<(), PlatformError> {
 fn validate_no_overlaps(
     plans: &[PurgePlan],
     all_records: &[InstanceRecord],
+    missing_protected: &[(PathBuf, PathBuf)],
 ) -> Result<(), PlatformError> {
     let selected: std::collections::HashSet<&str> = plans
         .iter()
@@ -282,13 +468,17 @@ fn validate_no_overlaps(
         protected.push(PathBuf::from(&record.data_path));
         protected.push(record.config_path().to_owned());
     }
+    for (config_path, data_path) in missing_protected {
+        protected.push(data_path.clone());
+        protected.push(config_path.clone());
+    }
     let deletion_roots = plans.iter().map(|plan| &plan.data_dir).collect::<Vec<_>>();
     for (index, root) in deletion_roots.iter().enumerate() {
         if deletion_roots
             .iter()
             .skip(index + 1)
-            .any(|other| overlaps(root, other))
-            || protected.iter().any(|other| overlaps(root, other))
+            .any(|other| paths_overlap(root, other))
+            || protected.iter().any(|other| paths_overlap(root, other))
         {
             return Err(PlatformError::new(
                 ErrorCode::PathInvalid,
@@ -299,8 +489,22 @@ fn validate_no_overlaps(
     Ok(())
 }
 
-fn overlaps(left: &Path, right: &Path) -> bool {
-    left.starts_with(right) || right.starts_with(left)
+fn link_count(path: &Path, meta: &fs::Metadata) -> Result<u64, PlatformError> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Ok(meta.nlink())
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        open_compute_host::path_link_count(path).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::PathInvalid,
+                "failed to inspect purge entry link count",
+            )
+        })
+    }
 }
 
 fn validate_delete_tree(root: &Path) -> Result<(), PlatformError> {
@@ -315,7 +519,7 @@ fn validate_delete_tree(root: &Path) -> Result<(), PlatformError> {
             ));
         }
     };
-    if !meta.is_dir() || meta.file_type().is_symlink() {
+    if !meta.is_dir() || open_compute_host::is_reparse_point(&meta) {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
             "purge root must be a real directory",
@@ -332,7 +536,7 @@ fn validate_delete_tree(root: &Path) -> Result<(), PlatformError> {
             let meta = fs::symlink_metadata(entry.path()).map_err(|_| {
                 PlatformError::new(ErrorCode::PathInvalid, "failed to inspect purge tree entry")
             })?;
-            if meta.file_type().is_symlink() {
+            if open_compute_host::is_reparse_point(&meta) {
                 return Err(PlatformError::new(
                     ErrorCode::PathInvalid,
                     "purge tree contains a symlink",
@@ -340,7 +544,7 @@ fn validate_delete_tree(root: &Path) -> Result<(), PlatformError> {
             }
             if meta.is_dir() {
                 pending.push(entry.path());
-            } else if !meta.is_file() || meta.nlink() != 1 {
+            } else if !meta.is_file() || link_count(&entry.path(), &meta)? != 1 {
                 return Err(PlatformError::new(
                     ErrorCode::PathInvalid,
                     "purge tree contains an ambiguous filesystem entry",
@@ -355,8 +559,11 @@ fn validate_no_symlink_ancestors(path: &Path) -> Result<(), PlatformError> {
     let mut current = PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
         match fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if open_compute_host::is_reparse_point(&meta) => {
                 return Err(PlatformError::new(
                     ErrorCode::PathInvalid,
                     "purge target has a symlink ancestor",
@@ -533,6 +740,6 @@ fn io_failed() -> PlatformError {
     PlatformError::new(ErrorCode::Internal, "failed to write lifecycle output")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "instance_purge_tests.rs"]
 mod tests;

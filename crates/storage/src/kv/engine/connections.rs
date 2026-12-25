@@ -1,5 +1,4 @@
 use super::*;
-use std::os::unix::fs::MetadataExt as _;
 use std::sync::{Condvar, Mutex};
 
 #[derive(Debug)]
@@ -129,8 +128,7 @@ impl KvEngine {
         fs::validate_owned_file(&self.path)?;
         let fd = fs::open_file(&self.path, false, write)?;
         fs::validate_authority_fd(&fd)?;
-        let metadata = fd.metadata().map_err(|_| storage_unavailable())?;
-        let identity = (metadata.dev(), metadata.ino());
+        let identity = open_compute_host::file_identity(&fd).map_err(|_| storage_unavailable())?;
         let lease = self.owner.pool.acquire(self, identity)?;
         let connection = lease.connection.as_ref().ok_or_else(invariant)?;
         let mut connection = connection.lock().map_err(|_| corrupt())?;

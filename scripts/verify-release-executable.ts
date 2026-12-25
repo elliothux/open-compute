@@ -1,7 +1,8 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { checkPeX64 } from "./pe-check.ts";
 import { command, loadPin } from "./workerd-archive.ts";
 
 /** Check the embedded CLI/release contract without packaging or initializing platform data. */
@@ -11,6 +12,9 @@ export async function verifyReleaseExecutable(
   revision: string,
   pin: { expectedVersion: string; lockSha256: string },
 ): Promise<string> {
+  if (binary.toLowerCase().endsWith(".exe")) {
+    checkPeX64(await readFile(binary), binary);
+  }
   const config = join(directory, "release-check.toml");
   await writeFile(
     config,

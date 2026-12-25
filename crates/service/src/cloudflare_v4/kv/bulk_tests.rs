@@ -13,11 +13,19 @@ use std::time::Duration;
 use tower::ServiceExt as _;
 
 fn artifact_store(mock: &open_compute_artifacts::MockS3) -> ArtifactStore {
+    let (data_path, master_key) = if cfg!(windows) {
+        (r"C:\open-compute", r"C:\open-compute\keys\master.key")
+    } else {
+        (
+            "/var/lib/open-compute",
+            "/var/lib/open-compute/keys/master.key",
+        )
+    };
     let config = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = '{data_path}'
+master_key_file = '{master_key}'
 
 [storage]
 backend = "s3"

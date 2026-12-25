@@ -1,6 +1,5 @@
-import { execFileSync } from "node:child_process";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { loadPortableFixtures } from "../adapters/fixtures.ts";
 import { cloudflareProject, openComputeProject } from "../adapters/projects.ts";
 import {
@@ -11,17 +10,24 @@ import {
 } from "../adapters/transport.ts";
 import { array, contracts, record, ROOT, string, strings } from "./context.ts";
 
+function findContractFiles(root: string): string[] {
+  const found: string[] = [];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const full = join(root, entry.name);
+    if (entry.isDirectory()) {
+      found.push(...findContractFiles(full));
+    } else if (entry.isFile() && entry.name === "contract.json") {
+      found.push(full);
+    }
+  }
+  return found;
+}
+
 export function portableFixtureInventory(): void {
   const root = join(ROOT, "test/conformance/fixtures");
-  const paths = execFileSync(
-    "find",
-    [root, "-name", "contract.json", "-type", "f"],
-    { encoding: "utf8" },
-  )
-    .trim()
-    .split("\n")
-    .filter(Boolean)
-    .sort();
+  const paths = findContractFiles(root)
+    .map((path) => path.replaceAll("\\", "/"))
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
   if (!paths.length) throw new Error("portable fixture inventory is empty");
   const ids = new Set<string>();
   const catalogIds = new Set(
@@ -39,7 +45,14 @@ export function portableFixtureInventory(): void {
       dirname(path),
       string(contract.source, `${id}.source`),
     );
-    if (!source.startsWith(`${dirname(path)}/`) || !lstatSync(source).isFile())
+    const sourceRelative = relative(dirname(path), source);
+    if (
+      !sourceRelative ||
+      sourceRelative === ".." ||
+      sourceRelative.startsWith(`..${sep}`) ||
+      isAbsolute(sourceRelative) ||
+      !lstatSync(source).isFile()
+    )
       throw new Error(`${id}: invalid source`);
     if (readFileSync(source, "utf8").includes("OPEN_COMPUTE"))
       throw new Error(`${id}: target-specific Worker branch`);

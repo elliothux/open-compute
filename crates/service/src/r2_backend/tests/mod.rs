@@ -26,7 +26,6 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
 struct Fixture {
-    _temp: tempfile::TempDir,
     mock: MockS3,
     service: R2BindingService,
     objects: R2ObjectStore,
@@ -36,6 +35,7 @@ struct Fixture {
     version: VersionId,
     descriptor: [u8; 32],
     resource: ResourceId,
+    _temp: tempfile::TempDir,
 }
 
 async fn fixture() -> Fixture {

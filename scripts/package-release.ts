@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { prepareCaddy } from "./caddy-archive.ts";
 import { checkGlibcBaseline, LINUX_GLIBC_BASELINE } from "./glibc-baseline.ts";
+import { checkPeX64 } from "./pe-check.ts";
 import { verifyReleaseExecutable } from "./verify-release-executable.ts";
 import {
   absoluteDestination,
@@ -12,6 +13,7 @@ import {
   prepareWorkerd,
   sha256,
   sourceArguments,
+  targetExecutableName,
 } from "./workerd-archive.ts";
 
 const input = sourceArguments(process.argv.slice(2));
@@ -23,7 +25,10 @@ if (command("git", ["status", "--porcelain", "--untracked-files=all"]).trim()) {
 const revision = command("git", ["rev-parse", "--verify", "HEAD"]).trim();
 const work = await mkdtemp(join(tmpdir(), "open-compute-release-"));
 let ownsTemporary = false;
-const temporary = join(dirname(destination), `.ocd-${randomUUID()}`);
+const temporary = join(
+  dirname(destination),
+  `.ocd-${randomUUID()}${process.platform === "win32" ? ".exe" : ""}`,
+);
 try {
   const pin = await prepareWorkerd(work, input.archive, input.download);
   const caddy =
@@ -38,6 +43,7 @@ try {
     "darwin-x64": "x86_64-apple-darwin",
     "linux-arm64": "aarch64-unknown-linux-gnu",
     "linux-x64": "x86_64-unknown-linux-gnu",
+    "windows-x64": "x86_64-pc-windows-msvc",
   }[pin.target];
   if (!target) throw new Error("unsupported native Cargo target");
   const buildEnvironment = {
@@ -52,6 +58,13 @@ try {
   // binary built on a current distribution does not start on the baseline.
   // cargo-zigbuild links against the baseline glibc stubs and a static libc++.
   const linux = pin.target.startsWith("linux-");
+  const windows = pin.target.startsWith("windows-");
+  const existingRustflags = process.env.RUSTFLAGS?.trim() ?? "";
+  // Env RUSTFLAGS overrides .cargo/config.toml, so preserve caller flags
+  // while keeping static MSVC CRT linkage enabled for Windows releases.
+  const hasStaticCrt = /(?:^|[=,\s])\+crt-static(?:[,\s]|$)/.test(
+    existingRustflags,
+  );
   command(
     "cargo",
     [
@@ -72,19 +85,36 @@ try {
       // CI may isolate release dependencies from debug/test artifacts. The
       // exact native target below still prevents selecting unrelated output.
       CARGO_TARGET_DIR: buildDirectory,
+      ...(windows && !hasStaticCrt
+        ? {
+            RUSTFLAGS: [existingRustflags, "-C target-feature=+crt-static"]
+              .filter(Boolean)
+              .join(" "),
+          }
+        : {}),
     },
   );
-  const source = join(buildDirectory, target, "release/ocd");
+  const source = join(
+    buildDirectory,
+    target,
+    "release",
+    targetExecutableName("ocd", pin.target),
+  );
   const bytes = await readFile(source);
   if (linux) {
     checkGlibcBaseline(bytes, "ocd");
     checkGlibcBaseline(await readFile(pin.binary), "workerd");
   }
-  const file = await open(temporary, "wx", 0o500);
+  if (windows) {
+    checkPeX64(bytes, "ocd.exe");
+    checkPeX64(await readFile(pin.binary), "workerd.exe");
+    checkPeX64(await readFile(caddy), "caddy.exe");
+  }
+  const file = await open(temporary, "wx", windows ? 0o600 : 0o500);
   ownsTemporary = true;
   try {
     await file.writeFile(bytes);
-    await file.chmod(0o555);
+    if (!windows) await file.chmod(0o555);
     await file.sync();
   } finally {
     await file.close();
@@ -99,11 +129,13 @@ try {
   const size = bytes.length;
   await link(temporary, destination); // Atomic, same-filesystem, and refuses every existing destination.
   await unlink(temporary);
-  const parent = await open(dirname(destination), "r");
-  try {
-    await parent.sync();
-  } finally {
-    await parent.close();
+  if (process.platform !== "win32") {
+    const parent = await open(dirname(destination), "r");
+    try {
+      await parent.sync();
+    } finally {
+      await parent.close();
+    }
   }
   console.log(
     JSON.stringify({

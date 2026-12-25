@@ -41,7 +41,13 @@ impl QualifiedContainerProvider {
     /// Verify socket security, active Broker qualification and the pinned contract.
     pub async fn preflight(config: &ContainersConfig) -> Result<Self, PlatformError> {
         config.validate()?;
+        #[cfg(unix)]
         super::socket::validate_socket(&config.broker_socket, rustix::process::getuid().as_raw())?;
+        #[cfg(windows)]
+        super::socket::validate_socket(
+            &config.broker_socket,
+            &open_compute_host::current_user_sid().map_err(|_| invalid())?,
+        )?;
         let engine = Engine::new(&config.broker_socket, "/open-compute/v1/contract").await?;
         let (status, value) = engine
             .json(Method::GET, "/open-compute/v1/contract", Value::Null)

@@ -17,5 +17,5 @@ pub use process::BrowserProcess;
 pub use scope::BrowserScope;
 pub use session::ManagedBrowserSession;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod process_tests;

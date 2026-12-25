@@ -3,6 +3,7 @@
 use super::*;
 use crate::container_broker::{contract::process_identity, policy};
 use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::PathBuf;
 
 const ROOT_MARKER: &str = "open-compute-snapshot-probe";
 const VOLATILE_MARKER: &str = "run/open-compute-snapshot-probe";
@@ -302,7 +303,7 @@ fn archive_proof(
             .map_err(|_| invalid())?
             .components()
             .filter(|part| *part != std::path::Component::CurDir)
-            .collect::<std::path::PathBuf>();
+            .collect::<PathBuf>();
         if name == std::path::Path::new(VOLATILE_MARKER)
             || name
                 == std::path::Path::new(
@@ -337,6 +338,6 @@ fn archive_proof(
     Ok(root)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "resources_tests.rs"]
 mod tests;

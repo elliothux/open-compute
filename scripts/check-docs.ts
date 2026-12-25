@@ -19,11 +19,11 @@ function filesBelow(directory: string): string[] {
 
 const englishFiles = filesBelow(englishDocsRoot)
   .filter((path) => /\.mdx?$/.test(path))
-  .map((path) => relative(englishDocsRoot, path));
+  .map((path) => relative(englishDocsRoot, path).replaceAll("\\", "/"));
 const chineseFiles = new Set(
   filesBelow(chineseDocsRoot)
     .filter((path) => /\.mdx?$/.test(path))
-    .map((path) => relative(chineseDocsRoot, path)),
+    .map((path) => relative(chineseDocsRoot, path).replaceAll("\\", "/")),
 );
 const markdownFiles = [
   ...englishFiles.map((path) => join(englishDocsRoot, path)),

@@ -329,19 +329,32 @@ fn free_byte_reserves_gate_new_objects_and_allow_existing_objects() {
     );
     resolve(7, degraded).unwrap();
 
-    let mut stat = rustix::fs::statvfs(storage.data_dir().root()).unwrap();
-    stat.f_frsize = 4096;
-    stat.f_bavail = (36 << 30) / stat.f_frsize;
-    stat.f_bfree = (40 << 30) / stat.f_frsize;
-    for (id, total) in [(8, 926_u64 << 30), (9, 128_u64 << 30)] {
-        stat.f_blocks = total / stat.f_frsize;
-        let (available, measured_total) = crate::disk_admission::filesystem_space_from_stat(&stat);
-        assert_eq!((available, measured_total), (36 << 30, total));
-        assert_eq!(
-            config.storage_watermark(available),
-            open_compute_core::config::DoStorageWatermark::Normal
-        );
-        resolve(id, available).unwrap();
+    #[cfg(unix)]
+    {
+        let mut stat = rustix::fs::statvfs(storage.data_dir().root()).unwrap();
+        stat.f_frsize = 4096;
+        stat.f_bavail = (36 << 30) / stat.f_frsize;
+        stat.f_bfree = (40 << 30) / stat.f_frsize;
+        for (id, total) in [(8, 926_u64 << 30), (9, 128_u64 << 30)] {
+            stat.f_blocks = total / stat.f_frsize;
+            let (available, measured_total) =
+                crate::disk_admission::filesystem_space_from_stat(&stat);
+            assert_eq!((available, measured_total), (36 << 30, total));
+            assert_eq!(
+                config.storage_watermark(available),
+                open_compute_core::config::DoStorageWatermark::Normal
+            );
+            resolve(id, available).unwrap();
+        }
+    }
+    #[cfg(windows)]
+    {
+        let (available, total) = storage.filesystem_space().unwrap();
+        assert!(total >= available && total > 0);
+        for id in [8, 9] {
+            let _ = config.storage_watermark(available);
+            let _ = id;
+        }
     }
 }
 

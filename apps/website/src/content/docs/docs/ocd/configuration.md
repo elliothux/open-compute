@@ -29,7 +29,7 @@ config = "instances/default/compute.toml"
 autostart = true
 ```
 
-Managed instances are listed explicitly in `<OCD_DIR>/ocd.toml`. Its `[server]` section owns the shared `public_bind` and optional `admin_bind`; `[artifacts].max_concurrent_requests` (default 16) bounds Git requests across all instances, and `[metrics].max_series` (default 1024) bounds the daemon's exposed metric series. Each `[[instances]]` entry contains only `config` and `autostart`; identity, data paths, digests, and process state are not copied into the manifest. The user OCD directory is the running UID's account home plus `.open-compute`, independent of an overridden `HOME`; the system OCD directory is `/var/lib/open-compute`.
+Managed instances are listed explicitly in `<OCD_DIR>/ocd.toml`. Its `[server]` section owns the shared `public_bind` and optional `admin_bind`; `[artifacts].max_concurrent_requests` (default 16) bounds Git requests across all instances, and `[metrics].max_series` (default 1024) bounds the daemon's exposed metric series. Each `[[instances]]` entry contains only `config` and `autostart`; identity, data paths, digests, and process state are not copied into the manifest. The user OCD directory is the running UID's account home plus `.open-compute` on macOS/Linux (independent of an overridden `HOME`), or `%LOCALAPPDATA%\OpenCompute` on Windows; the system OCD directory is `/var/lib/open-compute` on macOS/Linux, or `%ProgramData%\OpenCompute` on Windows.
 
 `<OCD_DIR>/instances/` is only the setup default location. It is never scanned, does not register or start an instance, and does not derive identity or data location. External configuration and data paths remain supported.
 
@@ -56,7 +56,7 @@ Operator-owned AI, target, release, and remote S3 requests select one proxy when
 HTTPS_PROXY → https_proxy → ALL_PROXY → all_proxy → HTTP_PROXY → http_proxy → direct
 ```
 
-The selected value must be a credential-free canonical `http://host:port` URL. `NO_PROXY` takes precedence over `no_proxy` and accepts `*`, exact IPs, IP CIDRs, exact domains, and domain suffixes. Loopback destinations always connect directly. macOS System Settings, PAC/WPAD, SOCKS, proxy authentication, interception CAs, and OS proxy discovery are not supported. Put the variables in the actual shell, launchd unit, or service environment that starts `ocd`; invalid or unreachable explicit proxies fail closed. Tenant Worker egress and public Git imports do not use this policy.
+The selected value must be a credential-free canonical `http://host:port` URL. `NO_PROXY` takes precedence over `no_proxy` and accepts `*`, exact IPs, IP CIDRs, exact domains, and domain suffixes. Loopback destinations always connect directly. macOS System Settings, PAC/WPAD, SOCKS, proxy authentication, interception CAs, and OS proxy discovery are not supported. Put the variables in the actual shell, launchd unit, systemd unit, or Windows service environment that starts `ocd`; invalid or unreachable explicit proxies fail closed. Tenant Worker egress and public Git imports do not use this policy.
 
 `GET /client/v4/open-compute/system/status` reports only `direct`, `proxy`, or `invalid`; for a valid proxy it also reports the selecting variable and credential-free origin.
 
@@ -265,7 +265,9 @@ Existing objects can still resolve subject to the usual storage admission rules.
 
 #### Upgrade from v0.4.0
 
-The v0.4.0 `setup` command writes `disk_stop_writes_percent` and `disk_high_watermark_percent` even in the default instance configuration. Before running `ocd upgrade`, remove both keys from the instance's actual `compute.toml`. With both keys omitted, v0.4.0 keeps its 95% stop and 85% degraded defaults, and the upgraded version uses its 2 GiB stop and 10 GiB degraded reserves.
+Before running `ocd upgrade`, check `[durable_objects]` in each instance's active `compute.toml`. If `disk_high_watermark_percent` or `disk_stop_writes_percent` appears, remove each key you find. If both keys are absent, skip this change.
+
+The v0.4.0 `ocd setup` command writes both keys even when you keep the default configuration. With the keys absent, v0.4.0 still degrades at 85% disk use and stops new object creation at 95%. The upgraded version uses the free-space reserves in the table above.
 
 If you use custom thresholds, choose the new reserves explicitly in bytes. After switching to the new binary, set `disk_stop_writes_free_bytes` and `disk_degraded_free_bytes` and run `config check`. The upgrade does not convert percentages automatically.
 

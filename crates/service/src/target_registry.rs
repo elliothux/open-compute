@@ -5,6 +5,7 @@ use open_compute_core::{
     ErrorCode, InstanceId, PlatformError, SecretString, TargetApiBaseUrl, TargetName,
 };
 use open_compute_storage::fs::atomic_write;
+#[cfg(unix)]
 use rustix::fs::{FlockOperation, Mode, OFlags, flock};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -223,37 +224,75 @@ impl TargetRegistry {
             .ok_or_else(|| registry_invalid("target registry path has no parent"))?;
         ensure_target_directory(parent)?;
         let lock_path = parent.join(".targets.lock");
-        let fd = rustix::fs::open(
-            &lock_path,
-            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )
-        .map_err(|_| {
-            registry_invalid("target registry lock could not be opened without following links")
-        })?;
-        let file = File::from(fd);
-        flock(&file, FlockOperation::LockExclusive)
-            .map_err(|_| registry_invalid("target registry lock could not be acquired"))?;
-        Ok(MutationLock(file))
+        #[cfg(unix)]
+        {
+            let fd = rustix::fs::open(
+                &lock_path,
+                OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .map_err(|_| {
+                registry_invalid("target registry lock could not be opened without following links")
+            })?;
+            let file = File::from(fd);
+            flock(&file, FlockOperation::LockExclusive)
+                .map_err(|_| registry_invalid("target registry lock could not be acquired"))?;
+            Ok(MutationLock(file))
+        }
+        #[cfg(windows)]
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let file = open_compute_host::open_regular_nofollow(&lock_path, true, true, false)
+                    .map_err(|_| {
+                        registry_invalid(
+                            "target registry lock could not be opened without following links",
+                        )
+                    })?;
+                if let Some(lock) = open_compute_host::try_lock_exclusive(file)
+                    .map_err(|_| registry_invalid("target registry lock could not be acquired"))?
+                {
+                    return Ok(MutationLock(lock));
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(registry_invalid(
+                        "target registry lock could not be acquired",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
     }
 }
 
+#[cfg(unix)]
 struct MutationLock(File);
 
+#[cfg(unix)]
 impl Drop for MutationLock {
     fn drop(&mut self) {
         let _ = flock(&self.0, FlockOperation::Unlock);
     }
 }
 
+#[cfg(windows)]
+struct MutationLock(#[allow(dead_code)] open_compute_host::FileLock);
+
 /// Validate the token reference and return its bounded UTF-8 value.
 pub fn read_target_token(path: &Path) -> Result<SecretString, PlatformError> {
     validate_token_path_form(path)?;
-    let fd =
-        rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(|_| {
+    #[cfg(unix)]
+    let file = {
+        let fd = rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(
+            |_| target_invalid("target token file could not be opened without following links"),
+        )?;
+        File::from(fd)
+    };
+    #[cfg(windows)]
+    let file =
+        open_compute_host::open_regular_nofollow(path, false, false, false).map_err(|_| {
             target_invalid("target token file could not be opened without following links")
         })?;
-    let file = File::from(fd);
     validate_token_metadata(
         &file
             .metadata()
@@ -348,6 +387,6 @@ fn registry_invalid(message: &'static str) -> PlatformError {
     PlatformError::new(ErrorCode::TargetRegistryInvalid, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "target_registry_tests.rs"]
 mod tests;

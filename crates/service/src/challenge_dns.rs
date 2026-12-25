@@ -12,7 +12,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixStream};
+#[cfg(unix)]
+use tokio::net::UnixStream;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
@@ -96,7 +98,7 @@ impl ChallengeAuthority {
         Ok(zones)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn append(&self, zone: &str, value: &str) -> Result<String, PlatformError> {
         self.append_with(zone, value, |_| Ok(()))
     }
@@ -418,7 +420,12 @@ struct ProviderResponse {
 
 /// Private provider endpoint; only the current Caddy child PID can mutate TXT state.
 pub(crate) struct ChallengeProviderServer {
+    #[cfg(unix)]
     socket: crate::http::PrivateUnixListener,
+    #[cfg(windows)]
+    pipe: open_compute_host::LocalPipeListener,
+    #[cfg(windows)]
+    expected_sid: String,
     authority: Arc<ChallengeAuthority>,
     caddy_pid: Arc<AtomicI32>,
     gateway_dir: std::path::PathBuf,
@@ -431,42 +438,96 @@ impl ChallengeProviderServer {
         caddy_pid: Arc<AtomicI32>,
         gateway_dir: std::path::PathBuf,
     ) -> Result<Self, PlatformError> {
-        Ok(Self {
+        #[cfg(unix)]
+        return Ok(Self {
             socket: crate::http::PrivateUnixListener::bind(path)?,
             authority,
             caddy_pid,
             gateway_dir,
-        })
+        });
+        #[cfg(windows)]
+        {
+            let pipe_name = path.to_string_lossy().into_owned();
+            let pipe = open_compute_host::LocalPipeListener::bind(&pipe_name, 32)
+                .map_err(|_| invalid_challenge())?;
+            let expected_sid =
+                open_compute_host::current_user_sid().map_err(|_| invalid_challenge())?;
+            Ok(Self {
+                pipe,
+                expected_sid,
+                authority,
+                caddy_pid,
+                gateway_dir,
+            })
+        }
     }
 
     pub(crate) async fn serve(
         mut self,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), PlatformError> {
-        let listener = self.socket.take_listener()?;
-        let capacity = Arc::new(Semaphore::new(32));
-        let mut clients = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => return Ok(()),
-                accepted = listener.accept() => {
-                    let (stream, _) = accepted.map_err(|_| invalid_challenge())?;
-                    if let Ok(permit) = capacity.clone().try_acquire_owned() {
-                        let authority = self.authority.clone();
-                        let caddy_pid = self.caddy_pid.clone();
-                        let gateway_dir = self.gateway_dir.clone();
-                        clients.spawn(async move {
-                            let _permit = permit;
-                            serve_provider_client(stream, authority, caddy_pid, &gateway_dir).await;
-                        });
+        #[cfg(unix)]
+        {
+            let listener = self.socket.take_listener()?;
+            let capacity = Arc::new(Semaphore::new(32));
+            let mut clients = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => return Ok(()),
+                    accepted = listener.accept() => {
+                        let (stream, _) = accepted.map_err(|_| invalid_challenge())?;
+                        if let Ok(permit) = capacity.clone().try_acquire_owned() {
+                            let authority = self.authority.clone();
+                            let caddy_pid = self.caddy_pid.clone();
+                            let gateway_dir = self.gateway_dir.clone();
+                            clients.spawn(async move {
+                                let _permit = permit;
+                                serve_provider_client(stream, authority, caddy_pid, &gateway_dir).await;
+                            });
+                        }
                     }
+                    Some(_) = clients.join_next(), if !clients.is_empty() => {}
                 }
-                Some(_) = clients.join_next(), if !clients.is_empty() => {}
+            }
+        }
+        #[cfg(windows)]
+        {
+            let capacity = Arc::new(Semaphore::new(32));
+            let mut clients = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        self.pipe.close();
+                        return Ok(());
+                    }
+                    accepted = self.pipe.accept() => {
+                        let stream = accepted.map_err(|_| invalid_challenge())?;
+                        if let Ok(permit) = capacity.clone().try_acquire_owned() {
+                            let authority = self.authority.clone();
+                            let caddy_pid = self.caddy_pid.clone();
+                            let gateway_dir = self.gateway_dir.clone();
+                            let expected_sid = self.expected_sid.clone();
+                            clients.spawn(async move {
+                                let _permit = permit;
+                                serve_provider_pipe_client(
+                                    stream,
+                                    &expected_sid,
+                                    authority,
+                                    caddy_pid,
+                                    &gateway_dir,
+                                )
+                                .await;
+                            });
+                        }
+                    }
+                    Some(_) = clients.join_next(), if !clients.is_empty() => {}
+                }
             }
         }
     }
 }
 
+#[cfg(unix)]
 async fn serve_provider_client(
     mut stream: UnixStream,
     authority: Arc<ChallengeAuthority>,
@@ -483,6 +544,60 @@ async fn serve_provider_client(
     {
         return;
     }
+    serve_provider_stream(&mut stream, authority, caddy_pid, current_pid, gateway_dir).await;
+}
+
+#[cfg(windows)]
+async fn serve_provider_pipe_client(
+    mut stream: open_compute_host::LocalPipeStream,
+    expected_sid: &str,
+    authority: Arc<ChallengeAuthority>,
+    caddy_pid: Arc<AtomicI32>,
+    gateway_dir: &std::path::Path,
+) {
+    let current_pid = caddy_pid.load(Ordering::Acquire);
+    if current_pid <= 0 {
+        let _ = stream.disconnect_server();
+        return;
+    }
+    let mut length = [0u8; 2];
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut length)).await,
+        Ok(Ok(_))
+    ) {
+        let _ = stream.disconnect_server();
+        return;
+    }
+    // Win32 ImpersonateNamedPipeClient requires reading >= 1 byte before peer_sid().
+    let Ok(peer_sid) = stream.peer_sid() else {
+        let _ = stream.disconnect_server();
+        return;
+    };
+    if peer_sid != expected_sid && peer_sid != "S-1-5-18" && peer_sid != "S-1-5-32-544" {
+        let _ = stream.disconnect_server();
+        return;
+    }
+    handle_provider_body(
+        &mut stream,
+        length,
+        authority,
+        caddy_pid,
+        current_pid,
+        gateway_dir,
+    )
+    .await;
+    let _ = stream.flush().await;
+    let _ = stream.disconnect_server();
+}
+
+#[cfg(unix)]
+async fn serve_provider_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    authority: Arc<ChallengeAuthority>,
+    caddy_pid: Arc<AtomicI32>,
+    current_pid: i32,
+    gateway_dir: &std::path::Path,
+) {
     let mut length = [0u8; 2];
     if !matches!(
         tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut length)).await,
@@ -490,6 +605,25 @@ async fn serve_provider_client(
     ) {
         return;
     }
+    handle_provider_body(
+        stream,
+        length,
+        authority,
+        caddy_pid,
+        current_pid,
+        gateway_dir,
+    )
+    .await;
+}
+
+async fn handle_provider_body<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    length: [u8; 2],
+    authority: Arc<ChallengeAuthority>,
+    caddy_pid: Arc<AtomicI32>,
+    current_pid: i32,
+    gateway_dir: &std::path::Path,
+) {
     let size = usize::from(u16::from_be_bytes(length));
     if size == 0 || size > MAX_PROVIDER_BYTES {
         return;
@@ -566,6 +700,6 @@ async fn serve_provider_client(
     .await;
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "challenge_dns_tests.rs"]
 mod tests;

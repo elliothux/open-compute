@@ -23,7 +23,7 @@ async fn upgrade_restart_failure_stops_remaining() {
     let config = write_loadable_config(temp.path());
     registry
         .register(
-            &config.canonicalize().unwrap(),
+            &canonical_path(&config),
             ServiceScope::User,
             SystemTime::now(),
         )
@@ -100,11 +100,18 @@ async fn upgrade_restart_failure_stops_remaining() {
     );
     assert!(!backup_path(&missing_receipt.binary_path).unwrap().exists());
 
-    use std::os::unix::ffi::OsStringExt as _;
+    #[cfg(unix)]
+    let invalid_utf = {
+        use std::os::unix::ffi::OsStringExt as _;
+        std::ffi::OsString::from_vec(vec![0xff])
+    };
+    #[cfg(windows)]
+    let invalid_utf = {
+        use std::os::windows::ffi::OsStringExt as _;
+        std::ffi::OsString::from_wide(&[0xD800])
+    };
     assert_eq!(
-        backup_path(Path::new(&std::ffi::OsString::from_vec(vec![0xff])))
-            .unwrap_err()
-            .code(),
+        backup_path(Path::new(&invalid_utf)).unwrap_err().code(),
         ErrorCode::PathInvalid
     );
 }

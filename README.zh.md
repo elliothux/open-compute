@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/runtime-verified%20workerd%20fork-f38020" alt="verified workerd fork" />
   <img src="https://img.shields.io/badge/API%20inventory-2%2C256%20members-success" alt="2256 stable members and overloads" />
   <img src="https://img.shields.io/badge/rust-1.100.1-orange" alt="Rust 1.100.1" />
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="macOS | Linux" />
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey" alt="macOS | Linux | Windows" />
 </p>
 
 <p align="center">
@@ -99,6 +99,8 @@ open-compute 补上了这一层，并把它交付为一个文件。
 
 ### 手动安装
 
+正式发布二进制覆盖 4 个官方平台：macOS ARM64、Linux x64/ARM64（glibc ≥ 2.34）以及 Windows x64（`ocd-v0.5.0-windows-x64.exe`，静态 CRT，无需 VC++ 运行库）。macOS Intel 仍需手动从源码构建；Windows Authenticode 签名将于 GA 前完成。
+
 为当前用户安装正式版本，创建默认的用户级 instance，并启动随登录会话运行的 service：
 
 ```sh
@@ -108,12 +110,37 @@ ocd status
 ocd dashboard
 ```
 
-需要登录前启动的整机 service 时，显式选择 system scope：
+Windows x64（PowerShell）：
+
+```powershell
+irm https://open-compute.dev/install.ps1 | iex
+ocd setup --yes
+ocd status
+ocd dashboard
+```
+
+需要登录前启动的整机 service 时，显式选择 system scope（Linux/macOS 使用 systemd/launchd；Windows 的 `--system` 使用 SCM `NT SERVICE\OpenCompute`，用户级使用 per-user Task Scheduler）：
 
 ```sh
 curl -fsSL https://open-compute.dev/install.sh | sudo sh
 sudo ocd setup --system --yes
 ```
+
+在 Windows x64 的管理员 PowerShell 中：
+
+```powershell
+Invoke-WebRequest -Uri https://open-compute.dev/install.ps1 -OutFile install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -System
+ocd setup --system --yes
+```
+
+如需在不注册 OS 服务、不访问全局 registry 的前提下运行单个隔离的回环前台实例，可使用 `ocd portable`：
+
+```sh
+ocd portable --data-dir /absolute/path/to/compute
+```
+
+它会在 stdout 输出一行 JSON `ready` 事件（`v`、`event`、`instanceId`、`apiBaseUrl`、`origin`），每次启动轮换私有令牌 `<root>/run/keys/deployer.token`，并将全部状态保存在私有根目录内。详见 [CLI Portable 独立模式](https://open-compute.dev/zh/docs/cli/#portable-独立模式)。
 
 应用使用 `cloudflare.config.ts` 和官方 cf + Vite 插件 v2，由 Node.js 22.18+ 执行 cf，`ocd cf` 选择部署目标。内部 CI 固定 cf 1.0.0-rc.7；用户的非 1.0.x 版本仅警告：
 

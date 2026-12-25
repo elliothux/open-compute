@@ -3,6 +3,53 @@
 use super::*;
 use open_compute_core::InstanceName;
 
+/// Host paths and metadata used to render a local instance configuration.
+pub(crate) struct LocalInstanceConfigPaths<'a> {
+    /// Optional mutable instance display name.
+    pub(crate) name: Option<&'a InstanceName>,
+    /// Instance data directory.
+    pub(crate) data_dir: &'a Path,
+    /// Master encryption key file path.
+    pub(crate) master_key_file: &'a Path,
+    /// Deployer bearer token file path.
+    pub(crate) deployer_secret: &'a Path,
+    /// Read-only bearer token file path.
+    pub(crate) read_only_secret: &'a Path,
+    /// Local object storage directory.
+    pub(crate) objects_dir: &'a Path,
+    /// Whether the operator Dashboard surface is enabled.
+    pub(crate) dashboard_enabled: bool,
+}
+
+/// Build and validate a local-storage `PlatformConfig` from the embedded template.
+pub(crate) fn build_local_instance_config(
+    paths: LocalInstanceConfigPaths<'_>,
+) -> Result<PlatformConfig, PlatformError> {
+    let mut config = PlatformConfig::parse_default_template_draft(DEFAULT_CONFIG)?;
+    config.instance.name = paths.name.cloned();
+    config.dashboard.enabled = paths.dashboard_enabled;
+    config.data.path = paths.data_dir.to_owned();
+    config.data.master_key_file = paths.master_key_file.to_owned();
+    config.data.master_key_env = None;
+    config.auth.deployer_auth = SecretReference {
+        env: None,
+        file: Some(paths.deployer_secret.to_owned()),
+    };
+    config.auth.read_only_auth = SecretReference {
+        env: None,
+        file: Some(paths.read_only_secret.to_owned()),
+    };
+    let ObjectStorageConfig::Local(local) = &mut config.object_storage else {
+        return Err(PlatformError::new(
+            ErrorCode::ConfigInvalid,
+            "embedded default config must use local object storage",
+        ));
+    };
+    local.path = paths.objects_dir.to_owned();
+    config.validate()?;
+    Ok(config)
+}
+
 pub(crate) fn create_instance(
     ocd_root: &Path,
     scope: ServiceScope,
@@ -39,28 +86,15 @@ pub(crate) fn create_instance(
     ensure_dir_tree(&keys, scope)?;
     ensure_dir_tree(&objects, scope)?;
 
-    let mut config = PlatformConfig::from_toml_str(DEFAULT_CONFIG)?;
-    config.instance.name = name.cloned();
-    config.dashboard.enabled = true;
-    config.data.path = data_dir.to_owned();
-    config.data.master_key_file = master_key;
-    config.data.master_key_env = None;
-    config.auth.deployer_auth = SecretReference {
-        env: None,
-        file: Some(deployer.clone()),
-    };
-    config.auth.read_only_auth = SecretReference {
-        env: None,
-        file: Some(read_only.clone()),
-    };
-    let ObjectStorageConfig::Local(local) = &mut config.object_storage else {
-        return Err(PlatformError::new(
-            ErrorCode::ConfigInvalid,
-            "embedded default config must use local object storage",
-        ));
-    };
-    local.path = objects;
-    config.validate()?;
+    let config = build_local_instance_config(LocalInstanceConfigPaths {
+        name,
+        data_dir,
+        master_key_file: &master_key,
+        deployer_secret: &deployer,
+        read_only_secret: &read_only,
+        objects_dir: &objects,
+        dashboard_enabled: true,
+    })?;
     let body = toml::to_string_pretty(&config).map_err(|_| {
         PlatformError::new(
             ErrorCode::ConfigInvalid,
@@ -113,7 +147,12 @@ fn publish_instance_files(
             0o600,
             scope,
         )?);
-        let loaded = load_platform_config_from(config_path, Path::new("/"))?;
+        let config_base = if cfg!(unix) {
+            Path::new("/")
+        } else {
+            config_path.parent().unwrap_or(config_path)
+        };
+        let loaded = load_platform_config_from(config_path, config_base)?;
         if loaded.config.data.path != data_dir {
             return Err(PlatformError::new(
                 ErrorCode::ConfigPathInvalid,
@@ -161,6 +200,7 @@ fn ensure_config_parent(path: &Path, scope: ServiceScope) -> Result<(), Platform
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
     use tempfile::TempDir;
 
@@ -172,28 +212,48 @@ mod tests {
         let data = temp.path().join("external-data");
         let name: InstanceName = "dev".parse().unwrap();
         create_instance(&root, ServiceScope::User, &config, &data, Some(&name)).unwrap();
-        let loaded = load_platform_config_from(&config, Path::new("/")).unwrap();
-        assert_eq!(loaded.config.data.path, data.canonicalize().unwrap());
+        let base = if cfg!(unix) {
+            Path::new("/")
+        } else {
+            config.parent().unwrap()
+        };
+        let loaded = load_platform_config_from(&config, base).unwrap();
+        assert_eq!(
+            loaded.config.data.path,
+            crate::config_load::canonicalize_path(&data).unwrap()
+        );
         assert_eq!(loaded.config.instance.name.as_ref(), Some(&name));
         assert!(loaded.config.dashboard.enabled);
         assert!(data.join("control.sqlite").exists());
         assert!(!config.parent().unwrap().join("data").exists());
-        assert_eq!(
-            fs::metadata(&config).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(data.join("keys/deployer.token"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600,
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(data.join("keys/deployer.token"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert!(open_compute_host::is_private_permissions(&config).unwrap());
+            assert!(
+                open_compute_host::is_private_permissions(&data.join("keys/deployer.token"))
+                    .unwrap()
+            );
+        }
         let registry = InstanceRegistry::with_roots(temp.path().join("system"), root);
         assert!(registry.list_scope(ServiceScope::User).unwrap().is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn creation_uses_the_verified_real_data_path() {
         let temp = TempDir::new().unwrap();

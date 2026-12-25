@@ -666,13 +666,13 @@ fn permission_denied() -> PlatformError {
 }
 
 pub(crate) fn ensure_d1_storage_headroom(storage: &PlatformStorage) -> Result<(), PlatformError> {
-    let stat = rustix::fs::statvfs(storage.data_dir().root()).map_err(|_| {
-        PlatformError::new(
-            ErrorCode::ResourceUnavailable,
-            "D1 filesystem capacity is unavailable",
-        )
-    })?;
-    let available = stat.f_bavail.saturating_mul(stat.f_frsize);
+    let (available, _total) = open_compute_host::filesystem_space(storage.data_dir().root())
+        .map_err(|_| {
+            PlatformError::new(
+                ErrorCode::ResourceUnavailable,
+                "D1 filesystem capacity is unavailable",
+            )
+        })?;
     if available < storage.free_space_hard_bytes() {
         return Err(PlatformError::new(
             ErrorCode::D1DatabaseFull,

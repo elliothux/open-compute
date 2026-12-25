@@ -15,7 +15,6 @@ use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
@@ -630,11 +629,7 @@ fn copy_regular_file(source: &Path, destination: &Path) -> Result<(), PlatformEr
     crate::fs::validate_owned_file(source)?;
     let mut input = crate::fs::open_file(source, false, false)?;
     crate::fs::validate_authority_fd(&input)?;
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(destination)
+    let mut output = open_compute_host::open_regular_nofollow(destination, true, true, true)
         .map_err(|_| snapshot_invalid())?;
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -687,9 +682,7 @@ fn remove_flat_staging(path: &Path) -> Result<(), PlatformError> {
 }
 
 fn sync_file(path: &Path) -> Result<(), PlatformError> {
-    std::fs::File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|_| snapshot_invalid())
+    crate::fs::sync_file(path).map_err(|_| snapshot_invalid())
 }
 
 fn validate_request(request: &PreparePlatformSnapshotRequest<'_>) -> Result<(), PlatformError> {

@@ -117,6 +117,26 @@ pub fn inspect_control_db(
     path: &Path,
     busy_timeout_ms: u64,
 ) -> Result<(i64, StableIdentity), PlatformError> {
+    inspect_control_db_inner(path, busy_timeout_ms, false)
+}
+
+/// Open `control.sqlite` read-only (observing committed frames when a `-wal` file exists),
+/// run `quick_check`, and inspect schema/identity.
+///
+/// Reserved for stopped-platform startup fences; zero-side-effect diagnostics must use
+/// [`inspect_control_db`] instead.
+pub fn inspect_control_db_wal_aware(
+    path: &Path,
+    busy_timeout_ms: u64,
+) -> Result<(i64, StableIdentity), PlatformError> {
+    inspect_control_db_inner(path, busy_timeout_ms, true)
+}
+
+fn inspect_control_db_inner(
+    path: &Path,
+    busy_timeout_ms: u64,
+    wal_aware: bool,
+) -> Result<(i64, StableIdentity), PlatformError> {
     if !path.is_absolute() {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
@@ -129,11 +149,21 @@ pub fn inspect_control_db(
             "control database is missing",
         ));
     }
-    let db = ControlDb::open_readonly(path, busy_timeout_ms)?;
+    let db = if wal_aware && wal_sidecar_exists(path) {
+        ControlDb::open_readonly_wal_aware(path, busy_timeout_ms)?
+    } else {
+        ControlDb::open_readonly(path, busy_timeout_ms)?
+    };
     db.quick_check()?;
     let version = migrations::inspect_schema(&db)?;
     let identity = identity::inspect_stored(&db)?;
     Ok((version, identity))
+}
+
+fn wal_sidecar_exists(path: &Path) -> bool {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    Path::new(&wal).exists()
 }
 
 /// Read the hostnames of active external proxy Worker origins from an existing database.
@@ -145,9 +175,7 @@ pub fn inspect_external_hostnames(
     path: &Path,
     busy_timeout_ms: u64,
 ) -> Result<Vec<String>, PlatformError> {
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    let db = if Path::new(&wal).exists() {
+    let db = if wal_sidecar_exists(path) {
         ControlDb::open_readonly_wal_aware(path, busy_timeout_ms)?
     } else {
         ControlDb::open_readonly(path, busy_timeout_ms)?
@@ -415,6 +443,7 @@ fn inspect_error() -> PlatformError {
 }
 
 fn free_bytes(path: &Path) -> Option<u64> {
-    let stat = rustix::fs::statvfs(path).ok()?;
-    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+    open_compute_host::filesystem_space(path)
+        .ok()
+        .map(|(free, _)| free)
 }

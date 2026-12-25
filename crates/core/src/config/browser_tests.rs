@@ -1,5 +1,18 @@
 use super::*;
 
+#[cfg(not(windows))]
+const TEST_BROWSER_EXECUTABLE: &str = "/opt/chrome-headless-shell/chrome-headless-shell";
+#[cfg(windows)]
+const TEST_BROWSER_EXECUTABLE: &str = r"C:\opt\chrome-headless-shell\chrome-headless-shell.exe";
+#[cfg(not(windows))]
+const TEST_OCD_DIR: &str = "/opt/ocd";
+#[cfg(windows)]
+const TEST_OCD_DIR: &str = r"C:\opt\ocd";
+#[cfg(not(windows))]
+const TEST_BROWSER_TOKEN: &str = "/opt/ocd/browser-token";
+#[cfg(windows)]
+const TEST_BROWSER_TOKEN: &str = r"C:\opt\ocd\browser-token";
+
 fn config() -> BrowserConfig {
     BrowserConfig {
         public_origin: None,
@@ -19,7 +32,7 @@ fn config() -> BrowserConfig {
         history_retention_ms: 86_400_000,
         max_frontend_requests: 64,
         backend: BrowserBackendConfig::Managed {
-            executable: "/opt/chrome-headless-shell/chrome-headless-shell".into(),
+            executable: TEST_BROWSER_EXECUTABLE.into(),
             browser_idle_timeout_ms: 30_000,
             shutdown_grace_ms: 3_000,
         },
@@ -153,7 +166,7 @@ fn browser_cdp_endpoints_reject_credentials_and_page_scope_without_leaking_input
     };
     candidate.validate().unwrap();
     candidate
-        .resolve_paths(std::path::Path::new("/opt/ocd"))
+        .resolve_paths(std::path::Path::new(TEST_OCD_DIR))
         .unwrap();
     let BrowserBackendConfig::Cdp { authorization, .. } = &mut candidate.backend else {
         unreachable!()
@@ -163,7 +176,7 @@ fn browser_cdp_endpoints_reject_credentials_and_page_scope_without_leaking_input
         file: Some("browser-token".into()),
     });
     candidate
-        .resolve_paths(std::path::Path::new("/opt/ocd"))
+        .resolve_paths(std::path::Path::new(TEST_OCD_DIR))
         .unwrap();
     candidate.validate().unwrap();
     let BrowserBackendConfig::Cdp { authorization, .. } = &mut candidate.backend else {
@@ -171,7 +184,7 @@ fn browser_cdp_endpoints_reject_credentials_and_page_scope_without_leaking_input
     };
     assert_eq!(
         authorization.as_ref().unwrap().file.as_deref(),
-        Some(std::path::Path::new("/opt/ocd/browser-token"))
+        Some(std::path::Path::new(TEST_BROWSER_TOKEN))
     );
     authorization.as_mut().unwrap().env = Some("invalid token reference".into());
     assert!(candidate.validate().is_err());

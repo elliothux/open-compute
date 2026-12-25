@@ -12,11 +12,12 @@ use open_compute_core::{
 use std::collections::BTreeMap;
 
 struct Fixture {
-    directory: tempfile::TempDir,
     storage: PlatformStorage,
     worker: WorkerId,
     authority: ContainerObjectAuthority,
     spec: ContainerTargetSpec,
+    // Keep last so SQLite and lock handles in `storage` drop before removing the directory on Windows.
+    directory: tempfile::TempDir,
 }
 
 fn publish_target(

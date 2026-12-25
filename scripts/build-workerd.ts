@@ -17,6 +17,7 @@ for (const target of [
   "darwin-x64",
   "linux-arm64",
   "linux-x64",
+  "windows-x64",
 ]) {
   await loadPin(target);
   await loadCaddyPin(target);

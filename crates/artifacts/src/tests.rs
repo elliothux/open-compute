@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Error as IoError, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -241,15 +242,39 @@ async fn p1_snapshot_layout_invalid_gate() {
 }
 
 fn write_mode(path: &Path, contents: &str, mode: u32) {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(path)
-        .unwrap();
-    f.write_all(contents.as_bytes()).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    #[cfg(unix)]
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(path)
+            .unwrap();
+        f.write_all(contents.as_bytes()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .unwrap();
+        f.write_all(contents.as_bytes()).unwrap();
+        drop(f);
+        if mode & 0o077 == 0 {
+            open_compute_host::set_private_file_permissions(path).unwrap();
+        } else {
+            let status = std::process::Command::new("icacls")
+                .arg(path)
+                .args(["/grant", "*S-1-1-0:R"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
 }
 
 fn cache_entry_path(root: &Path, digest: &str) -> PathBuf {

@@ -32,11 +32,10 @@ pub(super) fn project(root: &Path) -> PathBuf {
     for file in ["cloudflare.config.ts", "build-input.ts"] {
         fs::copy(fixture.join(file), project.join(file)).unwrap();
     }
-    std::os::unix::fs::symlink(
-        repository.join("node_modules"),
-        project.join("node_modules"),
-    )
-    .unwrap();
+    super::common::link_dir(
+        &repository.join("node_modules"),
+        &project.join("node_modules"),
+    );
     project
 }
 

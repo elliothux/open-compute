@@ -15,12 +15,32 @@ pub(super) struct ComposedPlatform {
     pub(super) images: Arc<ImageBindingService>,
     pub(super) browser: Option<Arc<crate::browser::BrowserService>>,
     pub(super) document_parser: Arc<DocumentParserBindingService>,
+    #[cfg(unix)]
     pub(super) runtime_source_listener: http::PrivateUnixListener,
+    #[cfg(unix)]
     pub(super) runtime_source_addr: std::path::PathBuf,
+    #[cfg(unix)]
     pub(super) binding_backend_listener: http::PrivateUnixListener,
+    #[cfg(unix)]
     pub(super) binding_backend_addr: std::path::PathBuf,
+    #[cfg(unix)]
     pub(super) observability_backend_listener: http::PrivateUnixListener,
+    #[cfg(unix)]
     pub(super) observability_backend_addr: std::path::PathBuf,
+    #[cfg(windows)]
+    pub(super) runtime_source_listener: http::LoopbackMtlsListener,
+    #[cfg(windows)]
+    pub(super) runtime_source_addr: SocketAddr,
+    #[cfg(windows)]
+    pub(super) binding_backend_listener: http::LoopbackMtlsListener,
+    #[cfg(windows)]
+    pub(super) binding_backend_addr: SocketAddr,
+    #[cfg(windows)]
+    pub(super) observability_backend_listener: http::LoopbackMtlsListener,
+    #[cfg(windows)]
+    pub(super) observability_backend_addr: SocketAddr,
+    #[cfg(windows)]
+    pub(super) mtls: Arc<open_compute_runtime::mtls::GenerationMtls>,
     pub(super) compiler: StaticConfigCompiler,
     pub(super) maintenance_backend: open_compute_artifacts::ObjectBackend,
     pub(super) maintenance_object_storage: open_compute_core::ObjectStorageConfig,
@@ -282,6 +302,8 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         binding_backend_addr,
         observability_backend_listener,
         observability_backend_addr,
+        #[cfg(windows)]
+        mtls,
         mut compiler,
     } = prepared;
     let ObjectPlatform {
@@ -513,6 +535,8 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         binding_backend_addr,
         observability_backend_listener,
         observability_backend_addr,
+        #[cfg(windows)]
+        mtls,
         compiler,
         maintenance_backend,
         maintenance_object_storage,

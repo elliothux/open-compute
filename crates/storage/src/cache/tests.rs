@@ -686,25 +686,25 @@ fn cache_path_enumeration_ignores_junk_and_rejects_identity_symlinks() {
 
     let linked_account = InstanceId::generate();
     let linked_account_path = paths.root().join(linked_account.to_string());
-    std::os::unix::fs::symlink(temp.path(), &linked_account_path).unwrap();
+    crate::fs::create_dir_link_for_test(temp.path(), &linked_account_path);
     assert_eq!(
         paths.databases().unwrap_err().code(),
         ErrorCode::CacheCorrupt
     );
-    std::fs::remove_file(&linked_account_path).unwrap();
+    crate::fs::remove_dir_link_for_test(&linked_account_path);
 
     let linked_worker = WorkerId::generate();
     let linked_worker_path = paths
         .root()
         .join(account.to_string())
         .join(linked_worker.to_string());
-    std::os::unix::fs::symlink(temp.path(), &linked_worker_path).unwrap();
+    crate::fs::create_dir_link_for_test(temp.path(), &linked_worker_path);
     assert_eq!(
         paths.databases().unwrap_err().code(),
         ErrorCode::CacheCorrupt
     );
 
-    std::fs::remove_file(linked_worker_path).unwrap();
+    crate::fs::remove_dir_link_for_test(&linked_worker_path);
     std::fs::remove_dir_all(paths.root()).unwrap();
     assert_eq!(
         paths.databases().unwrap_err().code(),

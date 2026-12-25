@@ -7,9 +7,9 @@ fn master_key_process_environment_modes_are_covered_in_isolated_processes() {
     if let Ok(mode) = std::env::var(MARKER) {
         let (_tmp, root) = unique_root();
         fs::create_dir(&root).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        sfs::chmod(&root, 0o700).unwrap();
         fs::create_dir(root.join("keys")).unwrap();
-        fs::set_permissions(root.join("keys"), fs::Permissions::from_mode(0o700)).unwrap();
+        sfs::chmod(&root.join("keys"), 0o700).unwrap();
         let mut config = storage_config(&root);
         config.master_key_env = Some(KEY_ENV.to_owned());
         let result = master_key::inspect_existing(&config);
@@ -23,7 +23,6 @@ fn master_key_process_environment_modes_are_covered_in_isolated_processes() {
         return;
     }
 
-    use std::os::unix::ffi::OsStringExt;
     let current = std::env::current_exe().unwrap();
     for mode in ["valid", "empty", "missing", "invalid-utf8"] {
         let mut command = Command::new(&current);
@@ -44,7 +43,17 @@ fn master_key_process_environment_modes_are_covered_in_isolated_processes() {
                 command.env_remove(KEY_ENV);
             }
             "invalid-utf8" => {
-                command.env(KEY_ENV, std::ffi::OsString::from_vec(vec![0xff]));
+                #[cfg(unix)]
+                let bad = {
+                    use std::os::unix::ffi::OsStringExt;
+                    std::ffi::OsString::from_vec(vec![0xff])
+                };
+                #[cfg(windows)]
+                let bad = {
+                    use std::os::windows::ffi::OsStringExt;
+                    std::ffi::OsString::from_wide(&[0xD800])
+                };
+                command.env(KEY_ENV, bad);
             }
             _ => unreachable!(),
         }

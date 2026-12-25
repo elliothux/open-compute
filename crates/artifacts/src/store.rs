@@ -12,7 +12,6 @@ use open_compute_core::{ErrorCode, PlatformError};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Seek as _;
-use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -147,8 +146,7 @@ fn verify_reader(
     let mut buffer = Box::new([0_u8; 64 * 1024]);
     let mut total = 0_u64;
     loop {
-        let count = reader
-            .read_at(&mut buffer[..], total)
+        let count = open_compute_host::read_at(reader, &mut buffer[..], total)
             .map_err(|_| error::integrity_error())?;
         if count == 0 {
             break;

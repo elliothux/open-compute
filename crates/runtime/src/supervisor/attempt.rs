@@ -9,7 +9,13 @@ pub(super) struct ChildStartOptions {
     pub(super) external_services: Arc<[ExternalServiceAddress]>,
     pub(super) directory_services: Arc<[DirectoryServicePath]>,
     pub(super) lease_path: Option<PathBuf>,
-    pub(super) host_extension_fd: Option<std::os::fd::OwnedFd>,
+    pub(super) host_extension_fd: Option<host_extensions::BrokerChildHandle>,
+    #[cfg(windows)]
+    pub(super) host_extension_publish: Option<(HostExtensionBrokerRegistry, StartupId)>,
+    #[cfg(windows)]
+    pub(super) mtls: Arc<crate::mtls::GenerationMtls>,
+    #[cfg(windows)]
+    pub(super) do_router_client_mtls: Option<(String, crate::mtls::PemKeypair)>,
 }
 
 pub(super) async fn run_attempt(
@@ -50,10 +56,18 @@ pub(super) async fn spawn_ready(
         directory_services,
         lease_path,
         host_extension_fd,
+        #[cfg(windows)]
+        host_extension_publish,
+        #[cfg(windows)]
+        mtls,
+        #[cfg(windows)]
+        do_router_client_mtls,
     } = options;
     let runtime_spawn = runtime.clone();
     let owners_spawn = owners.clone();
     let spawn_lease_path = lease_path.clone();
+    #[cfg(windows)]
+    let publish_for_clear = host_extension_publish.clone();
     let spawn_task = tokio::task::spawn_blocking(move || {
         spawn_child(&SpawnRequest {
             runtime: &runtime_spawn,
@@ -63,6 +77,12 @@ pub(super) async fn spawn_ready(
             directory_services: &directory_services,
             lease_path: spawn_lease_path.as_deref(),
             host_extension_fd: host_extension_fd.as_ref(),
+            #[cfg(windows)]
+            host_extension_publish: host_extension_publish.as_ref(),
+            #[cfg(windows)]
+            mtls,
+            #[cfg(windows)]
+            do_router_client_mtls,
         })
     });
     tokio::pin!(spawn_task);
@@ -78,8 +98,18 @@ pub(super) async fn spawn_ready(
     };
     let mut live = match spawned {
         Ok(Ok(live)) => live,
-        Ok(Err(fail)) => return AttemptOutcome::Failed(fail),
+        Ok(Err(fail)) => {
+            #[cfg(windows)]
+            if let Some((registry, generation)) = publish_for_clear {
+                registry.clear_process(generation);
+            }
+            return AttemptOutcome::Failed(fail);
+        }
         Err(_) => {
+            #[cfg(windows)]
+            if let Some((registry, generation)) = publish_for_clear {
+                registry.clear_process(generation);
+            }
             return AttemptOutcome::Failed(SpawnFailure {
                 error: PlatformError::new(
                     ErrorCode::RuntimeInvalid,

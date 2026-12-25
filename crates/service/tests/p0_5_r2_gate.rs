@@ -2,6 +2,7 @@
 
 #![cfg(feature = "test-support")]
 
+mod common;
 #[path = "p0_5_r2_support/mod.rs"]
 mod support;
 #[path = "p0_5_r2_support/uploads.rs"]
@@ -19,16 +20,13 @@ use open_compute_core::{
     RequestId, ResourceId,
 };
 use open_compute_runtime::{
-    DirectoryServicePath, ExternalServiceAddress, OsJitter, PlatformReleaseMeta,
-    StaticConfigCompiler, SupervisorState, WorkerdSupervisor, WorkerdSupervisorOptions,
-    verify_runtime_binary,
+    DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
+    WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
 };
 use open_compute_service::runtime_bridge::{
-    DispatchTarget, LoaderOutcome, WorkerdTransport, bind_runtime_source, serve_runtime_source,
+    DispatchTarget, LoaderOutcome, WorkerdTransport, serve_runtime_source,
 };
-use open_compute_service::{
-    R2BindingService, SqliteKvBindingExecutor, bind_binding_backend, serve_binding_backend,
-};
+use open_compute_service::{R2BindingService, SqliteKvBindingExecutor, serve_binding_backend};
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::r2::R2_SCHEMA_VERSION;
 use open_compute_storage::resources::{
@@ -667,8 +665,8 @@ fn stores(endpoint: &str) -> (ArtifactStore, R2ObjectStore) {
     let config = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = "{data_path}"
+master_key_file = "{data_path}/keys/master.key"
 
 [storage]
 backend = "s3"
@@ -684,7 +682,8 @@ max_retries = 1
 retry_backoff_ms = 10
 connect_timeout_ms = 500
 request_timeout_ms = 5000
-"#
+"#,
+        data_path = common::DUMMY_DATA_PATH
     ))
     .unwrap()
     .object_storage

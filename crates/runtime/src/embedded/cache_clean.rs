@@ -120,6 +120,6 @@ fn invalid(message: &'static str) -> PlatformError {
     PlatformError::new(ErrorCode::PathInvalid, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "cache_clean_tests.rs"]
 mod tests;

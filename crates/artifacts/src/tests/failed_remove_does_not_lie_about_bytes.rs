@@ -25,12 +25,32 @@ async fn failed_remove_does_not_lie_about_bytes() {
     let before = cache.total_bytes().await;
     assert_eq!(before, payload.len() as u64);
     let shard = tmp.path().join("sha256").join(&digest[..2]);
-    let orig = fs::metadata(&shard).unwrap().permissions();
-    let mut ro = orig.clone();
-    ro.set_mode(0o555);
-    fs::set_permissions(&shard, ro).unwrap();
+    #[cfg(unix)]
+    let orig = {
+        let orig = fs::metadata(&shard).unwrap().permissions();
+        let mut ro = orig.clone();
+        ro.set_mode(0o555);
+        fs::set_permissions(&shard, ro).unwrap();
+        orig
+    };
+    #[cfg(windows)]
+    let _blocker = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let entry_path = cache_entry_path(tmp.path(), &digest);
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&entry_path)
+            .unwrap()
+    };
     cache.evict_if_needed().await.unwrap();
     assert_eq!(cache.total_bytes().await, before);
     assert!(cache_entry_path(tmp.path(), &digest).exists());
+    #[cfg(unix)]
     fs::set_permissions(&shard, orig).unwrap();
+    #[cfg(windows)]
+    {
+        drop(_blocker);
+        let _ = shard;
+    }
 }

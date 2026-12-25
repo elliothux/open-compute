@@ -1,5 +1,6 @@
 use super::*;
 use crate::{MapEnv, MockS3, resolve_s3_credentials_with};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 
 #[tokio::test]
@@ -30,7 +31,10 @@ async fn object_store_is_content_addressed_idempotent_and_exactly_deleted() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");
     std::fs::write(&source, body).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(windows)]
+    open_compute_host::set_private_file_permissions(&source).unwrap();
     let key = store.put_file(&reference, &source).await.unwrap();
     assert_eq!(store.put_file(&reference, &source).await.unwrap(), key);
     let download = store.download(&reference, &key).await.unwrap();

@@ -118,7 +118,13 @@ impl ObjectSource {
 }
 
 pub(crate) fn open_source(path: &Path, expected_length: u64) -> Result<File, BackendError> {
-    let file = File::open(path).map_err(|_| BackendError::Unavailable)?;
+    let file = File::open(path).map_err(|_| {
+        #[cfg(windows)]
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_file()) {
+            return BackendError::Corrupt;
+        }
+        BackendError::Unavailable
+    })?;
     let metadata = file.metadata().map_err(|_| BackendError::Unavailable)?;
     if !source_metadata(&metadata, expected_length) {
         return Err(BackendError::Corrupt);

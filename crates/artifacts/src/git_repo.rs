@@ -3,6 +3,7 @@
 use open_compute_core::{ArtifactRepoId, ErrorCode, PlatformError};
 use serde::Serialize;
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::num::NonZeroU32;
@@ -333,7 +334,7 @@ impl GitRepositoryStore {
             return Ok(());
         }
         let metadata = std::fs::symlink_metadata(&deleting).map_err(|_| unavailable())?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        if !metadata.is_dir() || open_compute_host::is_reparse_point(&metadata) {
             return Err(unavailable());
         }
         std::fs::remove_dir_all(&deleting).map_err(|_| unavailable())?;
@@ -364,7 +365,7 @@ impl GitRepositoryStore {
             let id = name.strip_suffix(".git").ok_or_else(unavailable)?;
             id.parse::<ArtifactRepoId>().map_err(|_| unavailable())?;
             let metadata = std::fs::symlink_metadata(entry.path()).map_err(|_| unavailable())?;
-            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            if metadata.is_dir() && !open_compute_host::is_reparse_point(&metadata) {
                 std::fs::remove_dir_all(entry.path()).map_err(|_| unavailable())?;
             } else {
                 std::fs::remove_file(entry.path()).map_err(|_| unavailable())?;
@@ -377,7 +378,9 @@ impl GitRepositoryStore {
     pub fn discard_unpublished(&self, id: ArtifactRepoId) -> Result<(), PlatformError> {
         let path = self.path(id);
         match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            Ok(metadata)
+                if metadata.is_dir() && !open_compute_host::is_reparse_point(&metadata) =>
+            {
                 std::fs::remove_dir_all(path).map_err(|_| unavailable())?;
                 sync_directory(&self.root)
             }
@@ -572,15 +575,16 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(), PlatformError> {
     create_private_dir(destination)?;
     for entry in std::fs::read_dir(source).map_err(|_| unavailable())? {
         let entry = entry.map_err(|_| unavailable())?;
-        let kind = entry.file_type().map_err(|_| unavailable())?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|_| unavailable())?;
         let target = destination.join(entry.file_name());
-        if kind.is_symlink() {
+        if open_compute_host::is_reparse_point(&meta) {
             return Err(unavailable());
         }
-        if kind.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else if kind.is_file() {
-            std::fs::copy(entry.path(), &target).map_err(|_| unavailable())?;
+        if meta.is_dir() {
+            copy_tree(&path, &target)?;
+        } else if meta.is_file() {
+            std::fs::copy(&path, &target).map_err(|_| unavailable())?;
             set_private_permissions(&target, false)?;
         } else {
             return Err(unavailable());
@@ -595,12 +599,13 @@ fn validate_repository_tree(root: &Path) -> Result<(), PlatformError> {
         validate_directory(&directory)?;
         for entry in std::fs::read_dir(&directory).map_err(|_| unavailable())? {
             let entry = entry.map_err(|_| unavailable())?;
-            let kind = entry.file_type().map_err(|_| unavailable())?;
-            if kind.is_symlink() || !(kind.is_dir() || kind.is_file()) {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|_| unavailable())?;
+            if open_compute_host::is_reparse_point(&meta) || !(meta.is_dir() || meta.is_file()) {
                 return Err(unavailable());
             }
-            if kind.is_dir() {
-                pending.push(entry.path());
+            if meta.is_dir() {
+                pending.push(path);
             }
         }
     }
@@ -613,14 +618,15 @@ fn harden_repository_tree(root: &Path) -> Result<(), PlatformError> {
         set_private_permissions(&directory, true)?;
         for entry in std::fs::read_dir(&directory).map_err(|_| unavailable())? {
             let entry = entry.map_err(|_| unavailable())?;
-            let kind = entry.file_type().map_err(|_| unavailable())?;
-            if kind.is_symlink() || !(kind.is_dir() || kind.is_file()) {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|_| unavailable())?;
+            if open_compute_host::is_reparse_point(&meta) || !(meta.is_dir() || meta.is_file()) {
                 return Err(unavailable());
             }
-            if kind.is_dir() {
-                pending.push(entry.path());
+            if meta.is_dir() {
+                pending.push(path);
             } else {
-                set_private_permissions(&entry.path(), false)?;
+                set_private_permissions(&path, false)?;
             }
         }
     }
@@ -633,15 +639,16 @@ fn directory_size(root: &Path, limit: u64) -> Result<u64, PlatformError> {
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(directory).map_err(|_| unavailable())? {
             let entry = entry.map_err(|_| unavailable())?;
-            let kind = entry.file_type().map_err(|_| unavailable())?;
-            if kind.is_symlink() || !(kind.is_dir() || kind.is_file()) {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|_| unavailable())?;
+            if open_compute_host::is_reparse_point(&meta) || !(meta.is_dir() || meta.is_file()) {
                 return Err(unavailable());
             }
-            if kind.is_dir() {
-                pending.push(entry.path());
+            if meta.is_dir() {
+                pending.push(path);
             } else {
                 total = total
-                    .checked_add(entry.metadata().map_err(|_| unavailable())?.len())
+                    .checked_add(meta.len())
                     .filter(|value| *value <= limit)
                     .ok_or_else(|| {
                         PlatformError::new(
@@ -656,8 +663,8 @@ fn directory_size(root: &Path, limit: u64) -> Result<u64, PlatformError> {
 }
 
 fn validate_directory(path: &Path) -> Result<(), PlatformError> {
-    let metadata = std::fs::metadata(path).map_err(|_| unavailable())?;
-    if !metadata.is_dir() {
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| unavailable())?;
+    if !metadata.is_dir() || open_compute_host::is_reparse_point(&metadata) {
         return Err(unavailable());
     }
     Ok(())
@@ -669,14 +676,16 @@ fn create_private_dir(path: &Path) -> Result<(), PlatformError> {
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), PlatformError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
     #[cfg(unix)]
-    {
+    let mut file = {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|_| unavailable())?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        options.open(path).map_err(|_| unavailable())?
+    };
+    #[cfg(windows)]
+    let mut file = open_compute_host::open_regular_nofollow(path, true, true, true)
+        .map_err(|_| unavailable())?;
     file.write_all(bytes).map_err(|_| unavailable())?;
     file.sync_all().map_err(|_| unavailable())
 }
@@ -689,13 +698,29 @@ fn set_private_permissions(path: &Path, directory: bool) -> Result<(), PlatformE
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
             .map_err(|_| unavailable())?;
     }
+    #[cfg(windows)]
+    {
+        if directory {
+            open_compute_host::set_private_dir_permissions(path)
+        } else {
+            open_compute_host::set_private_file_permissions(path)
+        }
+        .map_err(|_| unavailable())?;
+    }
     Ok(())
 }
 
 fn sync_directory(path: &Path) -> Result<(), PlatformError> {
-    File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|_| unavailable())
+    #[cfg(unix)]
+    {
+        File::open(path)
+            .and_then(|file| file.sync_all())
+            .map_err(|_| unavailable())
+    }
+    #[cfg(windows)]
+    {
+        open_compute_host::sync_dir(path).map_err(|_| unavailable())
+    }
 }
 
 fn valid_oid(value: &str) -> bool {

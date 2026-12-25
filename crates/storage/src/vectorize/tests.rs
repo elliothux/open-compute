@@ -717,13 +717,7 @@ fn old_vectorize_head_without_history_is_rejected_without_mutation() {
     let path = temp.path().join("index.sqlite");
     // Rebuild exactly the pre-Refinery head: the V1 tables plus the legacy schema_version
     // marker column carrying the published legacy version.
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    drop(open_compute_host::open_regular_nofollow(&path, true, true, true).unwrap());
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute_batch(include_str!(

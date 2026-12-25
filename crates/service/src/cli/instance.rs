@@ -14,7 +14,9 @@ pub(super) async fn run(
         || (cli.config.is_some()
             && !matches!(
                 command,
-                InstanceCommand::Add | InstanceCommand::Setup { .. }
+                InstanceCommand::Add
+                    | InstanceCommand::Setup { .. }
+                    | InstanceCommand::Remove { .. }
             ))
     {
         return Err(PlatformError::new(
@@ -95,9 +97,35 @@ pub(super) async fn run(
             )
             .await
         }
-        InstanceCommand::Remove { selector } => {
-            crate::instance_ops::remove_registered_instance(&deps.registry, scope, selector, out)
+        InstanceCommand::Remove { selector } => match (selector, cli.config.as_deref()) {
+            (Some(selector), None) => {
+                crate::instance_ops::remove_registered_instance(
+                    &deps.registry,
+                    scope,
+                    selector,
+                    out,
+                )
                 .await
-        }
+            }
+            (None, Some(config)) => {
+                crate::instance_ops::remove_registered_instance_by_config(
+                    &deps.registry,
+                    deps.manager.as_ref(),
+                    scope,
+                    config,
+                    startup_cwd,
+                    out,
+                )
+                .await
+            }
+            (None, None) => Err(PlatformError::new(
+                ErrorCode::ConfigPathInvalid,
+                "instance remove requires either <selector> or --config <exact-path>",
+            )),
+            (Some(_), Some(_)) => Err(PlatformError::new(
+                ErrorCode::ConfigPathInvalid,
+                "instance remove selector conflicts with --config",
+            )),
+        },
     }
 }

@@ -2,8 +2,8 @@
 """Grant the CI browser user namespaces without disabling its native sandbox."""
 
 import hashlib
-import os
 from pathlib import Path
+import posixpath
 import re
 import subprocess
 import sys
@@ -14,7 +14,7 @@ def browser_policy(executable: str) -> str:
     if (
         not re.fullmatch(r"/[A-Za-z0-9_./-]+", executable)
         or executable.startswith("//")
-        or os.path.normpath(executable) != executable
+        or posixpath.normpath(executable) != executable
         or len(executable.encode()) > 4096
     ):
         raise ValueError("browser authorization requires a canonical executable path")

@@ -18,7 +18,9 @@ use open_compute_storage::worker_repository::WorkerRepository;
 use options::{DrawRequest, TransformRequest};
 use serde::Serialize;
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -482,12 +484,7 @@ async fn stage_body(
         path: Some(path.clone()),
         size: 0,
     };
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|_| unavailable())?;
+    let file = create_private_staging_file(&path)?;
     let mut file = tokio::fs::File::from_std(file);
     let mut size = 0_u64;
     while let Some(frame) = body.frame().await {
@@ -508,6 +505,22 @@ async fn stage_body(
     Ok(staged)
 }
 
+fn create_private_staging_file(path: &std::path::Path) -> Result<std::fs::File, PlatformError> {
+    #[cfg(unix)]
+    {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|_| unavailable())
+    }
+    #[cfg(windows)]
+    {
+        open_compute_host::open_regular_nofollow(path, false, true, true).map_err(|_| unavailable())
+    }
+}
+
 async fn stage_framed(
     mut body: Body,
     directory: PathBuf,
@@ -520,12 +533,7 @@ async fn stage_framed(
         metadata: Vec::new(),
         size: 0,
     };
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|_| unavailable())?;
+    let file = create_private_staging_file(&path)?;
     let mut file = tokio::fs::File::from_std(file);
     let mut prefix = Vec::new();
     let mut metadata_length = None;

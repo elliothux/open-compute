@@ -14,7 +14,7 @@ ocd logs --follow
 ocd restart
 ```
 
-`ocd logs` 输出 daemon 最后 100 行日志，`--follow` 持续输出新行。Linux 读取作用域 unit 的 systemd journal。macOS 上 launchd 把 daemon 输出写入作用域根目录（`~/.open-compute` 或 `/var/lib/open-compute`）下的 `ocd.log`，目前不配置轮转。
+`ocd logs` 输出 daemon 最后 100 行日志，`--follow` 持续输出新行。Linux 读取作用域 unit 的 systemd journal。macOS 上 launchd 把 daemon 输出写入作用域根目录（`~/.open-compute` 或 `/var/lib/open-compute`）下的 `ocd.log`，目前不配置轮转。Windows 上 `ocd logs` 读取作用域根目录（`%LOCALAPPDATA%\OpenCompute` 或 `%ProgramData%\OpenCompute`）下的 `ocd.log`。
 
 `ocd status` 报告所选 user/system 作用域的 daemon 存活状态。`ocd instances` 从控制 socket 读取实时实例状态；daemon 离线时才把显式清单项显示为 stopped。作用域锁仍被占用而控制 socket 不可用时会报错，不会误报 stopped。
 
@@ -34,7 +34,7 @@ ocd capabilities --json
 
 ## 配置与数据
 
-默认 setup 归当前用户所有，配置位于 `~/.open-compute/instances/default/compute.toml`，并由显式 `[data].path` 指向旁边的 `data`。`ocd setup --system --yes` 是显式的 system 方案，配置位于 `/var/lib/open-compute/instances/default/compute.toml`。两者都把精确 config 登记进对应作用域的 `ocd.toml`；`instances/` 不是发现机制。root 未传 `--system` 会被拒绝。
+默认 setup 归当前用户所有，配置位于 `~/.open-compute/instances/default/compute.toml`（Windows：`%LOCALAPPDATA%\OpenCompute\instances\default\compute.toml`，注册为 per-user Task Scheduler 任务），并由显式 `[data].path` 指向旁边的 `data`。`ocd setup --system --yes` 是显式的 system 方案，配置位于 `/var/lib/open-compute/instances/default/compute.toml`（Windows：`%ProgramData%\OpenCompute\instances\default\compute.toml`，注册为 Windows SCM 服务 `NT SERVICE\OpenCompute`）。两者都把精确 config 登记进对应作用域的 `ocd.toml`；`instances/` 不是发现机制。root 未传 `--system` 会被拒绝。如需在不注册 OS 服务、不访问全局 registry 的前提下运行单个独立前台实例，见 [CLI Portable 独立模式](/zh/docs/cli/#portable-独立模式)。
 
 secret 必须引用环境变量或 owner-only 文件，不能内联。Local object storage 是默认值；S3 是显式选择的替代 authority，不是 runtime fallback。
 
@@ -43,6 +43,8 @@ secret 必须引用环境变量或 owner-only 文件，不能内联。Local obje
 ## 备份、升级与恢复
 
 备份是离线、经过认证的全平台 snapshot。停止实例后创建并验证 snapshot，并在全新 data directory 中演练恢复。参见[备份与保留](/zh/docs/ocd/backup/)和[故障手册](/zh/docs/ocd/incidents/)。
+
+如果从 v0.4.0 升级到 v0.4.1，运行升级命令前先检查旧的百分比字段。参见 [Durable Object 磁盘预留空间](/zh/docs/ocd/configuration/#durable-object-磁盘预留空间)。
 
 ```sh
 ocd upgrade --dry-run

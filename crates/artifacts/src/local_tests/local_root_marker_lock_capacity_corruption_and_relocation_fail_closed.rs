@@ -51,7 +51,7 @@ async fn local_root_marker_lock_capacity_corruption_and_relocation_fail_closed()
     drop(reopened);
     let evidence = config.path.join("unexpected-evidence");
     fs::write(&evidence, b"preserve-for-operator").unwrap();
-    fs::set_permissions(&evidence, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_file(&evidence);
     assert!(ObjectBackend::open_local(&config, instance_id, LIMIT).is_err());
     assert_eq!(fs::read(&evidence).unwrap(), b"preserve-for-operator");
     drop(_temp);

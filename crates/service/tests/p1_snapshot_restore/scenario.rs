@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) async fn snapshot_restore_gate() {
     let temp = TempDir::new().expect("temp");
-    let root = fs::canonicalize(temp.path()).expect("canonical temp");
+    let root = common::canonicalize_local(temp.path()).expect("canonical temp");
     let mock = MockS3::spawn("open-compute").await;
     let access_key = root.join("s3-access-key");
     let secret_key = root.join("s3-secret-key");
@@ -169,7 +169,7 @@ pub(super) async fn snapshot_restore_gate() {
     );
     source_registry
         .register(
-            &source_config.canonicalize().expect("source config path"),
+            &common::canonicalize_local(&source_config).expect("source config path"),
             ServiceScope::User,
             std::time::SystemTime::UNIX_EPOCH,
         )

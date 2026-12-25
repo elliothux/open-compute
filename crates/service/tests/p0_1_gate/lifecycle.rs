@@ -1,15 +1,18 @@
 use super::*;
 
 pub(super) fn setup_round(n: u32, s3: &MockS3) -> Round {
-    let dir = tempfile::Builder::new()
-        .prefix("oc-p01-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let dir = {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("oc-p01-");
+        #[cfg(unix)]
+        let dir = builder.tempdir_in("/tmp");
+        #[cfg(windows)]
+        let dir = builder.tempdir();
+        dir.unwrap()
+    };
     let data = dir.path().join("data");
     fs::create_dir_all(&data).unwrap();
-    let mut perms = fs::metadata(&data).unwrap().permissions();
-    perms.set_mode(0o700);
-    fs::set_permissions(&data, perms).unwrap();
+    common::set_private_dir(&data);
     let key = data.join("keys").join("master.key");
     fs::create_dir_all(key.parent().unwrap()).unwrap();
     let cfg = dir.path().join("config.toml");
@@ -21,26 +24,23 @@ pub(super) fn setup_round(n: u32, s3: &MockS3) -> Round {
     let admin_token = dir.path().join("admin.token");
     let deployer_token = dir.path().join("deployer.token");
     let read_only_token = dir.path().join("read-only.token");
-    fs::write(&admin_token, b"p0-1-admin\n").unwrap();
-    fs::write(&deployer_token, b"p0-1-deployer\n").unwrap();
-    fs::write(&read_only_token, b"p0-1-read-only\n").unwrap();
-    fs::set_permissions(&admin_token, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::set_permissions(&deployer_token, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::set_permissions(&read_only_token, fs::Permissions::from_mode(0o600)).unwrap();
+    common::write_file_mode(&admin_token, b"p0-1-admin\n", 0o600);
+    common::write_file_mode(&deployer_token, b"p0-1-deployer\n", 0o600);
+    common::write_file_mode(&read_only_token, b"p0-1-read-only\n", 0o600);
     fs::write(
         &cfg,
         format!(
             r#"
 [auth]
 [auth.deployer_auth]
-file = "{deployer_token}"
+file = {deployer_token}
 
 [auth.read_only_auth]
-file = "{read_only_token}"
+file = {read_only_token}
 
 [data]
-path = "{data}"
-master_key_file = "{key}"
+path = {data}
+master_key_file = {key}
 [storage]
 backend = "s3"
 endpoint = "{endpoint}"
@@ -68,18 +68,18 @@ restart_backoff_max_ms = 200
 max_bytes = 1048576
 max_artifact_bytes = 65536
 "#,
-            data = data.display(),
-            key = key.display(),
+            data = common::toml_path(&data),
+            key = common::toml_path(&key),
             endpoint = s3.endpoint,
-            deployer_token = deployer_token.display(),
-            read_only_token = read_only_token.display(),
+            deployer_token = common::toml_path(&deployer_token),
+            read_only_token = common::toml_path(&read_only_token),
             restart_budget = GATE_RESTART_BUDGET,
         ),
     )
     .unwrap();
     let home = dir.path().join("home");
     fs::create_dir(&home).unwrap();
-    let ocd_root = home.join("test-ocd/user");
+    let ocd_root = home.join("test-ocd").join("user");
     fs::create_dir_all(&ocd_root).unwrap();
     let manifest = ocd_root.join("ocd.toml");
     fs::write(
@@ -90,10 +90,10 @@ max_artifact_bytes = 65536
         ),
     )
     .unwrap();
-    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    common::set_private_file(&manifest);
     let loaded = load_platform_config(&cfg).unwrap();
     drop(PlatformStorage::bootstrap(&loaded.config.data, &SystemClock).unwrap());
-    InstanceRegistry::with_roots(home.join("test-ocd/system"), ocd_root)
+    InstanceRegistry::with_roots(home.join("test-ocd").join("system"), ocd_root)
         .register(&loaded.path, ServiceScope::User, SystemTime::now())
         .unwrap();
     Round {
@@ -120,7 +120,7 @@ pub(super) fn spawn_ocd(round: &mut Round, bin: &str, env_id: &str, env_secret: 
         .env("HOME", round._dir.path().join("home"))
         .env(
             "OPEN_COMPUTE_TEST_OCD_ROOT",
-            round._dir.path().join("home/test-ocd"),
+            round._dir.path().join("home").join("test-ocd"),
         )
         .env(env_id, "gate-access")
         .env(env_secret, "gate-secret-value")
@@ -159,20 +159,71 @@ pub(super) fn wait_ready(round: &mut Round, secs: u64) {
     );
 }
 
+#[cfg(windows)]
+fn request_daemon_shutdown(ocd_root: &Path) {
+    let hash = blake3::hash(ocd_root.to_string_lossy().as_bytes()).to_hex();
+    let role = format!("test-{}", &hash[..16]);
+    let pipe_name =
+        open_compute_host::build_pipe_name(&role, "daemon").expect("daemon control pipe name");
+    let response_bytes = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create IPC runtime");
+        rt.block_on(async move {
+            let stream =
+                open_compute_host::LocalPipeClient::connect(&pipe_name, Duration::from_secs(3))
+                    .await
+                    .expect("connect daemon control pipe");
+            let payload = serde_json::to_vec(&serde_json::json!({ "op": "shutdown_daemon" }))
+                .expect("encode shutdown_daemon request");
+            open_compute_host::client_exchange_line(
+                stream,
+                &payload,
+                256 * 1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("exchange shutdown_daemon request")
+        })
+    })
+    .join()
+    .expect("daemon control IPC thread panicked");
+    let response: serde_json::Value =
+        serde_json::from_slice(&response_bytes).expect("decode daemon control response");
+    assert_eq!(
+        response["ok"], true,
+        "daemon rejected shutdown_daemon: {response}"
+    );
+}
+
+fn request_graceful_stop(round: &Round, pid: i32) {
+    #[cfg(unix)]
+    {
+        let _ = round;
+        signal_term(pid);
+    }
+    #[cfg(windows)]
+    {
+        let _ = pid;
+        request_daemon_shutdown(&round._dir.path().join("home").join("test-ocd").join("user"));
+    }
+}
+
 pub(super) fn term_and_wait(round: &mut Round) {
     let Some(mut child) = round.child.take() else {
         return;
     };
     let pid = child.id() as i32;
     note_tree(round, pid);
-    let _ = kill_process(Pid::from_raw(pid).unwrap(), Signal::TERM);
+    request_graceful_stop(round, pid);
     let started = Instant::now();
     loop {
         if child.try_wait().ok().flatten().is_some() {
             break;
         }
         if started.elapsed() > Duration::from_secs(8) {
-            let _ = kill_process(Pid::from_raw(pid).unwrap(), Signal::KILL);
+            signal_kill(pid);
             let _ = child.wait();
             panic!("SIGTERM drain exceeded deadline");
         }
@@ -217,7 +268,7 @@ pub(super) fn rapid_crash_budget(round: &mut Round, bin: &str, env_id: &str, env
         };
         note_tree(round, wpid);
         last = Some(wpid);
-        let _ = kill_process(Pid::from_raw(wpid).unwrap(), Signal::KILL);
+        signal_kill(wpid);
         assert_gone(wpid, "killed generation");
     }
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -296,15 +347,15 @@ pub(super) fn term_ignore_kill_deadline(
     stop_process(wpid);
     let mut child = round.child.take().unwrap();
     let started = Instant::now();
-    let _ = kill_process(Pid::from_raw(pid).unwrap(), Signal::TERM);
+    request_graceful_stop(round, pid);
     loop {
         if child.try_wait().ok().flatten().is_some() {
             break;
         }
         if started.elapsed() > Duration::from_secs(8) {
-            let _ = kill_process(Pid::from_raw(pid).unwrap(), Signal::KILL);
-            let _ = kill_process(Pid::from_raw(wpid).unwrap(), Signal::CONT);
-            let _ = kill_process(Pid::from_raw(wpid).unwrap(), Signal::KILL);
+            signal_kill(pid);
+            signal_cont(wpid);
+            signal_kill(wpid);
             let _ = child.wait();
             panic!("stopped workerd did not finish within outer deadline");
         }
@@ -335,13 +386,16 @@ pub(super) fn orphan_sigkill_recovery(
     let wpid = leased_workerd_pid(&round.data, pid);
     note_tree(round, wpid);
     let mut child = round.child.take().unwrap();
-    let _ = kill_process(Pid::from_raw(pid).unwrap(), Signal::KILL);
+    signal_kill(pid);
     let _ = child.wait();
     assert_gone(pid, "SIGKILL ocd");
+    #[cfg(unix)]
     assert!(
         pid_alive(wpid),
         "workerd orphan must outlive SIGKILL of ocd"
     );
+    #[cfg(windows)]
+    assert_gone(wpid, "Windows Job kill_on_close reaped workerd on ocd kill");
     spawn_ocd(round, bin, env_id, env_secret);
     wait_ready(round, PLATFORM_READY_TIMEOUT_SECS);
     assert_gone(
@@ -412,9 +466,7 @@ pub(super) fn switch_to_fresh_data(round: &mut Round, label: &str) {
     )
     .expect("rewrite round config");
     fs::create_dir(&next).expect("create fresh data dir");
-    let mut perms = fs::metadata(&next).unwrap().permissions();
-    perms.set_mode(0o700);
-    fs::set_permissions(&next, perms).unwrap();
+    common::set_private_dir(&next);
     round.data = next;
     round.key = round.data.join("keys/master.key");
     round.prefix = next_prefix;
@@ -458,7 +510,7 @@ pub(super) fn kill_before_ready(
     wait(round, pid);
     note_tree(round, pid);
     let mut child = round.child.take().unwrap();
-    let _ = kill_process(Pid::from_raw(pid).unwrap(), Signal::KILL);
+    signal_kill(pid);
     let _ = child.wait();
     assert_gone(pid, boundary);
 }

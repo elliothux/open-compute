@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+      - "!v0.0.0-p25-dry-run.*"
   workflow_dispatch:
     inputs:
       target:
@@ -14,12 +15,13 @@ on:
         options:
           - linux-x64
           - darwin-arm64
+          - windows-x64
       candidate-revision:
         description: Full immutable source commit for native candidate qualification only
         required: true
         type: string
       fixture-run-id:
-        description: Verified fixture run from main CI (x64) or the manual native producer (Darwin ARM64)
+        description: Verified fixture run from main CI (x64 / Windows x64) or the manual native producer (Darwin ARM64)
         required: true
         type: string
 
@@ -677,6 +679,115 @@ jobs:
             os: ubuntu-24.04
     steps: *package-steps
 
+  package-windows-x64:
+    name: package (windows-x64, windows-2025)
+    needs: [failfast, fixture-images]
+    if: ${{ always() && !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.target == 'windows-x64') || (needs.failfast.result == 'success' && needs.fixture-images.result == 'success')) }}
+    outputs:
+      tag: ${{ needs.failfast.outputs.tag || steps.candidate.outputs.tag }}
+    runs-on: windows-2025
+    strategy:
+      matrix:
+        include:
+          - target: windows-x64
+            os: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: true
+          ref: ${{ inputs.candidate-revision || github.sha }}
+      - *candidate-fixture-provenance
+      - uses: actions/download-artifact@v8
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: p23-images-${{ steps.candidate.outputs.architecture }}
+          run-id: ${{ inputs.fixture-run-id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/p23-fixture-images
+      - uses: ./.github/actions/setup-open-compute
+        with:
+          sccache: "true"
+          rust-cache-key: package
+          rust-cache-target: .temp/release-target
+      - name: Verify reused native fixture graphs against candidate sources
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          IMAGE_ARCHITECTURE: ${{ steps.candidate.outputs.architecture }}
+          CANDIDATE_REVISION: ${{ inputs.candidate-revision }}
+          WORKFLOW_REVISION: ${{ github.sha }}
+          FIXTURE_RUN_ID: ${{ inputs.fixture-run-id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python_bin="$(command -v python3 || command -v python || true)"
+          test -n "$python_bin"
+          directory="$("$python_bin" -c 'import os; print(os.path.realpath(os.environ["RUNNER_TEMP"]))')/p23-fixture-images"
+          input="$RUNNER_TEMP/p23-build-input.json"
+          test ! -e "$input"
+          "$python_bin" -I -B test/containers-fixture/consume-images.py \
+            --directory "$directory" --architecture "$IMAGE_ARCHITECTURE" > "$input"
+          echo "OPEN_COMPUTE_TEST_CONTAINERS_INPUT=$input" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/prepare-container-fixture-images
+        if: github.event_name == 'push'
+      - name: Package and verify the native single executable
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.failfast.outputs.tag || steps.candidate.outputs.tag }}
+          RELEASE_TARGET: ${{ matrix.target }}
+          EXPECTED_REVISION: ${{ inputs.candidate-revision || github.sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $destination = Join-Path $env:RUNNER_TEMP "ocd-$env:RELEASE_TAG-$env:RELEASE_TARGET.exe"
+          $report = Join-Path $env:RUNNER_TEMP "release-report-$env:RELEASE_TARGET.json"
+          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE ".temp/release-target"
+          # Authenticode signing is a documented pre-GA item (docs/implemented/p26-windows-native-support.md);
+          # do not add placeholder certificate secrets here.
+          bun scripts/package-release.ts --dest $destination --download | Tee-Object -FilePath $report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:REPORT = $report
+          bun -e '
+            const report = await Bun.file(process.env.REPORT).json();
+            if (report.schemaVersion !== 1 || report.target !== process.env.RELEASE_TARGET
+                || report.version !== process.env.RELEASE_TAG.slice(1)
+                || report.revision !== process.env.EXPECTED_REVISION) {
+              throw new Error("packaged release identity does not match the matrix");
+            }
+          '
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain compiler timings
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-timings-${{ matrix.target }}
+          path: .temp/release-target/cargo-timings/
+          if-no-files-found: ignore
+      - name: Retain failed native builds for diagnosis and subsequent verification
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unverified-native-build-${{ matrix.target }}
+          path: |
+            .temp/release-target/**/release/ocd.exe
+            ${{ runner.temp }}/release-report-${{ matrix.target }}.json
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 14
+      - name: Show compiler cache statistics
+        if: always() && env.RUSTC_WRAPPER == 'sccache'
+        shell: pwsh
+        run: sccache --show-stats
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/ocd-${{ needs.failfast.outputs.tag || steps.candidate.outputs.tag }}-${{ matrix.target }}.exe
+            ${{ runner.temp }}/release-report-${{ matrix.target }}.json
+            ${{ runner.temp }}/candidate-provenance.json
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
   upgrade-driver:
     name: upgrade-driver (${{ matrix.target }}, ${{ matrix.os }})
     needs: [failfast, fixture-images]
@@ -684,7 +795,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && (inputs.target == 'darwin-arm64' && '[{"target":"darwin-arm64","os":"macos-15"}]' || '[{"target":"linux-x64","os":"ubuntu-24.04"}]') || '[{"target":"darwin-arm64","os":"macos-15"},{"target":"linux-arm64","os":"ubuntu-24.04-arm"},{"target":"linux-x64","os":"ubuntu-24.04"}]') }}
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && (inputs.target == 'darwin-arm64' && '[{"target":"darwin-arm64","os":"macos-15"}]' || (inputs.target == 'windows-x64' && '[{"target":"windows-x64","os":"windows-2025"}]' || '[{"target":"linux-x64","os":"ubuntu-24.04"}]')) || '[{"target":"darwin-arm64","os":"macos-15"},{"target":"linux-arm64","os":"ubuntu-24.04-arm"},{"target":"linux-x64","os":"ubuntu-24.04"},{"target":"windows-x64","os":"windows-2025"}]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -708,13 +819,17 @@ jobs:
           set -euo pipefail
           export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/.temp/release-target"
           host_target="$(rustc -vV | sed -n 's/^host: //p')"
+          exe=""
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            exe=".exe"
+          fi
           cargo build --locked --release --target "$host_target" -p open-compute-service \
             --features test-support --bin install-upgrade-fixture
-          cp "$CARGO_TARGET_DIR/$host_target/release/install-upgrade-fixture" "$RUNNER_TEMP/install-upgrade-fixture"
+          cp "$CARGO_TARGET_DIR/$host_target/release/install-upgrade-fixture$exe" "$RUNNER_TEMP/install-upgrade-fixture$exe"
       - uses: actions/upload-artifact@v7
         with:
           name: upgrade-driver-${{ matrix.target }}
-          path: ${{ runner.temp }}/install-upgrade-fixture
+          path: ${{ runner.temp }}/install-upgrade-fixture${{ matrix.target == 'windows-x64' && '.exe' || '' }}
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
@@ -829,18 +944,80 @@ jobs:
             os: ubuntu-24.04
     steps: *package-gate-steps
 
+  package-gate-windows-x64:
+    name: package-gate (windows-x64, windows-2025)
+    needs: package-windows-x64
+    if: ${{ always() && !cancelled() && needs.package-windows-x64.result == 'success' }}
+    runs-on: windows-2025
+    strategy:
+      matrix:
+        include:
+          - target: windows-x64
+            os: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: true
+          ref: ${{ inputs.candidate-revision || github.sha }}
+      - uses: ./.github/actions/setup-open-compute
+        with:
+          sccache: "true"
+          rust-cache-key: package-gate
+      - *candidate-fixture-provenance
+      - uses: ./.github/actions/prepare-container-fixture-images
+        with:
+          run-id: ${{ inputs.fixture-run-id }}
+      - name: Build current runtime and application assets
+        shell: bash
+        run: bun run build
+      - name: Fetch locked crates for offline packaged-binary tests
+        shell: bash
+        run: cargo fetch --locked
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ runner.temp }}/candidate
+      - name: Verify the native single executable
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.package-windows-x64.outputs.tag }}
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:OPEN_COMPUTE_TEST_OCD = Join-Path $env:RUNNER_TEMP "candidate/ocd-$env:RELEASE_TAG-$env:RELEASE_TARGET.exe"
+          $env:OPEN_COMPUTE_PACKAGE_GATE_USER_ROOT = "1"
+          python test/gate.py single-binary --jobs 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: package-gate-${{ matrix.target }}
+          include-hidden-files: true
+          path: |
+            .temp/gate-run/
+            .temp/dashboard-e2e/
+            .temp/dashboard-server/
+            .temp/**/failed/**/ocd.log
+            apps/dashboard/test-results/
+            !**/node_modules
+            !**/node_modules/**
+      - name: Show compiler cache statistics
+        if: always() && env.RUSTC_WRAPPER == 'sccache'
+        shell: pwsh
+        run: sccache --show-stats
+
   package:
-    needs: [failfast, package-linux-x64, package-other]
-    if: ${{ always() && !cancelled() && ((github.event_name == 'push' && needs.package-linux-x64.result == 'success' && needs.package-other.result == 'success') || (github.event_name == 'workflow_dispatch' && ((inputs.target == 'linux-x64' && needs.package-linux-x64.result == 'success') || (inputs.target == 'darwin-arm64' && needs.package-other.result == 'success')))) }}
+    needs: [failfast, package-linux-x64, package-other, package-windows-x64]
+    if: ${{ always() && !cancelled() && ((github.event_name == 'push' && needs.package-linux-x64.result == 'success' && needs.package-other.result == 'success' && needs.package-windows-x64.result == 'success') || (github.event_name == 'workflow_dispatch' && ((inputs.target == 'linux-x64' && needs.package-linux-x64.result == 'success') || (inputs.target == 'darwin-arm64' && needs.package-other.result == 'success') || (inputs.target == 'windows-x64' && needs.package-windows-x64.result == 'success')))) }}
     runs-on: ubuntu-24.04
     outputs:
-      tag: ${{ needs.failfast.outputs.tag || needs.package-linux-x64.outputs.tag || needs.package-other.outputs.tag }}
+      tag: ${{ needs.failfast.outputs.tag || needs.package-linux-x64.outputs.tag || needs.package-other.outputs.tag || needs.package-windows-x64.outputs.tag }}
     steps:
       - run: "true"
 
   install-lifecycle:
     needs: [failfast, package, upgrade-driver]
-    if: ${{ always() && !cancelled() && needs.package.result == 'success' && needs.upgrade-driver.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.failfast.result == 'success') }}
+    if: ${{ always() && !cancelled() && needs.package.result == 'success' && needs.upgrade-driver.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.target != 'windows-x64') || needs.failfast.result == 'success') }}
     name: install-lifecycle (${{ matrix.name }})
     strategy:
       fail-fast: false
@@ -1039,6 +1216,7 @@ jobs:
         package,
         package-gate-other,
         package-gate-linux-x64,
+        package-gate-windows-x64,
         sdk-package,
         coverage,
         gateway-caddy-module,
@@ -1130,8 +1308,8 @@ jobs:
           mapfile -t files < <(find "$assets" -maxdepth 1 -type f \
             \( -name "ocd-$RELEASE_TAG-*" -o -name SHA256SUMS -o -name release.json -o -name test-report.html -o -name test-report.json \) \
             -print | sort)
-          if [ "${#files[@]}" -ne 7 ]; then
-            echo "expected three executables, SHA256SUMS, release.json, and both test reports" >&2
+          if [ "${#files[@]}" -ne 8 ]; then
+            echo "expected four executables, SHA256SUMS, release.json, and both test reports" >&2
             exit 1
           fi
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -1147,7 +1325,7 @@ jobs:
           verify="$RUNNER_TEMP/release-download"
           mkdir "$verify"
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir "$verify"
-          if [ "$(find "$verify" -maxdepth 1 -type f | wc -l | tr -d ' ')" -ne 7 ]; then
+          if [ "$(find "$verify" -maxdepth 1 -type f | wc -l | tr -d ' ')" -ne 8 ]; then
             echo "the draft release does not contain the exact asset set" >&2
             exit 1
           fi

@@ -12,6 +12,10 @@ use std::time::Duration;
 /// Opened browser executable and the qualified sibling resources for this host.
 #[derive(Debug)]
 pub struct BrowserInstallation {
+    #[cfg_attr(
+        windows,
+        allow(dead_code, reason = "used by Unix private browser launch")
+    )]
     pub(crate) image: VerifiedLaunchImage,
     pub(super) frontend: Arc<super::BrowserFrontend>,
     /// Executable digest bound to the prepared native frontend.
@@ -40,6 +44,15 @@ impl BrowserInstallation {
         let metadata = file.metadata().map_err(|_| invalid())?;
         if !metadata.is_file() || !(1..=1024 * 1024 * 1024).contains(&metadata.len()) {
             return Err(invalid());
+        }
+        #[cfg(windows)]
+        {
+            use std::io::Seek;
+            let mut header = vec![0u8; 4096];
+            let n = file.read(&mut header).map_err(|_| invalid())?;
+            header.truncate(n);
+            file.rewind().map_err(|_| invalid())?;
+            crate::embedded::validate_pe_x64(&header)?;
         }
         let binary_sha256 = digest(&mut file)?;
         let mut contract = Sha256::new();
@@ -77,6 +90,8 @@ impl BrowserInstallation {
                 max_stderr: 4096,
                 redactor: Redactor::new(),
                 lease: None,
+                #[cfg(windows)]
+                limits: None,
             },
         )
         .await?;

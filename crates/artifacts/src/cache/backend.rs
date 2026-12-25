@@ -307,11 +307,20 @@ impl ArtifactCache {
             path: partial.clone(),
             persist: false,
         };
+        #[cfg(unix)]
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(FILE_MODE)
             .open(&partial)
+            .map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::DiskHardLimit,
+                    "failed to create cache partial file",
+                )
+            })?;
+        #[cfg(windows)]
+        let mut file = open_compute_host::open_regular_nofollow(&partial, true, true, true)
             .map_err(|_| {
                 PlatformError::new(
                     ErrorCode::DiskHardLimit,
@@ -326,7 +335,7 @@ impl ArtifactCache {
             )
         })?;
         drop(file);
-        fs::rename(&partial, &dest).map_err(|_| {
+        open_compute_host::atomic_replace_file(&partial, &dest).map_err(|_| {
             PlatformError::new(ErrorCode::PathInvalid, "failed to publish cache entry")
         })?;
         fsync_dir(dest.parent().unwrap_or(&self.root))?;
@@ -356,6 +365,17 @@ impl ArtifactCache {
     fn quarantine(&self, artifact: &ArtifactRef) {
         let digest = artifact.sha256_hex();
         let path = cache_path(&self.root, &digest);
+        #[cfg(windows)]
+        let removed_reparse_dir = fs::symlink_metadata(&path).is_ok_and(|meta| {
+            open_compute_host::is_reparse_point(&meta) && meta.file_type().is_dir()
+        });
+        #[cfg(windows)]
+        if removed_reparse_dir {
+            let _ = fs::remove_dir(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+        #[cfg(unix)]
         let _ = fs::remove_file(&path);
         if let Ok(mut inner) = self.inner.lock() {
             if let Some(meta) = inner.entries.remove(&digest) {

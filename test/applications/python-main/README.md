@@ -44,9 +44,9 @@ bun run build
 ocd cf deploy --prebuilt
 ```
 
-TODO(P26): remove this bridge, its scripts/dependency/tests and these temporary
+TODO(P28): remove this bridge, its scripts/dependency/tests and these temporary
 Wrangler inputs when the official cf Python builder produces equivalent qualified
-Build Output. See [PyWrangler removal TODO](../../../docs/p26-platform-follow-ups.md).
+Build Output. See [PyWrangler removal TODO](../../../docs/p28-platform-follow-ups.md).
 
 After the build writes `.cloudflare/output/v1/config.json` in a project under
 `.temp/`, run:

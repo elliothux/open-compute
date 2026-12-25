@@ -15,9 +15,14 @@ pub const INSTANCE_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const INSTANCE_READY_POLL: Duration = Duration::from_millis(100);
 mod scoped;
 pub(crate) use scoped::read_daemon;
+pub(crate) use scoped::read_daemon_registrations;
+pub(crate) use scoped::resolve_exact_config_path;
+pub(crate) use scoped::stale_unregister_command;
 pub(crate) use scoped::wait_scoped_daemon_state;
+pub(crate) use scoped::write_missing_data_diagnosis;
 pub use scoped::{
-    add_registered_instance, manage_registered_instance, remove_registered_instance, setup_instance,
+    add_registered_instance, manage_registered_instance, remove_registered_instance,
+    remove_registered_instance_by_config, setup_instance,
 };
 /// Bounded wait for service exit, control-socket removal, and data-lock release.
 pub const INSTANCE_STOP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -276,5 +281,5 @@ fn io_failed() -> PlatformError {
     PlatformError::new(ErrorCode::ConfigInvalid, "failed to write command output")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

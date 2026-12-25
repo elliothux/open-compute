@@ -267,7 +267,7 @@ async function main() {
   const outputConfig = await readFile(
     join(project, ".cloudflare/output/v1/config.json"),
   );
-  const cli = join(repository, "node_modules/.bin/cf");
+  const cli = join(repository, "node_modules/cf/bin/cf");
   await mkdir(destination, { mode: 0o700 }); // Refuse overwrite; retain failure evidence.
   const secretsFile = join(destination, "capture-secrets.json");
   await writeFile(

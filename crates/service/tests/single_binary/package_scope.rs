@@ -10,7 +10,10 @@ pub(super) fn registry(root: &Path) -> InstanceRegistry {
     if enabled() {
         InstanceRegistry::production().unwrap()
     } else {
-        InstanceRegistry::with_roots(root.join("test-ocd/system"), root.join("test-ocd/user"))
+        InstanceRegistry::with_roots(
+            root.join("test-ocd").join("system"),
+            root.join("test-ocd").join("user"),
+        )
     }
 }
 

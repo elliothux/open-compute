@@ -94,17 +94,22 @@ impl OperatorProxy {
         let directory = root.join("operator-proxy");
         fs::create_dir_all(&directory).unwrap();
         let caddyfile = directory.join("Caddyfile");
+        let storage_dir = directory.join("storage");
+        #[cfg(unix)]
+        let storage = storage_dir.display().to_string();
+        #[cfg(windows)]
+        let storage = format!("\"{}\"", storage_dir.to_string_lossy().replace('\\', "/"));
         fs::write(
             &caddyfile,
             format!(
                 "{{\n  admin off\n  storage file_system {storage}\n  skip_install_trust\n  local_certs\n  auto_https disable_redirects\n  http_port {http_port}\n  https_port {tls_port}\n}}\napp.example.com:{tls_port} {{\n  tls internal\n  reverse_proxy http://{upstream}\n}}\n",
-                storage = directory.join("storage").display(),
                 http_port = free_port(),
             ),
         )
         .unwrap();
         let log = fs::File::create(directory.join("caddy.log")).unwrap();
-        let child = Command::new(caddy)
+        let mut command = Command::new(caddy);
+        command
             .args(["run", "--adapter", "caddyfile", "--config"])
             .arg(&caddyfile)
             .env_clear()
@@ -113,9 +118,16 @@ impl OperatorProxy {
             .env("XDG_CONFIG_HOME", directory.join("config"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .unwrap();
+            .stderr(log);
+        #[cfg(windows)]
+        {
+            for var in ["SystemRoot", "WINDIR"] {
+                if let Some(value) = std::env::var_os(var) {
+                    command.env(var, value);
+                }
+            }
+        }
+        let child = command.spawn().unwrap();
         Self {
             child,
             root_certificate: directory.join("storage/pki/authorities/local/root.crt"),
@@ -128,8 +140,26 @@ impl OperatorProxy {
         let mut last = String::new();
         loop {
             if self.root_certificate.is_file() {
-                let output = Command::new("/usr/bin/curl")
-                    .env_clear()
+                #[cfg(unix)]
+                let curl = "/usr/bin/curl";
+                #[cfg(windows)]
+                let curl = std::env::var_os("SystemRoot").map_or_else(
+                    || PathBuf::from("curl.exe"),
+                    |root| PathBuf::from(root).join(r"System32\curl.exe"),
+                );
+                let mut command = Command::new(curl);
+                command.env_clear();
+                #[cfg(windows)]
+                {
+                    for var in ["SystemRoot", "WINDIR"] {
+                        if let Some(value) = std::env::var_os(var) {
+                            command.env(var, value);
+                        }
+                    }
+                    // Schannel cannot check revocation for the test's self-signed local CA.
+                    command.arg("--ssl-no-revoke");
+                }
+                let output = command
                     .args([
                         "--noproxy",
                         "*",
@@ -182,8 +212,7 @@ async fn external_proxy_origins_route_exact_hostnames_without_gateway() {
     let ocd_root = registry.root_for(ServiceScope::User).to_path_buf();
     fs::create_dir_all(ocd_root.join("keys")).unwrap();
     let admin_token = ocd_root.join("keys/admin.token");
-    fs::write(&admin_token, b"shared-admin-token").unwrap();
-    fs::set_permissions(&admin_token, fs::Permissions::from_mode(0o600)).unwrap();
+    common::write_file_mode(&admin_token, b"shared-admin-token", 0o600);
     let manifest = ocd_root.join("ocd.toml");
     fs::write(
         &manifest,
@@ -192,7 +221,7 @@ async fn external_proxy_origins_route_exact_hostnames_without_gateway() {
         ),
     )
     .unwrap();
-    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    common::set_private_file(&manifest);
     let (config_a, data_a) = initialized_local_instance(root.path(), "alpha");
     let (config_b, data_b) = initialized_local_instance(root.path(), "beta");
     authorize_hostnames(&config_a, &["example.com", "app.example.com"]);

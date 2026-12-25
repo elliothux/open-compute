@@ -5,7 +5,7 @@ use crate::instance_registry::ServiceScope;
 fn instance_registration_validates_scope_paths_and_conflicts() {
     let dir = TempDir::new().unwrap();
     let config = write_config(dir.path(), "");
-    let loaded = load_platform_config_from(&config, Path::new("/")).unwrap();
+    let loaded = crate::config_load::load_absolute_platform_config(&config).unwrap();
     drop(
         open_compute_storage::PlatformStorage::bootstrap(
             &loaded.config.data,

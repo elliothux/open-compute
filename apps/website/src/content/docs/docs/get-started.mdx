@@ -3,7 +3,7 @@ title: "Get started"
 description: "Install open-compute, start one local instance, and deploy a TypeScript Worker."
 ---
 
-This path installs the current formal release, starts one local instance, and deploys a minimal Worker. Formal binaries are available for macOS on Apple silicon and Linux on ARM64 or x86-64. Linux binaries need glibc 2.34 or newer, for example RHEL, Rocky Linux or AlmaLinux 9, Ubuntu 22.04 or Debian 12; the installer stops on an older host before it downloads the binary.
+This path installs the current formal release, starts one local instance, and deploys a minimal Worker. Formal binaries cover 4 official platforms: macOS on Apple silicon, Linux on ARM64 or x86-64, and Windows on x86-64 (`ocd-v0.5.0-windows-x64.exe`, static CRT, no VC++ Redistributable required). Linux binaries need glibc 2.34 or newer, for example RHEL, Rocky Linux or AlmaLinux 9, Ubuntu 22.04 or Debian 12; the installer stops on an older host before it downloads the binary. macOS Intel remains a manual source build, and Windows Authenticode signing is pending pre-GA.
 
 ## Set up with an AI coding agent
 
@@ -23,7 +23,13 @@ Install the latest formal release:
 curl -fsSL https://open-compute.dev/install.sh | sh
 ```
 
-The installer selects the matching platform binary and verifies the release checksums. It installs `ocd` below `~/.local` and stores its private receipt in `~/.open-compute/install-receipt.json`; temporary downloads stay under `~/.open-compute/tmp/`. It adds `~/.local/bin` to supported shell configuration when needed, or prints one exact `export PATH=...` command. It does not create configuration, instance data, secrets, or a service.
+On Windows x64 (PowerShell):
+
+```powershell
+irm https://open-compute.dev/install.ps1 | iex
+```
+
+The macOS/Linux installer selects the matching platform binary and verifies the release checksums. It installs `ocd` below `~/.local` and stores its private receipt in `~/.open-compute/install-receipt.json`; temporary downloads stay under `~/.open-compute/tmp/`. It adds `~/.local/bin` to supported shell configuration when needed, or prints one exact `export PATH=...` command. The Windows installer verifies `release.json`, `SHA256SUMS`, and the PE32+ x64 binary, installs `ocd.exe` under `%LOCALAPPDATA%\OpenCompute\bin`, and stores its receipt in `%LOCALAPPDATA%\OpenCompute\install-receipt.json`. Neither installer creates configuration, instance data, secrets, or a service.
 
 ## 2. Set up the platform
 
@@ -44,12 +50,22 @@ ocd dashboard
 
 This creates one scoped daemon and its first isolated instance. Add more later with `ocd instance setup --name staging --yes`; then use `--instance staging` for instance-scoped commands. See [Instances](/docs/ocd/instances/).
 
-The user service starts again at login but may stop at logout. To run a host-wide service before login, explicitly install and set up system scope:
+The user service starts again at login but may stop at logout (on Windows, user scope registers a per-user Task Scheduler task). To run a host-wide service before login, explicitly install and set up system scope (on Windows, `--system` registers the Windows SCM service `NT SERVICE\OpenCompute`):
 
 ```sh
 curl -fsSL https://open-compute.dev/install.sh | sudo sh
 sudo ocd setup --system --yes
 ```
+
+On Windows x64 from an elevated PowerShell prompt:
+
+```powershell
+Invoke-WebRequest -Uri https://open-compute.dev/install.ps1 -OutFile install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -System
+ocd setup --system --yes
+```
+
+To run one standalone foreground instance without OS service registration or global registry access, use `ocd portable --data-dir /absolute/path/to/compute`. See [CLI portable mode](/docs/cli/#portable-mode).
 
 ## 3. Create a Worker project
 
@@ -130,7 +146,16 @@ ocd cf deploy --prebuilt --mode production
 
 `cf dev` uses official local simulations. Deployment uses the selected open-compute instance. Inspect logs through Dashboard Live Tail; cf currently has no equivalent terminal streaming command.
 
-Migrate an existing Wrangler project explicitly with `cf migrate ./wrangler.jsonc --bundler vite`, finish its TODOs, and configure Vite. `ocd` only diagnoses old configuration files and never runs migration automatically.
+For **stable cf 1.0**, preview an existing Wrangler project before migrating:
+
+```sh
+cf migrate --wrangler-config ./wrangler.jsonc --dry-run
+cf migrate --wrangler-config ./wrangler.jsonc
+```
+
+For a plain Worker using Vite, declare `@cloudflare/vite-plugin` in the project's dependencies before migrating so cf detects Vite. Review the generated configuration and finish any TODOs. The stable CLI requires Node.js 22.23+, 24.22+, or 26.12+ within those major versions. See [Cloudflare's migration guide](https://developers.cloudflare.com/cf/wrangler/migrate/).
+
+If you are using the release candidate pinned above, its syntax is `cf migrate ./wrangler.jsonc --bundler vite` instead. `ocd` only diagnoses old configuration files; it never runs migration automatically.
 
 Continue with [Develop](/docs/develop/), [Operate](/docs/operate/), and [Products](/docs/products/).
 

@@ -1,5 +1,8 @@
 //! Shared real-workerd Service Binding harness.
 
+#[path = "../common/mod.rs"]
+mod common;
+
 use open_compute_artifacts::{
     ArtifactCache, ArtifactStore, MapEnv, MockS3, ObjectBackend, resolve_s3_credentials_with,
 };
@@ -8,24 +11,19 @@ use open_compute_core::{
     ResponseCacheConfig, RuntimeConfig, StartupId, SystemClock,
 };
 use open_compute_runtime::{
-    DirectoryServicePath, ExternalServiceAddress, OsJitter, PlatformReleaseMeta,
-    StaticConfigCompiler, SupervisorState, WorkerdSupervisor, WorkerdSupervisorOptions,
-    verify_runtime_binary,
+    DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
+    WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
 };
 use open_compute_service::asset_backend::AssetBindingService;
 use open_compute_service::cache_backend::CacheBindingService;
-use open_compute_service::runtime_bridge::{
-    WorkerdTransport, bind_runtime_source, serve_runtime_source,
-};
+use open_compute_service::runtime_bridge::{WorkerdTransport, serve_runtime_source};
 use open_compute_service::runtime_generation::RuntimeGenerationResources;
 use open_compute_service::service_invocations::ServiceInvocationRegistry;
 use open_compute_service::{
-    LocalExtensionRuntimeForTest, SqliteKvBindingExecutor, bind_binding_backend,
-    serve_binding_backend_with_assets,
+    LocalExtensionRuntimeForTest, SqliteKvBindingExecutor, serve_binding_backend_with_assets,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_workers::{BundleLimits, ResourcePins, RuntimeSource, VersionPins};
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,9 +40,9 @@ pub(super) struct Harness {
     pub(super) version_pins: VersionPins,
     pub(super) service_invocations: Arc<ServiceInvocationRegistry>,
     shutdown: tokio::sync::watch::Sender<bool>,
-    source_task: tokio::task::JoinHandle<Result<(), open_compute_core::PlatformError>>,
-    binding_task: tokio::task::JoinHandle<Result<(), open_compute_core::PlatformError>>,
-    generation_task: tokio::task::JoinHandle<()>,
+    source_task: Option<tokio::task::JoinHandle<Result<(), open_compute_core::PlatformError>>>,
+    binding_task: Option<tokio::task::JoinHandle<Result<(), open_compute_core::PlatformError>>>,
+    generation_task: Option<tokio::task::JoinHandle<()>>,
     local_extension: Option<LocalExtensionRuntimeForTest>,
     _mock: MockS3,
     _temp: tempfile::TempDir,
@@ -84,7 +82,7 @@ impl Harness {
             .expect("OPEN_COMPUTE_TEST_WORKERD must name the verified stock runtime");
         let root = repo_root();
         let lock = root.join("packages/runtime/workerd.lock.json");
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = common::short_tempdir();
         let storage = Arc::new(
             PlatformStorage::bootstrap(&storage_config(&temp.path().join("data")), &SystemClock)
                 .unwrap(),
@@ -104,32 +102,26 @@ impl Harness {
                 .await
                 .expect("formal pinned runtime");
 
-        let source_listener =
-            bind_runtime_source(&storage.data_dir().runtime_dir().join("source.sock"))
-                .await
-                .unwrap();
-        let source_addr = source_listener.path().to_owned();
-
-        let binding_listener =
-            bind_binding_backend(&storage.data_dir().runtime_dir().join("binding.sock"))
-                .await
-                .unwrap();
-        let binding_addr = binding_listener.path().to_owned();
+        let listeners = common::TestInternalListeners::bind(storage.data_dir().runtime_dir()).await;
+        let source_listener = listeners.source_listener;
+        let binding_listener = listeners.binding_listener;
+        let external_services = listeners.external_services;
+        #[cfg(windows)]
+        let mtls = listeners.mtls;
         let version_pins = VersionPins::new();
         let local_extension = provider.map(|provider| {
             let extension = temp.path().join("local-files");
             std::fs::create_dir(&extension).unwrap();
+            let provider_name = common::exe_name("provider");
             std::fs::write(
                 extension.join("extension.toml"),
-                "[worker]\nmain = 'facade.js'\n[native]\nexecutable = 'provider'\n",
+                format!("[worker]\nmain = 'facade.js'\n[native]\nexecutable = '{provider_name}'\n"),
             )
             .unwrap();
             std::fs::write(extension.join("facade.js"), EXTENSION_FACADE).unwrap();
-            let executable = extension.join("provider");
+            let executable = extension.join(&provider_name);
             std::fs::copy(provider, &executable).unwrap();
-            let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
-            permissions.set_mode(0o700);
-            std::fs::set_permissions(&executable, permissions).unwrap();
+            common::set_private_executable(&executable);
             let runtime = LocalExtensionRuntimeForTest::start(
                 &std::collections::BTreeMap::from([(
                     "local-files".to_owned(),
@@ -263,14 +255,10 @@ impl Harness {
                     .join(format!("{release}.lease")),
             ),
         };
-        let external_services = vec![
-            ExternalServiceAddress::unix("runtime-source", &source_addr).unwrap(),
-            ExternalServiceAddress::unix("binding-backend", &binding_addr).unwrap(),
-            ExternalServiceAddress::unix("observability-backend", &binding_addr).unwrap(),
-        ];
         let directory_services =
             vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()];
 
+        #[cfg(unix)]
         let supervisor = Arc::new(match &local_extension {
             Some(extension) => WorkerdSupervisor::new_with_host_extension_broker(
                 supervisor_options,
@@ -282,6 +270,17 @@ impl Harness {
                 WorkerdSupervisor::new(supervisor_options, external_services, directory_services)
             }
         });
+        #[cfg(windows)]
+        let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
+            supervisor_options,
+            external_services,
+            directory_services,
+            local_extension
+                .as_ref()
+                .map(LocalExtensionRuntimeForTest::socket_registry)
+                .or_else(|| Some(open_compute_runtime::HostExtensionBrokerRegistry::new())),
+            mtls,
+        ));
         *supervisor_slot.lock().unwrap() = Some(supervisor.clone());
         supervisor.start();
         wait_running(&supervisor, Duration::from_secs(30)).await;
@@ -316,24 +315,95 @@ impl Harness {
             version_pins,
             service_invocations,
             shutdown,
-            source_task,
-            binding_task,
-            generation_task,
+            source_task: Some(source_task),
+            binding_task: Some(binding_task),
+            generation_task: Some(generation_task),
             local_extension,
             _mock: mock,
             _temp: temp,
         }
     }
 
-    pub(super) async fn stop(self) {
+    pub(super) async fn stop(mut self) {
         self.supervisor.shutdown().await;
         assert_eq!(self.supervisor.owner_registry_len(), 0);
         let _ = self.shutdown.send(true);
-        self.source_task.await.unwrap().unwrap();
-        self.binding_task.await.unwrap().unwrap();
-        self.generation_task.await.unwrap();
-        if let Some(extension) = self.local_extension {
+        if let Some(task) = self.source_task.take() {
+            task.await.unwrap().unwrap();
+        }
+        if let Some(task) = self.binding_task.take() {
+            task.await.unwrap().unwrap();
+        }
+        if let Some(task) = self.generation_task.take() {
+            task.await.unwrap();
+        }
+        if let Some(extension) = self.local_extension.take() {
             extension.stop().await;
+        }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let source_task = self.source_task.take();
+        let binding_task = self.binding_task.take();
+        let generation_task = self.generation_task.take();
+        let local_extension = self.local_extension.take();
+        if source_task.is_none()
+            && binding_task.is_none()
+            && generation_task.is_none()
+            && local_extension.is_none()
+        {
+            return;
+        }
+        let _ = self.shutdown.send(true);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let supervisor = self.supervisor.clone();
+            let _ = std::thread::spawn(move || {
+                runtime.block_on(async move {
+                    let source_abort = source_task
+                        .as_ref()
+                        .map(tokio::task::JoinHandle::abort_handle);
+                    let binding_abort = binding_task
+                        .as_ref()
+                        .map(tokio::task::JoinHandle::abort_handle);
+                    let generation_abort = generation_task
+                        .as_ref()
+                        .map(tokio::task::JoinHandle::abort_handle);
+                    let finished = tokio::time::timeout(Duration::from_secs(10), async move {
+                        supervisor.shutdown().await;
+                        if let Some(task) = source_task {
+                            let _ = task.await;
+                        }
+                        if let Some(task) = binding_task {
+                            let _ = task.await;
+                        }
+                        if let Some(task) = generation_task {
+                            let _ = task.await;
+                        }
+                        if let Some(extension) = local_extension {
+                            extension.stop().await;
+                        }
+                    })
+                    .await;
+                    if finished.is_err() {
+                        for abort in [source_abort, binding_abort, generation_abort]
+                            .into_iter()
+                            .flatten()
+                        {
+                            abort.abort();
+                        }
+                    }
+                });
+            })
+            .join();
+        } else {
+            for task in [source_task, binding_task].into_iter().flatten() {
+                task.abort();
+            }
+            if let Some(task) = generation_task {
+                task.abort();
+            }
         }
     }
 }
@@ -407,8 +477,8 @@ fn artifact_store(mock: &MockS3) -> ArtifactStore {
     let config = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = "{data_path}"
+master_key_file = "{data_path}/keys/master.key"
 
 [storage]
 backend = "s3"
@@ -425,6 +495,7 @@ connect_timeout_ms = 500
 request_timeout_ms = 3000
 "#,
         mock.endpoint,
+        data_path = common::DUMMY_DATA_PATH,
     ))
     .unwrap()
     .object_storage

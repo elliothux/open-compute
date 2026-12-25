@@ -20,8 +20,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 pub(super) struct RuntimeFeatureFixture {
-    pub(super) _temp: tempfile::TempDir,
-    pub(super) _mock: MockS3,
     pub(super) storage: Arc<PlatformStorage>,
     pub(super) artifacts: ArtifactStore,
     pub(super) artifact_cache: Arc<ArtifactCache>,
@@ -29,8 +27,11 @@ pub(super) struct RuntimeFeatureFixture {
     pub(super) worker: WorkerId,
     pub(super) version: VersionId,
     pub(super) descriptor_sha256: String,
+    #[cfg(unix)]
     pub(super) ai_descriptor_sha256: Option<String>,
     pub(super) images_descriptor_sha256: Option<String>,
+    pub(super) _mock: MockS3,
+    pub(super) _temp: tempfile::TempDir,
 }
 
 impl RuntimeFeatureFixture {
@@ -111,6 +112,7 @@ impl RuntimeFeatureFixture {
             .iter()
             .find(|binding| binding.kind == BuiltinBindingKind::Images)
             .map(|binding| hex::encode(binding.descriptor_sha256));
+        #[cfg(unix)]
         let ai_descriptor_sha256 = builtins
             .iter()
             .find(|binding| binding.kind == BuiltinBindingKind::Ai)
@@ -125,6 +127,7 @@ impl RuntimeFeatureFixture {
             worker,
             version: result.version.id,
             descriptor_sha256: hex::encode(result.version.worker_code_sha256),
+            #[cfg(unix)]
             ai_descriptor_sha256,
             images_descriptor_sha256,
         }
@@ -183,11 +186,21 @@ pub(super) fn storage_config(root: &Path) -> DataConfig {
 }
 
 pub(super) fn artifact_store(mock: &MockS3) -> ArtifactStore {
+    let data_root = if cfg!(windows) {
+        r"C:\open-compute"
+    } else {
+        "/var/lib/open-compute"
+    };
+    let master_key = if cfg!(windows) {
+        r"C:\open-compute\keys\master.key"
+    } else {
+        "/var/lib/open-compute/keys/master.key"
+    };
     let config = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = '{data_root}'
+master_key_file = '{master_key}'
 
 [storage]
 backend = "s3"

@@ -95,31 +95,46 @@ pub(super) async fn cf(project: &Path, state: &Path, address: &str, account: &st
         serde_json::from_slice(&std::fs::read(root.join("node_modules/cf/package.json")).unwrap())
             .unwrap();
     assert_eq!(package["version"], "1.0.0-rc.7");
-    let output = tokio::time::timeout(
-        Duration::from_secs(60),
-        tokio::process::Command::new("node")
-            .arg(root.join("node_modules/cf/bin/cf"))
-            .args(args)
-            .current_dir(project)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env(
-                "CLOUDFLARE_API_BASE_URL",
-                format!("http://{address}/client/v4"),
-            )
-            .env("CLOUDFLARE_API_TOKEN", "workflow-deployer")
-            .env("CLOUDFLARE_ACCOUNT_ID", account)
-            .env("XDG_CONFIG_HOME", state)
-            .env("CF_SEND_TELEMETRY", "false")
-            .env("DO_NOT_TRACK", "1")
-            .env("CI", "true")
-            .env("NO_COLOR", "1")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let mut command = tokio::process::Command::new("node");
+    command
+        .arg(root.join("node_modules/cf/bin/cf"))
+        .args(args)
+        .current_dir(project)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env(
+            "CLOUDFLARE_API_BASE_URL",
+            format!("http://{address}/client/v4"),
+        )
+        .env("CLOUDFLARE_API_TOKEN", "workflow-deployer")
+        .env("CLOUDFLARE_ACCOUNT_ID", account)
+        .env("XDG_CONFIG_HOME", state)
+        .env("CF_SEND_TELEMETRY", "false")
+        .env("DO_NOT_TRACK", "1")
+        .env("CI", "true")
+        .env("NO_COLOR", "1")
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    for key in [
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let output = tokio::time::timeout(Duration::from_secs(60), command.output())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         output.status.success(),
         "pinned cf {args:?} failed: {}",

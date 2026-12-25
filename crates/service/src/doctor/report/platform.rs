@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) fn inspect_platform(
     loaded: &LoadedConfig,
+    scope: ServiceScope,
     checks: &mut Vec<DoctorCheck>,
 ) -> (
     Option<open_compute_storage::inspect::DataRootInspect>,
@@ -34,7 +35,7 @@ pub(super) fn inspect_platform(
             None,
         );
     }
-    match inspect_ai_provider_config(&loaded.config.ai) {
+    match inspect_ai_provider_config(&loaded.config.ai, scope) {
         Ok(value) => checks.push(ok(
             "ai_provider_config",
             "AI provider, model, credential, and offline tokenizer contracts are ready",

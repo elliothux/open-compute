@@ -4,7 +4,15 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 ./test/check-source-policy.sh
-python3 - <<'PY'
+if command -v python3 >/dev/null 2>&1 && python3 -c '' >/dev/null 2>&1; then
+  python_bin=python3
+elif command -v python >/dev/null 2>&1; then
+  python_bin=python
+else
+  echo "check-boundaries.sh: python3 or python is required" >&2
+  exit 1
+fi
+"$python_bin" - <<'PY'
 import json, subprocess, sys
 meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--no-deps", "--offline"]))
 # cargo metadata workspace_members may be ids
@@ -33,7 +41,7 @@ if errors:
 print("dependency boundaries ok")
 PY
 
-PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+PYTHONDONTWRITEBYTECODE=1 "$python_bin" - <<'PY'
 import json
 from pathlib import Path
 import sys

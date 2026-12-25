@@ -2,6 +2,8 @@
 
 #![cfg(feature = "test-support")]
 
+mod common;
+
 use open_compute_core::{
     DurableObjectId, ResourceId, SchedulerFaultPoint, SchedulerKind, VersionId,
 };
@@ -120,11 +122,22 @@ fn wait_marker(marker: &Path, child: &mut Child) {
 }
 
 fn kill(child: &Child) {
-    let status = Command::new("/bin/kill")
-        .args(["-KILL", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    #[cfg(unix)]
+    {
+        let status = Command::new("/bin/kill")
+            .args(["-KILL", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    #[cfg(windows)]
+    {
+        let status = Command::new("taskkill")
+            .args(["/F", "/PID", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 }
 
 fn run_fault_case(point: SchedulerFaultPoint) {
@@ -223,9 +236,10 @@ fn p2_1_schema_and_product_scope_remain_frozen() {
         [],
     );
     assert!(result.is_err(), "future workload row bypassed schema fence");
-    let config = open_compute_core::PlatformConfig::from_toml_str(
-        "[data]\npath = \"/var/lib/open-compute\"\nmaster_key_file = \"/var/lib/open-compute/keys/master.key\"\n\n[storage]\nbackend = \"local\"\n\n[scheduler.pools.queue]\nenabled = true\nmax_in_flight = 1\nclaim_batch = 256\n",
-    )
+    let config = open_compute_core::PlatformConfig::from_toml_str(&format!(
+        "[data]\npath = \"{data_path}\"\nmaster_key_file = \"{data_path}/keys/master.key\"\n\n[storage]\nbackend = \"local\"\n\n[scheduler.pools.queue]\nenabled = true\nmax_in_flight = 1\nclaim_batch = 256\n",
+        data_path = common::DUMMY_DATA_PATH,
+    ))
     .unwrap();
     assert!(config.scheduler.pool(SchedulerKind::Queue).enabled);
 }

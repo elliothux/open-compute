@@ -60,3 +60,13 @@ ocd instance remove staging
 Instance-scoped commands accept `--instance <id-or-name>` or an exact `--config <path>`. With neither selector, they use the sole registered instance; zero or multiple registrations require an explicit selector. Daemon commands such as `ocd start`, `stop`, `restart`, `status`, and `logs` operate on the whole selected scope.
 
 See [Architecture and boundaries](/docs/ocd/architecture/), [Configuration](/docs/ocd/configuration/), [Dashboard](/docs/ocd/dashboard/), and the [CLI guide](/docs/cli/).
+
+## Standalone portable instance
+
+To run one isolated foreground instance without registering it in `ocd.toml` or installing an OS service:
+
+```sh
+ocd portable --data-dir /absolute/path/to/compute --listen 127.0.0.1:0 --lifetime-stdin
+```
+
+Portable mode binds only to loopback (`127.0.0.1:<port>` or `[::1]:<port>`), emits one JSON `ready` event on stdout (`v`, `event`, `instanceId`, `apiBaseUrl`, `origin`), rotates `<root>/run/keys/deployer.token` per launch (deleted on exit), and keeps `portable.json`, `compute.toml`, `data/`, `extensions/`, `cache/`, `run/`, and `tmp/` inside the private root. See [CLI portable mode](/docs/cli/#portable-mode) for the full contract.

@@ -644,7 +644,7 @@ fn duplicate_data_or_identity_is_rejected() {
         "[[instances]]\nconfig = {first:?}\nautostart = true\n\n[[instances]]\nconfig = {:?}\nautostart = false\n",
         second.to_string_lossy()
     );
-    ensure_ocd_root(root).unwrap();
+    ensure_ocd_root(root, ServiceScope::User, false).unwrap();
     fs::write(root.join(MANIFEST_NAME), body).unwrap();
     fs::set_permissions(root.join(MANIFEST_NAME), fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(
@@ -663,7 +663,7 @@ fn duplicate_config_and_overlapping_data_are_rejected() {
         &root.join("instances/a/data"),
     );
     let first_text = first.to_string_lossy();
-    ensure_ocd_root(root).unwrap();
+    ensure_ocd_root(root, ServiceScope::User, false).unwrap();
     let manifest = root.join(MANIFEST_NAME);
     fs::write(
         &manifest,
@@ -770,4 +770,163 @@ fn service_scope_and_production_roots_are_stable() {
         Path::new(SYSTEM_REGISTRY_ROOT)
     );
     assert!(registry.root_for(ServiceScope::User).is_absolute());
+}
+
+#[test]
+fn inspect_scope_entries_classifies_healthy_missing_data_and_invalid() {
+    let (_temp, registry) = registry();
+    let scope = ServiceScope::User;
+    let root = registry.root_for(scope);
+
+    let healthy_data = root.join("instances/healthy/data");
+    let healthy_config = initialized_config(
+        root,
+        &root.join("instances/healthy/compute.toml"),
+        &healthy_data,
+    );
+    let healthy = registry
+        .register(&healthy_config, scope, SystemTime::now())
+        .unwrap();
+
+    let missing_dir_data = root.join("instances/missing-dir/data");
+    let missing_dir_config = initialized_config(
+        root,
+        &root.join("instances/missing-dir/compute.toml"),
+        &missing_dir_data,
+    );
+    let mut cfg: PlatformConfig =
+        toml::from_str(&fs::read_to_string(&missing_dir_config).unwrap()).unwrap();
+    cfg.instance.name = Some("gone-dir".parse().unwrap());
+    fs::write(&missing_dir_config, toml::to_string_pretty(&cfg).unwrap()).unwrap();
+    registry
+        .register(&missing_dir_config, scope, SystemTime::now())
+        .unwrap();
+
+    let missing_db_data = root.join("instances/missing-db/data");
+    let missing_db_config = initialized_config(
+        root,
+        &root.join("instances/missing-db/compute.toml"),
+        &missing_db_data,
+    );
+    let mut cfg: PlatformConfig =
+        toml::from_str(&fs::read_to_string(&missing_db_config).unwrap()).unwrap();
+    cfg.instance.name = Some("gone-db".parse().unwrap());
+    fs::write(&missing_db_config, toml::to_string_pretty(&cfg).unwrap()).unwrap();
+    registry
+        .register(&missing_db_config, scope, SystemTime::now())
+        .unwrap();
+
+    let invalid_data = root.join("instances/invalid/data");
+    let invalid_config = initialized_config(
+        root,
+        &root.join("instances/invalid/compute.toml"),
+        &invalid_data,
+    );
+    registry
+        .register(&invalid_config, scope, SystemTime::now())
+        .unwrap();
+
+    fs::remove_dir_all(&missing_dir_data).unwrap();
+    fs::remove_file(missing_db_data.join("control.sqlite")).unwrap();
+    fs::write(&invalid_config, "not valid toml = [[[").unwrap();
+
+    assert_eq!(
+        registry.list_scope(scope).unwrap_err().code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+
+    let entries = registry.inspect_scope_entries(scope).unwrap();
+    assert_eq!(entries.len(), 4);
+    assert!(matches!(
+        &entries[0],
+        RegisteredEntryInspection::Healthy(record) if record.instance_id == healthy.instance_id
+    ));
+    assert!(matches!(
+        &entries[1],
+        RegisteredEntryInspection::MissingData { config_path, name, data_path }
+            if config_path == &missing_dir_config
+                && name.as_deref() == Some("gone-dir")
+                && data_path == &missing_dir_data.parent().unwrap().canonicalize().unwrap().join("data")
+    ));
+    assert!(matches!(
+        &entries[2],
+        RegisteredEntryInspection::MissingData { config_path, name, data_path }
+            if config_path == &missing_db_config
+                && name.as_deref() == Some("gone-db")
+                && data_path == &missing_db_data.canonicalize().unwrap()
+    ));
+    assert!(matches!(
+        &entries[3],
+        RegisteredEntryInspection::Invalid { config_path, .. } if config_path == &invalid_config
+    ));
+
+    registry
+        .remove_config_path(scope, &missing_dir_config)
+        .unwrap();
+    registry
+        .remove_config_path(scope, &missing_db_config)
+        .unwrap();
+    registry.remove_config_path(scope, &invalid_config).unwrap();
+    assert_eq!(
+        registry
+            .remove_config_path(scope, &missing_dir_config)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InstanceNotFound
+    );
+
+    assert_eq!(registry.list_scope(scope).unwrap(), vec![healthy]);
+    assert!(healthy_config.exists() && healthy_data.join("control.sqlite").exists());
+    assert!(missing_dir_config.exists() && missing_db_config.exists() && invalid_config.exists());
+}
+
+#[test]
+fn validate_unique_records_respects_volume_case_sensitivity() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let probe = base.join("CaseProbe");
+    fs::create_dir(&probe).unwrap();
+    let probe_file = open_compute_host::open_dir_nofollow(&probe).unwrap();
+    let probe_id = open_compute_host::file_identity(&probe_file).unwrap();
+    let case_insensitive = open_compute_host::open_dir_nofollow(&base.join("caseprobe"))
+        .and_then(|file| open_compute_host::file_identity(&file))
+        .is_ok_and(|id| id == probe_id);
+
+    let upper = base.join("Data");
+    fs::create_dir(&upper).unwrap();
+    let lower = base.join("data");
+    if !case_insensitive {
+        fs::create_dir(&lower).unwrap();
+    }
+    assert_eq!(
+        paths_overlap(&upper, &lower.join("nested")),
+        case_insensitive
+    );
+    assert_eq!(
+        paths_overlap(&base.join("MissingCafé"), &base.join("missingcafé/nested")),
+        case_insensitive
+    );
+
+    let make_record = |id: &str, config: &str, data: &Path| InstanceRecord {
+        instance_id: id.to_owned(),
+        name: None,
+        canonical_config_path: base.join(config).to_string_lossy().into_owned(),
+        data_path: data.to_string_lossy().into_owned(),
+        object_authority: RegisteredObjectAuthority::Local,
+        public_base_domain: None,
+        external_hostnames: Vec::new(),
+        service_scope: ServiceScope::User,
+        created_at: 1,
+        autostart: true,
+    };
+    let left = make_record("inst-a", "a.toml", &upper);
+    let right = make_record("inst-b", "b.toml", &lower);
+    if case_insensitive {
+        assert_eq!(
+            validate_unique_records(&[left, right]).unwrap_err().code(),
+            ErrorCode::InstanceRegistryInvalid
+        );
+    } else {
+        assert!(validate_unique_records(&[left, right]).is_ok());
+    }
 }

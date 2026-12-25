@@ -72,33 +72,59 @@ impl GatewayProcess {
             if snapshot.is_none() {
                 args.extend([OsString::from("--adapter"), OsString::from("caddyfile")]);
             }
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut environment = vec![
+                (
+                    OsString::from("HOME"),
+                    self.gateway_dir.clone().into_os_string(),
+                ),
+                (
+                    OsString::from("XDG_CONFIG_HOME"),
+                    self.gateway_dir.clone().into_os_string(),
+                ),
+                (
+                    OsString::from("XDG_DATA_HOME"),
+                    self.gateway_dir.clone().into_os_string(),
+                ),
+                (
+                    OsString::from("XDG_CACHE_HOME"),
+                    tmp_dir.clone().into_os_string(),
+                ),
+                (OsString::from("TMPDIR"), tmp_dir.clone().into_os_string()),
+                (OsString::from("TMP"), tmp_dir.clone().into_os_string()),
+                (OsString::from("TEMP"), tmp_dir.clone().into_os_string()),
+            ];
+            #[cfg(windows)]
+            {
+                environment.push((
+                    OsString::from("LOCALAPPDATA"),
+                    self.gateway_dir.clone().into_os_string(),
+                ));
+                environment.push((
+                    OsString::from("APPDATA"),
+                    self.gateway_dir.clone().into_os_string(),
+                ));
+                // Winsock requires SystemRoot/WINDIR to load mswsock.dll service providers.
+                for key in ["SystemRoot", "WINDIR", "SYSTEMDRIVE"] {
+                    if let Some(value) = std::env::var_os(key) {
+                        environment.push((OsString::from(key), value));
+                    }
+                }
+            }
             let process = PersistentHostProcess::spawn(
                 &image,
                 PersistentHostProcessSpec {
                     args,
-                    environment: vec![
-                        (
-                            OsString::from("HOME"),
-                            self.gateway_dir.clone().into_os_string(),
-                        ),
-                        (
-                            OsString::from("XDG_CONFIG_HOME"),
-                            self.gateway_dir.clone().into_os_string(),
-                        ),
-                        (
-                            OsString::from("XDG_DATA_HOME"),
-                            self.gateway_dir.clone().into_os_string(),
-                        ),
-                        (
-                            OsString::from("XDG_CACHE_HOME"),
-                            tmp_dir.clone().into_os_string(),
-                        ),
-                        (OsString::from("TMPDIR"), tmp_dir.clone().into_os_string()),
-                        (OsString::from("TMP"), tmp_dir.clone().into_os_string()),
-                        (OsString::from("TEMP"), tmp_dir.clone().into_os_string()),
-                    ],
+                    environment,
                     working_directory: self.gateway_dir.clone(),
+                    #[cfg(unix)]
                     private_fds: Vec::new(),
+                    #[cfg(windows)]
+                    stdin_handle: None,
+                    #[cfg(windows)]
+                    private_handles: Vec::new(),
+                    #[cfg(windows)]
+                    drain_handle_env: None,
                     lease_path: lease_path.clone(),
                     redactor: self.redactor.clone(),
                 },
@@ -107,7 +133,7 @@ impl GatewayProcess {
             self.child_pid.store(pid, Ordering::Release);
             let mut probe = tokio::time::interval(Duration::from_secs(5));
             probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let restart = loop {
+            let restart = 'supervise: loop {
                 tokio::select! {
                     changed = shutdown.changed() => break changed.is_ok() && !*shutdown.borrow(),
                     _ = process.wait_exited() => break true,
@@ -116,11 +142,14 @@ impl GatewayProcess {
                         let running = process.is_running();
                         let mut qualified = running && !domains.is_empty();
                         for base_domain in &domains {
-                            let tls_ready = crate::gateway_tls::probe_worker_gateway(
-                                self.shared.https_listen,
-                                base_domain,
-                                Duration::from_secs(3),
-                            ).await.is_ok();
+                            let tls_ready = tokio::select! {
+                                _ = shutdown.changed() => break 'supervise false,
+                                result = crate::gateway_tls::probe_worker_gateway(
+                                    self.shared.https_listen,
+                                    base_domain,
+                                    Duration::from_secs(3),
+                                ) => result.is_ok(),
+                            };
                             qualified &= running && tls_ready
                                 && crate::gateway_certificates::record_certified_domain(
                                     &self.gateway_dir,

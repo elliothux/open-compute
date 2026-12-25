@@ -3,12 +3,12 @@ use super::*;
 #[test]
 fn p1_restore_cleanup_rejects_ambiguous_bounds_links_receipts_and_lock_owners() {
     let (tmp, _) = unique_root();
-    let parent = fs::canonicalize(tmp.path()).unwrap();
+    let parent = sfs::canonicalize_local(tmp.path()).unwrap();
     let target = parent.join("cleanup-target");
     let make_staging = |id: &str| {
         let staging = parent.join(format!(".cleanup-target.restore-{id}"));
         fs::create_dir(&staging).unwrap();
-        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+        sfs::chmod(&staging, 0o700).unwrap();
         staging
     };
 
@@ -33,18 +33,14 @@ fn p1_restore_cleanup_rejects_ambiguous_bounds_links_receipts_and_lock_owners() 
     let size_id = uuid::Uuid::now_v7().hyphenated().to_string();
     let size_staging = make_staging(&size_id);
     fs::write(size_staging.join("control.sqlite"), b"large").unwrap();
-    fs::set_permissions(
-        size_staging.join("control.sqlite"),
-        fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
+    sfs::chmod(&size_staging.join("control.sqlite"), 0o600).unwrap();
     assert!(crate::restore_cleanup::cleanup_restore_staging(&target, &size_id, 1, 4, 4).is_err());
 
     let count_id = uuid::Uuid::now_v7().hyphenated().to_string();
     let count_staging = make_staging(&count_id);
     for name in ["control.sqlite", "scheduler.sqlite"] {
         fs::write(count_staging.join(name), b"x").unwrap();
-        fs::set_permissions(count_staging.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        sfs::chmod(&count_staging.join(name), 0o600).unwrap();
     }
     assert!(crate::restore_cleanup::cleanup_restore_staging(&target, &count_id, 1, 1, 2).is_err());
 
@@ -52,7 +48,7 @@ fn p1_restore_cleanup_rejects_ambiguous_bounds_links_receipts_and_lock_owners() 
     let total_staging = make_staging(&total_id);
     for name in ["control.sqlite", "scheduler.sqlite"] {
         fs::write(total_staging.join(name), b"abc").unwrap();
-        fs::set_permissions(total_staging.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        sfs::chmod(&total_staging.join(name), 0o600).unwrap();
     }
     assert!(crate::restore_cleanup::cleanup_restore_staging(&target, &total_id, 2, 4, 5).is_err());
 
@@ -60,7 +56,7 @@ fn p1_restore_cleanup_rejects_ambiguous_bounds_links_receipts_and_lock_owners() 
     let hardlink_staging = make_staging(&hardlink_id);
     let first = hardlink_staging.join("control.sqlite");
     fs::write(&first, b"x").unwrap();
-    fs::set_permissions(&first, fs::Permissions::from_mode(0o600)).unwrap();
+    sfs::chmod(&first, 0o600).unwrap();
     fs::hard_link(&first, hardlink_staging.join("scheduler.sqlite")).unwrap();
     assert!(
         crate::restore_cleanup::cleanup_restore_staging(&target, &hardlink_id, 2, 1, 2).is_err()

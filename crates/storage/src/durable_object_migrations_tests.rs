@@ -771,3 +771,131 @@ fn failed_namespace_assignment_and_rollback_preserve_worker_scoped_resources() {
         neighbor_fresh
     );
 }
+
+#[test]
+fn rollback_retires_referenced_pending_namespace_instead_of_tripping_referrer_guard() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let config = storage_config(&root);
+    let storage = PlatformStorage::bootstrap(&config, &SystemClock).unwrap();
+    let account = storage.identity().instance_id;
+    let workers = WorkerRepository::new(storage.db());
+    let (worker, _) = workers
+        .create_worker(
+            account,
+            "referenced-rollback",
+            RequestId::generate(),
+            100,
+            100,
+        )
+        .unwrap();
+    let repository = DurableObjectRepository::new(&storage);
+    let plan = DurableObjectMigrationPlan {
+        declarative: false,
+        old_tag: None,
+        new_tag: "v1-rejected".to_owned(),
+        new_sqlite_classes: vec!["Counter".to_owned()],
+        renamed_classes: Vec::new(),
+        deleted_classes: Vec::new(),
+    };
+    repository
+        .prepare_worker_migration(account, worker.id, &plan, 101)
+        .unwrap();
+    let pending = repository
+        .namespace_for_worker_upload(account, worker.id, "Counter", Some("v1-rejected"))
+        .unwrap();
+
+    let version_id = VersionId::generate();
+    let binding = crate::bindings::NewVersionBinding {
+        id: BindingId::generate(),
+        name: "COUNTER".to_owned(),
+        kind: BindingKind::DoNamespace,
+        resource_id: pending.resource.id,
+        resource_spec_generation: pending.resource.spec_generation,
+        capability_version: 1,
+        permissions_json: br#"{"read":true,"write":true}"#.to_vec(),
+        config_json: b"{}".to_vec(),
+        descriptor_sha256: [5; 32],
+    };
+    workers
+        .insert_staging_version(
+            &NewVersion {
+                id: version_id,
+                instance_id: account,
+                worker_id: worker.id,
+                content_kind: crate::worker_repository::VersionContentKind::Worker,
+                artifact_sha256: Some([7; 32]),
+                artifact_size: Some(1),
+                artifact_schema_version: Some(1),
+                main_module: Some("index.py".to_owned()),
+                worker_code_sha256: [8; 32],
+                compatibility_date: "2026-09-08".to_owned(),
+                compatibility_flags: Vec::new(),
+                resource_limits: EffectiveResourceLimits::standard_defaults(),
+                vars: BTreeMap::new(),
+                secrets: BTreeMap::new(),
+                request_id: RequestId::generate(),
+                now_ms: 102,
+            },
+            &crate::worker_repository::NewVersionProducts {
+                bindings: &[binding],
+                ..crate::worker_repository::NewVersionProducts::default()
+            },
+            1_000_000,
+        )
+        .unwrap();
+    workers.begin_validation(version_id).unwrap();
+    workers
+        .mark_rejected(
+            version_id,
+            crate::worker_repository::VersionState::Validating,
+            ErrorCode::BundleRuntimeInvalid,
+            103,
+        )
+        .unwrap();
+
+    repository
+        .rollback_worker_migration(worker.id, "v1-rejected", 104)
+        .expect("rollback must not trip resource_delete_referrer_guard");
+    assert!(
+        repository
+            .namespace_for_worker_upload(account, worker.id, "Counter", Some("v1-rejected"))
+            .is_err()
+    );
+    assert!(repository.list_namespaces(account).unwrap().is_empty());
+
+    let state: (String, String, Option<String>, Option<String>) = storage
+        .db()
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT r.state, n.lifecycle_state, n.migration_tag, n.previous_class_name
+                 FROM resources r JOIN do_namespaces n ON n.resource_id = r.id
+                 WHERE r.id = ?1",
+                [pending.resource.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|_| db_error())
+        })
+        .unwrap();
+    assert_eq!(
+        state,
+        ("ready".to_owned(), "retired".to_owned(), None, None)
+    );
+
+    // A later migration can re-prepare the same class name over the retired row.
+    let retry = DurableObjectMigrationPlan {
+        declarative: false,
+        old_tag: None,
+        new_tag: "v2-retry".to_owned(),
+        new_sqlite_classes: vec!["Counter".to_owned()],
+        renamed_classes: Vec::new(),
+        deleted_classes: Vec::new(),
+    };
+    repository
+        .prepare_worker_migration(account, worker.id, &retry, 105)
+        .unwrap();
+    let retried = repository
+        .namespace_for_worker_upload(account, worker.id, "Counter", Some("v2-retry"))
+        .unwrap();
+    assert_eq!(retried.resource.id, pending.resource.id);
+}

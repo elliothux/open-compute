@@ -53,8 +53,8 @@ pub(crate) fn render(
     let value = match provider {
         None => "none = void".to_owned(),
         Some(provider) => {
-            let socket = provider.broker_socket.to_str().ok_or_else(invalid)?;
-            let socket = serde_json::to_string(&format!("unix:{socket}")).map_err(|_| invalid())?;
+            let socket = format_socket_endpoint(&provider.broker_socket)?;
+            let socket = serde_json::to_string(&socket).map_err(|_| invalid())?;
             let image = serde_json::to_string(&provider.sidecar_image).map_err(|_| invalid())?;
             format!(
                 "localDocker = (socketPath = {socket}, containerEgressInterceptorImage = {image})"
@@ -62,6 +62,31 @@ pub(crate) fn render(
         }
     };
     Ok(template.replace(PLACEHOLDER, &format!("containerEngine = ({value})")))
+}
+
+fn format_socket_endpoint(path: &std::path::Path) -> Result<String, PlatformError> {
+    let raw = path.to_str().ok_or_else(invalid)?;
+    #[cfg(unix)]
+    {
+        Ok(format!("unix:{raw}"))
+    }
+    #[cfg(windows)]
+    {
+        const PIPE_PREFIX: &str = r"\\.\pipe\";
+        if raw.len() <= PIPE_PREFIX.len()
+            || !raw.is_char_boundary(PIPE_PREFIX.len())
+            || !raw[..PIPE_PREFIX.len()].eq_ignore_ascii_case(PIPE_PREFIX)
+        {
+            return Err(invalid());
+        }
+        let pipe_name = &raw[PIPE_PREFIX.len()..];
+        if !pipe_name.starts_with("open-compute-broker-")
+            || pipe_name.len() == "open-compute-broker-".len()
+        {
+            return Err(invalid());
+        }
+        Ok(format!("npipe:{pipe_name}"))
+    }
 }
 
 fn invalid() -> PlatformError {
@@ -75,6 +100,7 @@ fn invalid() -> PlatformError {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn qualified_provider_rendering_is_private_and_fail_closed() {
         let image = format!("sha256:{}", "a".repeat(64));
@@ -114,5 +140,29 @@ mod tests {
             ContainerProviderConfig::new(non_utf8.into(), format!("sha256:{}", "b".repeat(64)))
                 .is_err()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_broker_pipe_rendering_is_private_and_fail_closed() {
+        let image = format!("sha256:{}", "a".repeat(64));
+        let pipe = r"\\.\pipe\open-compute-broker-dev1";
+        let provider = ContainerProviderConfig::new(pipe.into(), image.clone()).unwrap();
+        let rendered = render(PLACEHOLDER, Some(&provider)).unwrap();
+        assert_eq!(
+            rendered,
+            format!(
+                "containerEngine = (localDocker = (socketPath = \"npipe:open-compute-broker-dev1\", containerEgressInterceptorImage = \"{image}\"))"
+            )
+        );
+        assert_eq!(
+            render(PLACEHOLDER, None).unwrap(),
+            "containerEngine = (none = void)"
+        );
+        assert!(!format!("{provider:?}").contains("open-compute-broker"));
+        assert!(ContainerProviderConfig::new(r"\\.\pipe\other".into(), image.clone()).is_err());
+        assert!(ContainerProviderConfig::new(r"C:\tmp\broker.sock".into(), image).is_err());
+        assert!(render("", None).is_err());
+        assert!(render(&format!("{PLACEHOLDER}{PLACEHOLDER}"), Some(&provider)).is_err());
     }
 }

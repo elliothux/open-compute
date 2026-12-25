@@ -2,8 +2,9 @@
 
 use super::{PlatformError, invalid};
 use http_body_util::{BodyExt as _, Empty};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -29,6 +30,7 @@ type Sender = hyper::client::conn::http1::SendRequest<Empty<bytes::Bytes>>;
 
 pub(super) struct Anchor {
     path: PathBuf,
+    #[cfg(unix)]
     identity: (u64, u64),
     health_path: &'static str,
     sender: Mutex<Sender>,
@@ -40,28 +42,82 @@ pub(super) struct Anchor {
     heartbeat: OnceLock<tokio::task::JoinHandle<()>>,
 }
 
+#[cfg(windows)]
+pub(super) async fn connect_endpoint(
+    path: &Path,
+    timeout: Duration,
+) -> Result<super::super::socket::PipeClientStream, PlatformError> {
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    let name = path.to_str().ok_or_else(invalid)?;
+    let require_message = name
+        .to_ascii_lowercase()
+        .starts_with(r"\\.\pipe\open-compute-broker-");
+    let (stream, message_mode) = if require_message {
+        (
+            open_compute_host::LocalPipeClient::connect_message(name, timeout)
+                .await
+                .map_err(|_| invalid())?,
+            true,
+        )
+    } else {
+        match open_compute_host::LocalPipeClient::connect_message(name, timeout).await {
+            Ok(stream) => (stream, true),
+            Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER) => (
+                open_compute_host::LocalPipeClient::connect(name, timeout)
+                    .await
+                    .map_err(|_| invalid())?,
+                false,
+            ),
+            Err(_) => return Err(invalid()),
+        }
+    };
+    let server_sid = stream.peer_sid().map_err(|_| invalid())?;
+    let current_sid = open_compute_host::current_user_sid().map_err(|_| invalid())?;
+    if server_sid != current_sid && server_sid != "S-1-5-18" && server_sid != "S-1-5-32-544" {
+        return Err(invalid());
+    }
+    Ok(super::super::socket::PipeClientStream::new(
+        stream,
+        message_mode,
+    ))
+}
+
 impl Anchor {
     pub(super) async fn connect(
         path: &Path,
         health_path: &'static str,
     ) -> Result<Arc<Self>, PlatformError> {
-        let metadata = std::fs::symlink_metadata(path).map_err(|_| invalid())?;
-        let identity = (metadata.dev(), metadata.ino());
-        let stream = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::net::UnixStream::connect(path),
-        )
-        .await
-        .map_err(|_| invalid())?
-        .map_err(|_| invalid())?;
-        let peer = stream.peer_cred().map_err(|_| invalid())?;
-        if ![0, rustix::process::getuid().as_raw()].contains(&peer.uid()) {
-            return Err(invalid());
-        }
-        let (sender, connection) =
+        #[cfg(unix)]
+        let (identity, sender, connection) = {
+            let metadata = std::fs::symlink_metadata(path).map_err(|_| invalid())?;
+            let identity = (metadata.dev(), metadata.ino());
+            let stream = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::UnixStream::connect(path),
+            )
+            .await
+            .map_err(|_| invalid())?
+            .map_err(|_| invalid())?;
+            let peer = stream.peer_cred().map_err(|_| invalid())?;
+            if ![0, rustix::process::getuid().as_raw()].contains(&peer.uid()) {
+                return Err(invalid());
+            }
+            let (sender, connection) =
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                    .await
+                    .map_err(|_| invalid())?;
+            (identity, sender, connection)
+        };
+        #[cfg(windows)]
+        let (sender, connection) = {
+            let stream = connect_endpoint(path, Duration::from_secs(5)).await?;
+            // Note: on Windows, a connected named-pipe handle's server process is immutable
+            // for the lifetime of this live handle; if the engine restarts, this connection
+            // breaks and marks `dead = true`.
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
                 .await
-                .map_err(|_| invalid())?;
+                .map_err(|_| invalid())?
+        };
         let dead = Arc::new(AtomicBool::new(false));
         let completed = dead.clone();
         let connection = tokio::spawn(async move {
@@ -78,6 +134,7 @@ impl Anchor {
         });
         let anchor = Arc::new(Self {
             path: path.to_owned(),
+            #[cfg(unix)]
             identity,
             health_path,
             sender: Mutex::new(sender),
@@ -162,10 +219,19 @@ impl Anchor {
     }
 
     async fn probe(&self, phase: &mut &'static str) -> Result<(), PlatformError> {
-        super::super::socket::validate_engine_socket(&self.path)?;
+        super::super::socket::validate_endpoint(&self.path, self.health_path)?;
         self.set_phase(phase, 1);
-        let metadata = std::fs::symlink_metadata(&self.path).map_err(|_| invalid())?;
-        if self.dead.load(Ordering::Acquire) || (metadata.dev(), metadata.ino()) != self.identity {
+        #[cfg(unix)]
+        {
+            let metadata = std::fs::symlink_metadata(&self.path).map_err(|_| invalid())?;
+            if self.dead.load(Ordering::Acquire)
+                || (metadata.dev(), metadata.ino()) != self.identity
+            {
+                return Err(invalid());
+            }
+        }
+        #[cfg(windows)]
+        if self.dead.load(Ordering::Acquire) {
             return Err(invalid());
         }
         let request = hyper::Request::builder()

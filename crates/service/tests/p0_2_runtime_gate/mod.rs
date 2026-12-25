@@ -2,6 +2,9 @@
 
 #![cfg(feature = "test-support")]
 
+#[path = "../common/mod.rs"]
+mod common;
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, header};
 use base64::Engine as _;
@@ -18,20 +21,18 @@ use open_compute_core::{
     ReadinessReason, Redactor, RequestId, SecretString,
 };
 use open_compute_runtime::{
-    DirectoryServicePath, ExternalServiceAddress, OsJitter, PlatformReleaseMeta,
-    StaticConfigCompiler, SupervisorState, WorkerdSupervisor, WorkerdSupervisorOptions,
-    verify_runtime_binary,
+    DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
+    WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
 };
 use open_compute_service::http::{HttpState, merged_router};
 use open_compute_service::runtime_bridge::{
     DispatchTarget, LoaderOutcome, QueueDispatchMessage, QueueDispatchRequest,
-    ScheduledDispatchRequest, WorkerdTransport, bind_runtime_source, serve_runtime_source,
+    ScheduledDispatchRequest, WorkerdTransport, serve_runtime_source,
 };
 use open_compute_service::workers_http::WorkerApiState;
 use open_compute_service::workflow_http::WorkflowApiState;
 use open_compute_service::{
-    HealthCoordinator, MetricsRegistry, SqliteKvBindingExecutor, bind_binding_backend,
-    serve_binding_backend,
+    HealthCoordinator, MetricsRegistry, SqliteKvBindingExecutor, serve_binding_backend,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::scheduler::{QueueContentType, SchedulerStore};
@@ -44,7 +45,6 @@ use open_compute_workers::{
 };
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -171,8 +171,8 @@ async fn deploy_postgres(
         vec![ModuleInput {
             name: "index.js".to_owned(),
             module_type: ModuleType::EsModule,
-            bytes: include_bytes!("../../../../test/applications/postgres-driver/.cloudflare/output/v1/workers/default/bundle/index.js")
-                .to_vec(),
+            bytes: std::fs::read(repo_root().join("test/applications/postgres-driver/.cloudflare/output/v1/workers/default/bundle/index.js"))
+                .expect("postgres-driver built bundle is required for the postgres runtime test"),
         }],
         BundleLimits::default(),
     )
@@ -282,7 +282,7 @@ fn egress_fixture_from_env() -> Option<EgressFixture> {
 }
 
 async fn run_tls_fixture(workerd: &Path, root: &Path, fixture: &EgressFixture) {
-    let temp = tempfile::tempdir_in("/tmp").expect("TLS fixture tempdir");
+    let temp = common::short_tempdir();
     for name in ["p0-2-tls.wd-test", "p0-2-tls.js"] {
         std::fs::copy(
             root.join("test/runtime/fixtures").join(name),
@@ -877,8 +877,8 @@ fn artifact_store(mock: &MockS3) -> ArtifactStore {
     let config = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = "{data_path}"
+master_key_file = "{data_path}/keys/master.key"
 
 [storage]
 backend = "s3"
@@ -894,7 +894,8 @@ retry_backoff_ms = 10
 connect_timeout_ms = 500
 request_timeout_ms = 3000
 "#,
-        mock.endpoint
+        mock.endpoint,
+        data_path = common::DUMMY_DATA_PATH
     ))
     .unwrap()
     .object_storage
@@ -914,12 +915,7 @@ request_timeout_ms = 3000
 pub(crate) const ADMIN_TOKEN: &str = "p0-2-admin-secret";
 
 pub(crate) fn write_secret(path: &Path, value: &str) -> PathBuf {
-    std::fs::write(path, format!("{value}\n")).expect("write HTTP token");
-    let mut permissions = std::fs::metadata(path)
-        .expect("HTTP token metadata")
-        .permissions();
-    permissions.set_mode(0o600);
-    std::fs::set_permissions(path, permissions).expect("HTTP token permissions");
+    common::write_file_mode(path, format!("{value}\n"), 0o600);
     path.to_owned()
 }
 

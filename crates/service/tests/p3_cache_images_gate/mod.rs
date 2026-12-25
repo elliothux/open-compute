@@ -4,6 +4,9 @@
 //! immutable version graph, S3 fixture, and restart boundary so the Gate registry executes the
 //! complete lifecycle exactly once rather than rebuilding equivalent state in separate tests.
 
+#[path = "../common/mod.rs"]
+mod common;
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, header};
 use base64::Engine as _;
@@ -16,20 +19,17 @@ use open_compute_core::{
     ResponseCacheConfig, RuntimeConfig, StartupId, SystemClock,
 };
 use open_compute_runtime::{
-    DirectoryServicePath, ExternalServiceAddress, OsJitter, PlatformReleaseMeta,
-    StaticConfigCompiler, SupervisorState, WorkerdSupervisor, WorkerdSupervisorOptions,
-    verify_runtime_binary,
+    DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
+    WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
 };
 use open_compute_service::asset_backend::AssetBindingService;
 use open_compute_service::cache_backend::CacheBindingService;
 use open_compute_service::images_backend::ImageBindingService;
 use open_compute_service::runtime_bridge::{
-    DispatchTarget, WorkerdTransport, bind_runtime_source, serve_runtime_source,
+    DispatchTarget, WorkerdTransport, serve_runtime_source,
 };
 use open_compute_service::service_invocations::ServiceInvocationRegistry;
-use open_compute_service::{
-    SqliteKvBindingExecutor, bind_binding_backend, serve_binding_backend_with_assets,
-};
+use open_compute_service::{SqliteKvBindingExecutor, serve_binding_backend_with_assets};
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::cache::CacheManager;
 use open_compute_storage::runtime_features::{BuiltinBindingKind, version_runtime_features};
@@ -506,8 +506,8 @@ fn artifact_store(mock: &MockS3) -> ArtifactStore {
     let config = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = "{data_path}"
+master_key_file = "{data_path}/keys/master.key"
 
 [storage]
 backend = "s3"
@@ -523,7 +523,8 @@ retry_backoff_ms = 10
 connect_timeout_ms = 500
 request_timeout_ms = 3000
 "#,
-        mock.endpoint
+        mock.endpoint,
+        data_path = common::DUMMY_DATA_PATH
     ))
     .unwrap()
     .object_storage

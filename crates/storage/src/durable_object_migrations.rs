@@ -300,18 +300,40 @@ impl DurableObjectRepository<'_> {
                         .map_err(|_| db_error())?;
                     }
                     None => {
-                        tx.execute(
-                            "UPDATE resources SET state = 'deleting', updated_at_ms = ?2
-                             WHERE id = ?1",
-                            params![resource_id, now_ms],
-                        )
-                        .map_err(|_| db_error())?;
-                        tx.execute(
-                            "UPDATE resources SET state = 'tombstoned', updated_at_ms = ?2,
-                               deleted_at_ms = ?2 WHERE id = ?1",
-                            params![resource_id, now_ms],
-                        )
-                        .map_err(|_| db_error())?;
+                        let referenced: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM resource_referrers
+                                 WHERE resource_id = ?1)",
+                                [&resource_id],
+                                |row| row.get(0),
+                            )
+                            .map_err(|_| db_error())?;
+                        if referenced {
+                            // A rejected version's immutable version_bindings row keeps a
+                            // referrer entry; retire the namespace instead of tripping
+                            // resource_delete_referrer_guard so the caller preserves the
+                            // original validation failure.
+                            tx.execute(
+                                "UPDATE do_namespaces SET lifecycle_state = 'retired',
+                                   migration_tag = NULL, previous_class_name = NULL
+                                 WHERE resource_id = ?1",
+                                [resource_id],
+                            )
+                            .map_err(|_| db_error())?;
+                        } else {
+                            tx.execute(
+                                "UPDATE resources SET state = 'deleting', updated_at_ms = ?2
+                                 WHERE id = ?1",
+                                params![resource_id, now_ms],
+                            )
+                            .map_err(|_| db_error())?;
+                            tx.execute(
+                                "UPDATE resources SET state = 'tombstoned', updated_at_ms = ?2,
+                                   deleted_at_ms = ?2 WHERE id = ?1",
+                                params![resource_id, now_ms],
+                            )
+                            .map_err(|_| db_error())?;
+                        }
                     }
                 }
             }

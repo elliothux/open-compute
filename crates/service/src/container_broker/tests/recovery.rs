@@ -26,13 +26,13 @@ mod startup_transport;
 mod wait;
 
 struct RestartBroker {
-    _directory: tempfile::TempDir,
     config: BrokerConfig,
     state: Arc<MockEngine>,
     engine_task: tokio::task::JoinHandle<()>,
     sidecar_task: tokio::task::JoinHandle<()>,
     broker: Option<tokio::task::JoinHandle<Result<(), open_compute_core::PlatformError>>>,
     stop: Option<oneshot::Sender<()>>,
+    _directory: tempfile::TempDir,
 }
 
 impl Drop for RestartBroker {

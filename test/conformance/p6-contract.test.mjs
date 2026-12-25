@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   buildCapability,
   officialCfSchema,
@@ -23,11 +24,10 @@ const catalog = JSON.parse(
 test("P6 pinned OpenAPI subset and capability projection are internally reproducible", () => {
   assert.doesNotThrow(() =>
     validateCommitted({
-      cfRoot: new URL("../../node_modules/cf/", import.meta.url).pathname,
-      sdkRoot: new URL(
-        "../../packages/sdk/node_modules/cloudflare/",
-        import.meta.url,
-      ).pathname,
+      cfRoot: fileURLToPath(new URL("../../node_modules/cf/", import.meta.url)),
+      sdkRoot: fileURLToPath(
+        new URL("../../packages/sdk/node_modules/cloudflare/", import.meta.url),
+      ),
     }),
   );
   assert.equal(
@@ -407,7 +407,7 @@ test("route annotations cover product groups, validate docs/cf and derive SDK us
     JSON.parse(readFileSync(new URL(path, import.meta.url)));
   const source = read("../../openapi/p6-capability-source.json");
   const schema = officialCfSchema(
-    new URL("../../node_modules/cf/", import.meta.url).pathname,
+    fileURLToPath(new URL("../../node_modules/cf/", import.meta.url)),
   );
   const build = (input = source) =>
     buildCapability(

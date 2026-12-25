@@ -47,7 +47,9 @@ fn p1_admission_lock_restore_target_and_current_schema_fail_closed() {
     drop(control);
     drop(data_dir);
 
-    let target = fs::canonicalize(tmp.path()).unwrap().join("restored");
+    let target = sfs::canonicalize_local(tmp.path())
+        .unwrap()
+        .join("restored");
     fs::create_dir(&target).unwrap();
     fs::write(target.join("occupied"), b"x").unwrap();
     assert_eq!(
@@ -68,7 +70,7 @@ fn p1_admission_lock_restore_target_and_current_schema_fail_closed() {
     );
     let nested = restore.destination_for("do/workerd/failure.bin").unwrap();
     fs::write(&nested, b"retained restore bytes").unwrap();
-    fs::set_permissions(&nested, fs::Permissions::from_mode(0o600)).unwrap();
+    sfs::chmod(&nested, 0o600).unwrap();
     assert!(restore.destination_for("do/workerd/failure.bin").is_err());
     let staging_name = restore
         .staging_root()
@@ -85,12 +87,14 @@ fn p1_admission_lock_restore_target_and_current_schema_fail_closed() {
     assert_eq!(cleaned.files, 1);
     assert!(!target.parent().unwrap().join(staging_name).exists());
 
-    let real_parent = fs::canonicalize(tmp.path()).unwrap().join("restore-parent");
+    let real_parent = sfs::canonicalize_local(tmp.path())
+        .unwrap()
+        .join("restore-parent");
     fs::create_dir(&real_parent).unwrap();
-    let alias_parent = fs::canonicalize(tmp.path())
+    let alias_parent = sfs::canonicalize_local(tmp.path())
         .unwrap()
         .join("restore-parent-alias");
-    std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+    sfs::create_dir_link_for_test(&real_parent, &alias_parent);
     assert_eq!(
         crate::platform_restore::RestoreTarget::acquire(&alias_parent.join("target"))
             .unwrap_err()

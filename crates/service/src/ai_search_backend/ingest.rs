@@ -227,12 +227,11 @@ impl AiSearchBindingService {
             .join(format!("ai-search-upload-{}", Uuid::now_v7()));
         let path = staging.clone();
         let staged = async {
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&staging)
-                .map_err(|_| unavailable())?;
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let file = options.open(&staging).map_err(|_| unavailable())?;
             let mut file = tokio::fs::File::from_std(file);
             file.write_all(&bytes).await.map_err(|_| unavailable())?;
             file.sync_all().await.map_err(|_| unavailable())?;

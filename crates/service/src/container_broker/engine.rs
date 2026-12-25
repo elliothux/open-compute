@@ -1,10 +1,16 @@
-//! Bounded Unix-only Docker transport and active qualification.
+//! Bounded local-socket (Unix) or named-pipe (Windows) Docker transport and active qualification.
 
 use super::contract::{BrokerConfig, ProviderContract, invalid};
 use axum::http::Method;
+#[cfg(windows)]
+use bytes::Bytes;
 use futures::StreamExt;
+#[cfg(windows)]
+use http_body_util::{BodyExt as _, Full, StreamBody, combinators::BoxBody};
 use open_compute_core::PlatformError;
 use serde_json::{Value, json};
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -15,9 +21,62 @@ mod resources;
 mod sidecar;
 mod snapshot;
 
+#[cfg(unix)]
+pub(super) type EngineResponse = reqwest::Response;
+
+#[cfg(windows)]
+pub(super) struct EngineResponse(hyper::Response<hyper::body::Incoming>);
+
+#[cfg(windows)]
+impl EngineResponse {
+    pub(super) fn status(&self) -> axum::http::StatusCode {
+        self.0.status()
+    }
+
+    pub(super) fn headers(&self) -> &hyper::HeaderMap {
+        self.0.headers()
+    }
+
+    pub(super) fn content_length(&self) -> Option<u64> {
+        self.0
+            .headers()
+            .get(hyper::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+    }
+
+    pub(super) fn bytes_stream(
+        self,
+    ) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+        futures::stream::unfold(self.0.into_body(), |mut body| async move {
+            loop {
+                match body.frame().await? {
+                    Ok(frame) => {
+                        if let Ok(data) = frame.into_data() {
+                            return Some((Ok(data), body));
+                        }
+                    }
+                    Err(error) => return Some((Err(std::io::Error::other(error)), body)),
+                }
+            }
+        })
+    }
+
+    pub(super) async fn upgrade(
+        self,
+    ) -> Result<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>, hyper::Error> {
+        hyper::upgrade::on(self.0)
+            .await
+            .map(hyper_util::rt::TokioIo::new)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Engine {
+    #[cfg(unix)]
     client: reqwest::Client,
+    #[cfg(windows)]
+    path: PathBuf,
     anchor: std::sync::Arc<anchor::Anchor>,
 }
 
@@ -26,22 +85,50 @@ impl Engine {
         path: &std::path::Path,
         health_path: &'static str,
     ) -> Result<Self, PlatformError> {
-        super::socket::validate_engine_socket(path)?;
+        super::socket::validate_endpoint(path, health_path)?;
         let anchor = anchor::Anchor::connect(path, health_path).await?;
-        Ok(Self {
-            anchor,
-            client: reqwest::Client::builder()
-                .unix_socket(path.to_owned())
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(5))
-                .build()
-                .map_err(|_| invalid())?,
-        })
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                anchor,
+                client: reqwest::Client::builder()
+                    .unix_socket(path.to_owned())
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(Duration::from_secs(5))
+                    .build()
+                    .map_err(|_| invalid())?,
+            })
+        }
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                anchor,
+                path: path.to_owned(),
+            })
+        }
     }
 
     pub(super) async fn ensure_active(&self) -> Result<(), PlatformError> {
         self.anchor.check().await
+    }
+
+    #[cfg(windows)]
+    async fn send_http1(
+        &self,
+        request: hyper::Request<BoxBody<Bytes, std::io::Error>>,
+    ) -> Result<EngineResponse, PlatformError> {
+        let stream = anchor::connect_endpoint(&self.path, Duration::from_secs(5)).await?;
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .map_err(|_| invalid())?;
+        tokio::spawn(async move {
+            let _ = connection.with_upgrades().await;
+        });
+        sender.ready().await.map_err(|_| invalid())?;
+        let response = sender.send_request(request).await.map_err(|_| invalid())?;
+        Ok(EngineResponse(response))
     }
 
     pub(super) async fn send(
@@ -50,38 +137,73 @@ impl Engine {
         path: &str,
         body: Vec<u8>,
         upgrade: bool,
-    ) -> Result<reqwest::Response, PlatformError> {
+    ) -> Result<EngineResponse, PlatformError> {
         self.ensure_active().await?;
-        let mut request = self
-            .client
-            .request(method.clone(), format!("http://localhost{path}"))
-            .header(
-                "Content-Type",
-                if method == Method::PUT && path.contains("/archive?") {
-                    "application/x-tar"
-                } else {
-                    "application/json"
-                },
-            )
-            .body(body);
-        if upgrade {
-            request = request
-                .header("Connection", "Upgrade")
-                .header("Upgrade", "tcp");
-        }
-        if path.contains("/wait") || path.contains("/stop") {
-            request.send().await.map_err(|_| invalid())
+        let content_type = if method == Method::PUT && path.contains("/archive?") {
+            "application/x-tar"
         } else {
-            let seconds =
-                if path.starts_with("/open-compute/v1/leases/") && path.ends_with("/snapshot") {
+            "application/json"
+        };
+        #[cfg(unix)]
+        {
+            let mut request = self
+                .client
+                .request(method.clone(), format!("http://localhost{path}"))
+                .header("Content-Type", content_type)
+                .body(body);
+            if upgrade {
+                request = request
+                    .header("Connection", "Upgrade")
+                    .header("Upgrade", "tcp");
+            }
+            if path.contains("/wait") || path.contains("/stop") {
+                request.send().await.map_err(|_| invalid())
+            } else {
+                let seconds = if path.starts_with("/open-compute/v1/leases/")
+                    && path.ends_with("/snapshot")
+                {
                     185
                 } else {
                     120
                 };
-            tokio::time::timeout(Duration::from_secs(seconds), request.send())
-                .await
-                .map_err(|_| invalid())?
-                .map_err(|_| invalid())
+                tokio::time::timeout(Duration::from_secs(seconds), request.send())
+                    .await
+                    .map_err(|_| invalid())?
+                    .map_err(|_| invalid())
+            }
+        }
+        #[cfg(windows)]
+        {
+            let content_len = body.len();
+            let mut builder = hyper::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("Host", "localhost")
+                .header("Content-Type", content_type)
+                .header("Content-Length", content_len);
+            if upgrade {
+                builder = builder
+                    .header("Connection", "Upgrade")
+                    .header("Upgrade", "tcp");
+            }
+            let body = Full::new(Bytes::from(body))
+                .map_err(std::io::Error::other)
+                .boxed();
+            let request = builder.body(body).map_err(|_| invalid())?;
+            if path.contains("/wait") || path.contains("/stop") {
+                self.send_http1(request).await
+            } else {
+                let seconds = if path.starts_with("/open-compute/v1/leases/")
+                    && path.ends_with("/snapshot")
+                {
+                    185
+                } else {
+                    120
+                };
+                tokio::time::timeout(Duration::from_secs(seconds), self.send_http1(request))
+                    .await
+                    .map_err(|_| invalid())?
+            }
         }
     }
 
@@ -190,7 +312,7 @@ impl Engine {
         path: &str,
         mut file: tokio::fs::File,
         range: std::ops::Range<u64>,
-    ) -> Result<reqwest::Response, PlatformError> {
+    ) -> Result<EngineResponse, PlatformError> {
         self.ensure_active().await?;
         let size = range
             .end
@@ -225,21 +347,42 @@ impl Engine {
                 buffer.truncate(count);
                 Ok(Some((buffer, (file, left - count as u64))))
             });
-        tokio::time::timeout(
-            Duration::from_secs(180),
-            self.client
-                .request(method, format!("http://localhost{path}"))
+        #[cfg(unix)]
+        {
+            tokio::time::timeout(
+                Duration::from_secs(180),
+                self.client
+                    .request(method, format!("http://localhost{path}"))
+                    .header("Content-Type", "application/x-tar")
+                    .header("Content-Length", size)
+                    .body(reqwest::Body::wrap_stream(stream))
+                    .send(),
+            )
+            .await
+            .map_err(|_| invalid())?
+            .map_err(|_| invalid())
+        }
+        #[cfg(windows)]
+        {
+            let frames =
+                stream.map(|chunk| chunk.map(|bytes| hyper::body::Frame::data(Bytes::from(bytes))));
+            let body = http_body_util::BodyExt::boxed(StreamBody::new(frames));
+            let request = hyper::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("Host", "localhost")
                 .header("Content-Type", "application/x-tar")
                 .header("Content-Length", size)
-                .body(reqwest::Body::wrap_stream(stream))
-                .send(),
-        )
-        .await
-        .map_err(|_| invalid())?
-        .map_err(|_| invalid())
+                .body(body)
+                .map_err(|_| invalid())?;
+            tokio::time::timeout(Duration::from_secs(180), self.send_http1(request))
+                .await
+                .map_err(|_| invalid())?
+        }
     }
 }
 
+#[cfg(unix)]
 pub(super) async fn bounded_response(
     response: reqwest::Response,
     maximum: usize,
@@ -247,6 +390,7 @@ pub(super) async fn bounded_response(
     read_response(response, maximum, Some(Duration::from_secs(30))).await
 }
 
+#[cfg(unix)]
 pub(super) async fn wait_response(
     response: reqwest::Response,
     maximum: usize,
@@ -255,6 +399,7 @@ pub(super) async fn wait_response(
     read_response(response, maximum, None).await
 }
 
+#[cfg(unix)]
 async fn read_response(
     response: reqwest::Response,
     maximum: usize,
@@ -284,6 +429,107 @@ async fn read_response(
         result.extend_from_slice(&part);
     }
     Ok(result)
+}
+
+#[cfg(windows)]
+pub(super) trait BoundedBody {
+    fn read_bounded(
+        self,
+        maximum: usize,
+        idle_timeout: Option<Duration>,
+    ) -> impl Future<Output = Result<Vec<u8>, PlatformError>> + Send;
+}
+
+#[cfg(windows)]
+impl BoundedBody for reqwest::Response {
+    async fn read_bounded(
+        self,
+        maximum: usize,
+        idle_timeout: Option<Duration>,
+    ) -> Result<Vec<u8>, PlatformError> {
+        if self
+            .content_length()
+            .is_some_and(|length| length > maximum as u64)
+        {
+            return Err(invalid());
+        }
+        let mut stream = self.bytes_stream();
+        let mut result = Vec::new();
+        loop {
+            let part = if let Some(timeout) = idle_timeout {
+                tokio::time::timeout(timeout, stream.next())
+                    .await
+                    .map_err(|_| invalid())?
+            } else {
+                stream.next().await
+            };
+            let Some(part) = part else { break };
+            let part = part.map_err(|_| invalid())?;
+            if part.len() > maximum.saturating_sub(result.len()) {
+                return Err(invalid());
+            }
+            result.extend_from_slice(&part);
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(windows)]
+impl BoundedBody for EngineResponse {
+    async fn read_bounded(
+        self,
+        maximum: usize,
+        idle_timeout: Option<Duration>,
+    ) -> Result<Vec<u8>, PlatformError> {
+        if self
+            .0
+            .headers()
+            .get(hyper::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|length| length > maximum as u64)
+        {
+            return Err(invalid());
+        }
+        let mut body = self.0.into_body();
+        let mut result = Vec::new();
+        loop {
+            let next = if let Some(timeout) = idle_timeout {
+                tokio::time::timeout(timeout, body.frame())
+                    .await
+                    .map_err(|_| invalid())?
+            } else {
+                body.frame().await
+            };
+            let Some(frame) = next else { break };
+            if let Ok(data) = frame.map_err(|_| invalid())?.into_data() {
+                if data.len() > maximum.saturating_sub(result.len()) {
+                    return Err(invalid());
+                }
+                result.extend_from_slice(&data);
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(windows)]
+pub(super) async fn bounded_response(
+    response: impl BoundedBody,
+    maximum: usize,
+) -> Result<Vec<u8>, PlatformError> {
+    response
+        .read_bounded(maximum, Some(Duration::from_secs(30)))
+        .await
+}
+
+#[cfg(windows)]
+pub(super) async fn wait_response(
+    response: EngineResponse,
+    maximum: usize,
+) -> Result<Vec<u8>, PlatformError> {
+    // Docker flushes wait headers before the container exits or is removed.
+    response.read_bounded(maximum, None).await
 }
 
 /// Docker load may report an error inside an HTTP 200 NDJSON response.

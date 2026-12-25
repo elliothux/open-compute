@@ -2,7 +2,6 @@
 
 use super::*;
 use sha2::{Digest as _, Sha256};
-use std::os::unix::fs::PermissionsExt;
 
 pub(super) fn create_vectorize(
     storage: &PlatformStorage,
@@ -605,19 +604,18 @@ fn provider_authority(name: &str) -> String {
 
 fn tokenizer_artifact() -> (PathBuf, String) {
     if let Some(path) = std::env::var_os("OPEN_COMPUTE_TEST_TOKENIZER_PATH") {
-        let tokenizer_path = PathBuf::from(path)
-            .canonicalize()
-            .expect("pinned tokenizer artifact");
+        let tokenizer_path =
+            common::canonicalize_local(&PathBuf::from(path)).expect("pinned tokenizer artifact");
         let tokenizer_sha256 =
             std::env::var("OPEN_COMPUTE_TEST_TOKENIZER_SHA256").unwrap_or_else(|_| {
                 "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a".to_owned()
             });
         return (tokenizer_path, tokenizer_sha256);
     }
-    let tokenizer_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/tokenizer-word-level.json")
-        .canonicalize()
-        .expect("in-repo tokenizer fixture");
+    let tokenizer_path = common::canonicalize_local(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tokenizer-word-level.json"),
+    )
+    .expect("in-repo tokenizer fixture");
     let bytes = std::fs::read(&tokenizer_path).expect("tokenizer fixture bytes");
     (tokenizer_path, hex::encode(Sha256::digest(bytes)))
 }
@@ -631,9 +629,7 @@ fn embedding_secret(root: &Path) -> SecretReference {
         _ => {
             let path = root.join("embedding-api-key");
             std::fs::write(&path, EMBEDDING_FIXTURE_SECRET).unwrap();
-            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-            permissions.set_mode(0o600);
-            std::fs::set_permissions(&path, permissions).unwrap();
+            open_compute_host::set_private_file_permissions(&path).unwrap();
             SecretReference {
                 env: None,
                 file: Some(path),
@@ -947,8 +943,8 @@ pub(super) fn artifact_store(mock: &MockS3) -> (ArtifactStore, ObjectBackend) {
     let config = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = "{data_path}"
+master_key_file = "{data_path}/keys/master.key"
 
 [storage]
 backend = "s3"
@@ -964,7 +960,8 @@ retry_backoff_ms = 10
 connect_timeout_ms = 500
 request_timeout_ms = 3000
 "#,
-        mock.endpoint
+        mock.endpoint,
+        data_path = common::DUMMY_DATA_PATH
     ))
     .unwrap()
     .object_storage

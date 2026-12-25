@@ -16,20 +16,29 @@ pub(super) async fn run() {
             state TEXT NOT NULL,token TEXT,deadline INTEGER NOT NULL,output TEXT,code TEXT,attempt INTEGER NOT NULL,PRIMARY KEY(id,ordinal));").unwrap();
     let db = Arc::new(Mutex::new(db));
     let backend = Backend { db: db.clone() };
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut listener = harness.binding_listener.take().unwrap();
     let mut shutdown = harness.shutdown.subscribe();
+    let router = Router::new()
+        .route("/internal/workflows/runs/{operation}", post(handle))
+        .with_state(backend);
+    #[cfg(unix)]
     let server = tokio::spawn(async move {
-        axum::serve(
-            listener.take_listener().unwrap(),
-            Router::new()
-                .route("/internal/workflows/runs/{operation}", post(handle))
-                .with_state(backend),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = shutdown.changed().await;
-        })
-        .await
-        .unwrap();
+        axum::serve(listener.take_listener().unwrap(), router)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.changed().await;
+            })
+            .await
+            .unwrap();
+    });
+    #[cfg(windows)]
+    let server = tokio::spawn(async move {
+        listener
+            .serve(router, async move {
+                let _ = shutdown.changed().await;
+            })
+            .await
+            .unwrap();
     });
     let target = harness.deploy(SOURCE, "Flow").await;
     let scheduler = Arc::new(
@@ -260,8 +269,12 @@ pub(super) async fn run() {
         }
     }
     assert_quarantine_and_restart(&mut harness, &db, &version, sleeping).await;
-    harness.stop().await;
+    // Close server, API, and SQLite handles before dropping harness's temp directory on Windows.
+    harness.quiesce().await;
     server.await.unwrap();
+    drop(api);
+    drop(db);
+    drop(harness);
 }
 
 async fn assert_quarantine_and_restart(

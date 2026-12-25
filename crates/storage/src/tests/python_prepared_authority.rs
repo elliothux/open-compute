@@ -315,7 +315,7 @@ fn python_prepared_gc_retention_and_delete_recovery_follow_version_authority() {
 fn published_control_migrations_are_unchanged_when_python_authority_is_added() {
     let (_directory, root) = unique_root();
     fs::create_dir(&root).unwrap();
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    sfs::chmod(&root, 0o700).unwrap();
     let mut connection = Connection::open(root.join("control.sqlite")).unwrap();
     crate::schema_migrations::migrate_to_for_test(
         &mut connection,
@@ -330,11 +330,7 @@ fn published_control_migrations_are_unchanged_when_python_authority_is_added() {
     let published = history(&connection);
     assert_eq!(published.len(), 13);
     drop(connection);
-    fs::set_permissions(
-        root.join("control.sqlite"),
-        fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
+    sfs::chmod(&root.join("control.sqlite"), 0o600).unwrap();
     let storage = PlatformStorage::bootstrap(&storage_config(&root), &SystemClock).unwrap();
     storage
         .db()

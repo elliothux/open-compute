@@ -202,23 +202,47 @@ export async function signalsLifecycle(
   native: NativeContainer,
   image: string,
 ): Promise<Response> {
-  let deadline: ReturnType<typeof setTimeout> | null = null;
-  let active = true;
-  const requireActive = () =>
-    check(active, "signal lifecycle cannot continue after its deadline");
-  try {
-    return await Promise.race([
-      exercise(native, image, requireActive),
-      new Promise<never>((_resolve, reject) => {
-        deadline = setTimeout(() => {
+  // Return headers before the six sequential container lifecycles so the
+  // fixture's own 60s deadline governs instead of the 30s header timeout.
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start: async (controller) => {
+        let deadline: ReturnType<typeof setTimeout> | null = null;
+        let active = true;
+        let payload: Uint8Array | null = null;
+        let failure: unknown = null;
+        const requireActive = () =>
+          check(active, "signal lifecycle cannot continue after its deadline");
+        try {
+          const response = await Promise.race([
+            exercise(native, image, requireActive),
+            new Promise<never>((_resolve, reject) => {
+              deadline = setTimeout(() => {
+                active = false;
+                reject(new Error("signal lifecycle did not complete"));
+              }, 60000);
+            }),
+          ]);
+          payload = new Uint8Array(await response.arrayBuffer());
+        } catch (error) {
+          failure = error;
+        } finally {
           active = false;
-          reject(new Error("signal lifecycle did not complete"));
-        }, 60000);
-      }),
-    ]);
-  } finally {
-    active = false;
-    clearTimeout(deadline);
-    await native.destroy();
-  }
+          clearTimeout(deadline);
+          await native.destroy();
+        }
+        if (payload !== null) {
+          controller.enqueue(payload);
+          controller.close();
+        } else {
+          controller.error(
+            failure instanceof Error
+              ? failure
+              : new Error("signal lifecycle failed"),
+          );
+        }
+      },
+    }),
+    { headers: { "Content-Type": "application/json" } },
+  );
 }

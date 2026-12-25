@@ -1,5 +1,6 @@
 //! Focused Vectorize and AI Search snapshot/restore regression.
 
+mod common;
 #[path = "p1_snapshot_restore/p5_search.rs"]
 mod p5_search;
 
@@ -13,13 +14,11 @@ use open_compute_storage::inspect::inspect_control_inventory;
 use open_compute_storage::scheduler::SchedulerStore;
 use sha2::{Digest as _, Sha256};
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 fn write_mode(path: &Path, bytes: &[u8], mode: u32) {
-    fs::write(path, bytes).expect("write fixture");
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("fixture mode");
+    common::write_file_mode(path, bytes, mode);
 }
 
 fn write_config(
@@ -39,8 +38,8 @@ fn write_config(
 [auth]
 
 [data]
-path = "{}"
-master_key_file = "{}"
+path = {}
+master_key_file = {}
 
 [storage]
 backend = "s3"
@@ -48,8 +47,8 @@ endpoint = "{endpoint}"
 region = "us-east-1"
 bucket = "open-compute"
 force_path_style = true
-access_key_id_file = "{}"
-secret_access_key_file = "{}"
+access_key_id_file = {}
+secret_access_key_file = {}
 prefix = "system/"
 max_retries = 1
 retry_backoff_ms = 10
@@ -58,10 +57,10 @@ request_timeout_ms = 2000
 
 [runtime]
 "#,
-            data_dir.display(),
-            master_key.display(),
-            access_key.display(),
-            secret_key.display(),
+            common::toml_path(data_dir),
+            common::toml_path(master_key),
+            common::toml_path(access_key),
+            common::toml_path(secret_key),
         ),
     )
     .expect("config");
@@ -87,7 +86,7 @@ fn p5_vectorize_and_ai_search_snapshot_restore_is_complete_and_fail_closed() {
 
 async fn snapshot_restore() {
     let temp = TempDir::new().expect("temp");
-    let root = fs::canonicalize(temp.path()).expect("canonical temp");
+    let root = common::canonicalize_local(temp.path()).expect("canonical temp");
     let mock = MockS3::spawn("open-compute").await;
     let access_key = root.join("s3-access-key");
     let secret_key = root.join("s3-secret-key");
@@ -241,7 +240,9 @@ async fn local_snapshot_inspect_rejects_absent_corrupt_and_mismatched_manifests(
     };
 
     let temp = TempDir::new().unwrap();
-    let config = temp.path().canonicalize().unwrap().join("local.toml");
+    let config = common::canonicalize_local(temp.path())
+        .unwrap()
+        .join("local.toml");
     fs::write(
         &config,
         "[data]\npath = \"state\"\nmaster_key_file = \"state/keys/master.key\"\n\n[storage]\nbackend = \"local\"\n",

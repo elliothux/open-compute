@@ -38,7 +38,7 @@ fn p1_disk_admission_modes_and_staging_tree_validation_are_explicit() {
             >= 5
     );
     let link = nested.join("escape");
-    std::os::unix::fs::symlink(&root, &link).unwrap();
+    sfs::create_dir_link_for_test(&root, &link);
     assert_eq!(
         admission.snapshot(storage.data_dir()).unwrap_err().code(),
         ErrorCode::StoragePressure

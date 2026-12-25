@@ -18,14 +18,17 @@ fn admin_auth_files_and_bearer_matching_fail_closed() {
             .code(),
         ErrorCode::PathInvalid
     );
-    let loose = dir.path().join("loose");
-    write_mode(&loose, "secret", 0o644);
-    assert_eq!(
-        resolve_admin_auth(&admin_reference(Some(&loose)))
-            .unwrap_err()
-            .code(),
-        ErrorCode::SecretRefInvalid
-    );
+    #[cfg(unix)]
+    {
+        let loose = dir.path().join("loose");
+        write_mode(&loose, "secret", 0o644);
+        assert_eq!(
+            resolve_admin_auth(&admin_reference(Some(&loose)))
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecretRefInvalid
+        );
+    }
     for (name, bytes) in [
         ("empty", Vec::new()),
         ("newline-only", b"\r\n".to_vec()),
@@ -34,7 +37,10 @@ fn admin_auth_files_and_bearer_matching_fail_closed() {
     ] {
         let path = dir.path().join(name);
         fs::write(&path, bytes).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(windows)]
+        open_compute_host::set_private_file_permissions(&path).unwrap();
         assert_eq!(
             resolve_admin_auth(&admin_reference(Some(&path)))
                 .unwrap_err()
@@ -42,14 +48,17 @@ fn admin_auth_files_and_bearer_matching_fail_closed() {
             ErrorCode::SecretRefInvalid
         );
     }
-    let link = dir.path().join("link");
-    std::os::unix::fs::symlink(&valid, &link).unwrap();
-    assert_eq!(
-        resolve_admin_auth(&admin_reference(Some(&link)))
-            .unwrap_err()
-            .code(),
-        ErrorCode::SecretRefInvalid
-    );
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&valid, &link).unwrap();
+        assert_eq!(
+            resolve_admin_auth(&admin_reference(Some(&link)))
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecretRefInvalid
+        );
+    }
     assert_eq!(
         resolve_admin_auth(&admin_reference(Some(dir.path())))
             .unwrap_err()
