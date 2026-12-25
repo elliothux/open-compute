@@ -73,7 +73,7 @@ script invokes PyWrangler internally.
 
 `cloudflare.config.ts` remains the sole Worker configuration. The bridge generates
 and removes two temporary builder inputs; it does not overwrite existing
-Wrangler files. Upstream tooling generates `.cloudflare/output/v0/`, including
+Wrangler files. Upstream tooling generates `.cloudflare/output/v1/`, including
 the unmodified SDK and local JSON/HTML package data. Authentication, resource
 management, uploads and deployment use cf with `--prebuilt`. The daemon does not
 install or build Python dependencies.

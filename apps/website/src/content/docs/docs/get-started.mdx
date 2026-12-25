@@ -3,33 +3,29 @@ title: "Get started"
 description: "Install open-compute, start one local instance, and deploy a TypeScript Worker."
 ---
 
-This path installs the current formal release, starts one local instance, and deploys a minimal Worker. Formal binaries are available for macOS on Apple silicon, Linux on ARM64 or x86-64, and Windows on x86-64. Linux binaries need glibc 2.34 or newer, for example RHEL, Rocky Linux or AlmaLinux 9, Ubuntu 22.04 or Debian 12; the installer stops on an older host before it downloads the binary.
+This path installs the current formal release, starts one local instance, and deploys a minimal Worker. Official v0.4.1 binaries target **macOS ARM64 (Apple silicon)**, **Linux x64 (x86-64)**, and **Linux ARM64**. Linux binaries require glibc 2.34 or newer, for example RHEL, Rocky Linux or AlmaLinux 9, Ubuntu 22.04, or Debian 12; the installer stops on an older host before downloading the binary. Checksums and release test reports are published on [GitHub Releases](https://github.com/elliothux/open-compute/releases).
+
+> **Upgrading from v0.4.0?** Before running `ocd upgrade`, review the [v0.4.1 upgrade conditions](/docs/operate/#backup-upgrade-and-recovery): remove legacy `[durable_objects]` percentage keys (`disk_high_watermark_percent` / `disk_stop_writes_percent`) where present, and note that instances retaining v0.4.0 executable Worker Versions are refused by preflight before binary replacement. Keep the old installation untouched on refusal and migrate to a separate fresh instance; planned same-host migration is tracked in [R5](https://github.com/elliothux/open-compute/blob/main/docs/r5-upgrade-reliability.md) ([#159](https://github.com/elliothux/open-compute/issues/159)).
 
 ## Set up with an AI coding agent
 
 Copy this prompt into Codex, Claude Code, or another coding agent. The code block has a one-click copy button:
 
 ```text
-Read https://open-compute.dev/llms.txt and install the current open-compute release on this machine. Configure one local instance, inspect any existing installation first, preserve its configuration and instance data, ask before using sudo or making destructive changes, then run ocd status and report the result.
+Read https://open-compute.dev/llms.txt and install the current open-compute release on this machine. Configure one local instance, inspect any existing installation first, preserve its configuration and instance data, ask before using sudo or making destructive changes, then run ocd status and ocd instances and report the result.
 ```
 
 [`llms.txt`](https://open-compute.dev/llms.txt) contains the minimum setup and usage instructions, with links to detailed documentation when needed.
 
 ## 1. Install
 
-Install the latest formal release:
+Install the latest formal release on macOS ARM64 or Linux x64/ARM64:
 
 ```sh
 curl -fsSL https://open-compute.dev/install.sh | sh
 ```
 
-On Windows x64 (PowerShell):
-
-```powershell
-irm https://open-compute.dev/install.ps1 | iex
-```
-
-The macOS/Linux installer selects the matching platform binary and verifies the release checksums. It installs `ocd` below `~/.local` and stores its private receipt in `~/.open-compute/install-receipt.json`; temporary downloads stay under `~/.open-compute/tmp/`. It adds `~/.local/bin` to supported shell configuration when needed, or prints one exact `export PATH=...` command. The Windows installer verifies `release.json`, `SHA256SUMS`, and the PE32+ x64 binary, installs `ocd.exe` under `%LOCALAPPDATA%\OpenCompute\bin`, and stores its receipt in `%LOCALAPPDATA%\OpenCompute\install-receipt.json`. Neither installer creates configuration, instance data, secrets, or a service.
+The installer selects the matching platform binary and verifies the release checksums (`release.json` and `SHA256SUMS`). It installs `ocd` below `~/.local` and stores its private receipt in `~/.open-compute/install-receipt.json`; temporary downloads stay under `~/.open-compute/tmp/`. It adds `~/.local/bin` to supported shell configuration when needed, or prints one exact `export PATH=...` command. The installer does not create configuration, instance data, secrets, or a service.
 
 ## 2. Set up the platform
 
@@ -39,14 +35,15 @@ Create the recommended user configuration and data directories, register the log
 ocd setup --yes
 ```
 
-Verify the instance and open the Dashboard:
+Verify the daemon and instance, then open the Dashboard:
 
 ```sh
 ocd status
+ocd instances
 ocd dashboard
 ```
 
-`status` must report ready. `dashboard` opens a one-time login URL; it does not ask you to copy a long-lived admin token.
+`ocd status` confirms the scoped daemon is online, and `GET /health/ready` checks only that the shared daemon entrance is serving. Neither proves that an individual instance is ready — verify instance health with `ocd instances` or the authenticated instance endpoint `GET /health/status` on `<instance_id>.localhost`. See [Health checks](/docs/ocd/health/). `ocd dashboard` opens a one-time login URL; it does not ask you to copy a long-lived admin token.
 
 This creates one scoped daemon and its first isolated instance. Add more later with `ocd instance setup --name staging --yes`; then use `--instance staging` for instance-scoped commands. See [Instances](/docs/ocd/instances/).
 
@@ -59,7 +56,7 @@ sudo ocd setup --system --yes
 
 ## 3. Create a Worker project
 
-Use Node.js 22.18 or later. Bun manages dependencies; Node runs cf.
+Use Node.js 22.18 or later. Bun manages dependencies; Node runs cf. You can also start from the complete [`examples/hello-worker`](https://github.com/elliothux/open-compute/tree/main/examples/hello-worker) project in the repository.
 
 ```sh
 mkdir hello-worker && cd hello-worker
@@ -126,7 +123,20 @@ Create `tsconfig.json` with strict checking and the official generated types:
 
 ## 4. Develop and deploy
 
-Add package scripts for `dev: cf dev` and `build: cf workers types --mode production && tsc --noEmit && cf build --mode production`, then run:
+Add `dev` and `build` scripts to `package.json`:
+
+```json
+{
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "typecheck": "cf workers types --mode production && tsc --noEmit",
+    "build": "cf workers types --mode production && tsc --noEmit && cf build --mode production"
+  }
+}
+```
+
+Then run:
 
 ```sh
 bun run dev

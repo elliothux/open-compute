@@ -22,7 +22,15 @@ challenge_dns_listen = "0.0.0.0:8053"
 base_domain = "compute.example.com"
 ```
 
-A Worker named `api` then keeps its local origin and may receive `https://api.compute.example.com`. R2 uses the fixed `r2.<base_domain>` namespace when that product is enabled. Registered instances cannot claim equal, parent, or child base domains.
+A Worker named `api` then keeps its local origin (`http://<worker>.<instance-id>.localhost:<port>/`) and may receive `https://api.compute.example.com`. R2 uses the fixed `r2.<base_domain>` namespace when that product is enabled. Registered instances cannot claim equal, parent, or child base domains.
+
+## Listener and URL boundaries
+
+The three ingress paths are not interchangeable:
+
+- **Control plane & local origins (`[server].public_bind` / `[server].admin_bind`):** serves `/client/v4`, `/health/*`, `/operator/` Dashboard, and local `.localhost` Worker origins.
+- **Managed Gateway (`[gateway]` + `[public_gateway].base_domain`):** serves public Worker (`https://<name>.<base_domain>/`) and R2 (`https://r2.<base_domain>/`) traffic over managed Caddy HTTPS. It does not expose `/client/v4` or Dashboard.
+- **External reverse proxy (`[external_ingress]`):** serves exact operator-authorized hostnames (`http(s)://<hostname>[:port]`, outside any `base_domain`) through a separate tenant-only listener where every path belongs to the bound Worker. See [External reverse proxy](/docs/gateway/external-proxy/).
 
 ## Failure boundary
 

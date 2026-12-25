@@ -20,6 +20,7 @@ export default defineConfig({
   worker: {
     name: "front",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     env: {
       AUTH: bindings.worker({ worker: "auth-worker" }),
       VERSION: bindings.versionMetadata(),
@@ -45,7 +46,7 @@ KV / R2 / D1 / DO / Queue / Workflow / Assets / Images 的成员签名见各产�
 
 ## Dynamic Workers
 
-声明 `worker_loaders: [{ binding: "LOADER" }]` 后，`env.LOADER` 使用原生 WorkerLoader API。
+在 `cloudflare.config.ts` 的 `worker.env` 中声明 `LOADER: bindings.workerLoader()`（上传协议层序列化为 `worker_loaders: [{ binding: "LOADER" }]`）后，`env.LOADER` 使用原生 WorkerLoader API。
 `get(id, callback)` 的同一 ID 必须对应不可变代码；不要依赖缓存命中或 callback 次数。
 namespace 按账号、Script 和 binding 隔离；Version 回滚保留 namespace，删除后同名重建获得新的 namespace。
 每个 Worker invocation 最多 4 个 distinct child，DO context 最多 10 个；同一 child 并发只计一次。

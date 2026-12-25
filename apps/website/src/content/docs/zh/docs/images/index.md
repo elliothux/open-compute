@@ -22,7 +22,7 @@ export default {
 } satisfies ExportedHandler<{ IMAGES: ImagesBinding }>;
 ```
 
-在 `cloudflare.config.ts` 中声明。Images 不是 `bindings` 中的资源 ID，使用顶层字段：
+在 `cloudflare.config.ts` 的 `worker.env` 中使用 `bindings.images()` 声明（在 `/client/v4` 上传协议层序列化为 `images` binding）：
 
 ```ts
 import { bindings, defineConfig } from "cf/config";
@@ -31,6 +31,7 @@ export default defineConfig({
   worker: {
     name: "img-app",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     env: {
       IMAGES: bindings.images(),
     },
@@ -51,6 +52,6 @@ export default defineConfig({
 | URL 变换    | 提供                   | 不提供                                                                        |
 | 视频        | 提供                   | 不提供                                                                        |
 | AI 放大     | 提供                   | 不提供                                                                        |
-| 配置        | cf `images`            | `"images": { "binding": "IMAGES" }`                                           |
+| 配置        | `bindings.images()`    | `worker.env.IMAGES = bindings.images()`（协议层：`type: "images"`）           |
 
 下一步：[使用 bindings 开发](/zh/docs/develop/) · [兼容性与限制](/zh/docs/reference/)

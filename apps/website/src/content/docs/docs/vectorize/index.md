@@ -31,6 +31,7 @@ export default defineConfig({
   worker: {
     name: "vector-app",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     env: {
       VECTORIZE: bindings.vectorize({ name: "embeddings" }),
     },

@@ -13,6 +13,7 @@ export default defineConfig({
   worker: {
     name: "hello-typescript",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     env: {
       GREETING: bindings.text("Hello from TypeScript"),
     },

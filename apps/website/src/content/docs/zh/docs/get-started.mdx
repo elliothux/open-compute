@@ -3,33 +3,29 @@ title: "快速开始"
 description: "安装 open-compute、启动一个本机实例并部署 TypeScript Worker。"
 ---
 
-这条路径安装当前正式版本，启动一个本机 instance，并部署最小 Worker。正式二进制支持 Apple silicon macOS、ARM64 Linux、x86-64 Linux 和 x86-64 Windows。Linux 二进制要求 glibc 2.34 或更高版本，例如 RHEL、Rocky Linux 或 AlmaLinux 9、Ubuntu 22.04 和 Debian 12；主机版本更低时，安装器在下载二进制前停止。
+这条路径安装当前正式版本，启动一个本机 instance，并部署最小 Worker。v0.4.1 正式二进制支持 **Apple silicon macOS（ARM64）**、**Linux x64（x86-64）** 和 **Linux ARM64**。Linux 二进制要求 glibc 2.34 或更高版本，例如 RHEL、Rocky Linux 或 AlmaLinux 9、Ubuntu 22.04 和 Debian 12；主机版本更低时，安装器在下载二进制前停止。校验和与发布测试报告见 [GitHub Releases](https://github.com/elliothux/open-compute/releases)。
+
+> **从 v0.4.0 升级？** 运行 `ocd upgrade` 前先阅读 [v0.4.1 升级条件](/zh/docs/operate/#备份升级与恢复)：若实例 `compute.toml` 的 `[durable_objects]` 中存在旧版百分比键（`disk_high_watermark_percent` / `disk_stop_writes_percent`）需先移除；若实例保留了 v0.4.0 可执行 Worker 版本，预检会在替换二进制前拒绝升级。拒绝时保留旧安装不动并迁移至独立的全新实例；计划中的同机保数据迁移跟踪在 [R5](https://github.com/elliothux/open-compute/blob/main/docs/r5-upgrade-reliability.md)（[#159](https://github.com/elliothux/open-compute/issues/159)）。
 
 ## 让 AI coding agent 完成安装
 
 把下面这段提示复制到 Codex、Claude Code 或其他 coding agent。代码块自带一键复制按钮：
 
 ```text
-阅读 https://open-compute.dev/llms.txt，在这台机器上安装 open-compute 当前正式版本并配置一个本机 instance。先检查已有安装，默认保留现有配置和 instance 数据；使用 sudo 或执行破坏性操作前先询问我。最后运行 ocd status，并报告结果。
+阅读 https://open-compute.dev/llms.txt，在这台机器上安装 open-compute 当前正式版本并配置一个本机 instance。先检查已有安装，默认保留现有配置和 instance 数据；使用 sudo 或执行破坏性操作前先询问我。最后运行 ocd status 和 ocd instances，并报告结果。
 ```
 
 [`llms.txt`](https://open-compute.dev/llms.txt) 只包含最基本的 setup 和使用方式，需要时再按链接读取详细文档。
 
 ## 1. 安装
 
-安装最新正式版本：
+在 macOS ARM64 或 Linux x64/ARM64 上安装最新正式版本：
 
 ```sh
 curl -fsSL https://open-compute.dev/install.sh | sh
 ```
 
-Windows x64（PowerShell）：
-
-```powershell
-irm https://open-compute.dev/install.ps1 | iex
-```
-
-macOS/Linux 安装器会选择当前平台对应的二进制文件并验证 release checksum。它把 `ocd` 安装到 `~/.local`，把私有 receipt 存入 `~/.open-compute/install-receipt.json`，临时下载存入 `~/.open-compute/tmp/`。需要时它会更新支持的 shell 配置以加入 `~/.local/bin`，无法自动更新时会打印一条精确的 `export PATH=...` 命令。Windows 安装器会校验 `release.json`、`SHA256SUMS` 和 PE32+ x64 二进制，将 `ocd.exe` 安装到 `%LOCALAPPDATA%\OpenCompute\bin`，并把 receipt 写入 `%LOCALAPPDATA%\OpenCompute\install-receipt.json`。安装器不会创建配置、实例数据、密钥或 service。
+安装器会选择当前平台对应的二进制文件并验证发布校验和（`release.json` 与 `SHA256SUMS`）。它把 `ocd` 安装到 `~/.local`，把私有 receipt 存入 `~/.open-compute/install-receipt.json`，临时下载存入 `~/.open-compute/tmp/`。需要时它会更新支持的 shell 配置以加入 `~/.local/bin`，无法自动更新时会打印一条精确的 `export PATH=...` 命令。安装器不会创建配置、实例数据、密钥或 service。
 
 ## 2. 初始化平台
 
@@ -39,14 +35,15 @@ macOS/Linux 安装器会选择当前平台对应的二进制文件并验证 rele
 ocd setup --yes
 ```
 
-随后验证 instance 并打开 Dashboard：
+随后验证 daemon 和实例状态，并打开 Dashboard：
 
 ```sh
 ocd status
+ocd instances
 ocd dashboard
 ```
 
-`status` 必须显示 ready。`dashboard` 打开一次性登录 URL，不要求复制长期 admin token。
+`ocd status` 只确认所选作用域的 daemon 在线，`GET /health/ready` 仅表示共享 daemon 入口已就绪，两者都不能证明单个实例正在服务。请使用 `ocd instances` 或带认证 Bearer 的实例端点 `GET /health/status`（位于 `<instance_id>.localhost`）确认实例状态，详见[健康检查](/zh/docs/ocd/health/)。`ocd dashboard` 打开一次性登录 URL，不要求复制长期 admin token。
 
 这会创建一个作用域 daemon 及其第一个隔离实例。之后可用 `ocd instance setup --name staging --yes` 添加实例，再用 `--instance staging` 选择实例级命令的目标。详见[实例](/zh/docs/ocd/instances/)。
 
@@ -59,7 +56,7 @@ sudo ocd setup --system --yes
 
 ## 3. 创建 Worker 项目
 
-需要 Node.js 22.18 或更新版本。Bun 管理依赖，Node 执行 cf。
+需要 Node.js 22.18 或更新版本。Bun 管理依赖，Node 执行 cf。也可以直接参考仓库中带有完整脚本的 [`examples/hello-worker`](https://github.com/elliothux/open-compute/tree/main/examples/hello-worker) 示例项目。
 
 ```sh
 mkdir hello-worker && cd hello-worker
@@ -126,7 +123,20 @@ export default {
 
 ## 4. 开发与部署
 
-添加 package scripts：`dev: cf dev` 和 `build: cf workers types --mode production && tsc --noEmit && cf build --mode production`，然后运行：
+在 `package.json` 中添加 `dev` 与 `build` 脚本：
+
+```json
+{
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "typecheck": "cf workers types --mode production && tsc --noEmit",
+    "build": "cf workers types --mode production && tsc --noEmit && cf build --mode production"
+  }
+}
+```
+
+然后运行：
 
 ```sh
 bun run dev

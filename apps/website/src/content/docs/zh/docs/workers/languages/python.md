@@ -55,7 +55,7 @@ Python 项目的本地开发依赖。PyWrangler 准备依赖，仅在本地构�
 脚本，由用户或 CI 启动构建，脚本内部调用 PyWrangler。
 
 `cloudflare.config.ts` 始终是唯一的 Worker 配置。桥接生成并删除两个临时 builder 输入，
-不会覆盖已有 Wrangler 文件。上游工具生成 `.cloudflare/output/v0/`，包括未修改的 SDK
+不会覆盖已有 Wrangler 文件。上游工具生成 `.cloudflare/output/v1/`，包括未修改的 SDK
 和本地 JSON/HTML package data。认证、资源管理、上传和部署仍使用 cf，上传/部署必须使用
 `--prebuilt`。daemon 不安装或构建 Python 依赖。
 

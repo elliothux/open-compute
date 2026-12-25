@@ -32,6 +32,7 @@ export default defineConfig({
   worker: {
     name: "d1-app",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     env: {
       DB: bindings.d1({ id: "<d1-database-id>", name: "app" }),
     },
@@ -39,7 +40,7 @@ export default defineConfig({
 });
 ```
 
-`database_id` 必须指向平台上已有的 database。语法见[绑定](/zh/docs/workers/configuration/bindings/)。类型生成使用项目内 cf，真实 target 部署使用 `ocd cf deploy`。
+在 `cloudflare.config.ts` 中，`bindings.d1({ id, name })` 的 `id` 指向平台上已有的 database（在 `/client/v4` 上传协议层映射为 `database_id` / `id`）。语法见[绑定](/zh/docs/workers/configuration/bindings/)。类型生成使用项目内 cf，真实 target 部署使用 `ocd cf deploy`。
 
 ## 兼容性
 

@@ -22,7 +22,7 @@ ocd restart
 
 登记多个实例后，实例级命令必须显式选择目标。例如用 `ocd --instance <id-or-name> dashboard` 打开 Dashboard。详见[实例](/zh/docs/ocd/instances/)和 [Dashboard](/zh/docs/ocd/dashboard/)。
 
-`/health/live` 表示进程存活，`/health/ready` 表示是否可接收流量。ready 失败时先诊断再重启：
+`GET /health/live` 表示 daemon 进程存活，`GET /health/ready` 仅表示共享 daemon 入口已就绪，不汇总各实例健康状态。查看单个实例的就绪状态和组件详情，请使用 `ocd instances` 或带认证 Bearer 的实例端点 `GET /health/status`（位于 `<instance_id>.localhost`，见[健康检查](/zh/docs/ocd/health/)）。实例异常时先诊断再重启：
 
 ```sh
 ocd doctor
@@ -30,7 +30,7 @@ ocd doctor --full
 ocd capabilities --json
 ```
 
-`doctor --full` 会发生显式 mutation：执行 object-storage canary，并临时编译、启动和停止 runtime。
+无参数 `ocd capabilities --json` 只在当前作用域恰好登记了一个实例时生效；未登记实例或登记了多个实例时，需显式传入 `--config <绝对路径>` 或 `--instance <id-or-name>`。`doctor --full` 会发生显式 mutation：执行 object-storage canary，并临时编译、启动和停止 runtime。
 
 ## 配置与数据
 
@@ -38,13 +38,21 @@ ocd capabilities --json
 
 secret 必须引用环境变量或 owner-only 文件，不能内联。Local object storage 是默认值；S3 是显式选择的替代 authority，不是 runtime fallback。
 
-暴露 listener 或选择 S3 前阅读[平台配置](/zh/docs/ocd/configuration/)。公网路由由共享 [Gateway](/zh/docs/gateway/) 负责。本地原生扩展按实例登记，说明见[扩展](/zh/docs/extension/)。
+暴露 listener 或选择 S3 前阅读[平台配置](/zh/docs/ocd/configuration/)。公网 HTTPS 路由可由共享托管 [Gateway](/zh/docs/gateway/) 负责，或由自建[外部反向代理](/zh/docs/gateway/external-proxy/)转发至独立的纯租户 `[external_ingress]` 监听端口。本地原生扩展按实例登记，说明见[扩展](/zh/docs/extension/)。
 
 ## 备份、升级与恢复
 
-备份是离线、经过认证的全平台 snapshot。停止实例后创建并验证 snapshot，并在全新 data directory 中演练恢复。参见[备份与保留](/zh/docs/ocd/backup/)和[故障手册](/zh/docs/ocd/incidents/)。
+备份是离线、经过认证的全平台 snapshot。停止实例后创建并验证 snapshot，并在全新 data directory 中演练恢复。**同版本快照恢复**与由 receipt 管理的 `ocd upgrade` 是两条不同路径：快照恢复始终要求使用同一正式版本的已验证二进制和全新数据目录。参见[备份与保留](/zh/docs/ocd/backup/)和[故障手册](/zh/docs/ocd/incidents/)。
 
-如果从 v0.4.0 升级到 v0.4.1，运行升级命令前先检查旧的百分比字段。参见 [Durable Object 磁盘预留空间](/zh/docs/ocd/configuration/#durable-object-磁盘预留空间)。
+### 升级前必读（v0.4.0 → v0.4.1）
+
+运行 `ocd upgrade` 前先备份各实例的持久数据目录，并阅读 [v0.4.1 发布说明](https://github.com/elliothux/open-compute/blob/main/docs/releases/0.4.1.md#before-you-upgrade)：
+
+1. **移除旧版 Durable Object 百分比键：** 检查每个活动实例 `compute.toml` 的 `[durable_objects]`，若存在 `disk_high_watermark_percent` 或 `disk_stop_writes_percent` 则先移除（v0.4.0 `ocd setup` 默认会写入这两个键；v0.4.1 拒绝它们，改用默认 10 GiB 降级 / 2 GiB 停止写入的可用空间预留，升级后可通过 `disk_degraded_free_bytes` 和 `disk_stop_writes_free_bytes` 按字节调整，见 [Durable Object 磁盘预留空间](/zh/docs/ocd/configuration/#durable-object-磁盘预留空间)）。移除旧键是存在时的必要步骤，**但不会让保留的可执行 Worker 版本兼容 v0.4.1**。
+2. **保留 Worker 版本阻塞：** v0.4.1 变更了不可变 Worker loader schema（Loader 格式 2 → 3）。没有不兼容保留可执行 Worker 版本的实例（例如仅含 D1/KV 数据而无旧版保留 Worker 版本的实例）在预检通过后可原地升级；保留了 v0.4.0（或更早如 0.3.0 / 0.2.x）可执行 Worker 版本的实例，会在替换已安装二进制前被预检拒绝。
+3. **预检拒绝后的保留与恢复：** 预检拒绝时保留原安装、配置和数据不动，不要为绕过检查而重置或删除旧数据。另行安装独立的全新 v0.4.1 实例，转移应用数据、重新部署 Worker 并验证后再切换流量。覆盖所有旧版本的同机保数据迁移流程计划在 [R5](https://github.com/elliothux/open-compute/blob/main/docs/r5-upgrade-reliability.md)（[#159](https://github.com/elliothux/open-compute/issues/159)）中交付。
+
+确认满足上述条件后，对由 receipt 管理的安装先预览再执行升级：
 
 ```sh
 ocd upgrade --dry-run
@@ -66,4 +74,4 @@ ocd uninstall --purge --yes
 
 purge 只在所选作用域 daemon 离线时打印并验证完整计划；配置已变化、symlink、filesystem root/home、hard link 或特殊文件、daemon 仍持有作用域、与其他已登记实例共享或重叠的数据根都会被拒绝。Local objects 固定在实例数据根内，随该根删除；S3 authority 始终保留并提示手工处理。
 
-0.3.0 改变 immutable system runtime identity，保留旧 Worker Version 的实例不能原地升级。preflight 拒绝时保留旧安装，在独立全新实例显式转移应用数据并重新部署，再切换流量；不要 reset 或删除旧数据来绕过拒绝。可选 Browser 配置见 [Browser Run](/zh/docs/browser-run/)。
+在 Linux x86_64 同机 1 GiB cgroup 限额、约 4 小时 10 分钟稀疏流量（251 次请求）的对照测试中，v0.4.1（`workerd` R27）私有脏页由 96 MiB 变至 101 MiB（峰值 103 MiB）且无重启，而 v0.4.0 触及限额并使用 swap（[#201](https://github.com/elliothux/open-compute/issues/201)）；不声称已完成 8–16 小时压测。可选 Browser 配置见 [Browser Run](/zh/docs/browser-run/)。

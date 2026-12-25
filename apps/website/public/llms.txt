@@ -7,6 +7,8 @@ Before changing an existing installation, inspect it and preserve its configurat
 
 ## Install and set up
 
+Official v0.4.1 release binaries target macOS ARM64 (Apple silicon), Linux x64 (glibc >= 2.34), and Linux ARM64 (glibc >= 2.34). Official releases and checksums: https://github.com/elliothux/open-compute/releases
+
 Install the latest formal release for the current user:
 
 ```sh
@@ -18,21 +20,24 @@ Installation only places the `ocd` binary on the machine. Set up the platform se
 ```sh
 ocd setup --yes
 ocd status
+ocd instances
 ocd dashboard
 ```
 
 Use `curl -fsSL https://open-compute.dev/install.sh | sudo sh` followed by
 `sudo ocd setup --system --yes` only for an explicit host-wide, boot-level service.
 
-`ocd status` should report ready. `ocd dashboard` opens a one-time Dashboard login URL.
+`ocd status` checks that the scoped daemon is online. `GET /health/ready` checks only the shared daemon entrance. Verify per-instance readiness with `ocd instances` or authenticated `GET /health/status` on `<instance_id>.localhost`. `ocd dashboard` opens a one-time Dashboard login URL.
 
-One scoped `ocd` daemon may own multiple isolated instances. Daemon commands such as `ocd restart` affect the scope; use `ocd instance restart <id-or-name>` and `ocd --instance <id-or-name> dashboard` for one instance.
+One scoped `ocd` daemon may own multiple isolated instances. Daemon commands such as `ocd restart` affect the scope; use `ocd instance restart <id-or-name>` and `ocd --instance <id-or-name> dashboard` for one instance. Bare `ocd capabilities --json` selects the sole registered instance; when no instance (or multiple instances) is registered, pass `--config <absolute-path>` or `--instance <id-or-name>`.
+
+Before upgrading from v0.4.0 to v0.4.1: remove legacy `disk_high_watermark_percent` and `disk_stop_writes_percent` keys from `[durable_objects]` in each active `compute.toml` if present. Removing those keys does not make retained v0.4.0 executable Worker Versions compatible with the v0.4.1 loader schema; if preflight refuses, keep the old installation untouched, transfer data to a separate fresh v0.4.1 instance, and redeploy before switching traffic. Same-release snapshot restore is separate from receipt-managed `ocd upgrade`. See https://open-compute.dev/docs/operate/
 
 Full setup guide: https://open-compute.dev/docs/get-started/
 
 ## Develop and deploy
 
-Keep cf as a project-local dependency. Use the package manager already selected by the project; do not assume Bun.
+Keep cf as a project-local dependency. Use the package manager already selected by the project; do not assume Bun. Start from a project with `cloudflare.config.ts` and `dev`/`build` scripts (see https://open-compute.dev/docs/get-started/).
 
 Develop locally with cf:
 
@@ -49,7 +54,7 @@ ocd cf deploy --mode production
 # Live logs: use Dashboard Live Tail
 ```
 
-Native Dynamic Worker Loader, explicit child limits, and binding forwarding are supported. Full Workers for Platforms and dispatch namespaces are not.
+Native Dynamic Worker Loader, explicit/delegated child limits, and binding forwarding are supported for JS/Wasm. Dynamic Python cold start is unqualified; full Workers for Platforms, dispatch namespaces, and experimental controls (`allowExperimental`, `streamingTails`) are not supported.
 
 Use `ocd --help` and `ocd <command> --help` as the command-line authority.
 
@@ -58,9 +63,11 @@ Use `ocd --help` and `ocd <command> --help` as the command-line authority.
 - Get started: https://open-compute.dev/docs/get-started/
 - Develop applications: https://open-compute.dev/docs/develop/
 - Operate the platform: https://open-compute.dev/docs/operate/
+- Health checks: https://open-compute.dev/docs/ocd/health/
 - Instances: https://open-compute.dev/docs/ocd/instances/
 - Dashboard: https://open-compute.dev/docs/ocd/dashboard/
-- Gateway: https://open-compute.dev/docs/gateway/
+- Gateway (managed HTTPS): https://open-compute.dev/docs/gateway/
+- External reverse proxy (custom hostnames): https://open-compute.dev/docs/gateway/external-proxy/
 - Worker logs and live tail: https://open-compute.dev/docs/workers/observability/
 - CLI reference: https://open-compute.dev/docs/cli/
 - Containers and operator-owned Broker: https://open-compute.dev/docs/containers/

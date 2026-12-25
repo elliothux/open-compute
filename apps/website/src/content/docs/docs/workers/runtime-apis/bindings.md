@@ -20,6 +20,7 @@ export default defineConfig({
   worker: {
     name: "front",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     env: {
       AUTH: bindings.worker({ worker: "auth-worker" }),
       VERSION: bindings.versionMetadata(),
@@ -45,7 +46,7 @@ Member signatures for KV / R2 / D1 / DO / Queue / Workflow / Assets / Images bel
 
 ## Dynamic Workers
 
-Declare `worker_loaders: [{ binding: "LOADER" }]` to expose the native WorkerLoader API as `env.LOADER`.
+Declare `LOADER: bindings.workerLoader()` under `worker.env` in `cloudflare.config.ts` (serialized as `worker_loaders: [{ binding: "LOADER" }]` on the upload wire contract) to expose the native WorkerLoader API as `env.LOADER`.
 The same `get(id, callback)` ID must describe immutable code; do not depend on cache hits or callback counts.
 Namespaces are isolated by account, Script and binding. Version rollback retains the namespace; deleting and
 recreating a Script gives it a new namespace. A Worker invocation permits 4 distinct children in flight,

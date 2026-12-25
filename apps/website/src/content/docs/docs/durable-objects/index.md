@@ -40,6 +40,7 @@ export default defineConfig({
   worker: {
     name: "do-app",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     exports: {
       Counter: {
         type: "durable-object",
@@ -56,17 +57,18 @@ export default defineConfig({
 });
 ```
 
-The class is part of the uploaded Worker; Durable Object lifecycle uses the official `worker.exports` declarations. Grammar: [bindings](/docs/workers/configuration/bindings/).
+The class is part of the uploaded Worker; Durable Object lifecycle uses `worker.exports` in `cloudflare.config.ts` (serialized to the `/client/v4` upload wire contract's `migrations`, `name`, `class_name`, and `script_name` fields). Grammar: [bindings](/docs/workers/configuration/bindings/).
 
 ## Compatibility
 
-| Topic               | Cloudflare                                                                    | open-compute                                                                                                                                                   |
-| ------------------- | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Worker / class API  | [Durable Objects API](https://developers.cloudflare.com/durable-objects/api/) | Same: namespace `idFromName` / `newUniqueId` / `idFromString` / `get` / `getByName`, stub `fetch` / RPC, `state.storage` KV and SQL, transactions, output gate |
-| Placement           | Geographic scheduling, `locationHint` / jurisdiction / migration              | All objects on the instance's local workerd; `locationHint` / jurisdiction / migration have no geo effect                                                      |
-| Alarms              | Available                                                                     | 7 methods supported: `getAlarm` / `setAlarm` / `deleteAlarm` and the `alarm()` handler                                                                         |
-| Hibernation         | Available                                                                     | Supported                                                                                                                                                      |
-| Binding             | cf `bindings.durableObject`                                                   | Standard `name` and `class_name`; `class_name` required                                                                                                        |
-| `Fetcher.connect()` | General outbound                                                              | Declared capability tunnel                                                                                                                                     |
+| Topic                     | Cloudflare                                                                    | open-compute                                                                                                                                                   |
+| ------------------------- | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Worker / class API        | [Durable Objects API](https://developers.cloudflare.com/durable-objects/api/) | Same: namespace `idFromName` / `newUniqueId` / `idFromString` / `get` / `getByName`, stub `fetch` / RPC, `state.storage` KV and SQL, transactions, output gate |
+| Namespace retry / timeout | `retry`, `maxRetries`, `timeoutMs`                                            | Blocked (3 of 118 tracked DO members; aggregate `durable_objects` status in `ocd capabilities --json` is therefore `blocked`)                                  |
+| Placement                 | Geographic scheduling, `locationHint` / jurisdiction / migration              | All objects on the instance's local workerd; `locationHint` / jurisdiction / migration have no geo effect                                                      |
+| Alarms                    | Available                                                                     | 7 methods supported: `getAlarm` / `setAlarm` / `deleteAlarm` and the `alarm()` handler                                                                         |
+| Hibernation               | Available                                                                     | Supported                                                                                                                                                      |
+| Binding                   | `bindings.durableObject({ worker, exportName })` + `worker.exports`           | Serialized to wire `name`, `class_name`, and `script_name` (`class_name` required)                                                                             |
+| `Fetcher.connect()`       | General outbound                                                              | Declared capability tunnel                                                                                                                                     |
 
 Next: [Alarms](/docs/durable-objects/alarms/) · [Develop with bindings](/docs/develop/) · [Compatibility and limits](/docs/reference/)

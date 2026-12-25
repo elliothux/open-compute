@@ -90,6 +90,6 @@ Session history stores only terminal records and is bounded by both entry count 
 
 - Playwright download policy, events and metadata are supported, but Worker-side `saveAs()` and `createReadStream()` do not deliver Chrome's downloaded file bytes. `path()` does not grant access to the host file.
 - Both clients receive a string for binding `connectionStartTime`. The public v4 API uses a number.
-- Browser/CDP support is scoped to verified client paths, not complete protocol parity. Containers and Cloudflare Sandbox remain unavailable.
+- Browser/CDP support is scoped to verified client paths, not complete protocol parity (all 444 upstream `browser_rendering` members remain `blocked` in the capability inventory). Cloudflare Sandbox remains unavailable; standalone [Containers](/docs/containers/) is a separate product requiring an operator-owned Linux Broker and is not a Browser Run feature.
 
-See [Compatibility](/docs/platform/compatibility/) and [Limits](/docs/platform/limits/). Inspect the selected running binary with `ocd capabilities --json` before admitting traffic.
+See [Compatibility](/docs/platform/compatibility/) and [Limits](/docs/platform/limits/). Inspect the selected running binary with `ocd capabilities --json` (pass `--config` when no instance is registered) before admitting traffic.

@@ -22,7 +22,7 @@ Use `ocd instance start|stop|restart <id-or-name>` to change one registered inst
 
 Instance-scoped commands require an explicit selector when more than one instance is registered. For example, open the Dashboard with `ocd --instance <id-or-name> dashboard`. See [Instances](/docs/ocd/instances/) and [Dashboard](/docs/ocd/dashboard/).
 
-`/health/live` reports process liveness. `/health/ready` reports admission readiness. Diagnose a failed ready check before restarting:
+`GET /health/live` reports daemon process liveness. `GET /health/ready` reports only that the shared daemon entrance is serving — it does not aggregate instance health. Inspect an individual instance's readiness and component state with `ocd instances` or authenticated `GET /health/status` on `<instance_id>.localhost` (see [Health checks](/docs/ocd/health/)). Diagnose a failed instance check before restarting:
 
 ```sh
 ocd doctor
@@ -30,7 +30,7 @@ ocd doctor --full
 ocd capabilities --json
 ```
 
-`doctor --full` is an explicit mutation: it performs an object-storage canary and a temporary runtime compile/start/stop check.
+Bare `ocd capabilities --json` selects the sole registered instance in the current scope; if no instance (or more than one instance) is registered, pass `--config <absolute-path>` or `--instance <id-or-name>`. `doctor --full` is an explicit mutation: it performs an object-storage canary and a temporary runtime compile/start/stop check.
 
 ## Configuration and data
 
@@ -38,20 +38,28 @@ The default setup is user-owned at `~/.open-compute/instances/default/compute.to
 
 Secrets are references to environment variables or owner-only files, never inline values. Local object storage is the default; S3 is an explicit alternative authority and is not a runtime fallback.
 
-Read [platform configuration](/docs/ocd/configuration/) before exposing listeners or selecting S3. Public routing is owned by the shared [Gateway](/docs/gateway/). Local native extensions are registered per instance and documented under [Extensions](/docs/extension/).
+Read [platform configuration](/docs/ocd/configuration/) before exposing listeners or selecting S3. Public HTTPS routing is owned either by the shared managed [Gateway](/docs/gateway/) or by your own [external reverse proxy](/docs/gateway/external-proxy/) forwarding to the separate tenant-only `[external_ingress]` listener. Local native extensions are registered per instance and documented under [Extensions](/docs/extension/).
 
 ## Backup, upgrade, and recovery
 
-Backups are offline, authenticated full-platform snapshots. Stop the instance, create and verify a snapshot, and rehearse restore into a fresh data directory. See [Backup and retention](/docs/ocd/backup/) and the [incident handbook](/docs/ocd/incidents/).
+Backups are offline, authenticated full-platform snapshots. Stop the instance, create and verify a snapshot, and rehearse restore into a fresh data directory. **Same-release snapshot restore** is distinct from receipt-managed `ocd upgrade`: restoring a snapshot always requires a verified binary of the exact same release and a brand-new data directory. See [Backup and retention](/docs/ocd/backup/) and the [incident handbook](/docs/ocd/incidents/).
 
-If you upgrade from v0.4.0 to v0.4.1, check for old percentage settings before running the upgrade commands. See [Durable Object disk reserves](/docs/ocd/configuration/#durable-object-disk-reserves).
+### Before you upgrade (v0.4.0 → v0.4.1)
+
+Back up each instance's persistent data root and review the [v0.4.1 release notes](https://github.com/elliothux/open-compute/blob/main/docs/releases/0.4.1.md#before-you-upgrade) before running `ocd upgrade`:
+
+1. **Remove legacy Durable Object percentage keys:** Inspect `[durable_objects]` in each active `compute.toml` and remove `disk_high_watermark_percent` and `disk_stop_writes_percent` if present (v0.4.0 `ocd setup` writes both by default; v0.4.1 rejects them and defaults to 10 GiB degraded / 2 GiB stop free-space reserves, configurable after upgrade via `disk_degraded_free_bytes` and `disk_stop_writes_free_bytes` — see [Durable Object disk reserves](/docs/ocd/configuration/#durable-object-disk-reserves)). Removing these keys is necessary where present, **but does not make retained executable Worker Versions compatible with v0.4.1**.
+2. **Retained Worker Versions blocker:** v0.4.1 updates the immutable Worker loader schema (Loader format 2 → 3). Instances without incompatible retained executable Worker Versions (for example, D1/KV data without retained legacy Worker Versions) can upgrade in place after preflight passes. Instances that retain executable Worker Versions from v0.4.0 (or earlier releases such as 0.3.0 / 0.2.x) are rejected by preflight before the installed binary is replaced.
+3. **If preflight refuses:** Preserve the existing installation, configuration, and data untouched — do not reset or delete old data to bypass the guard. Install v0.4.1 separately into a fresh instance, transfer application data, redeploy Workers, verify, and switch traffic. A same-host data-preserving migration flow for every older installation is planned in [R5](https://github.com/elliothux/open-compute/blob/main/docs/r5-upgrade-reliability.md) ([#159](https://github.com/elliothux/open-compute/issues/159)).
+
+When the preconditions above are satisfied for a receipt-managed installation, preview first and then upgrade:
 
 ```sh
 ocd upgrade --dry-run
 ocd upgrade
 ```
 
-Upgrade downloads and verifies the target, then asks that staged target binary to validate every active registered config and migrate a read-only SQLite snapshot before replacing the installed binary. It retains binary and receipt backups until restart/readiness succeeds; a normal restart failure restores the prior release. If interruption leaves a backup, later upgrade attempts fail closed until the operator runs `ocd upgrade --restore`.
+Upgrade downloads and verifies the target, then asks that staged target binary to validate every active registered config and migrate a read-only SQLite snapshot before replacing the installed binary. It retains binary and receipt backups until restart/readiness succeeds; a normal restart failure restores the prior release. If interruption leaves a backup behind, later upgrade attempts fail closed until the operator runs `ocd upgrade --restore`.
 
 Upgrade and uninstall operate on every explicit registration in the selected daemon scope. A missing or invalid registered config makes `ocd.toml` invalid and fails closed before binary mutation because the manifest intentionally contains no duplicate identity or data fallback. `ocd uninstall` removes the receipt-owned program after unregistering those instances and preserves config and data unless purge is explicit.
 
@@ -66,4 +74,4 @@ ocd uninstall --purge --yes
 
 Purge prints and validates the complete plan while the scoped daemon is offline. It rejects changed configuration, symlinks, root/home targets, hard-linked or special entries, active daemon ownership, and data roots shared or overlapping with another registered instance. Local objects live inside the instance data root and are removed with it; an S3 authority is always retained and reported for manual handling.
 
-0.3.0 changes immutable system runtime identity: instances retaining older Worker Versions cannot upgrade in place. On preflight rejection, preserve the old installation, explicitly transfer application data and redeploy into a separate fresh instance before switching traffic; do not reset or delete old data to bypass the guard. Optional browser setup is described in [Browser Run](/docs/browser-run/).
+On Linux x86_64 sparse traffic (251 requests over ~4 hours 10 minutes under a 1 GiB cgroup limit), v0.4.1 (`workerd` R27) private dirty memory moved from 96 MiB to 101 MiB (peak 103 MiB) with no restarts, whereas v0.4.0 reached the limit and swapped ([#201](https://github.com/elliothux/open-compute/issues/201)); longer 8–16 hour soak results are not claimed. Optional browser setup is described in [Browser Run](/docs/browser-run/).

@@ -271,7 +271,7 @@ The v0.4.0 `ocd setup` command writes both keys even when you keep the default c
 
 If you use custom thresholds, choose the new reserves explicitly in bytes. After switching to the new binary, set `disk_stop_writes_free_bytes` and `disk_degraded_free_bytes` and run `config check`. The upgrade does not convert percentages automatically.
 
-When the scoped daemon is running, `ocd upgrade` checks the registered instance configurations with the staged binary before replacing the installed binary. A legacy key fails that check.
+When the scoped daemon is running, `ocd upgrade` checks the registered instance configurations with the staged binary before replacing the installed binary. A legacy key fails that check. Removing these keys is necessary where present, but does not make retained v0.4.0 executable Worker Versions compatible with the v0.4.1 loader schema; see [Before you upgrade (v0.4.0 → v0.4.1)](/docs/operate/#before-you-upgrade-v040--v041).
 
 ## Containers
 

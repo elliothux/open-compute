@@ -37,6 +37,7 @@ export default defineConfig({
   worker: {
     name: "flow-app",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     exports: {
       MyWorkflow: {
         type: "workflow",
@@ -65,6 +66,6 @@ Grammar: [bindings](/docs/workers/configuration/bindings/). Pinned cf owns Workf
 | Callbacks                 | —                                                                    | At-least-once until result commit; replay skips durable-complete callbacks                                                       |
 | External side effects     | —                                                                    | Do not roll back with Workflow snapshots                                                                                         |
 | Dashboard / observability | Available                                                            | Not provided                                                                                                                     |
-| Binding                   | cf                                                                   | Standard `bindings.workflow({name, worker, exportName})`; `class_name` required                                                  |
+| Binding                   | `bindings.workflow({ name, worker, exportName })` + `worker.exports` | Serialized to wire `name`, `class_name`, and `script_name` (`class_name` required)                                               |
 
 Next: [Develop with bindings](/docs/develop/) · [Compatibility and limits](/docs/reference/)

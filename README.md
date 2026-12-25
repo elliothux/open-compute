@@ -15,9 +15,9 @@
   </a>
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0" />
   <img src="https://img.shields.io/badge/runtime-verified%20workerd%20fork-f38020" alt="verified workerd fork" />
-  <img src="https://img.shields.io/badge/API%20inventory-2%2C256%20members-success" alt="2256 stable members and overloads" />
+  <img src="https://img.shields.io/badge/API%20inventory-3%2C077%20members-success" alt="3077 tracked stable members and overloads" />
   <img src="https://img.shields.io/badge/rust-1.100.1-orange" alt="Rust 1.100.1" />
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="macOS | Linux" />
+  <img src="https://img.shields.io/badge/platform-macOS%20ARM64%20%7C%20Linux%20x64%2FARM64-lightgrey" alt="macOS ARM64 | Linux x64/ARM64" />
 </p>
 
 <p align="center">
@@ -66,33 +66,43 @@ open-compute _is_ that layer — and it ships as **one file**.
 
 ## Compatibility
 
-Write standard module workers (`export default { fetch }`) with the bindings you already know. **Supported** means the documented public API matches Cloudflare. Single-node differences are listed in the [compatibility guide](https://open-compute.dev/docs/platform/compatibility/). A running daemon reports its surface with `ocd capabilities --json`. If behavior differs from Cloudflare, please [open an issue](https://github.com/elliothux/open-compute/issues/new).
+Write standard module workers (`export default { fetch }`) with the bindings you already know. **Supported** means the documented public API matches Cloudflare. Single-node differences are listed in the [compatibility guide](https://open-compute.dev/docs/platform/compatibility/). Inspect a registered instance with `ocd capabilities --json` (or pass `--config <absolute-path>` when no instance is registered). If behavior differs from Cloudflare, please [open an issue](https://github.com/elliothux/open-compute/issues/new).
 
-| Supported                                                  | Partial                                                                                                                                                            | Not yet                       |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------- |
-| Workers, Workers Standard limits                           | Cloudflare v4 API: `/client/v4` works with cf and the official SDK                                                                                                 | General Workers AI inference  |
-| KV, R2, D1                                                 | Dashboard: operator UI on the same `/client/v4` API                                                                                                                | Hyperdrive                    |
-| Durable Objects, Alarms                                    | Workers Logs and Live Tail, on one node                                                                                                                            | Analytics Engine              |
-| Queues, Cron, Workflows                                    | Workers AI: Markdown Conversion and AI Search only                                                                                                                 | Workers for Platforms         |
-| Static Assets, Service Bindings                            | Browser Run: CDP, managed browser, Quick Actions, DevTools, Live View, Custom AI ([operator guide](docs/references/runbooks/install-and-first-start.md))           | Pipelines                     |
-| Cache, Images                                              | Containers: 65-member API with directory restore; needs an operator-owned Linux Broker; [tag qualification pending](docs/implemented/p23-cloudflare-containers.md) | Rate Limiting                 |
-| Version Metadata, WebSocket Hibernation                    |                                                                                                                                                                    | mTLS certificates             |
-| Vectorize, Markdown Conversion, AI Search                  |                                                                                                                                                                    | Tail Workers, traces, Logpush |
-| Artifacts, Dynamic Workers                                 |                                                                                                                                                                    |                               |
-| cf `1.0.0-rc.7` deploys and manages the supported products |                                                                                                                                                                    |                               |
+| Supported                                                  | Partial                                                                                                                                                                                                  | Not yet                       |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
+| Workers, Workers Standard limits                           | Cloudflare v4 API: `/client/v4` works with cf and `@open-compute/sdk` (`cloudflare@7.5.0`)                                                                                                               | General Workers AI inference  |
+| KV, R2, D1                                                 | Dashboard: operator UI on the same `/client/v4` API                                                                                                                                                      | Hyperdrive                    |
+| Durable Objects, Alarms (retry/timeout options blocked)    | Workers Logs and Live Tail, on one node                                                                                                                                                                  | Analytics Engine              |
+| Queues, Cron, Workflows                                    | Workers AI: Markdown Conversion and AI Search only                                                                                                                                                       | Workers for Platforms         |
+| Static Assets, Service Bindings                            | Browser Run: tested CDP, managed browser, Quick Actions, DevTools, Live View, Custom AI ([guide](https://open-compute.dev/docs/browser-run/)); operator-provided browser required                        | Pipelines                     |
+| Cache (soft invalidation blocked), Images                  | Containers: 65-member runtime API (`supported`), 10/13 management routes in SDK (`cloudflare@7.5.0`), operator-owned Linux Broker + qualified rootful Docker Engine; v0.4.1 report covers target testing | Rate Limiting                 |
+| Version Metadata, WebSocket Hibernation                    |                                                                                                                                                                                                          | mTLS certificates             |
+| Vectorize, Markdown Conversion, AI Search                  |                                                                                                                                                                                                          | Tail Workers, traces, Logpush |
+| Artifacts, Dynamic Workers (JS/Wasm; experimental blocked) |                                                                                                                                                                                                          | Cloudflare Sandbox            |
+| cf `1.0.0-rc.7` deploys and manages the supported products |                                                                                                                                                                                                          |                               |
 
 Uploads or configuration that need a "Not yet" capability are rejected.
 
-The test suite tracks 2,256 stable API members and overloads. Ten products (Workers, Cache, KV, D1, R2, Durable Objects, Queues, Vectorize, AI Search and Observability) are compared request by request with real Cloudflare where the hosted API allows it.
+The capability inventory tracks 3,077 stable API members and overloads from `@cloudflare/workers-types@5.20261201.1` (1,674 `supported`, 596 `supported_with_deviation`, 807 `blocked`). Product-level `blocked` status in `ocd capabilities --json` means at least one tracked member lacks qualification evidence (for example, Cache soft invalidation or Durable Object retry/timeout options), not that the entire product is absent. Ten products (Workers, Cache, KV, D1, R2, Durable Objects, Queues, Vectorize, AI Search and Observability) are compared request by request with real Cloudflare where the hosted API allows it.
 
 ## Quick start
+
+Official v0.4.1 release binaries target **macOS ARM64 (Apple silicon)**, **Linux x64 (glibc ≥ 2.34)**, and **Linux ARM64 (glibc ≥ 2.34)**. See [GitHub Releases](https://github.com/elliothux/open-compute/releases) for checksums and test reports.
+
+### Before you upgrade (v0.4.0 → v0.4.1)
+
+Read [v0.4.1 upgrade conditions](docs/releases/0.4.1.md#before-you-upgrade) and [Operate](https://open-compute.dev/docs/operate/#backup-upgrade-and-recovery) before running `ocd upgrade`:
+
+- **Legacy Durable Object keys:** Remove `disk_high_watermark_percent` and `disk_stop_writes_percent` from `[durable_objects]` in each active `compute.toml` if present (v0.4.0 `ocd setup` wrote them by default; v0.4.1 rejects both and uses 10 GiB degraded / 2 GiB stop free-space reserves). Removing these keys is necessary where present, but does not make retained Worker Versions compatible.
+- **Retained Worker Versions:** v0.4.1 changes the immutable Worker loader schema. Instances without incompatible retained executable Worker Versions can upgrade in place after preflight passes. If an instance retains v0.4.0 executable Worker Versions, preflight refuses before replacing the binary.
+- **Refusal and recovery:** On refusal, keep the old installation and data untouched; transfer application data to a separate fresh v0.4.1 instance and redeploy before switching traffic. Do not delete old data to bypass preflight. Same-release offline snapshot restore is separate from receipt-managed `ocd upgrade`. The planned same-host data-preserving migration flow is tracked in [R5](docs/r5-upgrade-reliability.md) ([#159](https://github.com/elliothux/open-compute/issues/159)).
 
 ### Set up with an AI coding agent
 
 Copy this prompt into Codex, Claude Code, or another coding agent:
 
 ```text
-Read https://open-compute.dev/llms.txt and install the current open-compute release on this machine. Configure one local instance, inspect any existing installation first, preserve its configuration and instance data, ask before using sudo or making destructive changes, then run ocd status and report the result.
+Read https://open-compute.dev/llms.txt and install the current open-compute release on this machine. Configure one local instance, inspect any existing installation first, preserve its configuration and instance data, ask before using sudo or making destructive changes, then run ocd status and ocd instances and report the result.
 ```
 
 [`llms.txt`](https://open-compute.dev/llms.txt) contains the minimum setup and usage instructions, with links to detailed documentation when needed.
@@ -105,8 +115,11 @@ Install the release binary for your user, create the default user-owned instance
 curl -fsSL https://open-compute.dev/install.sh | sh
 ocd setup --yes
 ocd status
+ocd instances
 ocd dashboard
 ```
+
+`ocd status` checks that the scoped daemon is online; `ocd instances` (or authenticated `GET /health/status` on `<instance_id>.localhost`) verifies that the instance is serving. `GET /health/ready` reports only the shared daemon entrance. See [Health checks](https://open-compute.dev/docs/ocd/health/).
 
 For a host-wide service that starts before login, explicitly choose system scope:
 
@@ -115,10 +128,11 @@ curl -fsSL https://open-compute.dev/install.sh | sudo sh
 sudo ocd setup --system --yes
 ```
 
-Use `cloudflare.config.ts` and the official cf + Vite plugin v2 workflow. Node.js 22.18+ runs cf; `ocd cf` selects the deployment target. CI pins cf 1.0.0-rc.7; user versions outside 1.0.x only warn:
+Use `cloudflare.config.ts` and the official cf + Vite plugin v2 workflow from a project with `dev` and `build` scripts (for example [`examples/hello-worker`](examples/hello-worker/) or the step-by-step project in [Get started](https://open-compute.dev/docs/get-started/)). Node.js 22.18+ runs cf; `ocd cf` selects the deployment target. CI pins cf 1.0.0-rc.7; user versions outside 1.0.x only warn:
 
 ```sh
-npm install --save-dev cf@1.0.0-rc.7 @cloudflare/vite-plugin@2.0.0-rc.8 vite typescript
+cd examples/hello-worker
+npm install
 npm run dev
 npm run build
 ocd cf deploy --prebuilt --mode production
@@ -126,7 +140,7 @@ ocd cf deploy --prebuilt --mode production
 
 Production remains **one release executable and one shared daemon**, with explicit per-instance configuration and data directories. Runtime payloads are embedded and verified; daemon startup does not download or search `PATH` for workerd.
 
-For the complete installation path, remote targets, CI, environments, tail, and rollback, see [Get started](https://open-compute.dev/docs/get-started/) and [Develop](https://open-compute.dev/docs/develop/).
+For the complete installation path, remote targets, CI, environments, tail, rollback, and external-proxy vs managed Gateway routing, see [Get started](https://open-compute.dev/docs/get-started/), [Develop](https://open-compute.dev/docs/develop/), [Gateway](https://open-compute.dev/docs/gateway/), and [External reverse proxy](https://open-compute.dev/docs/gateway/external-proxy/).
 
 ## Architecture
 

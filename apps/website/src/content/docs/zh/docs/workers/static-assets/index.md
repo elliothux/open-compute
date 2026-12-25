@@ -11,6 +11,7 @@ export default defineConfig({
   worker: {
     name: "site",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     assets: {
       runWorkerFirst: false,
       htmlHandling: "auto-trailing-slash",
