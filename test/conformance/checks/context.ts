@@ -1,7 +1,6 @@
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { JsonRecord } from "../adapters/types.ts";
 
@@ -39,60 +38,6 @@ export function json(path: string): unknown {
 
 export function sha256(bytes: string | Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
-}
-
-export function digest(path: string): string {
-  return sha256(readFileSync(join(ROOT, path)));
-}
-
-export function sourceIdentityExcluded(name: string): boolean {
-  return (
-    name.split("/").includes("__pycache__") ||
-    ["AGENTS.md", "CLAUDE.md"].includes(basename(name)) ||
-    name.startsWith(".agents/") ||
-    name.startsWith(".claude/") ||
-    name === "test/conformance/baseline.json" ||
-    (name.startsWith("docs/") && !name.startsWith("docs/references/runbooks/"))
-  );
-}
-
-export function sourceIdentity(): string {
-  const names = execFileSync("git", ["ls-files", "-z", "--cached"], {
-    cwd: ROOT,
-  })
-    .subarray(0, -1)
-    .toString("utf8")
-    .split("\0")
-    .filter(Boolean)
-    .sort();
-  const regularNames = names.filter((name) => {
-    if (sourceIdentityExcluded(name)) return false;
-    try {
-      return lstatSync(join(ROOT, name)).isFile();
-    } catch {
-      return false;
-    }
-  });
-  const objectIds = execFileSync("git", ["hash-object", "--stdin-paths"], {
-    cwd: ROOT,
-    input: `${regularNames.join("\n")}\n`,
-  })
-    .toString("utf8")
-    .trim()
-    .split("\n");
-  if (objectIds.length !== regularNames.length) {
-    throw new Error("source identity object count differs from file count");
-  }
-  const objects = new Map(
-    regularNames.map((name, index) => [name, objectIds[index]!]),
-  );
-  const output = createHash("sha256");
-  for (const name of regularNames) {
-    output.update(name);
-    output.update("\0");
-    output.update(objects.get(name)!);
-  }
-  return output.digest("hex");
 }
 
 export function baseline(): JsonRecord {

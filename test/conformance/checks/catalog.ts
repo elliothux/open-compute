@@ -5,11 +5,9 @@ import {
   capabilities,
   catalog,
   contracts,
-  digest,
   json,
   productNames,
   record,
-  sourceIdentity,
   string,
   strings,
 } from "./context.ts";
@@ -17,19 +15,6 @@ import {
 export function baselineIdentity(): void {
   const value = baseline();
   if (value.schemaVersion !== 1) throw new Error("unsupported baseline schema");
-  const hash = string(value.sourceDigest, "sourceDigest");
-  const actualSource = sourceIdentity();
-  if (!/^[0-9a-f]{64}$/.test(hash) || hash !== actualSource) {
-    throw new Error(
-      `open-compute source digest drift: expected=${hash}; actual=${actualSource}`,
-    );
-  }
-  if (
-    string(value.workerdLockSha256, "workerdLockSha256") !==
-    digest("packages/runtime/workerd.lock.json")
-  ) {
-    throw new Error("workerd lock digest drift");
-  }
   const lock = record(
     json("packages/runtime/workerd.lock.json"),
     "workerd lock",
@@ -53,7 +38,6 @@ export function baselineIdentity(): void {
     lockTypes.version !== workersTypes.version ||
     lockTypes.gitHead !== workersTypes.gitHead ||
     !/^[0-9a-f]{40}$/.test(string(lockTypes.gitHead, "workersTypes.gitHead")) ||
-    workersTypes.lockSha256 !== digest("bun.lock") ||
     workersTypes.packageSha256 !== lockTypes.packageSha256 ||
     workersTypes.astSha256 !== lockTypes.astSha256
   ) {

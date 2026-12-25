@@ -1,11 +1,6 @@
 import { appendFile } from "node:fs/promises";
 import { fetchObservation, observationUrl } from "../adapters/transport.ts";
 import type { JsonRecord, PortableFixture } from "../adapters/types.ts";
-import { sourceIdentity as trackedSourceIdentity } from "../checks/context.ts";
-
-export async function sourceIdentity(): Promise<string> {
-  return trackedSourceIdentity();
-}
 
 export async function recordOwnership(
   path: string,
