@@ -1028,9 +1028,9 @@ jobs:
     env:
       # Authorizes product-scope writes only on these disposable hosted OS fixtures.
       OPEN_COMPUTE_INSTALL_TEST_DISPOSABLE: "1"
-      # The new system Worker manifest changes immutable deployment identities.
-      UPGRADE_REJECT_CODE: "MIGRATION_FAILED"
-      UPGRADE_REJECT_REASON: "0.4.1 changes the immutable Worker loader schema. Instances with retained executable Worker versions require data transfer and redeployment into a separate fresh installation."
+      # 0.4.1 -> 0.5.0 preserves the Worker loader schema and supports in-place upgrades.
+      UPGRADE_REJECT_CODE: ""
+      UPGRADE_REJECT_REASON: ""
     steps:
       - uses: actions/checkout@v7
         with:
