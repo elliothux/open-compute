@@ -34,4 +34,4 @@ Python 构建桥接、Flask 流式上下文和旧配置迁移提示由 [I202](i2
 
 上面的 `.env` 待办只针对 instance 配置，不是应用项目 dotenv；应用配置与 CLI 凭据文件规则由官方 cf 负责，见 P20。
 
-workerd compatibility authority 已拆入 R3。Q1 coverage 与 P25 macOS 签名已有各自的活动方案，不在这里重复跟踪。
+workerd compatibility authority 已由 [R3](implemented/r3-workerd-compatibility-authority.md) 完成归档。[P25 macOS 签名](p25-macos-code-signing-notarization.md) 已有独立方案，90% 行覆盖率门槛按 [测试说明](references/testing.md) 执行，不在这里重复跟踪。

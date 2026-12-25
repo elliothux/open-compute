@@ -29,10 +29,10 @@
 测试和构建基础设施放在业务代码退场之后收尾，防止在迁移期间削弱回归保护：
 
 1. **扩充可移植录制契约**：在 `recorded_contracts` 现有 9 项基础上，补齐 Queue 消费者与 DLQ、DO Alarm、回滚与错误形状用例。
-2. **实测后再改测试运行器**：调整 [test/gate.py](../test/gate.py) 前先核清全部执行入口、隔离与总耗时，参考 [R4 第 10 节](r4-architecture-simplification.md#r410-测试与-ci) 避免漏测和超时退化。90% 覆盖率门槛待等价黑盒覆盖到位后单独决定。
+2. **实测后再改测试运行器**：调整 [test/gate.py](../test/gate.py) 前先核清全部执行入口、隔离与总耗时，参考 [R4 第 10 节](implemented/r4-architecture-simplification.md#r410-测试与-ci) 避免漏测和超时退化。90% 覆盖率门槛待等价黑盒覆盖到位后单独决定。
 3. **合并重复自校验**：合并 `test/conformance/` 与 `openapi/` 的重复比对脚本，保留类型覆盖、[偏差清单](references/p1-deviations.md) 与 `ocd capabilities` 接口。
 4. **按字节治理大夹具**：清理 `test/fixtures/` 与 `share/videos/` 中不参与离线回归的字节，保留真实框架回归来源（删工作树文件不缩小既有 Git 历史）。
-5. **最后评估 Crate 合并**：在旧存储与协议模块删除前不合 Crate。后续若再评估，应对照 [R4 第 9 节](r4-architecture-simplification.md#r49-结构简化) 实测增量重编译增幅不超过 `15%`。
+5. **最后评估 Crate 合并**：在旧存储与协议模块删除前不合 Crate。后续若再评估，应对照 [R4 第 9 节](implemented/r4-architecture-simplification.md#r49-结构简化) 实测增量重编译增幅不超过 `15%`。
 
 ## 4. 解绑的独立产品范围决策
 
@@ -40,9 +40,9 @@
 
 | 独立议题                                        | 当前基线                                                                                                                                                                            | 后续单独评估前应具备的输入                                                                                |
 | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| 单 Daemon 多实例 vs 单目录进程                  | 保留单 Daemon 多实例（[R4 已定约束](r4-architecture-simplification.md#已定的约束)）                                                                                                 | 以 [P27 Portable](p27-portable.md) 作为独立对照，实测共享端口、证书管理、系统服务托管与每实例物理内存成本 |
+| 单 Daemon 多实例 vs 单目录进程                  | 保留单 Daemon 多实例（[R4 已定约束](implemented/r4-architecture-simplification.md#已定的约束)）                                                                                     | 以 [P27 Portable](p27-portable.md) 作为独立对照，实测共享端口、证书管理、系统服务托管与每实例物理内存成本 |
 | Windows 支持范围                                | 区分正式发行矩阵与 [single-binary.md](references/single-binary.md#L50) 手动构建及 [P26](p26-windows-native-support.md) 进展                                                         | 核清二进制构建记录，单独评估生成文件 `workerd_capnp.rs` 的构建期生成方式与维护收益                        |
-| 原生扩展通道（`HostExtension`）                 | [R4](r4-architecture-simplification.md) 明确保留 fd 4 Cap'n Proto 会话通道                                                                                                          | 若评估改走标准 Unix Socket 服务，须先证明二进制流、背压、句柄传递、会话撤销与性能等价                     |
+| 原生扩展通道（`HostExtension`）                 | [R4](implemented/r4-architecture-simplification.md) 明确保留 fd 4 Cap'n Proto 会话通道                                                                                              | 若评估改走标准 Unix Socket 服务，须先证明二进制流、背压、句柄传递、会话撤销与性能等价                     |
 | 文档解析器离线 OCR                              | [document-parser](../crates/document-parser/src/parser.rs) 对扫描 PDF 与图片均使用内置 Tesseract OCR（构建消费 [bundled-tesseract.ts](../scripts/bundled-tesseract.ts) 离线源码包） | 单独明确扫描 PDF 与未配置外部视觉模型（VLM）环境下的产品合同；改 OCR 代码前不能先删离线源码缓存           |
 | Containers、Browser Run、AI Search 与 Artifacts | 维持现有 Broker、双后端、内置搜索与 Git 仓库可用性                                                                                                                                  | 逐项列出外部调用者、真实数据搜索/容器配额回归结果以及外置后的插件安装与数据迁出成本                       |
 | `@open-compute/sdk` 与网站仓库                  | SDK 已发布 `0.4.1`，中英文文档同步维护（衔接 [I202](i202-cf-python-and-docs.md)）                                                                                                   | 分开评估“减少入库的中间生成 JSON”与“是否停更公开 SDK 包”；保留双语用户文档与公开接口稳定                  |

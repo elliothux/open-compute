@@ -50,7 +50,7 @@
 ## 检查
 
 文档改动运行 `git diff --check` 和 `bun scripts/check-docs.ts`，并核对改动的链接和命令。`check-docs.ts`
-只检查网站文档和 README 中的站内链接。源码摘要输入与更新方法见[测试说明](testing.md#按输入选择测试)。
+只检查网站文档和 README 中的站内链接。按改动选择测试的方法见[测试说明](testing.md#按输入选择测试)。
 
 ## 参考资料
 
