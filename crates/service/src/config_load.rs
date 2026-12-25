@@ -261,6 +261,31 @@ fn open_config_file_nofollow(
         )
     })?;
     let target = config_base.join(leaf);
+    let meta = std::fs::symlink_metadata(&target).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            PlatformError::new(
+                ErrorCode::ConfigPathInvalid,
+                "bootstrap --config path must be a regular file",
+            )
+        } else {
+            PlatformError::new(
+                ErrorCode::ConfigPathInvalid,
+                "failed to open bootstrap --config without following links",
+            )
+        }
+    })?;
+    if open_compute_host::is_reparse_point(&meta) {
+        return Err(PlatformError::new(
+            ErrorCode::ConfigPathInvalid,
+            "bootstrap --config path must not be a symlink",
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(PlatformError::new(
+            ErrorCode::ConfigPathInvalid,
+            "bootstrap --config path must be a regular file",
+        ));
+    }
     open_compute_host::open_regular_nofollow(&target, false, false, false).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             PlatformError::new(

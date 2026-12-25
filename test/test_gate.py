@@ -1039,7 +1039,9 @@ class GateTests(unittest.TestCase):
 
     def test_service_library_inventory_is_partitioned_once_before_execution(self):
         ordinary_cases = tuple(f'ordinary::case_{index}' for index in range(64))
-        cases = (*gate.SERVICE_PROCESS_CASES, *ordinary_cases)
+        self.assertEqual(gate.service_process_cases('linux'), gate.SERVICE_PROCESS_CASES)
+        self.assertEqual(len(gate.service_process_cases('win32')), 6)
+        cases = (*gate.service_process_cases(), *ordinary_cases)
         parts = gate.CASE_PARTS[gate.SERVICE_LIB_TARGET]
         last = parts[-1]
         targets = {
@@ -1062,7 +1064,7 @@ class GateTests(unittest.TestCase):
             self.assertTrue(all(split))
             self.assertEqual(set().union(*split), set(ordinary_cases))
             self.assertEqual(sum(map(len, split)), len(ordinary_cases))
-            self.assertEqual(process, set(gate.SERVICE_PROCESS_CASES))
+            self.assertEqual(process, set(gate.service_process_cases()))
 
             # A coverage shard holding one partition derives the same cases.
             alone = gate.verify_case_inventory(
@@ -1806,6 +1808,8 @@ exec env FIXTURE_BROKER=1 "$@"
             gate.target_timing('single-binary', 'win32'),
             (
                 'one_daemon_starts_two_isolated_instance_children',
+                'portable::portable_fault_matrix_and_lifecycle_boundaries',
+                'portable::portable_isolated_concurrency_products_and_reopen',
                 'single_file_first_start_restart_orphan_recovery_and_corruption_failure',
             ),
         )

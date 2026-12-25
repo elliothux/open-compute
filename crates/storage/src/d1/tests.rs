@@ -6,10 +6,11 @@ use open_compute_core::{D1Config, ErrorCode, InstanceId, ResourceId, SecretBytes
 use sha2::{Digest, Sha256};
 
 struct Fixture {
-    _temp: tempfile::TempDir,
     engine: D1Engine,
     account: InstanceId,
     resource: ResourceId,
+    // Keep last so `engine` closes SQLite handles before removing the directory on Windows.
+    _temp: tempfile::TempDir,
 }
 
 fn fixture() -> Fixture {

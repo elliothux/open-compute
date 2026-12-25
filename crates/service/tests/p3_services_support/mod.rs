@@ -121,7 +121,7 @@ impl Harness {
             std::fs::write(extension.join("facade.js"), EXTENSION_FACADE).unwrap();
             let executable = extension.join(&provider_name);
             std::fs::copy(provider, &executable).unwrap();
-            common::set_private_file(&executable);
+            common::set_private_executable(&executable);
             let runtime = LocalExtensionRuntimeForTest::start(
                 &std::collections::BTreeMap::from([(
                     "local-files".to_owned(),

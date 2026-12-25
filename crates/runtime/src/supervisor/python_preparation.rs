@@ -111,6 +111,7 @@ impl PythonPreparationProcess {
     }
 
     /// Typed ingress endpoint (Unix socket or loopback mTLS HTTPS).
+    #[cfg(windows)]
     #[must_use]
     pub fn ingress_endpoint(&self) -> Option<&IngressEndpoint> {
         self.live.ingress_endpoint.as_ref()

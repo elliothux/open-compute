@@ -6,12 +6,13 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 struct Fixture {
-    _directory: tempfile::TempDir,
     _mock: MockS3,
     storage: Arc<PlatformStorage>,
     artifacts: ArtifactStore,
     worker: WorkerId,
     namespace: ResourceId,
+    // Keep last so `storage` and `artifacts` close handles before removing the directory on Windows.
+    _directory: tempfile::TempDir,
 }
 
 impl Fixture {

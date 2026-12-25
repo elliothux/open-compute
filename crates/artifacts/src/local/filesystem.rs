@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 pub(super) fn open_local_root(path: &Path, create: bool) -> Result<DirHandle, PlatformError> {
     if !path.is_absolute() {

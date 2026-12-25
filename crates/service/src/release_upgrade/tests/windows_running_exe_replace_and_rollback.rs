@@ -255,12 +255,11 @@ fn windows_uninstall_fails_honestly_when_binary_is_running() {
 }
 
 #[test]
-#[ignore = "invoked by windows_uninstall_self_deletes_running_exe on a copied test binary"]
 fn windows_uninstall_self_delete_child_helper() {
-    let root = PathBuf::from(
-        std::env::var_os("OCD_TEST_SELF_UNINSTALL_ROOT")
-            .expect("OCD_TEST_SELF_UNINSTALL_ROOT must be set"),
-    );
+    let Some(root) = std::env::var_os("OCD_TEST_SELF_UNINSTALL_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root);
     let self_exe =
         crate::config_load::canonicalize_path(&std::env::current_exe().unwrap()).unwrap();
     let receipt_path = root.join("ocd/install-receipt.json");
@@ -333,7 +332,6 @@ fn windows_uninstall_self_deletes_running_exe() {
             .args([
                 "--exact",
                 "release_upgrade::tests::windows_running_exe_replace_and_rollback::windows_uninstall_self_delete_child_helper",
-                "--ignored",
                 "--nocapture",
             ])
             .env("OCD_TEST_SELF_UNINSTALL_ROOT", temp.path())

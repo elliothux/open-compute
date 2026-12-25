@@ -3,6 +3,7 @@
 use super::*;
 use crate::container_broker::{contract::process_identity, policy};
 use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::PathBuf;
 
 const ROOT_MARKER: &str = "open-compute-snapshot-probe";
 const VOLATILE_MARKER: &str = "run/open-compute-snapshot-probe";

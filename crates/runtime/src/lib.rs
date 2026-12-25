@@ -3,6 +3,7 @@
 //! The executable always contains the verified runtime payload; startup never downloads.
 
 pub mod browser;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod capnp_inject;
 pub mod compile;
 mod container_provider;

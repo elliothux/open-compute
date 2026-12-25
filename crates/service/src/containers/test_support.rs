@@ -310,14 +310,14 @@ pub(crate) fn registration(
 }
 
 pub(crate) struct Fixture {
-    pub(crate) _artifacts: RuntimeFeatureFixture,
-    pub(crate) _socket: tempfile::TempDir,
-    pub(crate) broker: tokio::task::JoinHandle<()>,
-    pub(crate) shutdown: Arc<tokio::sync::Notify>,
     pub(crate) state: HttpState,
     pub(crate) service: Arc<ContainerService>,
     pub(crate) credentials: Arc<CredentialProtocol>,
     pub(crate) protocol: Arc<LeaseProtocol>,
+    pub(crate) shutdown: Arc<tokio::sync::Notify>,
+    pub(crate) broker: tokio::task::JoinHandle<()>,
+    pub(crate) _socket: tempfile::TempDir,
+    pub(crate) _artifacts: RuntimeFeatureFixture,
 }
 
 #[derive(Default)]

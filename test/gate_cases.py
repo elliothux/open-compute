@@ -264,6 +264,24 @@ PLATFORM_TIMING = {
 }
 
 
+PLATFORM_SERVICE_PROCESS_CASES = {
+    'win32': (
+        'doctor::tests::doctor_report_full_with_available_lock_runs_extras',
+        'doctor::tests::full_runtime_checks_require_exclusive_authority_and_skip_missing_remotes',
+        'tests::fail_after_stages_release_lock_and_ports::fail_after_stages_release_lock_and_ports',
+        'tests::full_doctor_reports_object_storage_canary_failure_without_leaking_objects::full_doctor_reports_object_storage_canary_failure_without_leaking_objects',
+        'tests::full_doctor_uses_embedded_workerd::full_doctor_uses_embedded_workerd',
+        'tests::run_startup_failure_matrix_releases_owned_resources::run_startup_failure_matrix_releases_owned_resources',
+    ),
+}
+
+
+def service_process_cases(platform_name=None):
+    """Return the workspace service-process cases for `platform_name` (defaults to host)."""
+    key = sys.platform if platform_name is None else platform_name
+    return PLATFORM_SERVICE_PROCESS_CASES.get(key, SERVICE_PROCESS_CASES)
+
+
 def target_once(name, platform_name=None):
     """Return the audited ONCE cases for `name` on `platform_name` (defaults to host)."""
     key = sys.platform if platform_name is None else platform_name
@@ -285,6 +303,14 @@ def validate_registry(target_names):
     if (not SERVICE_PROCESS_CASES
             or len(SERVICE_PROCESS_CASES) != len(set(SERVICE_PROCESS_CASES))):
         raise ValueError('duplicate or empty workspace case partition')
+    for key, cases in PLATFORM_SERVICE_PROCESS_CASES.items():
+        if not cases or len(cases) != len(set(cases)):
+            raise ValueError(f'duplicate or empty platform workspace case partition ({key})')
+        if not set(cases) <= set(SERVICE_PROCESS_CASES):
+            raise ValueError(
+                f'unknown platform workspace case partition entries ({key}): '
+                f'{sorted(set(cases) - set(SERVICE_PROCESS_CASES))}'
+            )
     if SERVICE_PROCESS_TARGET in target_names:
         raise ValueError('workspace case partition collides with a product Gate target')
     if ONCE.keys() | TIMING.keys() != set(target_names):

@@ -102,7 +102,6 @@ fn classify_windows_durability(path: &Path) -> FilesystemDurability {
 fn classify_unix_statfs(stat: &rustix::fs::StatFs) -> FilesystemDurability {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        use rustix::fs::FsType;
         // Common Linux filesystem magic constants from <linux/magic.h>.
         const NFS_SUPER_MAGIC: u64 = 0x6969;
         const SMB_SUPER_MAGIC: u64 = 0x517B;
@@ -121,8 +120,7 @@ fn classify_unix_statfs(stat: &rustix::fs::StatFs) -> FilesystemDurability {
         const OVERLAYFS_SUPER_MAGIC: u64 = 0x794C_7630;
         const F2FS_SUPER_MAGIC: u64 = 0xF2F5_2010;
 
-        let FsType(magic) = stat.f_type;
-        match u64::from(magic) {
+        match u64::try_from(stat.f_type).unwrap_or(0) {
             NFS_SUPER_MAGIC | SMB_SUPER_MAGIC | CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC
             | FUSE_SUPER_MAGIC | V9FS_MAGIC | AFS_SUPER_MAGIC | CEPH_SUPER_MAGIC => {
                 FilesystemDurability::NetworkOrRemote

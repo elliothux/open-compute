@@ -502,7 +502,7 @@ async fn authorized_ingest_fans_out_persists_and_enforces_the_session_limit() {
         .unwrap();
     assert!(live_frame.text.contains("ingest-worker"));
 
-    let store = observability.store().unwrap();
+    let store = observability.store().unwrap().clone();
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
             if !store
@@ -534,4 +534,17 @@ async fn authorized_ingest_fans_out_persists_and_enforces_the_session_limit() {
         open_compute_core::ErrorCode::AdmissionBusy
     );
     observability.revoke_worker_tails(account, worker.id);
+    // Wait for the background writer's in-flight batch/metrics update to release
+    // SQLite handles before the temporary directory drops on Windows.
+    drop(state);
+    drop(observability);
+    drop(storage);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while Arc::strong_count(&store) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(store);
 }

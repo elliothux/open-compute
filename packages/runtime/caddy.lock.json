@@ -36,7 +36,7 @@
   },
   "source": {
     "repository": "https://github.com/elliothux/open-compute-caddy",
-    "revision": "93122e5b36245597bc723687598ff961b20b54a6",
+    "revision": "ff6ab6d0a2021c2be0006e79c1650f96a62a5650",
     "caddyVersion": "v2.11.9",
     "goVersion": "1.26.4",
     "builderImage": "golang:1.26.4-bookworm@sha256:b305420a68d0f229d91eb3b3ed9e519fcf2cf5461da4bef997bf927e8c0bfd2b",

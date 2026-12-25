@@ -255,7 +255,11 @@ fn write_mode(path: &Path, contents: &str, mode: u32) {
     f.write_all(contents.as_bytes()).unwrap();
     #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if mode & 0o077 == 0 {
+        open_compute_host::set_private_file_permissions(path).unwrap();
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = mode;
 }
 

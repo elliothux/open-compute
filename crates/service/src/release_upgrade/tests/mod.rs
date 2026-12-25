@@ -57,7 +57,7 @@ fn toml_path(path: &Path) -> String {
 fn write_executable_file(path: &Path, bytes: &[u8]) {
     #[cfg(unix)]
     {
-        let mut file = std::fs::OpenOptions::new()
+        let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o755)

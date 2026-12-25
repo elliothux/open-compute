@@ -6,11 +6,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-#[cfg(unix)]
-const FILE_MODE: u32 = 0o600;
-#[cfg(unix)]
-const DIR_MODE: u32 = 0o700;
-
 /// Require `path` to be an already-validated absolute path without `..`.
 pub(crate) fn require_absolute(path: &Path) -> Result<(), PlatformError> {
     if !path.is_absolute() {

@@ -20,8 +20,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 pub(super) struct RuntimeFeatureFixture {
-    pub(super) _temp: tempfile::TempDir,
-    pub(super) _mock: MockS3,
     pub(super) storage: Arc<PlatformStorage>,
     pub(super) artifacts: ArtifactStore,
     pub(super) artifact_cache: Arc<ArtifactCache>,
@@ -32,6 +30,8 @@ pub(super) struct RuntimeFeatureFixture {
     #[cfg(unix)]
     pub(super) ai_descriptor_sha256: Option<String>,
     pub(super) images_descriptor_sha256: Option<String>,
+    pub(super) _mock: MockS3,
+    pub(super) _temp: tempfile::TempDir,
 }
 
 impl RuntimeFeatureFixture {

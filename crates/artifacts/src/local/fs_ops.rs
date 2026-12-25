@@ -510,14 +510,15 @@ pub(super) fn open_lock_handle(root: &OwnedFd, name: &str) -> Result<LockHandle,
         Mode::RUSR | Mode::WUSR,
     )
     .map_err(|_| platform_unavailable())?;
-    validate_regular(&lock_fd, None).map_err(platform_integrity)?;
-    flock(&lock_fd, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
+    let lock_file = File::from(lock_fd);
+    validate_regular(&lock_file, None).map_err(platform_integrity)?;
+    flock(&lock_file, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
         PlatformError::new(
             ErrorCode::DataDirInUse,
             "local object authority is already owned by another process",
         )
     })?;
-    Ok(File::from(lock_fd))
+    Ok(lock_file)
 }
 
 #[cfg(windows)]

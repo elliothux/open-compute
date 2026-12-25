@@ -1,8 +1,7 @@
 //! workerd supervisor lifecycle tests against the fixture child (Unix) and real workerd.
 
 #[cfg(unix)]
-#[path = "unix_mod.rs"]
-mod unix;
+include!("unix_mod.rs");
 
 #[cfg(windows)]
 mod windows_suite;

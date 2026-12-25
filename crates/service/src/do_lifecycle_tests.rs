@@ -38,14 +38,14 @@ fn object_id(namespace: ResourceId) -> DurableObjectId {
 
 /// One registered Durable Object generation in a fully authorized namespace.
 pub(crate) struct LiveObject {
-    _temp: tempfile::TempDir,
-    _mock: open_compute_artifacts::MockS3,
     pub(crate) state: crate::http::HttpState,
     pub(crate) account: InstanceId,
     pub(crate) storage: Arc<PlatformStorage>,
     pub(crate) namespace: ResourceId,
     pub(crate) object: DurableObjectId,
     pub(crate) dispatch_generation: u64,
+    _mock: open_compute_artifacts::MockS3,
+    _temp: tempfile::TempDir,
 }
 
 pub(crate) async fn live_object_fixture() -> LiveObject {
@@ -161,13 +161,14 @@ pub(crate) async fn live_object_fixture() -> LiveObject {
 #[tokio::test]
 async fn reconciliation_finishes_creating_and_deleting_object_generations() {
     let LiveObject {
+        _temp,
+        _mock,
         state,
         account,
         storage,
         namespace,
         object,
         dispatch_generation,
-        ..
     } = live_object_fixture().await;
     let durable = DurableObjectRepository::new(&storage);
     let transport = Arc::new(DeleteTransport::default());

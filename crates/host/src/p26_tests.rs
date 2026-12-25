@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
 
+#[cfg(windows)]
 static PIPE_NONCE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(windows)]
 fn test_pipe_name(role: &str) -> String {
     let id = format!(
         "{}-{}",

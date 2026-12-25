@@ -72,6 +72,7 @@ impl GatewayProcess {
             if snapshot.is_none() {
                 args.extend([OsString::from("--adapter"), OsString::from("caddyfile")]);
             }
+            #[cfg_attr(not(windows), allow(unused_mut))]
             let mut environment = vec![
                 (
                     OsString::from("HOME"),

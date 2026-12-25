@@ -41,6 +41,19 @@ pub(crate) fn set_private_file(path: &Path) {
     open_compute_host::set_private_file_permissions(path).expect("set private file permissions");
 }
 
+/// Apply owner-only executable permissions to a copied binary on Unix and Windows.
+pub(crate) fn set_private_executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o500))
+            .expect("set private executable permissions");
+    }
+    #[cfg(windows)]
+    open_compute_host::set_private_file_permissions(path)
+        .expect("set private executable permissions");
+}
+
 /// Write bytes to a file and apply a POSIX mode on Unix (private ACL on Windows when owner-only).
 pub(crate) fn write_file_mode(path: &Path, bytes: impl AsRef<[u8]>, mode: u32) {
     fs::write(path, bytes).expect("write fixture");

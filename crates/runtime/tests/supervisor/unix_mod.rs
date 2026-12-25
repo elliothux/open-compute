@@ -1,6 +1,4 @@
-﻿//! workerd supervisor lifecycle tests against the fixture child and real workerd.
-
-use open_compute_core::config::RuntimeConfig;
+﻿use open_compute_core::config::RuntimeConfig;
 use open_compute_core::error::{ErrorCode, ReadinessReason};
 use open_compute_core::ids::StartupId;
 use open_compute_core::{DeterministicClock, Redactor};

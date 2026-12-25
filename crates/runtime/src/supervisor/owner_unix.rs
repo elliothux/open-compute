@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 
-use super::logs::{LogCollector, LogTail, read_pipe_into};
+use super::super::logs::{LogCollector, LogTail, read_pipe_into};
 
 struct PendingChild {
     child: Option<Child>,

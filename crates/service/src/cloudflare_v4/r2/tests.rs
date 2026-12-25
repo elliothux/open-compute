@@ -59,11 +59,11 @@ fn bucket_create_accepts_the_fetch_string_json_content_type() {
 }
 
 struct Fixture {
-    _temp: tempfile::TempDir,
-    _mock: MockS3,
     storage: Arc<PlatformStorage>,
     state: HttpState,
     account_id: InstanceId,
+    _mock: MockS3,
+    _temp: tempfile::TempDir,
 }
 
 async fn fixture() -> Fixture {

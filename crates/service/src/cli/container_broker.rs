@@ -25,13 +25,13 @@ pub(super) async fn run(path: &Path, cwd: &Path) -> Result<(), PlatformError> {
         let mut interrupt =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
                 .map_err(|_| invalid())?;
-        return crate::container_broker::run_broker(config, async move {
+        crate::container_broker::run_broker(config, async move {
             tokio::select! {
                 _ = terminate.recv() => {},
                 _ = interrupt.recv() => {},
             }
         })
-        .await;
+        .await
     }
     #[cfg(windows)]
     {

@@ -645,6 +645,8 @@ async fn mock_s3_doctor_reports_provider_capability_and_permission_failure() {
         #[cfg(unix)]
         options.mode(0o600);
         options.open(path).unwrap().write_all(value).unwrap();
+        #[cfg(windows)]
+        open_compute_host::set_private_file_permissions(path).unwrap();
     }
     loaded.config.object_storage = ObjectStorageConfig::S3(open_compute_core::S3Config {
         endpoint: mock.endpoint.clone(),

@@ -185,7 +185,7 @@ async fn prepare_http_uses_the_private_identity_and_preserves_failure_status_hea
     let transport = WorkerdTransport::new(Arc::new(Mutex::new(None)));
     let error = PythonPreparation::request_snapshot(
         &transport,
-        &port,
+        &open_compute_runtime::IngressEndpoint::Unix(port.clone()),
         &candidate,
         Instant::now() + Duration::from_secs(5),
     )
@@ -194,16 +194,21 @@ async fn prepare_http_uses_the_private_identity_and_preserves_failure_status_hea
     assert_eq!(error.code(), ErrorCode::BundleRuntimeInvalid);
     assert!(!error.to_string().contains("traceback"));
     assert!(
-        PythonPreparation::request_snapshot(&transport, &port, &candidate, Instant::now())
-            .await
-            .is_err()
+        PythonPreparation::request_snapshot(
+            &transport,
+            &open_compute_runtime::IngressEndpoint::Unix(port.clone()),
+            &candidate,
+            Instant::now()
+        )
+        .await
+        .is_err()
     );
     stop.send(()).unwrap();
     server.await.unwrap();
     // A lost preparation listener cannot expose the connector's address/error.
     let error = PythonPreparation::request_snapshot(
         &transport,
-        &port,
+        &open_compute_runtime::IngressEndpoint::Unix(port.clone()),
         &candidate,
         Instant::now() + Duration::from_secs(5),
     )
@@ -267,7 +272,13 @@ async fn preparation_http_collects_complete_snapshots_and_bounds_stalled_or_trun
             let candidate = candidate.clone();
             let port = port.clone();
             tokio::spawn(async move {
-                PythonPreparation::request_snapshot(&transport, &port, &candidate, deadline).await
+                PythonPreparation::request_snapshot(
+                    &transport,
+                    &open_compute_runtime::IngressEndpoint::Unix(port.clone()),
+                    &candidate,
+                    deadline,
+                )
+                .await
             })
         };
         let result = tokio::time::timeout(Duration::from_secs(5), async {

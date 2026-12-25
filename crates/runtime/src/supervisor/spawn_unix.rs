@@ -1,10 +1,10 @@
 //! Spawn a verified workerd (or fixture) with stdin config and private control sockets.
 
-use super::control::ControlParser;
-use super::logs::LogCollector;
-use super::owner::{ChildHandle, OwnerCompletion};
-use super::probe::probe_ready;
-use super::{DirectoryServicePath, ExternalServiceAddress};
+use super::super::control::ControlParser;
+use super::super::logs::LogCollector;
+use super::super::owner::{ChildHandle, OwnerCompletion};
+use super::super::probe::probe_ready;
+use super::super::{DirectoryServicePath, ExternalServiceAddress};
 use crate::compile::CompiledConfig;
 use crate::fsutil::create_dir_secure;
 use crate::lease::{clear_lease, write_lease};
@@ -49,11 +49,13 @@ pub(crate) fn serve_argv_with_services(
         args.push("--host-extension-fd=4".to_owned());
     }
     for service in external_services {
-        args.push(format!(
-            "--external-addr={}=unix:{}",
-            service.name,
-            service.address.display()
-        ));
+        if let Some(path) = service.unix_path() {
+            args.push(format!(
+                "--external-addr={}=unix:{}",
+                service.name,
+                path.display()
+            ));
+        }
     }
     for service in directory_services {
         args.push(format!(
@@ -135,7 +137,7 @@ impl LiveRuntime {
 pub(crate) struct SpawnRequest<'a> {
     pub runtime: &'a VerifiedRuntime,
     pub compiled: &'a CompiledConfig,
-    pub owners: &'a super::owner::OwnerRegistry,
+    pub owners: &'a super::super::owner::OwnerRegistry,
     pub external_services: &'a [ExternalServiceAddress],
     pub directory_services: &'a [DirectoryServicePath],
     pub lease_path: Option<&'a Path>,
@@ -205,7 +207,7 @@ fn spawn_child_inner(
     runtime: &VerifiedRuntime,
     argv: &[String],
     config: &[u8],
-    owners: &super::owner::OwnerRegistry,
+    owners: &super::super::owner::OwnerRegistry,
     lease_path: Option<&Path>,
     host_extension_fd: Option<&OwnedFd>,
 ) -> Result<LiveRuntime, SpawnFailure> {

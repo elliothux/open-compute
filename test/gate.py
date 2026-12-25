@@ -32,6 +32,7 @@ from gate_cases import (
     SERVICE_PROCESS_CASES,
     SERVICE_PROCESS_TARGET,
     TIMING,
+    service_process_cases,
     target_once,
     target_timing,
     validate_registry,
@@ -43,6 +44,17 @@ CI_PROGRESS_LOCK = threading.RLock()
 _ORIGINAL_SUBPROCESS_RUN = subprocess.run
 _CHILD_CPU_LOCK = threading.Lock()
 _CHILD_CPU_SECONDS = 0.0
+
+
+def _win_long_path(path):
+    """Return an extended-length path on Windows so deep trees avoid MAX_PATH errors."""
+    text = str(path)
+    if sys.platform != 'win32' or text.startswith('\\\\?\\') or not os.path.isabs(text):
+        return text
+    normalized = os.path.normpath(text)
+    if normalized.startswith('\\\\'):
+        return '\\\\?\\UNC\\' + normalized[2:]
+    return '\\\\?\\' + normalized
 
 
 def _record_child_cpu_seconds(seconds):
@@ -472,7 +484,7 @@ def verify_case_inventory(targets, prepared, workspace=False):
                              f'unregistered={sorted(actual - expected)}')
     # A coverage shard may hold only some partitions; each is derived from the full inventory.
     for base, parts in CASE_PARTS.items() if workspace else ():
-        exclusive = set(SERVICE_PROCESS_CASES) if base == SERVICE_LIB_TARGET else set()
+        exclusive = set(service_process_cases()) if base == SERVICE_LIB_TARGET else set()
         owners = [*parts, SERVICE_PROCESS_TARGET] if exclusive else parts
         present = [name for name in owners if name in targets]
         if not present:
@@ -996,7 +1008,7 @@ def execute_target(name, executable, directory, target, *, list_only=False):
                 if error.errno != errno.EXDEV and getattr(error, 'winerror', None) != 17:
                     raise
                 # Keep original failure metadata on its filesystem; copy only for the report.
-                shutil.copytree(temporary, destination, symlinks=True)
+                shutil.copytree(_win_long_path(temporary), _win_long_path(destination), symlinks=True)
                 retained_temporary = str(temporary)
         else:
             temporary.rmdir()
@@ -1319,7 +1331,7 @@ def main():
                 destination = failed / run_id
                 if destination.exists():
                     raise RuntimeError(f'refusing to overwrite retained evidence: {destination}')
-                directory.rename(destination)
+                os.rename(_win_long_path(directory), _win_long_path(destination))
                 # Keep report paths accurate after retaining the failed run.
                 report = json.loads(json.dumps(report).replace(
                     json.dumps(str(directory))[1:-1],

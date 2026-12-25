@@ -46,13 +46,7 @@ fn isolated_binary(root: &Path) -> PathBuf {
         .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ocd")), PathBuf::from);
     assert!(source.is_absolute());
     fs::copy(source, &binary).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o500)).unwrap();
-    }
-    #[cfg(windows)]
-    common::set_private_file(&binary);
+    common::set_private_executable(&binary);
     binary
 }
 
@@ -728,7 +722,7 @@ fn shared_test_extension(root: &Path) -> PathBuf {
     .unwrap();
     let binary = extension.join(&provider_name);
     fs::copy(env!("CARGO_BIN_EXE_host-extension-test-provider"), &binary).unwrap();
-    common::set_private_file(&binary);
+    common::set_private_executable(&binary);
     extension
 }
 

@@ -6,12 +6,12 @@ use open_compute_core::{DataConfig, MetricsConfig, RequestId, SystemClock};
 use open_compute_storage::worker_repository::{NewVersion, WorkerRepository};
 
 pub(crate) struct Fixture {
-    pub(crate) _temp: tempfile::TempDir,
     pub(crate) storage: Arc<PlatformStorage>,
     pub(crate) scheduler: Arc<SchedulerStore>,
     pub(crate) account: InstanceId,
     pub(crate) version: VersionId,
     pub(crate) metrics: Arc<MetricsRegistry>,
+    pub(crate) _temp: tempfile::TempDir,
 }
 
 pub(crate) fn fixture() -> Fixture {

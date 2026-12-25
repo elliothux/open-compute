@@ -603,6 +603,7 @@ fn provider_environment(
     };
     let tmp = root("tmp")?;
     let cache = root("cache")?;
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut env = vec![
         (
             OsString::from("HOME"),

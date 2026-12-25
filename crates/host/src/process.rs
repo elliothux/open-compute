@@ -524,9 +524,18 @@ mod platform {
         })?)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "child pid is zero"))?;
 
-        let stdin = child.stdin.take().map(std::fs::File::from);
-        let stdout = child.stdout.take().map(std::fs::File::from);
-        let stderr = child.stderr.take().map(std::fs::File::from);
+        let stdin = child
+            .stdin
+            .take()
+            .map(|pipe| std::fs::File::from(std::os::fd::OwnedFd::from(pipe)));
+        let stdout = child
+            .stdout
+            .take()
+            .map(|pipe| std::fs::File::from(std::os::fd::OwnedFd::from(pipe)));
+        let stderr = child
+            .stderr
+            .take()
+            .map(|pipe| std::fs::File::from(std::os::fd::OwnedFd::from(pipe)));
 
         Ok(ChildTree {
             inner: PlatformChild { child, pgid },
@@ -564,8 +573,12 @@ mod platform {
             grace: Duration,
             kill_after: Duration,
         ) -> io::Result<ChildCompletion> {
+            let stdin_grace = grace / 2;
+            if let Some(done) = self.wait(stdin_grace)? {
+                return Ok(done);
+            }
             let _ = kill_process_group(self.pgid, Signal::TERM);
-            if let Some(done) = self.wait(grace)? {
+            if let Some(done) = self.wait(grace.saturating_sub(stdin_grace))? {
                 return Ok(done);
             }
             self.terminate(kill_after)

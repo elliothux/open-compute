@@ -113,7 +113,7 @@ pub(crate) fn filesystem_space(path: &Path) -> std::io::Result<(u64, u64)> {
     open_compute_host::filesystem_space(path)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 pub(crate) fn filesystem_space_from_stat(stat: &rustix::fs::StatVfs) -> (u64, u64) {
     (
         stat.f_bavail.saturating_mul(stat.f_frsize),
