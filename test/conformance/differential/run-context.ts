@@ -9,7 +9,6 @@ import {
   verifyOpenComputeAccount,
 } from "./cloudflare-resources.ts";
 import { processEnv } from "./environment.ts";
-import { sourceIdentity } from "./evidence.ts";
 import { resourceCounts } from "./owned-resources.ts";
 
 export interface DifferentialContext {
@@ -29,7 +28,6 @@ export interface DifferentialContext {
   readonly openComputeEnv: Readonly<Record<string, string>>;
   readonly prefix: string;
   readonly revision: string;
-  readonly workingTreeSha256: string;
   readonly directory: string;
   readonly journalPath: string;
 }
@@ -189,13 +187,11 @@ export async function prepareRun(
       timeout: 20_000,
     })
   ).stdout.trim();
-  const workingTreeSha256 = await sourceIdentity();
   const counts = resourceCounts(selected);
   const plan: JsonRecord = {
     schemaVersion: 1,
     phase: "preflight",
     revision,
-    workingTreeSha256,
     accountAlias,
     prefix,
     fixtures: selected.length,
@@ -232,7 +228,6 @@ export async function prepareRun(
     openComputeEnv,
     prefix,
     revision,
-    workingTreeSha256,
     directory,
     journalPath: join(directory, "ownership.jsonl"),
   };

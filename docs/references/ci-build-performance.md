@@ -124,8 +124,7 @@ workspace/final binary。当前没有应用 benchmark，且仓库 cache 已接�
   秒级 `failfast`。release-only tooling scope 不启动 Rust。release tag 校验精确 source commit 已通过该静态资格，不再重跑。
 - CI 的静态检查先按变更路径分类：非嵌入文档、README 和 release notes 执行文档检查；SDK、dashboard、
   website 变更执行对应 JavaScript 检查；产品 Gate 由 `test/ci_scope.py` 取并集，共享或未知路径运行全部产品；release workflow/assembler/test 使用独立
-  release-tooling 检查；文档与 frontend 混合时在同一个 frontend job 执行两类检查。只有 `sourceDigest`
-  变化的独立修复提交回溯到上一次 baseline revision，按期间全部 owning files 选择检查；baseline 其他字段、
+  release-tooling 检查；文档与 frontend 混合时在同一个 frontend job 执行两类检查。baseline、
   Rust、runtime、workerd、`ci.yml`、共享 setup 或未知路径仍执行完整静态资格。汇总 job `ci` 保留不变，
   避免分支保护因跳过具体 job 失效。
 - tag qualification：`failfast` 先验证 release environment、source/release identity、notes、SDK report

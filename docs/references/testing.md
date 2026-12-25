@@ -6,7 +6,7 @@
 
 | 改动                                                                      | 运行                                                                                                  |
 | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| 文档、release notes、规则文件、skill                                      | `git diff --check`、`bun scripts/check-docs.ts`；改了摘要输入时同步 `sourceDigest`（见下文）          |
+| 文档、release notes、规则文件、skill                                      | `git diff --check`、`bun scripts/check-docs.ts`                                                       |
 | SDK、Dashboard、Website、JS 工具                                          | 所属包的 typecheck、test 和 build                                                                     |
 | Rust 生产代码                                                             | 受影响 crate 的单元测试、受影响的 Gate 目标、`cargo fmt --all --check`、`./test/check-rust-clippy.sh` |
 | workerd/Caddy lock、submodule、runtime loader、Cap'n Proto、兼容 baseline | 重建 runtime，运行 `contract` 和受影响目标；换 pin 另按 [workerd](../workerd/README.md) 执行          |
@@ -16,13 +16,7 @@ SDK 消费者读取 `packages/sdk/dist/`。SDK 生成面变化时先运行 `bun 
 Dashboard builds stage assets in `.temp/dashboard-build/` and copy changed bytes or paths into `apps/dashboard/dist/`.
 Identical builds preserve file and directory mtimes, so Cargo keeps the embedded Rust assets fresh.
 
-`sourceIdentity()` 只计算 tracked 文件；排除规则、`.agents/**`、`.claude/**`、非嵌入文档、`__pycache__` 和 baseline，保留嵌入的 runbooks。输入变化后更新摘要：
-
-```sh
-bun -e 'import {sourceIdentity} from "./test/conformance/checks/context.ts"; console.log(sourceIdentity())'
-```
-
-输出写入 `test/conformance/baseline.json.sourceDigest`。PR 按 `test/ci_scope.py` 运行静态检查与受影响产品；共享或未知路径选全部产品。
+PR 按 `test/ci_scope.py` 运行静态检查与受影响产品；共享或未知路径选全部产品。
 完整 workspace、90% coverage、打包和安装升级只在 release workflow 执行一轮，CI 不定时运行。
 
 ## 准备输入
@@ -128,7 +122,7 @@ apps/dashboard/scripts/run-e2e.sh --external-proxy \
 
 `./test/gate.py recorded` 用隔离 ocd、本地 S3 和临时目录运行全部 portable fixtures；复用 differential 归一化，与 `contract.json` 比较，只访问 loopback，无须 Cloudflare 凭据。PR 产品/runtime 改动会选择它。
 
-发版前用 `./test/gate.py cf-diff --refresh` 刷新；需要 `OPEN_COMPUTE_CF_MUTATION_ACK=cf-diff`、其余 `OPEN_COMPUTE_CF_*` 和本地 endpoint/account/admin token。全部选中 fixture 的 Cloudflare/ocd 观测一致且清理成功后，只写变化的合同，并在 `baseline.json.portableRecording` 记日期、cf 版本和 alias，更新摘要；失败不改录制。
+发版前用 `./test/gate.py cf-diff --refresh` 刷新；需要 `OPEN_COMPUTE_CF_MUTATION_ACK=cf-diff`、其余 `OPEN_COMPUTE_CF_*` 和本地 endpoint/account/admin token。全部选中 fixture 的 Cloudflare/ocd 观测一致且清理成功后，只写变化的合同，并在 `baseline.json.portableRecording` 记日期、cf 版本和 alias；失败不改录制。
 
 ## Python Workers
 
