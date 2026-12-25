@@ -1,11 +1,9 @@
+# Check out text files with LF across all OSes so SHA-256 authority/fixture/lock checks match on Windows.
+* text=auto eol=lf
+
 /share/pyodide/*.gz filter=lfs diff=lfs merge=lfs -text
 /share/tessdata/*.traineddata filter=lfs diff=lfs merge=lfs -text
 /share/xberg-tesseract-cache/** filter=lfs diff=lfs merge=lfs -text
 
 # Preserve captured HTTP multipart bytes and their verified digests across checkout.
 /test/fixtures/**/*.multipart binary
-
-# Preserve exact LF bytes for OCI fixture source inputs hashed on Linux and verified on all OSes.
-/test/containers-fixture/Dockerfile.* text eol=lf
-/test/applications/containers/Dockerfile text eol=lf
-/test/applications/containers/serve.sh text eol=lf
