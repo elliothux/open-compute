@@ -276,3 +276,5 @@ mod shared_artifact_gc_waits_for_last_version_reference;
 mod idempotency_failure_retries_after_restart_and_success_replays;
 
 mod container_class_validation;
+
+mod decoupled_upgrade_and_legacy_conversion;

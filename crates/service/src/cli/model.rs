@@ -174,9 +174,13 @@ pub enum Command {
         /// Runbook name from the list, without the .md suffix.
         name: Option<String>,
     },
-    /// Replace this install with a newer formal release.
+    /// Replace this install with a newer formal release, or run staged same-host migration steps.
     Upgrade {
+        /// Optional staged migration subcommand (`plan`, `prepare`, `switch`, `recover`).
+        #[command(subcommand)]
+        command: Option<UpgradeCommand>,
         /// Exact stable `SemVer` to install; default is the latest stable release.
+        #[arg(conflicts_with_all = ["restore"])]
         version: Option<String>,
         /// Resolve and verify only; do not replace the binary.
         #[arg(long, default_value_t = false)]
@@ -214,7 +218,49 @@ pub enum Command {
     UpdateCheck,
     /// Read-only target-binary upgrade compatibility check.
     #[command(name = "__upgrade_preflight", hide = true)]
-    UpgradePreflight,
+    UpgradePreflight {
+        /// Emit structured JSON preflight diagnostics.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+/// `ocd upgrade` 4-step same-host migration subcommands.
+#[derive(Clone, Debug, Subcommand)]
+pub enum UpgradeCommand {
+    /// Read-only compatibility plan across every registered instance in scope (or `--config`).
+    Plan {
+        /// Emit versioned JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Stage and verify copy-based migration in an isolated directory, emitting an `operation_id`.
+    Prepare {
+        /// Optional explicit isolated staging parent directory.
+        #[arg(long)]
+        staging_dir: Option<PathBuf>,
+        /// Emit versioned JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Quiesce writes, re-verify, and cut over using one verified `operation_id`.
+    Switch {
+        /// Verified `operation_id` returned by `ocd upgrade prepare`.
+        #[arg(long)]
+        operation_id: String,
+        /// Emit versioned JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Idempotently recover or roll back an interrupted pre-write cutover by `operation_id`.
+    Recover {
+        /// Verified `operation_id` returned by `ocd upgrade prepare`.
+        #[arg(long)]
+        operation_id: String,
+        /// Emit versioned JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 /// `ocd caddy` subcommands.

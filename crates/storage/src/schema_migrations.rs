@@ -3,10 +3,15 @@
 use open_compute_core::{ErrorCode, PlatformError};
 use refinery::{Runner, Target};
 use rusqlite::{Connection, OptionalExtension as _};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub(crate) const HISTORY_TABLE: &str = "refinery_schema_history";
 type SchemaObject = (String, String, String, Option<String>);
+type ExpectedSchemaCache = Mutex<HashMap<(DatabaseKind, i64), Vec<SchemaObject>>>;
+
+static EXPECTED_SCHEMA_CACHE: OnceLock<ExpectedSchemaCache> = OnceLock::new();
 
 mod control {
     refinery::embed_migrations!("refinery-migrations/control");
@@ -37,7 +42,7 @@ mod ai_search {
 }
 
 /// One independently versioned physical database type.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum DatabaseKind {
     Control,
     Scheduler,
@@ -48,6 +53,44 @@ pub(crate) enum DatabaseKind {
     AiSearch,
 }
 
+/// Detailed classification of a Refinery schema or history check failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SchemaCheckFailure {
+    /// Non-empty database lacks `refinery_schema_history`.
+    MissingHistory,
+    /// Non-empty database has an empty `refinery_schema_history`.
+    EmptyHistory,
+    /// Recorded migration version exceeds this binary's embedded head.
+    SchemaTooNew { on_disk: i64, binary_head: i64 },
+    /// Recorded version sequence, name, checksum, or timestamp diverges from published SQL.
+    HistoryMismatch {
+        version: Option<i64>,
+        binary_head: i64,
+    },
+    /// On-disk DDL diverges from the embedded schema materialized at `version`.
+    SchemaDrift { version: i64 },
+    /// SQLite query or in-memory verifier failed.
+    QueryFailed,
+}
+
+impl SchemaCheckFailure {
+    pub(crate) fn into_platform_error(self) -> PlatformError {
+        match self {
+            Self::SchemaTooNew { .. } => PlatformError::new(
+                ErrorCode::SchemaTooNew,
+                "SQLite migration history is newer than this binary",
+            ),
+            Self::SchemaDrift { .. } => migration_failed_at(
+                "SQLite schema does not exactly match its embedded migration head",
+            ),
+            Self::MissingHistory
+            | Self::EmptyHistory
+            | Self::HistoryMismatch { .. }
+            | Self::QueryFailed => migration_failed(),
+        }
+    }
+}
+
 /// Run the embedded lineage; databases without verified history must be empty.
 pub(crate) fn migrate(
     connection: &mut Connection,
@@ -56,25 +99,30 @@ pub(crate) fn migrate(
     let runner = runner(kind);
     let history_exists = table_exists(connection, HISTORY_TABLE)?;
     let allow_empty = !has_application_schema_excluding_history(connection)?;
-    let applied = verify_history(connection, &runner, allow_empty)?;
+    let applied = inspect_history_detailed(connection, kind, allow_empty)
+        .map_err(SchemaCheckFailure::into_platform_error)?;
     if applied > 0 {
-        verify_schema_matches_version(connection, kind, applied)?;
+        verify_schema_matches_version_detailed(connection, kind, applied)
+            .map_err(SchemaCheckFailure::into_platform_error)?;
     } else if history_exists {
         // Refinery creates its history table before it starts the first migration
         // transaction. A crash at that boundary is a clean empty database, provided the
         // table definition is exactly the one this runner would create.
-        verify_schema_matches_version(connection, kind, 0)?;
+        verify_schema_matches_version_detailed(connection, kind, 0)
+            .map_err(SchemaCheckFailure::into_platform_error)?;
     }
     let current = current_version_from_runner(&runner)?;
     if applied < current {
         runner
             .run(connection)
             .map_err(|_| migration_failed_at("Refinery rejected SQLite migration history"))?;
-        let migrated = verify_history(connection, &runner, false)?;
+        let migrated = inspect_history_detailed(connection, kind, false)
+            .map_err(SchemaCheckFailure::into_platform_error)?;
         if migrated != current {
             return Err(migration_failed());
         }
-        verify_schema_matches_version(connection, kind, current)?;
+        verify_schema_matches_version_detailed(connection, kind, current)
+            .map_err(SchemaCheckFailure::into_platform_error)?;
     }
     Ok(())
 }
@@ -84,10 +132,48 @@ pub(crate) fn inspect(
     connection: &mut Connection,
     kind: DatabaseKind,
 ) -> Result<i64, PlatformError> {
-    let runner = runner(kind);
-    let applied = verify_history(connection, &runner, false)?;
-    verify_schema_matches_version(connection, kind, applied)?;
+    let applied = inspect_history_detailed(connection, kind, false)
+        .map_err(SchemaCheckFailure::into_platform_error)?;
+    verify_schema_matches_version_detailed(connection, kind, applied)
+        .map_err(SchemaCheckFailure::into_platform_error)?;
     Ok(applied)
+}
+
+/// Inspect Refinery history and classify mismatches without mutating the database.
+pub(crate) fn inspect_history_detailed(
+    connection: &Connection,
+    kind: DatabaseKind,
+    allow_empty: bool,
+) -> Result<i64, SchemaCheckFailure> {
+    let runner = runner(kind);
+    verify_history_detailed(connection, &runner, allow_empty)
+}
+
+/// Sorted list of embedded migration versions strictly greater than `applied`.
+pub(crate) fn pending_versions(kind: DatabaseKind, applied: i64) -> Vec<i64> {
+    let mut versions: Vec<i64> = runner(kind)
+        .get_migrations()
+        .iter()
+        .map(|migration| i64::from(migration.version()))
+        .filter(|version| *version > applied)
+        .collect();
+    versions.sort_unstable();
+    versions.dedup();
+    versions
+}
+
+/// Apply embedded migrations up to `target_version` on a snapshot connection.
+pub(crate) fn apply_to_version(
+    connection: &mut Connection,
+    kind: DatabaseKind,
+    target_version: i64,
+) -> Result<(), PlatformError> {
+    let version = i32::try_from(target_version).map_err(|_| migration_failed())?;
+    runner(kind)
+        .set_target(Target::Version(version))
+        .run(connection)
+        .map_err(|_| migration_failed_at("Refinery rejected SQLite migration step"))?;
+    Ok(())
 }
 
 /// Embedded head for one database lineage.
@@ -122,29 +208,42 @@ pub(crate) fn migrate_to_for_test(connection: &mut Connection, kind: DatabaseKin
         .unwrap();
 }
 
-fn verify_schema_matches_version(
+pub(crate) fn verify_schema_matches_version_detailed(
     actual: &Connection,
     kind: DatabaseKind,
     version: i64,
-) -> Result<(), PlatformError> {
-    let version = i32::try_from(version).map_err(|_| migration_failed())?;
-    let mut expected = Connection::open_in_memory()
-        .map_err(|_| migration_failed_at("could not create schema verifier"))?;
-    runner(kind)
-        .set_target(Target::Version(version))
-        .run(&mut expected)
-        .map_err(|_| migration_failed_at("embedded migration lineage is invalid"))?;
-    let actual = schema_signature(actual, kind)
-        .map_err(|_| migration_failed_at("could not inspect SQLite schema"))?;
-    let expected = schema_signature(&expected, kind)
-        .map_err(|_| migration_failed_at("could not inspect embedded schema"))?;
+) -> Result<(), SchemaCheckFailure> {
+    let expected = expected_schema_signature(kind, version)?;
+    let actual = schema_signature(actual, kind).map_err(|_| SchemaCheckFailure::QueryFailed)?;
     if actual == expected {
         Ok(())
     } else {
-        Err(migration_failed_at(
-            "SQLite schema does not exactly match its embedded migration head",
-        ))
+        Err(SchemaCheckFailure::SchemaDrift { version })
     }
+}
+
+fn expected_schema_signature(
+    kind: DatabaseKind,
+    version: i64,
+) -> Result<Vec<SchemaObject>, SchemaCheckFailure> {
+    let cache = EXPECTED_SCHEMA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&(kind, version))
+    {
+        return Ok(cached.clone());
+    }
+    let version_i32 = i32::try_from(version).map_err(|_| SchemaCheckFailure::QueryFailed)?;
+    let mut expected = Connection::open_in_memory().map_err(|_| SchemaCheckFailure::QueryFailed)?;
+    runner(kind)
+        .set_target(Target::Version(version_i32))
+        .run(&mut expected)
+        .map_err(|_| SchemaCheckFailure::QueryFailed)?;
+    let signature =
+        schema_signature(&expected, kind).map_err(|_| SchemaCheckFailure::QueryFailed)?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert((kind, version), signature.clone());
+    }
+    Ok(signature)
 }
 
 fn schema_signature(
@@ -218,16 +317,18 @@ fn normalize_sql(sql: &str) -> String {
     normalized
 }
 
-fn verify_history(
+fn verify_history_detailed(
     connection: &Connection,
     runner: &Runner,
     allow_empty: bool,
-) -> Result<i64, PlatformError> {
-    if !table_exists(connection, HISTORY_TABLE)? {
+) -> Result<i64, SchemaCheckFailure> {
+    let current =
+        current_version_from_runner(runner).map_err(|_| SchemaCheckFailure::QueryFailed)?;
+    if !table_exists(connection, HISTORY_TABLE).map_err(|_| SchemaCheckFailure::QueryFailed)? {
         return if allow_empty {
             Ok(0)
         } else {
-            Err(migration_failed())
+            Err(SchemaCheckFailure::MissingHistory)
         };
     }
     let mut statement = connection
@@ -235,7 +336,7 @@ fn verify_history(
             "SELECT version, name, applied_on, checksum
              FROM refinery_schema_history ORDER BY version",
         )
-        .map_err(|_| migration_failed())?;
+        .map_err(|_| SchemaCheckFailure::QueryFailed)?;
     let rows = statement
         .query_map([], |row| {
             Ok((
@@ -245,41 +346,48 @@ fn verify_history(
                 row.get::<_, String>(3)?,
             ))
         })
-        .map_err(|_| migration_failed())?
+        .map_err(|_| SchemaCheckFailure::QueryFailed)?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| migration_failed())?;
+        .map_err(|_| SchemaCheckFailure::QueryFailed)?;
     if rows.is_empty() {
         return if allow_empty {
             Ok(0)
         } else {
-            Err(migration_failed())
+            Err(SchemaCheckFailure::EmptyHistory)
         };
     }
-    let current = current_version_from_runner(runner)?;
     for (index, (version, name, applied_on, checksum)) in rows.iter().enumerate() {
         if *version > current {
-            return Err(PlatformError::new(
-                ErrorCode::SchemaTooNew,
-                "SQLite migration history is newer than this binary",
-            ));
+            return Err(SchemaCheckFailure::SchemaTooNew {
+                on_disk: *version,
+                binary_head: current,
+            });
         }
         let expected = runner
             .get_migrations()
             .iter()
             .find(|migration| i64::from(migration.version()) == *version)
-            .ok_or_else(migration_failed)?;
-        if *version != i64::try_from(index + 1).map_err(|_| migration_failed())?
+            .ok_or(SchemaCheckFailure::HistoryMismatch {
+                version: Some(*version),
+                binary_head: current,
+            })?;
+        let expected_index =
+            i64::try_from(index + 1).map_err(|_| SchemaCheckFailure::QueryFailed)?;
+        if *version != expected_index
             || *version != i64::from(expected.version())
             || name != expected.name()
             || checksum.parse::<u64>().ok() != Some(expected.checksum())
             || OffsetDateTime::parse(applied_on, &Rfc3339).is_err()
         {
-            return Err(migration_failed());
+            return Err(SchemaCheckFailure::HistoryMismatch {
+                version: Some(*version),
+                binary_head: current,
+            });
         }
     }
     rows.last()
         .map(|(version, _, _, _)| *version)
-        .ok_or_else(migration_failed)
+        .ok_or(SchemaCheckFailure::EmptyHistory)
 }
 
 fn current_version_from_runner(runner: &Runner) -> Result<i64, PlatformError> {
@@ -291,7 +399,7 @@ fn current_version_from_runner(runner: &Runner) -> Result<i64, PlatformError> {
         .ok_or_else(migration_failed)
 }
 
-fn table_exists(connection: &Connection, table: &str) -> Result<bool, PlatformError> {
+pub(crate) fn table_exists(connection: &Connection, table: &str) -> Result<bool, PlatformError> {
     connection
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
@@ -303,7 +411,7 @@ fn table_exists(connection: &Connection, table: &str) -> Result<bool, PlatformEr
         .map_err(|_| migration_failed())
 }
 
-fn has_application_schema_excluding_history(
+pub(crate) fn has_application_schema_excluding_history(
     connection: &Connection,
 ) -> Result<bool, PlatformError> {
     connection
@@ -343,6 +451,9 @@ mod tests {
         runner.run(&mut connection).unwrap();
 
         assert_eq!(current_version_from_runner(&runner).unwrap(), 2);
-        assert_eq!(verify_history(&connection, &runner, false).unwrap(), 2);
+        assert_eq!(
+            verify_history_detailed(&connection, &runner, false).unwrap(),
+            2
+        );
     }
 }

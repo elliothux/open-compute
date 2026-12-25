@@ -208,7 +208,7 @@ async fn run(
     let skip_reminder = matches!(
         &cli.command,
         Command::UpdateCheck
-            | Command::UpgradePreflight
+            | Command::UpgradePreflight { .. }
             | Command::Upgrade { .. }
             | Command::Uninstall { .. }
     );
@@ -248,8 +248,8 @@ async fn run(
         return Ok(ExitCode::from(ExitClass::Ok.code()));
     }
 
-    if matches!(&cli.command, Command::UpgradePreflight) {
-        return run_upgrade_preflight(&cli, stdout, startup_cwd);
+    if let Command::UpgradePreflight { json } = &cli.command {
+        return run_upgrade_preflight(&cli, *json, stdout, stderr, startup_cwd).await;
     }
 
     if let Some(code) = run_project_command(&cli, stdout, stderr, startup_cwd, deps).await? {
@@ -257,6 +257,7 @@ async fn run(
     }
 
     if let Command::Upgrade {
+        command,
         version,
         dry_run,
         no_restart,
@@ -264,15 +265,83 @@ async fn run(
     } = &cli.command
     {
         let deps = require_operator_deps(deps)?;
+        let scope = if cli.system {
+            ServiceScope::System
+        } else {
+            ServiceScope::User
+        };
+        if let Some(subcommand) = command {
+            match subcommand {
+                UpgradeCommand::Plan { json } => {
+                    crate::release_upgrade::workflow::run_upgrade_plan(
+                        cli.config.as_deref(),
+                        startup_cwd,
+                        &deps.registry,
+                        scope,
+                        *json,
+                        stdout,
+                    )
+                    .await?;
+                }
+                UpgradeCommand::Prepare { staging_dir, json } => {
+                    let prepare_opts = crate::release_upgrade::workflow::PrepareOptions {
+                        config_path: cli.config.clone(),
+                        startup_cwd: startup_cwd.to_owned(),
+                        staging_dir: staging_dir.clone(),
+                        json: *json,
+                        conversion_overrides: std::collections::HashMap::new(),
+                    };
+                    crate::release_upgrade::workflow::run_upgrade_prepare(
+                        &prepare_opts,
+                        &deps.registry,
+                        scope,
+                        deps.manager.as_ref(),
+                        stdout,
+                    )
+                    .await?;
+                }
+                UpgradeCommand::Switch { operation_id, json } => {
+                    if cli.config.is_some() || cli.instance.is_some() {
+                        return Err(PlatformError::new(
+                            ErrorCode::ConfigPathInvalid,
+                            "`ocd upgrade switch` accepts only --operation-id, not --config or --instance",
+                        ));
+                    }
+                    crate::release_upgrade::workflow::run_upgrade_switch(
+                        operation_id,
+                        &deps.registry,
+                        scope,
+                        deps.manager.as_ref(),
+                        &std::collections::HashMap::new(),
+                        *json,
+                        stdout,
+                    )
+                    .await?;
+                }
+                UpgradeCommand::Recover { operation_id, json } => {
+                    if cli.config.is_some() || cli.instance.is_some() {
+                        return Err(PlatformError::new(
+                            ErrorCode::ConfigPathInvalid,
+                            "`ocd upgrade recover` accepts only --operation-id, not --config or --instance",
+                        ));
+                    }
+                    crate::release_upgrade::workflow::run_upgrade_recover(
+                        operation_id,
+                        &deps.registry,
+                        scope,
+                        deps.manager.as_ref(),
+                        *json,
+                        stdout,
+                    )?;
+                }
+            }
+            return Ok(ExitCode::from(ExitClass::Ok.code()));
+        }
         let options = crate::release_upgrade::UpgradeOptions::production(
             version.clone(),
             *dry_run,
             *no_restart,
-            if cli.system {
-                ServiceScope::System
-            } else {
-                ServiceScope::User
-            },
+            scope,
         )?;
         if *restore {
             crate::release_upgrade::run_upgrade_restore(
@@ -495,9 +564,11 @@ async fn run(
     .await
 }
 
-fn run_upgrade_preflight(
+async fn run_upgrade_preflight(
     cli: &Cli,
+    json: bool,
     stdout: &mut impl Write,
+    stderr: &mut impl Write,
     startup_cwd: &Path,
 ) -> Result<ExitCode, PlatformError> {
     let config = cli.config.as_deref().ok_or_else(|| {
@@ -512,11 +583,31 @@ fn run_upgrade_preflight(
             "upgrade preflight does not accept --instance",
         ));
     }
-    let loaded = load_platform_config_from(config, startup_cwd)?;
-    open_compute_storage::PlatformStorage::preflight_upgrade(
-        &loaded.config.data,
-        &open_compute_core::SystemClock,
-    )?;
+    let report = crate::release_upgrade::preflight::preflight_instance_config(
+        config,
+        startup_cwd,
+        open_compute_storage::upgrade_preflight::PreflightLimits::default(),
+    )
+    .await?;
+    if json {
+        let bytes = serde_json::to_vec_pretty(&report).map_err(|_| {
+            PlatformError::new(ErrorCode::Internal, "failed to encode preflight report")
+        })?;
+        stdout.write_all(&bytes).map_err(|_| {
+            PlatformError::new(ErrorCode::Internal, "failed to write upgrade output")
+        })?;
+        writeln!(stdout).map_err(|_| {
+            PlatformError::new(ErrorCode::Internal, "failed to write upgrade output")
+        })?;
+        if let Some(error) = report.to_platform_error() {
+            return Err(error);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(error) = report.to_platform_error() {
+        let _ = report.write_text(stderr);
+        return Err(error);
+    }
     writeln!(stdout, "UPGRADE_PREFLIGHT_OK")
         .map_err(|_| PlatformError::new(ErrorCode::Internal, "failed to write upgrade output"))?;
     Ok(ExitCode::SUCCESS)

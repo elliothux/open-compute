@@ -48,6 +48,7 @@ fn package_and_cli_shape() {
     assert!(matches!(
         parsed.command,
         Command::Upgrade {
+            command: None,
             dry_run: true,
             no_restart: false,
             version: None,
@@ -58,6 +59,7 @@ fn package_and_cli_shape() {
     assert!(matches!(
         parsed.command,
         Command::Upgrade {
+            command: None,
             dry_run: false,
             no_restart: true,
             version: Some(ref version),

@@ -1189,9 +1189,16 @@ async fn upgrade_preflight_requires_one_initialized_explicit_config() {
 
     let missing = parse_from(["ocd", "--no-update-check", "__upgrade_preflight"]).unwrap();
     assert_eq!(
-        run_upgrade_preflight(&missing, &mut Vec::new(), temp.path())
-            .unwrap_err()
-            .code(),
+        run_upgrade_preflight(
+            &missing,
+            false,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            temp.path()
+        )
+        .await
+        .unwrap_err()
+        .code(),
         ErrorCode::ConfigPathInvalid
     );
     let mut conflicting = parse_from([
@@ -1204,9 +1211,16 @@ async fn upgrade_preflight_requires_one_initialized_explicit_config() {
     .unwrap();
     conflicting.instance = Some(TEST_INSTANCE_ID.parse().unwrap());
     assert_eq!(
-        run_upgrade_preflight(&conflicting, &mut Vec::new(), temp.path())
-            .unwrap_err()
-            .code(),
+        run_upgrade_preflight(
+            &conflicting,
+            false,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            temp.path()
+        )
+        .await
+        .unwrap_err()
+        .code(),
         ErrorCode::ConfigPathInvalid
     );
 }

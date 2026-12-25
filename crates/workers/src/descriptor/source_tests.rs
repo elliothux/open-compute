@@ -68,8 +68,11 @@ fn service_props_are_canonical_bounded_and_part_of_identity() {
     );
 }
 
+const SYSTEM_WORKER_MANIFEST: &[u8] =
+    include_bytes!("../../../../packages/runtime/dist/manifest.json");
+
 #[test]
-fn every_version_binds_the_complete_system_source_identity() {
+fn deployment_descriptor_excludes_platform_manifest_and_loader_schema() {
     let bundle = crate::CanonicalBundle::build(
         "index.js",
         vec![crate::ModuleInput {
@@ -80,7 +83,7 @@ fn every_version_binds_the_complete_system_source_identity() {
         crate::BundleLimits::default(),
     )
     .unwrap();
-    let descriptor = WorkerCodeDescriptorV1::new(
+    let descriptor = WorkerCodeDescriptor::new(
         InstanceId::generate(),
         WorkerId::generate(),
         VersionId::generate(),
@@ -98,26 +101,36 @@ fn every_version_binds_the_complete_system_source_identity() {
         Vec::new(),
         CachePolicyDescriptorV1::default(),
         Vec::new(),
-        1,
     )
     .unwrap();
+    assert_eq!(descriptor.schema_version, CURRENT_DESCRIPTOR_SCHEMA_VERSION);
+    let wire = serde_json::to_value(&descriptor).unwrap();
+    let object = wire.as_object().unwrap();
+    assert!(!object.contains_key("systemWorkerSourcesSha256"));
+    assert!(!object.contains_key("loaderSchemaVersion"));
     assert_eq!(
-        descriptor.system_worker_sources_sha256,
-        hex::encode(Sha256::digest(SYSTEM_WORKER_MANIFEST))
-    );
-    let digest = descriptor.sha256().unwrap();
-    let mut changed = descriptor.clone();
-    changed.system_worker_sources_sha256 = "00".repeat(32);
-    assert_ne!(digest, changed.sha256().unwrap());
-    let mut wire = serde_json::to_value(&descriptor).unwrap();
-    assert_eq!(
-        serde_json::from_value::<WorkerCodeDescriptorV1>(wire.clone()).unwrap(),
+        serde_json::from_value::<WorkerCodeDescriptor>(wire.clone()).unwrap(),
         descriptor
     );
-    wire.as_object_mut()
+    let mut with_platform_field = wire.clone();
+    with_platform_field
+        .as_object_mut()
         .unwrap()
-        .remove("systemWorkerSourcesSha256");
-    assert!(serde_json::from_value::<WorkerCodeDescriptorV1>(wire).is_err());
+        .insert("systemWorkerSourcesSha256".into(), json!("00".repeat(32)));
+    assert!(serde_json::from_value::<WorkerCodeDescriptor>(with_platform_field).is_err());
+
+    let digest = descriptor.sha256().unwrap();
+    let legacy_a = LegacyDescriptorSource::from_manifest_bytes(
+        LegacyLoaderFormat::V3SystemManifest,
+        SYSTEM_WORKER_MANIFEST,
+    );
+    let legacy_b =
+        LegacyDescriptorSource::new(LegacyLoaderFormat::V3SystemManifest, "00".repeat(32)).unwrap();
+    assert_ne!(digest, descriptor.legacy_sha256(&legacy_a).unwrap());
+    assert_ne!(
+        descriptor.legacy_sha256(&legacy_a).unwrap(),
+        descriptor.legacy_sha256(&legacy_b).unwrap()
+    );
 }
 
 #[test]
@@ -453,7 +466,7 @@ fn worker_descriptor_rejects_invalid_or_conflicting_environment_authority() {
                  services: Vec<ServiceDescriptor>,
                  cache: CachePolicyDescriptorV1,
                  builtins: Vec<BuiltinBindingDescriptorV1>| {
-        WorkerCodeDescriptorV1::new(
+        WorkerCodeDescriptor::new(
             account,
             worker,
             version,
@@ -471,11 +484,10 @@ fn worker_descriptor_rejects_invalid_or_conflicting_environment_authority() {
             services,
             cache,
             builtins,
-            1,
         )
     };
     assert!(
-        WorkerCodeDescriptorV1::new(
+        WorkerCodeDescriptor::new(
             account,
             worker,
             version,
@@ -493,12 +505,11 @@ fn worker_descriptor_rejects_invalid_or_conflicting_environment_authority() {
             Vec::new(),
             CachePolicyDescriptorV1::default(),
             Vec::new(),
-            1,
         )
         .is_err()
     );
     assert!(
-        WorkerCodeDescriptorV1::new(
+        WorkerCodeDescriptor::new(
             account,
             worker,
             version,
@@ -516,7 +527,6 @@ fn worker_descriptor_rejects_invalid_or_conflicting_environment_authority() {
             Vec::new(),
             CachePolicyDescriptorV1::default(),
             Vec::new(),
-            1,
         )
         .is_err()
     );
@@ -651,7 +661,7 @@ fn target_worker() -> WorkerId {
     WorkerId::generate()
 }
 
-fn container_descriptor(worker: bool) -> WorkerCodeDescriptorV1 {
+fn container_descriptor(worker: bool) -> WorkerCodeDescriptor {
     let bundle = crate::CanonicalBundle::build(
         "index.js",
         vec![crate::ModuleInput {
@@ -673,7 +683,7 @@ fn container_descriptor(worker: bool) -> WorkerCodeDescriptorV1 {
     };
     let routing: AssetRoutingConfigV1 =
         serde_json::from_value(json!({"schemaVersion": 1})).unwrap();
-    WorkerCodeDescriptorV1::new(
+    WorkerCodeDescriptor::new(
         InstanceId::generate(),
         WorkerId::generate(),
         VersionId::generate(),
@@ -691,7 +701,6 @@ fn container_descriptor(worker: bool) -> WorkerCodeDescriptorV1 {
         Vec::new(),
         CachePolicyDescriptorV1::default(),
         Vec::new(),
-        1,
     )
     .unwrap()
 }

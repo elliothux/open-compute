@@ -5,21 +5,23 @@ use crate::bundle::{BundleLimits, CanonicalBundle, ModuleType};
 use crate::descriptor::{
     BindingDescriptorV1, BuiltinBindingDescriptorKindV1, BuiltinBindingDescriptorV1,
     CacheEntrypointPolicyV1, CachePolicyDescriptorV1, QueueProducerBindingDescriptorV1,
-    SecretDescriptor, ServiceDescriptor, WorkerCodeDescriptorV1, ciphertext_sha256,
-    parse_loader_key,
+    SecretDescriptor, ServiceDescriptor, WorkerCodeDescriptor, ciphertext_sha256, parse_loader_key,
 };
 use crate::environment::{MAX_VARIABLES, canonicalize_vars};
 use crate::worker_loader::{RuntimeWorkerLoaderBinding, worker_loader_namespace_key};
 use base64::Engine as _;
 use open_compute_artifacts::{ARTIFACT_KEY_VERSION, ArtifactCache, ArtifactRef, ArtifactStore};
 use open_compute_core::{
-    BindingKind, CanonicalBindingConfig, ErrorCode, PlatformError, SecretString,
+    BindingKind, CanonicalBindingConfig, ErrorCode, PlatformError, RuntimeCompatibilityV1,
+    SecretString,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::durable_objects::DurableObjectRepository;
 use open_compute_storage::runtime_features::BuiltinBindingKind;
-use open_compute_storage::worker_repository::EffectiveResourceLimits;
-use open_compute_storage::worker_repository::{VersionContentKind, VersionState, WorkerRepository};
+use open_compute_storage::worker_repository::{
+    EffectiveResourceLimits, LOADER_SCHEMA_VERSION, VersionContentKind, VersionSnapshot,
+    VersionState, WorkerRepository,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -28,9 +30,93 @@ use zeroize::Zeroize;
 mod containers;
 mod model;
 mod python;
-mod resolution;
+pub(crate) mod resolution;
 
 pub use model::*;
+
+/// Whether this runtime can directly execute a Version stored with `loader_schema_version`.
+///
+/// Checked independently from `worker_code_sha256` so immutable deployment identity stays
+/// decoupled from platform Loader internals.
+#[must_use]
+pub const fn is_loader_schema_compatible(loader_schema_version: u32) -> bool {
+    (loader_schema_version as i64) == LOADER_SCHEMA_VERSION
+}
+
+/// Validate that the current runtime can execute a Version's loader, bundle, and compatibility settings.
+pub fn validate_version_runtime_compatibility(
+    snapshot: &VersionSnapshot,
+    compatibility: Option<&RuntimeCompatibilityV1>,
+) -> Result<(), PlatformError> {
+    if !is_loader_schema_compatible(snapshot.version.loader_schema_version) {
+        return Err(PlatformError::new(
+            ErrorCode::CompatibilityUnsupported,
+            "stored Worker loader schema is not supported by this runtime",
+        ));
+    }
+    if snapshot.version.content_kind == VersionContentKind::Worker
+        && snapshot.version.artifact_schema_version
+            != Some(crate::bundle::WORKER_BUNDLE_SCHEMA_VERSION)
+    {
+        return Err(PlatformError::new(
+            ErrorCode::CompatibilityUnsupported,
+            "stored Worker bundle schema is not supported by this runtime",
+        ));
+    }
+    if let Some(catalog) = compatibility {
+        validate_compatibility_catalog(
+            &snapshot.version.compatibility_date,
+            &snapshot.version.compatibility_flags,
+            catalog,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_compatibility_catalog(
+    compatibility_date: &str,
+    compatibility_flags: &[String],
+    catalog: &RuntimeCompatibilityV1,
+) -> Result<(), PlatformError> {
+    if !catalog.validate() {
+        return Err(PlatformError::new(
+            ErrorCode::CompatibilityUnsupported,
+            "runtime compatibility catalog is invalid",
+        ));
+    }
+    if compatibility_date.len() != 10
+        || compatibility_date.as_bytes()[4] != b'-'
+        || compatibility_date.as_bytes()[7] != b'-'
+        || !compatibility_date
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
+        || compatibility_date > catalog.binary_maximum_date.as_str()
+    {
+        return Err(PlatformError::new(
+            ErrorCode::CompatibilityUnsupported,
+            "stored Worker compatibility date is not supported by this runtime",
+        ));
+    }
+    for flag in compatibility_flags {
+        let Some(feature) = catalog.features.iter().find(|feature| {
+            feature.enable_flag.as_deref() == Some(flag.as_str())
+                || feature.disable_flag.as_deref() == Some(flag.as_str())
+        }) else {
+            return Err(PlatformError::new(
+                ErrorCode::CompatibilityUnsupported,
+                "stored Worker compatibility flag is not supported by this runtime",
+            ));
+        };
+        if feature.experimental && !catalog.experimental_enabled {
+            return Err(PlatformError::new(
+                ErrorCode::CompatibilityUnsupported,
+                "stored Worker requires experimental compatibility flags disabled on this runtime",
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// `RuntimeSource` authority over typed storage and `ArtifactStore`.
 #[derive(Clone)]
@@ -107,6 +193,7 @@ impl RuntimeSource {
             ),
         )?;
         resolution::validate_scope(&snapshot, scope)?;
+        validate_version_runtime_compatibility(&snapshot, None)?;
 
         let observability = if scope == RuntimeScope::Runtime {
             let settings = repo.get_observability_settings(instance_id, worker_id)?;
@@ -158,7 +245,7 @@ impl RuntimeSource {
         let (container_declarations, container_classes) =
             containers::resolve(&self.storage, instance_id, worker_id, version_id)?;
 
-        let descriptor = WorkerCodeDescriptorV1::new(
+        let descriptor = WorkerCodeDescriptor::new(
             instance_id,
             worker_id,
             version_id,
@@ -180,7 +267,6 @@ impl RuntimeSource {
             services.descriptors,
             cache_policy.clone(),
             builtins.descriptors,
-            snapshot.version.loader_schema_version,
         )?
         .with_containers(container_declarations)?;
         let actual_descriptor = descriptor.sha256()?;

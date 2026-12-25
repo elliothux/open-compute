@@ -16,6 +16,7 @@ mod r2;
 pub mod resource_lifecycle;
 pub mod resource_pins;
 pub mod runtime_source;
+pub mod upgrade;
 pub mod vectorize;
 pub mod workflows;
 pub use workflows::{
@@ -41,9 +42,11 @@ pub use bundle::{
 pub use d1::D1ResourceDriver;
 pub use descriptor::{
     AssetDescriptorV1, BindingDescriptorV1, BuiltinBindingDescriptorKindV1,
-    BuiltinBindingDescriptorV1, CacheEntrypointPolicyV1, CachePolicyDescriptorV1,
+    BuiltinBindingDescriptorV1, CURRENT_DESCRIPTOR_SCHEMA_VERSION, CacheEntrypointPolicyV1,
+    CachePolicyDescriptorV1, LegacyDescriptorSource, LegacyLoaderFormat,
     QueueProducerBindingDescriptorV1, SYSTEM_MODULE_PREFIX, SecretDescriptor, ServiceDescriptor,
-    WorkerCodeDescriptorV1, ciphertext_sha256, loader_key, parse_loader_key,
+    WorkerCodeDescriptor, ciphertext_sha256, loader_key, parse_loader_key,
+    system_worker_manifest_sha256,
 };
 pub use durable_objects::DurableObjectResourceDriver;
 pub use environment::{MAX_VARIABLE_BYTES, MAX_VARIABLES, canonicalize_vars, validate_env_name};
@@ -56,6 +59,7 @@ pub use pipeline::{
     VersionImagesInput, VersionModuleBindingInput, VersionRuntimeFeatures, VersionServiceInput,
     VersionVersionMetadataInput,
 };
+pub use python_artifact::{PythonPreparedStatus, assess_python_prepared};
 pub use queue_lifecycle::{
     CreateQueueOutcome, CreateQueueRequest, CreateQueueResult, DeleteQueueResult, QueueController,
 };
@@ -72,6 +76,11 @@ pub use runtime_source::{
     RuntimeBuiltinBinding, RuntimeCachePolicy, RuntimeModule, RuntimeObservabilityIdentity,
     RuntimePayload, RuntimeQueueBinding, RuntimeScheduledTarget, RuntimeScope,
     RuntimeServiceBinding, RuntimeSnapshot, RuntimeSource, RuntimeVersionMetadataBinding,
+    is_loader_schema_compatible, validate_version_runtime_compatibility,
+};
+pub use upgrade::{
+    LegacyConversionError, VerifiedVersionConversion, VersionConversionInput,
+    verify_and_plan_db_version_conversion, verify_and_plan_snapshot_conversion,
 };
 pub use vectorize::{VectorizeIndexSpec, VectorizeResourceDriver};
 mod worker_loader;

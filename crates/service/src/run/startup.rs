@@ -120,9 +120,30 @@ fn initialize(loaded: LoadedConfig, opts: RunInner) -> Result<InitialPlatform, P
 
 async fn open_storage(initial: InitialPlatform) -> Result<StoredPlatform, PlatformError> {
     let storage_started = Instant::now();
+    let expected_workerd = open_compute_runtime::embedded_runtime_lock()
+        .ok()
+        .map(|(lock, _)| lock.expected_version_output);
     let result = tokio::task::spawn_blocking({
         let config = initial.loaded.config.clone();
-        move || storage_bootstrap::bootstrap(&config)
+        move || {
+            // Check existing DO workerd marker before storage_bootstrap runs its single
+            // shared preflight_data_root + migration pass, avoiding a duplicate SQLite backup.
+            if let Some(workerd_version) = expected_workerd.as_deref() {
+                let marker = config.data.path.join("do").join("format.json");
+                if marker.is_file()
+                    && let Ok(bytes) = std::fs::read(&marker)
+                    && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    && let Some(inst) = value.get("instanceId").and_then(serde_json::Value::as_str)
+                {
+                    open_compute_storage::data_dir::inspect_durable_object_storage(
+                        &config.data.path,
+                        inst,
+                        workerd_version,
+                    )?;
+                }
+            }
+            storage_bootstrap::bootstrap(&config)
+        }
     })
     .await;
     let (storage, scheduler_store) = match result {

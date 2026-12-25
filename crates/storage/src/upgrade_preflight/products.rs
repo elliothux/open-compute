@@ -1,0 +1,1013 @@
+//! Product SQLite, scheduler, observability, Durable Objects, and Artifacts preflight checks.
+
+use super::model::{
+    PreflightDatabaseKind, PreflightDatabaseSummary, PreflightFinding, PreflightFindingCategory,
+    PreflightLimits, PreflightObjectInventory,
+};
+use crate::schema_migrations::{self, DatabaseKind, SchemaCheckFailure};
+use open_compute_core::{InstanceId, ResourceId, SnapshotImmutableReferenceV1};
+use rusqlite::backup::StepResult;
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
+use std::path::Path;
+use std::str::FromStr as _;
+use std::time::{Duration, Instant};
+
+const BACKUP_PAGES_PER_STEP: i32 = 256;
+const BACKUP_RETRY_SLEEP: Duration = Duration::from_millis(5);
+const OBSERVABILITY_DATA_FORMAT: &str = "open-compute-observability-v1";
+
+pub(super) struct PreflightBudget {
+    pub(super) limits: PreflightLimits,
+    pub(super) started_at: Instant,
+    pub(super) copied_bytes: u64,
+}
+
+impl PreflightBudget {
+    pub(super) fn new(limits: PreflightLimits) -> Self {
+        Self {
+            limits,
+            started_at: Instant::now(),
+            copied_bytes: 0,
+        }
+    }
+
+    pub(super) fn remaining_total(&self) -> Option<Duration> {
+        self.limits
+            .max_total_duration
+            .checked_sub(self.started_at.elapsed())
+    }
+
+    pub(super) fn database_deadline(&self) -> Option<Instant> {
+        let remaining = self.remaining_total()?;
+        let bound = remaining.min(self.limits.max_database_duration);
+        Some(Instant::now() + bound)
+    }
+
+    pub(super) fn check_free_space(
+        &self,
+        root: &Path,
+        db_kind: PreflightDatabaseKind,
+        stage: &str,
+    ) -> Result<(), Box<PreflightFinding>> {
+        if self.limits.min_free_bytes == 0 {
+            return Ok(());
+        }
+        let Ok((free, _)) = open_compute_host::filesystem_space(root) else {
+            return Ok(());
+        };
+        if free < self.limits.min_free_bytes {
+            return Err(Box::new(PreflightFinding::new(
+                PreflightFindingCategory::DiskSpaceInsufficient,
+                db_kind,
+                stage,
+                "available disk space is below the required preflight safety floor",
+                "free disk space on the data volume before retrying upgrade preflight",
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve_sqlite_bytes(
+        &mut self,
+        path: &Path,
+        db_kind: PreflightDatabaseKind,
+        logical_id: Option<&str>,
+    ) -> Result<u64, Box<PreflightFinding>> {
+        let mut size = std::fs::metadata(path).map_or(0, |m| m.len());
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        if let Ok(wal_meta) = std::fs::metadata(Path::new(&wal)) {
+            size = size.saturating_add(wal_meta.len());
+        }
+        let next_total = self.copied_bytes.saturating_add(size);
+        if size > self.limits.max_sqlite_bytes || next_total > self.limits.max_total_bytes {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::DiskSpaceInsufficient,
+                db_kind,
+                "snapshot",
+                "SQLite database size exceeds the bounded preflight copy budget",
+                "ensure adequate memory/disk headroom or migrate large instances offline",
+            );
+            finding.logical_id = logical_id.map(str::to_owned);
+            return Err(Box::new(finding));
+        }
+        self.copied_bytes = next_total;
+        Ok(size)
+    }
+}
+
+pub(super) enum SnapshotError {
+    Missing,
+    Corrupt,
+    Timeout,
+    Space(Box<PreflightFinding>),
+    Unreadable,
+}
+
+/// Create a bounded, consistent in-memory copy of an existing SQLite file using Online Backup.
+///
+/// The source file is opened read-only and is never modified.
+pub(super) fn snapshot_sqlite_in_memory(
+    path: &Path,
+    busy_timeout_ms: u64,
+    db_kind: PreflightDatabaseKind,
+    logical_id: Option<&str>,
+    budget: &mut PreflightBudget,
+) -> Result<Connection, SnapshotError> {
+    let Some(deadline) = budget.database_deadline() else {
+        return Err(SnapshotError::Timeout);
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Err(SnapshotError::Unreadable),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SnapshotError::Missing);
+        }
+        Err(_) => return Err(SnapshotError::Unreadable),
+    }
+    if crate::fs::validate_owned_file(path).is_err() {
+        return Err(SnapshotError::Unreadable);
+    }
+    budget
+        .reserve_sqlite_bytes(path, db_kind, logical_id)
+        .map_err(SnapshotError::Space)?;
+    let open_path =
+        crate::control_db::canonical_database_path(path).map_err(|_| SnapshotError::Unreadable)?;
+    let source = Connection::open_with_flags(
+        open_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(classify_sqlite_error)?;
+    let _ = source.busy_timeout(Duration::from_millis(busy_timeout_ms.min(5_000)));
+
+    let mut snapshot = Connection::open_in_memory().map_err(|_| SnapshotError::Unreadable)?;
+    {
+        let backup =
+            rusqlite::backup::Backup::new(&source, &mut snapshot).map_err(classify_sqlite_error)?;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(SnapshotError::Timeout);
+            }
+            match backup.step(BACKUP_PAGES_PER_STEP) {
+                Ok(StepResult::Done) => break,
+                Ok(StepResult::More) => {}
+                Ok(StepResult::Busy | StepResult::Locked) => {
+                    std::thread::sleep(BACKUP_RETRY_SLEEP);
+                }
+                Ok(_) => return Err(SnapshotError::Unreadable),
+                Err(err) => return Err(classify_sqlite_error(err)),
+            }
+        }
+    }
+    snapshot
+        .pragma_update(None, "foreign_keys", "ON")
+        .and_then(|()| snapshot.pragma_update(None, "trusted_schema", "OFF"))
+        .map_err(|_| SnapshotError::Unreadable)?;
+    let quick: String = snapshot
+        .pragma_query_value(None, "quick_check", |row| row.get(0))
+        .map_err(classify_sqlite_error)?;
+    if quick != "ok" {
+        return Err(SnapshotError::Corrupt);
+    }
+    Ok(snapshot)
+}
+
+fn classify_sqlite_error(err: rusqlite::Error) -> SnapshotError {
+    match err {
+        rusqlite::Error::SqliteFailure(code, _)
+            if matches!(
+                code.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            ) =>
+        {
+            SnapshotError::Corrupt
+        }
+        rusqlite::Error::SqliteFailure(code, _)
+            if matches!(
+                code.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            SnapshotError::Timeout
+        }
+        _ => SnapshotError::Unreadable,
+    }
+}
+
+pub(super) fn snapshot_error_to_finding(
+    err: SnapshotError,
+    db_kind: PreflightDatabaseKind,
+    logical_id: Option<&str>,
+) -> (String, PreflightFinding) {
+    match err {
+        SnapshotError::Missing => {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::MissingDatabase,
+                db_kind,
+                "snapshot",
+                "expected existing database file is missing",
+                "restore the missing database from a verified backup; do not reinitialize an existing instance",
+            );
+            finding.logical_id = logical_id.map(str::to_owned);
+            ("missing".to_owned(), finding)
+        }
+        SnapshotError::Corrupt => {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::Corruption,
+                db_kind,
+                "snapshot",
+                "database integrity check failed; file is corrupt or unreadable",
+                "keep the original installation untouched and restore from a verified backup",
+            );
+            finding.logical_id = logical_id.map(str::to_owned);
+            ("corrupt".to_owned(), finding)
+        }
+        SnapshotError::Timeout => {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::PreflightTimeout,
+                db_kind,
+                "snapshot",
+                "database preflight exceeded the bounded snapshot deadline",
+                "stop heavy writes or quiesce the instance before retrying upgrade preflight",
+            );
+            finding.logical_id = logical_id.map(str::to_owned);
+            ("timeout".to_owned(), finding)
+        }
+        SnapshotError::Space(finding) => ("blocked".to_owned(), *finding),
+        SnapshotError::Unreadable => {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::Corruption,
+                db_kind,
+                "snapshot",
+                "database file could not be opened safely for read-only preflight",
+                "verify file ownership, permissions, and storage health before retrying",
+            );
+            finding.logical_id = logical_id.map(str::to_owned);
+            ("corrupt".to_owned(), finding)
+        }
+    }
+}
+
+pub(super) fn schema_failure_to_finding(
+    failure: SchemaCheckFailure,
+    db_kind: PreflightDatabaseKind,
+    logical_id: Option<&str>,
+    stage: &str,
+    target_version: i64,
+) -> PreflightFinding {
+    let mut finding = match failure {
+        SchemaCheckFailure::SchemaTooNew {
+            on_disk,
+            binary_head,
+        } => {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::SchemaTooNew,
+                db_kind,
+                stage,
+                "database schema version is newer than this binary",
+                "upgrade to a newer ocd release; downgrading persisted databases is not supported",
+            );
+            finding.current_version = Some(on_disk);
+            finding.target_version = Some(binary_head);
+            finding
+        }
+        SchemaCheckFailure::MissingHistory | SchemaCheckFailure::EmptyHistory => {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::SchemaHistoryMismatch,
+                db_kind,
+                stage,
+                "non-empty database is missing valid Refinery migration history",
+                "retain the original installation and verify backups with the source version; never edit published SQL or history",
+            );
+            finding.target_version = Some(target_version);
+            finding
+        }
+        SchemaCheckFailure::HistoryMismatch {
+            version,
+            binary_head,
+        } => {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::SchemaHistoryMismatch,
+                db_kind,
+                stage,
+                "recorded migration history does not match published migrations",
+                "retain the original installation and verify backups with the source version; never edit published SQL or history",
+            );
+            finding.current_version = version;
+            finding.target_version = Some(binary_head);
+            finding
+        }
+        SchemaCheckFailure::SchemaDrift { version } => {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::SchemaHistoryMismatch,
+                db_kind,
+                stage,
+                "database schema DDL does not match its recorded migration version",
+                "retain the original installation and verify backups with the source version; never edit published SQL or history",
+            );
+            finding.current_version = Some(version);
+            finding.target_version = Some(target_version);
+            finding
+        }
+        SchemaCheckFailure::QueryFailed => {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::Corruption,
+                db_kind,
+                stage,
+                "database schema metadata could not be queried",
+                "retain the original installation and restore from a verified backup",
+            );
+            finding.target_version = Some(target_version);
+            finding
+        }
+    };
+    finding.logical_id = logical_id.map(str::to_owned);
+    finding
+}
+
+/// Simulate Refinery history check, pending migrations, and post-migration `quick_check` on one copy.
+pub(super) fn simulate_non_control_sqlite(
+    snapshot: &mut Connection,
+    db_kind: PreflightDatabaseKind,
+    refinery_kind: DatabaseKind,
+    logical_id: &str,
+) -> Result<(i64, i64), (Option<i64>, Box<PreflightFinding>)> {
+    let target = schema_migrations::current_version(refinery_kind);
+    let applied = match schema_migrations::inspect_history_detailed(snapshot, refinery_kind, false)
+    {
+        Ok(version) => version,
+        Err(err) => {
+            let current = match err {
+                SchemaCheckFailure::SchemaTooNew { on_disk, .. } => Some(on_disk),
+                SchemaCheckFailure::HistoryMismatch { version, .. } => version,
+                _ => None,
+            };
+            return Err((
+                current,
+                Box::new(schema_failure_to_finding(
+                    err,
+                    db_kind,
+                    Some(logical_id),
+                    "history_verify",
+                    target,
+                )),
+            ));
+        }
+    };
+    if let Err(err) =
+        schema_migrations::verify_schema_matches_version_detailed(snapshot, refinery_kind, applied)
+    {
+        return Err((
+            Some(applied),
+            Box::new(schema_failure_to_finding(
+                err,
+                db_kind,
+                Some(logical_id),
+                "prefix_schema_verify",
+                target,
+            )),
+        ));
+    }
+    for next in schema_migrations::pending_versions(refinery_kind, applied) {
+        if schema_migrations::apply_to_version(snapshot, refinery_kind, next).is_err() {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::SchemaHistoryMismatch,
+                db_kind,
+                "migration_apply",
+                "pending database migration failed during snapshot simulation",
+                "retain the original installation and inspect the reported database before upgrading",
+            );
+            finding.logical_id = Some(logical_id.to_owned());
+            finding.current_version = Some(applied);
+            finding.target_version = Some(target);
+            finding.rejecting_migration = Some(next);
+            return Err((Some(applied), Box::new(finding)));
+        }
+    }
+    if applied < target
+        && let Err(err) = schema_migrations::verify_schema_matches_version_detailed(
+            snapshot,
+            refinery_kind,
+            target,
+        )
+    {
+        return Err((
+            Some(applied),
+            Box::new(schema_failure_to_finding(
+                err,
+                db_kind,
+                Some(logical_id),
+                "head_schema_verify",
+                target,
+            )),
+        ));
+    }
+    let quick = snapshot
+        .pragma_query_value(None, "quick_check", |row| row.get::<_, String>(0))
+        .unwrap_or_default();
+    if quick != "ok" {
+        let mut finding = PreflightFinding::new(
+            PreflightFindingCategory::Corruption,
+            db_kind,
+            "post_migration_check",
+            "database quick_check failed after simulated migration",
+            "retain the original installation and restore from a verified backup",
+        );
+        finding.logical_id = Some(logical_id.to_owned());
+        finding.current_version = Some(applied);
+        finding.target_version = Some(target);
+        return Err((Some(applied), Box::new(finding)));
+    }
+    Ok((applied, target))
+}
+
+/// Check legacy `scheduler.sqlite` if present and not yet imported into `control.sqlite`.
+pub(super) fn check_legacy_scheduler(
+    root: &Path,
+    control_snapshot: &Connection,
+    instance_id: Option<InstanceId>,
+    busy_timeout_ms: u64,
+    budget: &mut PreflightBudget,
+    databases: &mut Vec<PreflightDatabaseSummary>,
+    findings: &mut Vec<PreflightFinding>,
+) {
+    let path = root.join("scheduler.sqlite");
+    if std::fs::symlink_metadata(&path).is_err() {
+        return;
+    }
+    let already_imported = control_snapshot
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM platform_meta WHERE key='scheduler_import_v3')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if already_imported {
+        return;
+    }
+    let target = schema_migrations::current_version(DatabaseKind::Scheduler);
+    let mut snapshot = match snapshot_sqlite_in_memory(
+        &path,
+        busy_timeout_ms,
+        PreflightDatabaseKind::Scheduler,
+        Some("scheduler"),
+        budget,
+    ) {
+        Ok(conn) => conn,
+        Err(err) => {
+            let (status, finding) =
+                snapshot_error_to_finding(err, PreflightDatabaseKind::Scheduler, Some("scheduler"));
+            databases.push(PreflightDatabaseSummary {
+                kind: PreflightDatabaseKind::Scheduler,
+                logical_id: "scheduler".to_owned(),
+                current_version: None,
+                target_version: Some(target),
+                status,
+            });
+            findings.push(finding);
+            return;
+        }
+    };
+    match simulate_non_control_sqlite(
+        &mut snapshot,
+        PreflightDatabaseKind::Scheduler,
+        DatabaseKind::Scheduler,
+        "scheduler",
+    ) {
+        Ok((applied, target)) => {
+            if let Some(expected) = instance_id {
+                let owner: Option<String> = snapshot
+                    .query_row(
+                        "SELECT instance_id FROM scheduler_identity WHERE singleton=1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .unwrap_or(None);
+                if owner
+                    .as_deref()
+                    .is_some_and(|stored| stored != expected.as_str())
+                {
+                    let mut finding = PreflightFinding::new(
+                        PreflightFindingCategory::ProductIdentityMismatch,
+                        PreflightDatabaseKind::Scheduler,
+                        "identity_verify",
+                        "legacy scheduler database belongs to a different instance",
+                        "verify the data directory layout before retrying upgrade",
+                    );
+                    finding.logical_id = Some("scheduler".to_owned());
+                    finding.current_version = Some(applied);
+                    finding.target_version = Some(target);
+                    findings.push(finding);
+                    databases.push(PreflightDatabaseSummary {
+                        kind: PreflightDatabaseKind::Scheduler,
+                        logical_id: "scheduler".to_owned(),
+                        current_version: Some(applied),
+                        target_version: Some(target),
+                        status: "rejected".to_owned(),
+                    });
+                    return;
+                }
+            }
+            databases.push(PreflightDatabaseSummary {
+                kind: PreflightDatabaseKind::Scheduler,
+                logical_id: "scheduler".to_owned(),
+                current_version: Some(applied),
+                target_version: Some(target),
+                status: if applied < target {
+                    "pending_migration".to_owned()
+                } else {
+                    "ok".to_owned()
+                },
+            });
+        }
+        Err((current, finding)) => {
+            databases.push(PreflightDatabaseSummary {
+                kind: PreflightDatabaseKind::Scheduler,
+                logical_id: "scheduler".to_owned(),
+                current_version: current,
+                target_version: Some(target),
+                status: "rejected".to_owned(),
+            });
+            findings.push(*finding);
+        }
+    }
+}
+
+/// Check `observability.sqlite` when present on disk.
+pub(super) fn check_observability(
+    root: &Path,
+    instance_id: Option<InstanceId>,
+    busy_timeout_ms: u64,
+    budget: &mut PreflightBudget,
+    databases: &mut Vec<PreflightDatabaseSummary>,
+    findings: &mut Vec<PreflightFinding>,
+) {
+    let path = root.join("observability.sqlite");
+    if std::fs::symlink_metadata(&path).is_err() {
+        return;
+    }
+    let target = schema_migrations::current_version(DatabaseKind::Observability);
+    let mut snapshot = match snapshot_sqlite_in_memory(
+        &path,
+        busy_timeout_ms,
+        PreflightDatabaseKind::Observability,
+        Some("observability"),
+        budget,
+    ) {
+        Ok(conn) => conn,
+        Err(err) => {
+            let (status, finding) = snapshot_error_to_finding(
+                err,
+                PreflightDatabaseKind::Observability,
+                Some("observability"),
+            );
+            databases.push(PreflightDatabaseSummary {
+                kind: PreflightDatabaseKind::Observability,
+                logical_id: "observability".to_owned(),
+                current_version: None,
+                target_version: Some(target),
+                status,
+            });
+            findings.push(finding);
+            return;
+        }
+    };
+    match simulate_non_control_sqlite(
+        &mut snapshot,
+        PreflightDatabaseKind::Observability,
+        DatabaseKind::Observability,
+        "observability",
+    ) {
+        Ok((applied, target)) => {
+            let format: Option<String> = snapshot
+                .query_row(
+                    "SELECT value FROM observability_meta WHERE key='data_format'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap_or(None);
+            let owner: Option<String> = snapshot
+                .query_row(
+                    "SELECT instance_id FROM observability_identity WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap_or(None);
+            let format_ok = format.as_deref() == Some(OBSERVABILITY_DATA_FORMAT);
+            let owner_ok = match (owner.as_deref(), instance_id) {
+                (Some(stored), Some(expected)) => stored == expected.as_str(),
+                _ => true,
+            };
+            if !format_ok || !owner_ok {
+                let mut finding = PreflightFinding::new(
+                    PreflightFindingCategory::ProductIdentityMismatch,
+                    PreflightDatabaseKind::Observability,
+                    "identity_verify",
+                    "observability database format or instance identity is invalid",
+                    "retain the original installation and restore or inspect observability storage",
+                );
+                finding.logical_id = Some("observability".to_owned());
+                finding.current_version = Some(applied);
+                finding.target_version = Some(target);
+                findings.push(finding);
+                databases.push(PreflightDatabaseSummary {
+                    kind: PreflightDatabaseKind::Observability,
+                    logical_id: "observability".to_owned(),
+                    current_version: Some(applied),
+                    target_version: Some(target),
+                    status: "rejected".to_owned(),
+                });
+                return;
+            }
+            databases.push(PreflightDatabaseSummary {
+                kind: PreflightDatabaseKind::Observability,
+                logical_id: "observability".to_owned(),
+                current_version: Some(applied),
+                target_version: Some(target),
+                status: if applied < target {
+                    "pending_migration".to_owned()
+                } else {
+                    "ok".to_owned()
+                },
+            });
+        }
+        Err((current, finding)) => {
+            databases.push(PreflightDatabaseSummary {
+                kind: PreflightDatabaseKind::Observability,
+                logical_id: "observability".to_owned(),
+                current_version: current,
+                target_version: Some(target),
+                status: "rejected".to_owned(),
+            });
+            findings.push(*finding);
+        }
+    }
+}
+
+/// Enumerate and verify every ready KV, D1, Vectorize, and AI Search SQLite file cataloged in control.
+pub(super) fn check_product_databases(
+    root: &Path,
+    control_snapshot: &Connection,
+    instance_id: Option<InstanceId>,
+    busy_timeout_ms: u64,
+    budget: &mut PreflightBudget,
+    databases: &mut Vec<PreflightDatabaseSummary>,
+    findings: &mut Vec<PreflightFinding>,
+    inventory: &mut PreflightObjectInventory,
+) {
+    let Some(instance) = instance_id else {
+        return;
+    };
+    if !schema_migrations::table_exists(control_snapshot, "resources").unwrap_or(false) {
+        return;
+    }
+    let rows = query_ready_product_resources(control_snapshot);
+    for (kind, resource_id) in rows {
+        let (product_dir, db_kind, refinery_kind) = match kind.as_str() {
+            "kv_namespace" => ("kv", PreflightDatabaseKind::Kv, DatabaseKind::Kv),
+            "d1_database" => ("d1", PreflightDatabaseKind::D1, DatabaseKind::D1),
+            "vectorize_index" => (
+                "vectorize",
+                PreflightDatabaseKind::Vectorize,
+                DatabaseKind::Vectorize,
+            ),
+            "ai_search_instance" => (
+                "ai-search",
+                PreflightDatabaseKind::AiSearch,
+                DatabaseKind::AiSearch,
+            ),
+            _ => continue,
+        };
+        let target = schema_migrations::current_version(refinery_kind);
+        let db_path = root
+            .join(product_dir)
+            .join(instance.to_string())
+            .join(resource_id.to_string())
+            .join("data.sqlite");
+        if crate::fs::validate_contained(root, &db_path).is_err() {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::MissingDatabase,
+                db_kind,
+                "product_verify",
+                "cataloged product database path escaped the data root",
+                "verify data directory layout before retrying upgrade",
+            );
+            finding.logical_id = Some(resource_id.to_string());
+            finding.affected_resources = 1;
+            findings.push(finding);
+            continue;
+        }
+        let mut snapshot = match snapshot_sqlite_in_memory(
+            &db_path,
+            busy_timeout_ms,
+            db_kind,
+            Some(&resource_id.to_string()),
+            budget,
+        ) {
+            Ok(conn) => conn,
+            Err(err) => {
+                let (status, mut finding) =
+                    snapshot_error_to_finding(err, db_kind, Some(&resource_id.to_string()));
+                finding.affected_resources = 1;
+                databases.push(PreflightDatabaseSummary {
+                    kind: db_kind,
+                    logical_id: resource_id.to_string(),
+                    current_version: None,
+                    target_version: Some(target),
+                    status,
+                });
+                findings.push(finding);
+                continue;
+            }
+        };
+        if let Err(finding) = verify_product_identity(&snapshot, db_kind, instance, resource_id) {
+            databases.push(PreflightDatabaseSummary {
+                kind: db_kind,
+                logical_id: resource_id.to_string(),
+                current_version: None,
+                target_version: Some(target),
+                status: "rejected".to_owned(),
+            });
+            findings.push(*finding);
+            continue;
+        }
+        match simulate_non_control_sqlite(
+            &mut snapshot,
+            db_kind,
+            refinery_kind,
+            &resource_id.to_string(),
+        ) {
+            Ok((applied, target)) => {
+                if db_kind == PreflightDatabaseKind::AiSearch {
+                    collect_ai_search_refs(&snapshot, &mut inventory.immutable_references);
+                }
+                databases.push(PreflightDatabaseSummary {
+                    kind: db_kind,
+                    logical_id: resource_id.to_string(),
+                    current_version: Some(applied),
+                    target_version: Some(target),
+                    status: if applied < target {
+                        "pending_migration".to_owned()
+                    } else {
+                        "ok".to_owned()
+                    },
+                });
+            }
+            Err((current, mut finding)) => {
+                finding.affected_resources = 1;
+                databases.push(PreflightDatabaseSummary {
+                    kind: db_kind,
+                    logical_id: resource_id.to_string(),
+                    current_version: current,
+                    target_version: Some(target),
+                    status: "rejected".to_owned(),
+                });
+                findings.push(*finding);
+            }
+        }
+    }
+}
+
+fn query_ready_product_resources(control_snapshot: &Connection) -> Vec<(String, ResourceId)> {
+    let Ok(mut stmt) = control_snapshot.prepare(
+        "SELECT kind, id FROM resources
+         WHERE state = 'ready'
+           AND kind IN ('kv_namespace', 'd1_database', 'vectorize_index', 'ai_search_instance')
+         ORDER BY kind, id",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        if let Ok(id) = ResourceId::from_str(&row.1) {
+            out.push((row.0, id));
+        }
+    }
+    out
+}
+
+fn verify_product_identity(
+    connection: &Connection,
+    kind: PreflightDatabaseKind,
+    instance: InstanceId,
+    resource: ResourceId,
+) -> Result<(), Box<PreflightFinding>> {
+    let ok = match kind {
+        PreflightDatabaseKind::Kv | PreflightDatabaseKind::D1 => {
+            let table = if kind == PreflightDatabaseKind::Kv {
+                "kv_meta"
+            } else {
+                "__open_compute_meta"
+            };
+            let inst_ok = connection
+                .query_row(
+                    &format!("SELECT value FROM {table} WHERE key='instance_id'"),
+                    [],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .is_ok_and(|value| value == instance.to_string().as_bytes());
+            let res_ok = connection
+                .query_row(
+                    &format!("SELECT value FROM {table} WHERE key='resource_id'"),
+                    [],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .is_ok_and(|value| value == resource.to_string().as_bytes());
+            inst_ok && res_ok
+        }
+        PreflightDatabaseKind::Vectorize | PreflightDatabaseKind::AiSearch => {
+            let table = if kind == PreflightDatabaseKind::Vectorize {
+                "index_meta"
+            } else {
+                "instance_meta"
+            };
+            connection
+                .query_row(
+                    &format!("SELECT resource_id FROM {table} WHERE singleton=1"),
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .is_ok_and(|value| value == resource.to_string())
+        }
+        _ => true,
+    };
+    if ok {
+        Ok(())
+    } else {
+        let mut finding = PreflightFinding::new(
+            PreflightFindingCategory::ProductIdentityMismatch,
+            kind,
+            "identity_verify",
+            "product database internal identity does not match the control catalog",
+            "retain the original installation and restore from a verified backup",
+        );
+        finding.logical_id = Some(resource.to_string());
+        finding.affected_resources = 1;
+        Err(Box::new(finding))
+    }
+}
+
+fn collect_ai_search_refs(
+    snapshot: &Connection,
+    references: &mut Vec<SnapshotImmutableReferenceV1>,
+) {
+    if !schema_migrations::table_exists(snapshot, "source_objects").unwrap_or(false) {
+        return;
+    }
+    let Ok(mut stmt) = snapshot.prepare(
+        "SELECT object_key, object_sha256, object_size FROM source_objects ORDER BY object_key",
+    ) else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    }) else {
+        return;
+    };
+    for row in rows.flatten() {
+        let (object_key, sha, size) = row;
+        if sha.len() == 32
+            && let Ok(size) = u64::try_from(size)
+        {
+            references.push(SnapshotImmutableReferenceV1 {
+                role: "ai_search_object".to_owned(),
+                object_key,
+                sha256: hex::encode(sha),
+                size,
+            });
+        }
+    }
+}
+
+/// Check Durable Object local storage format (`do/format.json` and `do/workerd`).
+pub(super) fn check_durable_objects(
+    root: &Path,
+    instance_id: Option<InstanceId>,
+    expected_workerd_version: Option<&str>,
+    findings: &mut Vec<PreflightFinding>,
+) {
+    let do_root = root.join("do");
+    if std::fs::symlink_metadata(&do_root).is_err() {
+        return;
+    }
+    let Some(instance) = instance_id else {
+        return;
+    };
+    let marker_path = do_root.join("format.json");
+    let workerd_dir = do_root.join("workerd");
+    if let Some(workerd_version) = expected_workerd_version {
+        if crate::data_dir::inspect_durable_object_storage(
+            root,
+            &instance.to_string(),
+            workerd_version,
+        )
+        .is_err()
+        {
+            findings.push(PreflightFinding::new(
+                PreflightFindingCategory::DurableObjectFormatMismatch,
+                PreflightDatabaseKind::DurableObjects,
+                "do_verify",
+                "Durable Object local storage format marker or directory is invalid or incompatible with this workerd release",
+                "verify Durable Object storage ownership and format.json before upgrading",
+            ));
+        }
+        return;
+    }
+    // Without an expected workerd version (storage-only check), verify structure & instance binding.
+    let valid = crate::fs::validate_owned_dir(&do_root).is_ok()
+        && crate::fs::validate_owned_dir(&workerd_dir).is_ok()
+        && crate::fs::validate_owned_file(&marker_path).is_ok()
+        && std::fs::read(&marker_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|value| {
+                value
+                    .get("schemaVersion")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(
+                        crate::data_dir::DURABLE_OBJECT_DATA_FORMAT_VERSION,
+                    ))
+                    && value.get("instanceId").and_then(serde_json::Value::as_str)
+                        == Some(instance.as_str())
+                    && value.get("uniqueKey").and_then(serde_json::Value::as_str)
+                        == Some(crate::data_dir::DURABLE_OBJECT_UNIQUE_KEY)
+            });
+    if !valid {
+        findings.push(PreflightFinding::new(
+            PreflightFindingCategory::DurableObjectFormatMismatch,
+            PreflightDatabaseKind::DurableObjects,
+            "do_verify",
+            "Durable Object local storage format marker or directory is invalid",
+            "verify Durable Object storage ownership and format.json before upgrading",
+        ));
+    }
+}
+
+/// Check cataloged Cloudflare Artifacts bare Git repositories under `artifacts/git/`.
+pub(super) fn check_artifact_repositories(
+    root: &Path,
+    control_snapshot: &Connection,
+    findings: &mut Vec<PreflightFinding>,
+) {
+    if !schema_migrations::table_exists(control_snapshot, "artifact_repositories").unwrap_or(false)
+    {
+        return;
+    }
+    let Ok(mut stmt) = control_snapshot
+        .prepare("SELECT id FROM artifact_repositories WHERE state = 'ready' ORDER BY id")
+    else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+        return;
+    };
+    let git_root = root.join("artifacts").join("git");
+    for repo_id in rows.flatten() {
+        let repo_dir = git_root.join(format!("{repo_id}.git"));
+        if !repo_dir.exists() {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::ArtifactRepositoryMissing,
+                PreflightDatabaseKind::Artifacts,
+                "artifacts_verify",
+                "cataloged Cloudflare Artifacts Git repository directory is missing",
+                "restore the missing Artifacts repository from backup before upgrading",
+            );
+            finding.logical_id = Some(repo_id);
+            finding.affected_resources = 1;
+            findings.push(finding);
+            continue;
+        }
+        let structure_ok = crate::fs::validate_contained(root, &repo_dir).is_ok()
+            && crate::fs::validate_owned_dir(&repo_dir).is_ok()
+            && ["HEAD", "config", "description"]
+                .iter()
+                .all(|file| crate::fs::validate_owned_file(&repo_dir.join(file)).is_ok())
+            && ["objects", "refs"]
+                .iter()
+                .all(|dir| crate::fs::validate_owned_dir(&repo_dir.join(dir)).is_ok());
+        if !structure_ok {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::ArtifactRepositoryCorrupt,
+                PreflightDatabaseKind::Artifacts,
+                "artifacts_verify",
+                "cataloged Cloudflare Artifacts Git repository metadata is incomplete or corrupt",
+                "retain the original installation and restore the repository from a verified backup",
+            );
+            finding.logical_id = Some(repo_id);
+            finding.affected_resources = 1;
+            findings.push(finding);
+        }
+    }
+}

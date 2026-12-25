@@ -130,6 +130,11 @@ pub(crate) fn load_assets(
             })?
             .to_string_lossy()
             .replace('\\', "/");
+        // manifest.json records build-time inputs (such as bun.lock) for build verification
+        // and is never loaded by workerd or hashed into runtime asset / cache identity.
+        if rel == "dist/manifest.json" {
+            continue;
+        }
         let bytes = read_regular_file(&path)?;
         total = total.saturating_add(bytes.len() as u64);
         if total > MAX_ASSETS_TOTAL_BYTES {
@@ -578,5 +583,44 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    #[test]
+    fn runtime_assets_digest_ignores_build_manifest_inputs_and_tracks_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("config.capnp"), b"const a :Text = \"v1\";\n").unwrap();
+        std::fs::create_dir(root.join("dist")).unwrap();
+        std::fs::write(
+            root.join("dist/worker.js"),
+            b"export default { fetch() { return new Response('ok'); } };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("dist/manifest.json"),
+            br#"{"schemaVersion":1,"inputs":{"bun.lock":"aaaa"},"sources":{"worker.js":"1111"}}"#,
+        )
+        .unwrap();
+        let initial = runtime_assets_sha256(root).unwrap();
+
+        // Changing only bun.lock in manifest.json leaves runtime asset identity unchanged.
+        std::fs::write(
+            root.join("dist/manifest.json"),
+            br#"{"schemaVersion":1,"inputs":{"bun.lock":"bbbb"},"sources":{"worker.js":"1111"}}"#,
+        )
+        .unwrap();
+        assert_eq!(runtime_assets_sha256(root).unwrap(), initial);
+
+        // Removing manifest.json produces the same runtime asset identity.
+        std::fs::remove_file(root.join("dist/manifest.json")).unwrap();
+        assert_eq!(runtime_assets_sha256(root).unwrap(), initial);
+
+        // Changing an actual runtime JS output invalidates the digest.
+        std::fs::write(
+            root.join("dist/worker.js"),
+            b"export default { fetch() { return new Response('v2'); } };\n",
+        )
+        .unwrap();
+        assert_ne!(runtime_assets_sha256(root).unwrap(), initial);
     }
 }

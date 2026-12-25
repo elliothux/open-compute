@@ -45,6 +45,8 @@ pub mod schema_inspection;
 mod schema_migrations;
 pub mod services;
 pub mod snapshot_staging;
+pub mod upgrade_migrate;
+pub mod upgrade_preflight;
 pub mod vectorize;
 pub mod worker_repository;
 pub mod workflows;
@@ -55,6 +57,7 @@ use crate::disk_admission::DiskAdmission;
 use crate::identity::StableIdentity;
 #[cfg(any(test, feature = "test-support"))]
 use crate::migrations::MigrationFault;
+use crate::upgrade_preflight::{PreflightLimits, UpgradePreflightReport};
 use open_compute_core::clock::Clock;
 use open_compute_core::config::DataConfig;
 use open_compute_core::{
@@ -75,14 +78,21 @@ pub struct PlatformStorage {
 }
 
 impl PlatformStorage {
-    /// Verify an existing data layout and run pending control migrations on an in-memory snapshot.
-    pub fn preflight_upgrade(config: &DataConfig, clock: &dyn Clock) -> Result<(), PlatformError> {
-        fs::validate_root(&config.path)?;
-        ControlDb::preflight_migrations(
-            &config.path.join("control.sqlite"),
-            config.sqlite_busy_timeout_ms,
-            clock,
-        )
+    /// Verify an existing data layout and run pending migrations on consistent read-only snapshots.
+    pub fn preflight_upgrade(config: &DataConfig, _clock: &dyn Clock) -> Result<(), PlatformError> {
+        let report = Self::preflight_upgrade_report(config, PreflightLimits::default())?;
+        if let Some(error) = report.to_platform_error() {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Produce a structured, sanitized compatibility report for an existing data root.
+    pub fn preflight_upgrade_report(
+        config: &DataConfig,
+        limits: PreflightLimits,
+    ) -> Result<UpgradePreflightReport, PlatformError> {
+        upgrade_preflight::preflight_data_root(config, limits)
     }
 
     /// Acquire the data-dir lock, resolve the master key, then open/migrate the DB and identity.
@@ -100,6 +110,30 @@ impl PlatformStorage {
         hardening: &HardeningConfig,
         clock: &dyn Clock,
     ) -> Result<Self, PlatformError> {
+        Self::bootstrap_with_hardening_and_workerd(config, hardening, clock, None)
+    }
+
+    /// Bootstrap with hardening and an optional expected workerd version for DO preflight.
+    pub fn bootstrap_with_hardening_and_workerd(
+        config: &DataConfig,
+        hardening: &HardeningConfig,
+        clock: &dyn Clock,
+        expected_workerd_version: Option<String>,
+    ) -> Result<Self, PlatformError> {
+        // Direct-start protection: validate an existing data root on read-only snapshots
+        // before mutating control or product databases. Empty roots keep the fresh init path.
+        let preflight = upgrade_preflight::preflight_data_root(
+            config,
+            PreflightLimits {
+                require_initialized: false,
+                min_free_bytes: 0,
+                expected_workerd_version,
+                ..PreflightLimits::default()
+            },
+        )?;
+        if let Some(error) = preflight.to_platform_error() {
+            return Err(error);
+        }
         let data_dir = DataDir::acquire(config)?;
         let key = master_key::resolve(config)?;
         let db_path = data_dir.ensure_control_db()?;

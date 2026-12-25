@@ -33,6 +33,10 @@ async fn materialization_extracts_once_and_reuses_package() {
     );
     assert!(inspect_embedded_runtime(dir.path()).unwrap());
     assert!(open_materialized_runtime(dir.path()).is_ok());
+    assert_eq!(
+        crate::runtime_assets_sha256(&package.assets_dir()).unwrap(),
+        embedded_runtime_assets_sha256()
+    );
     let runtime = package
         .verify(
             Duration::from_secs(20),

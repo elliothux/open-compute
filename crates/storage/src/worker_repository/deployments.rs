@@ -134,7 +134,89 @@ impl<'a> WorkerRepository<'a> {
             })
         })
     }
+}
 
+/// Read an immutable retained version snapshot from a historical (V13..V28) read-only connection.
+///
+/// Tolerates tables added after V13 (such as `version_python_prepared`) being absent on older schemas.
+pub(crate) fn version_snapshot_historical_conn(
+    conn: &rusqlite::Connection,
+    instance_id: InstanceId,
+    worker_id: WorkerId,
+    version_id: VersionId,
+) -> Result<VersionSnapshot, PlatformError> {
+    let worker = conn
+        .query_row(
+            "SELECT id, (SELECT instance_id FROM instance_identity), name,
+                (SELECT version_id FROM worker_deployments WHERE id=workers.active_deployment_id),
+                do_storage_id, route_generation, created_at_ms, updated_at_ms, deleted_at_ms,
+                ownership, active_deployment_id
+             FROM workers WHERE id = ?1 AND (SELECT instance_id FROM instance_identity) = ?2",
+            params![worker_id, instance_id],
+            map_worker,
+        )
+        .optional()
+        .map_err(|_| db_error())?
+        .ok_or_else(worker_not_found)?;
+    if worker.deleted_at_ms.is_some() {
+        return Err(PlatformError::new(
+            ErrorCode::WorkerDeleted,
+            "Worker is tombstoned",
+        ));
+    }
+    let version = conn
+        .query_row(
+            "SELECT id, worker_id, version_number, content_kind, state, artifact_sha256,
+                artifact_size, artifact_schema_version, main_module,
+                worker_code_sha256, loader_schema_version, created_at_ms,
+                ready_at_ms, rejected_at_ms, rejection_code, deleted_at_ms,
+                compatibility_date, compatibility_flags_json,
+                resource_limits_json
+             FROM worker_versions WHERE id = ?1 AND worker_id = ?2",
+            params![version_id, worker_id],
+            map_version,
+        )
+        .optional()
+        .map_err(|_| db_error())?
+        .ok_or_else(version_not_found)?;
+    if !matches!(
+        version.state,
+        VersionState::Staging | VersionState::Validating | VersionState::Ready
+    ) {
+        return Err(PlatformError::new(
+            ErrorCode::VersionNotReady,
+            "version is not available for conversion",
+        ));
+    }
+    let vars = read_vars(conn, version_id)?;
+    let secrets = read_secrets(conn, version_id)?;
+    let python_prepared =
+        if crate::schema_migrations::table_exists(conn, "version_python_prepared")? {
+            python_prepared::read_python_prepared_conn(conn, version_id)?
+        } else {
+            None
+        };
+    let bindings = crate::bindings::read_version_bindings_conn(conn, version_id)?;
+    let queue_bindings = crate::queues::read_version_bindings_conn(conn, version_id)?;
+    Ok(VersionSnapshot {
+        instance_id,
+        worker,
+        assets: crate::assets::read_assets_conn(conn, version_id)?,
+        version,
+        python_prepared,
+        annotations: read_version_annotations(conn, version_id)?,
+        vars,
+        secrets,
+        bindings,
+        queue_bindings,
+        workflow_bindings: crate::workflows::bindings::read_workflow_bindings(conn, version_id)?,
+        services: crate::services::read_version_services_conn(conn, version_id)?,
+        cache_policies: crate::runtime_features::read_cache_policies_conn(conn, version_id)?,
+        builtin_bindings: crate::runtime_features::read_builtin_bindings_conn(conn, version_id)?,
+    })
+}
+
+impl WorkerRepository<'_> {
     /// List all versions, newest first.
     pub fn list_versions(
         &self,

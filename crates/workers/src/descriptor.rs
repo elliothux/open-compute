@@ -15,8 +15,8 @@ use std::str::FromStr;
 
 /// Namespace reserved for platform-owned internal extension modules.
 pub const SYSTEM_MODULE_PREFIX: &str = "cloudflare-internal:";
-const SYSTEM_WORKER_MANIFEST: &[u8] =
-    include_bytes!("../../../packages/runtime/dist/manifest.json");
+/// Canonical schema version for decoupled `WorkerCodeDescriptor` digests.
+pub const CURRENT_DESCRIPTOR_SCHEMA_VERSION: u32 = 2;
 
 /// Immutable asset identity and routing included in the version descriptor.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -34,8 +34,10 @@ pub struct AssetDescriptorV1 {
 mod source_tests;
 
 mod containers;
+mod legacy;
 mod secrets;
 
+pub use legacy::{LegacyDescriptorSource, LegacyLoaderFormat, system_worker_manifest_sha256};
 pub use secrets::ciphertext_sha256;
 
 /// Secret identity included without plaintext.
@@ -470,11 +472,15 @@ impl QueueProducerBindingDescriptorV1 {
     }
 }
 
-/// Canonical hash input for every runtime-effective version field.
+/// Canonical hash input for every immutable deployment content and configuration field.
+///
+/// Platform build manifests (`bun.lock`, build scripts, generated system Workers) and
+/// Loader format versions are intentionally excluded so platform upgrades do not
+/// invalidate already-deployed Workers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WorkerCodeDescriptorV1 {
-    /// Descriptor schema.
+pub struct WorkerCodeDescriptor {
+    /// Descriptor schema (`CURRENT_DESCRIPTOR_SCHEMA_VERSION`).
     pub schema_version: u32,
     /// Canonical three-segment loader key.
     pub loader_key: String,
@@ -517,13 +523,9 @@ pub struct WorkerCodeDescriptorV1 {
     pub builtin_binding_descriptors: Vec<BuiltinBindingDescriptorV1>,
     /// Immutable Container namespace and application associations.
     pub container_declarations: Vec<open_compute_storage::containers::VersionContainerDeclaration>,
-    /// SHA-256 of the complete generated system Worker source manifest.
-    pub system_worker_sources_sha256: String,
-    /// Loader host schema.
-    pub loader_schema_version: u32,
 }
 
-impl WorkerCodeDescriptorV1 {
+impl WorkerCodeDescriptor {
     /// Build and validate the canonical descriptor with every current product binding kind.
     pub fn new(
         instance_id: InstanceId,
@@ -545,7 +547,6 @@ impl WorkerCodeDescriptorV1 {
         mut service_descriptors: Vec<ServiceDescriptor>,
         cache_policy: CachePolicyDescriptorV1,
         mut builtin_binding_descriptors: Vec<BuiltinBindingDescriptorV1>,
-        loader_schema_version: u32,
     ) -> Result<Self, PlatformError> {
         if created_at_ms < 0 {
             return Err(binding_invariant());
@@ -707,7 +708,7 @@ impl WorkerCodeDescriptorV1 {
             })
             .transpose()?;
         Ok(Self {
-            schema_version: 1,
+            schema_version: CURRENT_DESCRIPTOR_SCHEMA_VERSION,
             loader_key: loader_key(instance_id, worker_id, version_id),
             created_at_ms,
             compatibility_date,
@@ -723,18 +724,19 @@ impl WorkerCodeDescriptorV1 {
             secret_revisions,
             binding_descriptors,
             queue_binding_descriptors,
-            system_worker_sources_sha256: hex::encode(Sha256::digest(SYSTEM_WORKER_MANIFEST)),
             workflow_binding_descriptors,
             service_descriptors,
             cache_policy,
             builtin_binding_descriptors,
             container_declarations: Vec::new(),
-            loader_schema_version,
         })
     }
 
     /// Canonical JSON bytes used as the hash input.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, PlatformError> {
+        if self.schema_version != CURRENT_DESCRIPTOR_SCHEMA_VERSION {
+            return Err(binding_invariant());
+        }
         serde_json::to_vec(self).map_err(|_| {
             PlatformError::new(
                 ErrorCode::VersionInvariantViolation,

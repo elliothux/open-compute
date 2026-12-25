@@ -103,6 +103,7 @@ fn raw_user_version(path: &Path) -> i64 {
 }
 
 mod migration_faults_checksum_future_and_restart;
+mod r5_upgrade_preflight_and_migration;
 mod upgrade_preflight_rejects_corrupt_service_schema_without_mutation;
 mod upgrade_preflight_rejects_unsupported_loader_schema_without_mutation;
 

@@ -20,7 +20,7 @@ fn descriptor_binds_every_runtime_effective_input() {
     let mut vars = BTreeMap::new();
     vars.insert("MODE".to_owned(), serde_json::json!({"b": 2, "a": 1}));
     let (vars, _) = canonicalize_vars(vars).unwrap();
-    let mut descriptor = WorkerCodeDescriptorV1::new(
+    let descriptor = WorkerCodeDescriptor::new(
         account,
         worker,
         version,
@@ -38,24 +38,54 @@ fn descriptor_binds_every_runtime_effective_input() {
         Vec::new(),
         CachePolicyDescriptorV1::default(),
         Vec::new(),
-        1,
     )
     .unwrap();
-    // Freeze the source-manifest input so runtime source edits do not change this fixture.
-    descriptor.system_worker_sources_sha256 = "ab".repeat(32);
-    assert_eq!(
-        hex::encode(descriptor.sha256().unwrap()),
-        "e4aad2d2a1b0fc64f283dab3fc5cb84fe0ecc740cd0d82dfefad1a3e95bab8ef"
-    );
     let encoded = serde_json::to_value(&descriptor).unwrap();
+    assert_eq!(encoded["schemaVersion"], CURRENT_DESCRIPTOR_SCHEMA_VERSION);
     assert_eq!(encoded["compatibilityDate"], "2026-09-08");
     assert_eq!(encoded["compatibilityFlags"], serde_json::json!([]));
+    assert!(encoded.get("systemWorkerSourcesSha256").is_none());
+    assert!(encoded.get("loaderSchemaVersion").is_none());
     assert_eq!(
         parse_loader_key(&descriptor.loader_key).unwrap(),
         (account, worker, version)
     );
     let first = descriptor.sha256().unwrap();
     let mut changed = descriptor.clone();
-    changed.loader_schema_version += 1;
+    changed.compatibility_date = "2026-09-09".into();
     assert_ne!(first, changed.sha256().unwrap());
+
+    // Legacy v1/v2/v3 offline digests remain distinct from decoupled v2 and bind source manifest + loader schema.
+    let v1_source =
+        LegacyDescriptorSource::new(LegacyLoaderFormat::V1PreContainers, "ab".repeat(32)).unwrap();
+    let v2_source =
+        LegacyDescriptorSource::new(LegacyLoaderFormat::V2Containers, "ab".repeat(32)).unwrap();
+    let v3_source =
+        LegacyDescriptorSource::new(LegacyLoaderFormat::V3SystemManifest, "ab".repeat(32)).unwrap();
+    let v1_bytes = descriptor.legacy_canonical_bytes(&v1_source).unwrap();
+    let v2_bytes = descriptor.legacy_canonical_bytes(&v2_source).unwrap();
+    let v3_bytes = descriptor.legacy_canonical_bytes(&v3_source).unwrap();
+    assert!(
+        !String::from_utf8(v1_bytes)
+            .unwrap()
+            .contains("containerDeclarations")
+    );
+    assert!(
+        String::from_utf8(v2_bytes)
+            .unwrap()
+            .contains("containerDeclarations")
+    );
+    assert!(
+        String::from_utf8(v3_bytes)
+            .unwrap()
+            .contains("containerDeclarations")
+    );
+    let v1_hash = descriptor.legacy_sha256(&v1_source).unwrap();
+    let v2_hash = descriptor.legacy_sha256(&v2_source).unwrap();
+    let v3_hash = descriptor.legacy_sha256(&v3_source).unwrap();
+    assert_ne!(v1_hash, first);
+    assert_ne!(v2_hash, first);
+    assert_ne!(v3_hash, first);
+    assert_ne!(v1_hash, v2_hash);
+    assert_ne!(v2_hash, v3_hash);
 }

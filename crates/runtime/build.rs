@@ -239,7 +239,9 @@ fn assets_digest(assets: &BTreeMap<String, Vec<u8>>) -> String {
     put(&mut assets_digest, &assets["runtime/config.capnp"]);
     let workers: Vec<_> = assets
         .iter()
-        .filter(|(path, _)| path.starts_with("runtime/dist/"))
+        .filter(|(path, _)| {
+            path.starts_with("runtime/dist/") && path.as_str() != "runtime/dist/manifest.json"
+        })
         .collect();
     assets_digest.update((workers.len() as u64).to_be_bytes());
     for (name, bytes) in workers {

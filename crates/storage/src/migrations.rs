@@ -77,7 +77,7 @@ fn apply_inner(
     Ok(())
 }
 
-fn run_invariants(tx: &Transaction<'_>) -> Result<(), PlatformError> {
+pub(crate) fn run_invariants(tx: &Transaction<'_>) -> Result<(), PlatformError> {
     let unsupported_loader: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM worker_versions
@@ -98,6 +98,7 @@ fn run_invariants(tx: &Transaction<'_>) -> Result<(), PlatformError> {
         "instance_identity",
         "workers",
         "worker_versions",
+        "version_legacy_digests",
         "version_python_prepared",
         "browser_sessions",
         "container_images",

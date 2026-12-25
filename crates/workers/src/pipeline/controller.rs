@@ -275,7 +275,7 @@ impl<'a> VersionController<'a> {
             }
         }
         let resource_limits = request.runtime_features.limits;
-        let descriptor = WorkerCodeDescriptorV1::new(
+        let descriptor = WorkerCodeDescriptor::new(
             request.instance_id,
             request.worker_id,
             version_id,
@@ -297,7 +297,6 @@ impl<'a> VersionController<'a> {
             service_descriptors,
             cache_policy,
             builtin_descriptors,
-            u32::try_from(LOADER_SCHEMA_VERSION).map_err(|_| invariant())?,
         )?;
         if content.kind() == VersionContentKind::AssetsOnly {
             cache_rows.clear();

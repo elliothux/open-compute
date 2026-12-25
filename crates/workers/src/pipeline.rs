@@ -28,7 +28,7 @@ use crate::bundle::{
 use crate::descriptor::{
     BindingDescriptorV1, BuiltinBindingDescriptorKindV1, BuiltinBindingDescriptorV1,
     CacheEntrypointPolicyV1, CachePolicyDescriptorV1, QueueProducerBindingDescriptorV1,
-    SYSTEM_MODULE_PREFIX, SecretDescriptor, ServiceDescriptor, WorkerCodeDescriptorV1,
+    SYSTEM_MODULE_PREFIX, SecretDescriptor, ServiceDescriptor, WorkerCodeDescriptor,
     ciphertext_sha256,
 };
 use crate::environment::{MAX_VARIABLE_BYTES, MAX_VARIABLES, canonicalize_vars, validate_env_name};
@@ -59,8 +59,8 @@ use open_compute_storage::runtime_features::{
 use open_compute_storage::services::NewVersionService;
 use open_compute_storage::worker_repository::{
     DeploymentRecord, DeploymentSource, EffectiveResourceLimits, IdempotencyReservation,
-    LOADER_SCHEMA_VERSION, NewVersion, StoredVersionSecret, VersionContentKind, VersionRecord,
-    VersionState, WorkerObservabilityPatch, WorkerRepository,
+    NewVersion, StoredVersionSecret, VersionContentKind, VersionRecord, VersionState,
+    WorkerObservabilityPatch, WorkerRepository,
 };
 use open_compute_storage::workflows::{
     WorkflowDefinitionReservation, WorkflowRepository, WorkflowTarget,

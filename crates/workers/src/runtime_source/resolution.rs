@@ -2,20 +2,20 @@ use super::*;
 use open_compute_core::{InstanceId, VersionId, WorkerId};
 use open_compute_storage::worker_repository::VersionSnapshot;
 
-pub(super) type ResolvedAssets = Option<(AssetManifestV1, AssetRoutingConfigV1)>;
+pub(crate) type ResolvedAssets = Option<(AssetManifestV1, AssetRoutingConfigV1)>;
 
 #[derive(Clone, Copy)]
-pub(super) struct ResolutionIdentity {
-    pub(super) instance_id: InstanceId,
-    pub(super) worker_id: WorkerId,
-    pub(super) version_id: VersionId,
-    pub(super) route_generation: u64,
-    pub(super) created_at_ms: i64,
+pub(crate) struct ResolutionIdentity {
+    pub(crate) instance_id: InstanceId,
+    pub(crate) worker_id: WorkerId,
+    pub(crate) version_id: VersionId,
+    pub(crate) route_generation: u64,
+    pub(crate) created_at_ms: i64,
 }
 
-pub(super) struct ResolvedEnvironment {
-    pub(super) vars: BTreeMap<String, serde_json::Value>,
-    pub(super) secret_descriptors: Vec<SecretDescriptor>,
+pub(crate) struct ResolvedEnvironment {
+    pub(crate) vars: BTreeMap<String, serde_json::Value>,
+    pub(crate) secret_descriptors: Vec<SecretDescriptor>,
 }
 
 pub(super) struct ResolvedResourceBindings {
@@ -23,23 +23,23 @@ pub(super) struct ResolvedResourceBindings {
     pub(super) runtime: Vec<RuntimeBinding>,
 }
 
-pub(super) struct ResolvedQueueBindings {
-    pub(super) descriptors: Vec<QueueProducerBindingDescriptorV1>,
-    pub(super) runtime: Vec<RuntimeQueueBinding>,
+pub(crate) struct ResolvedQueueBindings {
+    pub(crate) descriptors: Vec<QueueProducerBindingDescriptorV1>,
+    pub(crate) runtime: Vec<RuntimeQueueBinding>,
 }
 
-pub(super) struct ResolvedWorkflowBindings {
-    pub(super) descriptors: Vec<open_compute_storage::workflows::WorkflowBindingDescriptor>,
-    pub(super) runtime: Vec<RuntimeWorkflowBinding>,
+pub(crate) struct ResolvedWorkflowBindings {
+    pub(crate) descriptors: Vec<open_compute_storage::workflows::WorkflowBindingDescriptor>,
+    pub(crate) runtime: Vec<RuntimeWorkflowBinding>,
 }
 
-pub(super) struct ResolvedServices {
-    pub(super) descriptors: Vec<ServiceDescriptor>,
-    pub(super) runtime: Vec<RuntimeServiceBinding>,
+pub(crate) struct ResolvedServices {
+    pub(crate) descriptors: Vec<ServiceDescriptor>,
+    pub(crate) runtime: Vec<RuntimeServiceBinding>,
 }
 
-pub(super) struct ResolvedBuiltins {
-    pub(super) descriptors: Vec<BuiltinBindingDescriptorV1>,
+pub(crate) struct ResolvedBuiltins {
+    pub(crate) descriptors: Vec<BuiltinBindingDescriptorV1>,
     pub(super) worker_loaders: Vec<RuntimeWorkerLoaderBinding>,
     pub(super) ai_binding: Option<RuntimeBuiltinBinding>,
     pub(super) images_binding: Option<RuntimeBuiltinBinding>,
@@ -96,7 +96,7 @@ pub(super) fn validate_scope(
     }
 }
 
-pub(super) fn resolve_assets(snapshot: &VersionSnapshot) -> Result<ResolvedAssets, PlatformError> {
+pub(crate) fn resolve_assets(snapshot: &VersionSnapshot) -> Result<ResolvedAssets, PlatformError> {
     snapshot
         .assets
         .as_ref()
@@ -124,8 +124,38 @@ pub(super) async fn resolve_bundle(
     assets: &ResolvedAssets,
     scope: RuntimeScope,
 ) -> Result<Option<CanonicalBundle>, PlatformError> {
+    if snapshot.version.content_kind == VersionContentKind::AssetsOnly
+        && scope == RuntimeScope::Validation
+    {
+        return Err(not_ready());
+    }
+    verify_bundle_from_store(
+        &source.artifacts,
+        source.cache.as_deref(),
+        snapshot,
+        assets,
+        source.limits,
+    )
+    .await
+}
+
+pub(crate) async fn verify_bundle_from_store(
+    artifacts: &ArtifactStore,
+    cache: Option<&ArtifactCache>,
+    snapshot: &VersionSnapshot,
+    assets: &ResolvedAssets,
+    limits: BundleLimits,
+) -> Result<Option<CanonicalBundle>, PlatformError> {
     match snapshot.version.content_kind {
         VersionContentKind::Worker => {
+            if snapshot.version.artifact_schema_version
+                != Some(crate::bundle::WORKER_BUNDLE_SCHEMA_VERSION)
+            {
+                return Err(PlatformError::new(
+                    ErrorCode::CompatibilityUnsupported,
+                    "stored Worker bundle schema is not supported by this runtime",
+                ));
+            }
             let artifact_sha256 = snapshot.version.artifact_sha256.ok_or_else(invariant)?;
             let artifact_size = snapshot.version.artifact_size.ok_or_else(invariant)?;
             let main_module = snapshot
@@ -138,38 +168,42 @@ pub(super) async fn resolve_bundle(
                 &hex::encode(artifact_sha256),
                 artifact_size,
             )?;
-            let bytes = match &source.cache {
+            let bytes = match cache {
                 Some(cache) => {
                     let mut pinned = cache
-                        .acquire(&source.artifacts, &artifact)
+                        .acquire(artifacts, &artifact)
                         .await
                         .map_err(map_artifact_error)?;
                     pinned.read_all().map_err(map_artifact_error)?
                 }
-                None => source
-                    .artifacts
+                None => artifacts
                     .open(&artifact)
                     .await
                     .map_err(map_artifact_error)?
                     .to_vec(),
             };
-            let bundle = CanonicalBundle::parse(bytes, source.limits)?;
-            if bundle.sha256() != artifact_sha256 || bundle.manifest().main_module != main_module {
+            let bundle = CanonicalBundle::parse(bytes, limits)?;
+            if bundle.sha256() != artifact_sha256 {
+                return Err(PlatformError::new(
+                    ErrorCode::ArtifactIntegrityError,
+                    "runtime bundle digest does not match version metadata",
+                ));
+            }
+            if bundle.manifest().main_module != main_module {
                 return Err(invariant());
             }
             Ok(Some(bundle))
         }
-        VersionContentKind::AssetsOnly if scope != RuntimeScope::Validation => {
+        VersionContentKind::AssetsOnly => {
             if assets.is_none() {
                 return Err(invariant());
             }
             Ok(None)
         }
-        VersionContentKind::AssetsOnly => Err(not_ready()),
     }
 }
 
-pub(super) fn resolve_environment(
+pub(crate) fn resolve_environment(
     snapshot: &VersionSnapshot,
 ) -> Result<ResolvedEnvironment, PlatformError> {
     if snapshot.vars.len().saturating_add(snapshot.secrets.len()) > MAX_VARIABLES {
@@ -202,14 +236,12 @@ pub(super) fn resolve_environment(
     })
 }
 
-pub(super) fn resolve_resource_bindings(
-    source: &RuntimeSource,
-    snapshot: &VersionSnapshot,
-    scope: RuntimeScope,
-) -> Result<ResolvedResourceBindings, PlatformError> {
-    let mut descriptors = Vec::with_capacity(snapshot.bindings.len());
-    let mut runtime = Vec::with_capacity(snapshot.bindings.len());
-    for binding in &snapshot.bindings {
+pub(crate) fn verify_resource_binding_descriptors(
+    bindings: &[open_compute_storage::bindings::VersionBindingRecord],
+    artifact_bindings: &[open_compute_storage::cloudflare_artifacts::VersionArtifactBindingRecord],
+) -> Result<Vec<(BindingDescriptorV1, [u8; 32])>, PlatformError> {
+    let mut verified = Vec::with_capacity(bindings.len().saturating_add(artifact_bindings.len()));
+    for binding in bindings {
         let descriptor = BindingDescriptorV1::new(
             binding.id,
             binding.name.clone(),
@@ -224,21 +256,12 @@ pub(super) fn resolve_resource_bindings(
         if digest != binding.descriptor_sha256 {
             return Err(invariant());
         }
-        descriptors.push(descriptor.clone());
-        runtime.push(RuntimeBinding {
-            descriptor,
-            descriptor_sha256: hex::encode(digest),
-            durable_object_identity: resolve_durable_object_identity(source, binding, scope)?,
-        });
+        verified.push((descriptor, digest));
     }
-    for binding in open_compute_storage::cloudflare_artifacts::CloudflareArtifactsRepository::new(
-        source.storage.db(),
-    )
-    .version_bindings(snapshot.version.id)?
-    {
+    for binding in artifact_bindings {
         let descriptor = BindingDescriptorV1::new(
             binding.id,
-            binding.name,
+            binding.name.clone(),
             BindingKind::ArtifactsNamespace,
             binding.namespace_id,
             binding.namespace_generation,
@@ -250,11 +273,34 @@ pub(super) fn resolve_resource_bindings(
         if digest != binding.descriptor_sha256 {
             return Err(invariant());
         }
+        verified.push((descriptor, digest));
+    }
+    Ok(verified)
+}
+
+pub(super) fn resolve_resource_bindings(
+    source: &RuntimeSource,
+    snapshot: &VersionSnapshot,
+    scope: RuntimeScope,
+) -> Result<ResolvedResourceBindings, PlatformError> {
+    let artifact_bindings =
+        open_compute_storage::cloudflare_artifacts::CloudflareArtifactsRepository::new(
+            source.storage.db(),
+        )
+        .version_bindings(snapshot.version.id)?;
+    let verified = verify_resource_binding_descriptors(&snapshot.bindings, &artifact_bindings)?;
+    let mut descriptors = Vec::with_capacity(verified.len());
+    let mut runtime = Vec::with_capacity(verified.len());
+    for (index, (descriptor, digest)) in verified.into_iter().enumerate() {
+        let durable_object_identity = match snapshot.bindings.get(index) {
+            Some(binding) => resolve_durable_object_identity(source, binding, scope)?,
+            None => None,
+        };
         descriptors.push(descriptor.clone());
         runtime.push(RuntimeBinding {
             descriptor,
             descriptor_sha256: hex::encode(digest),
-            durable_object_identity: None,
+            durable_object_identity,
         });
     }
     Ok(ResolvedResourceBindings {
@@ -283,7 +329,7 @@ fn resolve_durable_object_identity(
     }))
 }
 
-pub(super) fn resolve_queue_bindings(
+pub(crate) fn resolve_queue_bindings(
     snapshot: &VersionSnapshot,
 ) -> Result<ResolvedQueueBindings, PlatformError> {
     let mut descriptors = Vec::with_capacity(snapshot.queue_bindings.len());
@@ -312,7 +358,7 @@ pub(super) fn resolve_queue_bindings(
     })
 }
 
-pub(super) fn resolve_workflow_bindings(
+pub(crate) fn resolve_workflow_bindings(
     snapshot: &VersionSnapshot,
 ) -> Result<ResolvedWorkflowBindings, PlatformError> {
     let mut descriptors = Vec::with_capacity(snapshot.workflow_bindings.len());
@@ -345,6 +391,13 @@ pub(super) fn resolve_scheduled_targets(
     }
     let cron = open_compute_storage::cron::CronRepository::new(source.storage.db())
         .version_config(version_id)?;
+    verify_scheduled_targets(&cron, bindings)
+}
+
+pub(crate) fn verify_scheduled_targets(
+    cron: &open_compute_storage::cron::CronVersionConfig,
+    bindings: &[RuntimeWorkflowBinding],
+) -> Result<Vec<RuntimeScheduledTarget>, PlatformError> {
     for declaration in &cron.declarations {
         for name in &declaration.workflow_bindings {
             let Some(binding) = bindings
@@ -378,16 +431,16 @@ pub(super) fn resolve_scheduled_targets(
     }
     Ok(cron
         .declarations
-        .into_iter()
+        .iter()
         .map(|declaration| RuntimeScheduledTarget {
-            cron: declaration.expression,
+            cron: declaration.expression.clone(),
             scheduled_handler: declaration.scheduled_handler,
-            workflow_bindings: declaration.workflow_bindings,
+            workflow_bindings: declaration.workflow_bindings.clone(),
         })
         .collect())
 }
 
-pub(super) fn resolve_services(
+pub(crate) fn resolve_services(
     snapshot: &VersionSnapshot,
 ) -> Result<ResolvedServices, PlatformError> {
     let mut descriptors = Vec::with_capacity(snapshot.services.len());
@@ -431,7 +484,7 @@ pub(super) fn resolve_services(
     })
 }
 
-pub(super) fn resolve_cache_policy(
+pub(crate) fn resolve_cache_policy(
     snapshot: &VersionSnapshot,
 ) -> Result<CachePolicyDescriptorV1, PlatformError> {
     let mut descriptor = CachePolicyDescriptorV1::default();
@@ -456,7 +509,7 @@ pub(super) fn resolve_cache_policy(
     Ok(descriptor)
 }
 
-pub(super) fn resolve_builtin_bindings(
+pub(crate) fn resolve_builtin_bindings(
     snapshot: &VersionSnapshot,
     bundle: Option<&CanonicalBundle>,
     identity: ResolutionIdentity,
@@ -580,7 +633,7 @@ fn resolve_module_binding(
     })
 }
 
-pub(super) fn runtime_modules(
+pub(crate) fn runtime_modules(
     bundle: Option<&CanonicalBundle>,
 ) -> Result<Vec<RuntimeModule>, PlatformError> {
     let Some(bundle) = bundle else {
@@ -608,12 +661,21 @@ pub(super) fn decrypt_secrets(
     identity: ResolutionIdentity,
     vars: &BTreeMap<String, serde_json::Value>,
 ) -> Result<BTreeMap<String, SecretString>, PlatformError> {
-    let mut secrets = BTreeMap::new();
     if !matches!(scope, RuntimeScope::Runtime | RuntimeScope::Preparation) {
-        return Ok(secrets);
+        return Ok(BTreeMap::new());
     }
+    decrypt_secrets_with_crypto(source.storage.crypto(), snapshot, identity, vars)
+}
+
+pub(crate) fn decrypt_secrets_with_crypto(
+    crypto: &open_compute_storage::crypto::SecretCrypto,
+    snapshot: &VersionSnapshot,
+    identity: ResolutionIdentity,
+    vars: &BTreeMap<String, serde_json::Value>,
+) -> Result<BTreeMap<String, SecretString>, PlatformError> {
+    let mut secrets = BTreeMap::new();
     for secret in snapshot.secrets.values() {
-        let plaintext = source.storage.crypto().decrypt(
+        let plaintext = crypto.decrypt(
             &secret.envelope,
             identity.instance_id,
             identity.worker_id,

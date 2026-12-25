@@ -56,7 +56,149 @@ pub struct PreparedPythonIdentity {
     pub runtime: PythonRuntimeIdentity,
 }
 
+/// Compatibility and integrity status of one Version's Python prepared snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PythonPreparedStatus {
+    /// Version is not a Python Worker and needs no prepared snapshot.
+    NotPython,
+    /// Stored prepared snapshot matches the target runtime pin, module inventory, and descriptor digest.
+    Current {
+        /// Verified canonical prepared-identity SHA-256.
+        prepared_identity_sha256: [u8; 32],
+    },
+    /// Stored prepared snapshot is absent or invalidated by actual runtime/descriptor changes and can be rebuilt offline.
+    NeedsOfflineRebuild {
+        /// Validated runtime pin from the previous prepared record, if one existed.
+        stored_pin: Option<Box<PythonRuntimePin>>,
+        /// Target prepared identity to build offline from the verified bundle and host runtime.
+        expected_identity: Box<PreparedPythonIdentity>,
+    },
+    /// Stored prepared snapshot metadata is malformed or violates authority invariants.
+    Corrupt {
+        /// Stable, secret-free diagnostic reason.
+        reason: &'static str,
+    },
+}
+
+/// Assess whether a Version's Python prepared snapshot is current, rebuildable offline, or corrupt.
+///
+/// `expected_worker_code_sha256` is the target decoupled descriptor digest (which equals
+/// `snapshot.version.worker_code_sha256` when no legacy descriptor conversion is pending).
+pub fn assess_python_prepared(
+    snapshot: &open_compute_storage::worker_repository::VersionSnapshot,
+    modules: &[crate::RuntimeModule],
+    current_pin: &PythonRuntimePin,
+    expected_worker_code_sha256: &[u8; 32],
+) -> Result<PythonPreparedStatus, PlatformError> {
+    current_pin.validate()?;
+    let main_module = match (
+        snapshot.version.content_kind,
+        snapshot.version.main_module.as_deref(),
+    ) {
+        (open_compute_storage::worker_repository::VersionContentKind::Worker, Some(main))
+            if main.ends_with(".py") =>
+        {
+            main
+        }
+        _ => {
+            if snapshot.python_prepared.is_some() {
+                return Ok(PythonPreparedStatus::Corrupt {
+                    reason: "non-Python version carries a Python prepared artifact record",
+                });
+            }
+            return Ok(PythonPreparedStatus::NotPython);
+        }
+    };
+    let expected_identity = PreparedPythonIdentity::from_verified_parts(
+        snapshot.instance_id,
+        snapshot.worker.id,
+        snapshot.version.id,
+        *expected_worker_code_sha256,
+        main_module,
+        current_pin.clone(),
+        modules,
+    )?;
+    let Some(record) = &snapshot.python_prepared else {
+        return Ok(PythonPreparedStatus::NeedsOfflineRebuild {
+            stored_pin: None,
+            expected_identity: Box::new(expected_identity),
+        });
+    };
+    let Ok(stored_identity) =
+        serde_json::from_slice::<PreparedPythonIdentity>(&record.identity_json)
+    else {
+        return Ok(PythonPreparedStatus::Corrupt {
+            reason: "stored Python prepared identity JSON is invalid",
+        });
+    };
+    let Ok(canonical_stored) = serde_json::to_vec(&stored_identity) else {
+        return Ok(PythonPreparedStatus::Corrupt {
+            reason: "stored Python prepared identity cannot be canonicalized",
+        });
+    };
+    let Ok(stored_digest) = stored_identity.sha256() else {
+        return Ok(PythonPreparedStatus::Corrupt {
+            reason: "stored Python prepared identity violates schema invariants",
+        });
+    };
+    if canonical_stored != record.identity_json
+        || record.version_id != snapshot.version.id
+        || stored_identity.instance_id != snapshot.instance_id
+        || stored_identity.worker_id != snapshot.worker.id
+        || stored_identity.version_id != snapshot.version.id
+        || record.prepared_identity_sha256 != stored_digest
+    {
+        return Ok(PythonPreparedStatus::Corrupt {
+            reason: "stored Python prepared record does not match its version authority",
+        });
+    }
+    if stored_identity.worker_code_sha256 != hex::encode(snapshot.version.worker_code_sha256)
+        || stored_identity.runtime.module_inventory_sha256
+            != expected_identity.runtime.module_inventory_sha256
+    {
+        return Ok(PythonPreparedStatus::Corrupt {
+            reason: "stored Python prepared identity disagrees with immutable bundle or descriptor",
+        });
+    }
+    if stored_identity == expected_identity {
+        return Ok(PythonPreparedStatus::Current {
+            prepared_identity_sha256: record.prepared_identity_sha256,
+        });
+    }
+    Ok(PythonPreparedStatus::NeedsOfflineRebuild {
+        stored_pin: Some(Box::new(stored_identity.runtime.pin)),
+        expected_identity: Box::new(expected_identity),
+    })
+}
+
 impl PreparedPythonIdentity {
+    /// Derive preparation inputs from verified Version parts without requiring a live `RuntimeSnapshot`.
+    pub fn from_verified_parts(
+        instance_id: InstanceId,
+        worker_id: WorkerId,
+        version_id: VersionId,
+        worker_code_sha256: [u8; 32],
+        main_module: &str,
+        pin: PythonRuntimePin,
+        modules: &[crate::RuntimeModule],
+    ) -> Result<Self, PlatformError> {
+        if !modules.iter().any(|module| {
+            module.name == main_module && module.module_type == crate::ModuleType::Python
+        }) {
+            return Err(invalid());
+        }
+        let identity = Self {
+            schema_version: 1,
+            instance_id,
+            worker_id,
+            version_id,
+            worker_code_sha256: hex::encode(worker_code_sha256),
+            runtime: PythonRuntimeIdentity::from_modules(pin, modules)?,
+        };
+        identity.sha256()?;
+        Ok(identity)
+    }
+
     /// Derive preparation inputs from a verified Python `RuntimeSource` snapshot.
     ///
     /// Uploads contain resolved files, not the original wheel archives. Their names,
@@ -69,23 +211,17 @@ impl PreparedPythonIdentity {
         let (instance_id, worker_id, version_id) =
             crate::descriptor::parse_loader_key(&snapshot.loader_key)?;
         let main = snapshot.main_module.as_deref().ok_or_else(invalid)?;
-        if !snapshot
-            .modules
-            .iter()
-            .any(|module| module.name == main && module.module_type == crate::ModuleType::Python)
-        {
-            return Err(invalid());
-        }
-        let identity = Self {
-            schema_version: 1,
+        let mut digest = [0u8; 32];
+        hex::decode_to_slice(&snapshot.worker_code_sha256, &mut digest).map_err(|_| invalid())?;
+        Self::from_verified_parts(
             instance_id,
             worker_id,
             version_id,
-            worker_code_sha256: snapshot.worker_code_sha256.clone(),
-            runtime: PythonRuntimeIdentity::from_modules(pin, &snapshot.modules)?,
-        };
-        identity.sha256()?;
-        Ok(identity)
+            digest,
+            main,
+            pin,
+            &snapshot.modules,
+        )
     }
 
     /// Validate the current model and derive its domain-separated identity.

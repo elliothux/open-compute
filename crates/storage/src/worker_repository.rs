@@ -26,9 +26,10 @@ mod python_prepared;
 mod retention;
 mod version_create;
 
+pub(crate) use deployments::version_snapshot_historical_conn;
 pub use model::*;
 pub use public_origins::PublicOriginTarget;
-pub use python_prepared::PythonPreparedArtifactRecord;
+pub use python_prepared::{LegacyVersionDigestRecord, PythonPreparedArtifactRecord};
 
 pub(crate) fn validate_worker_name(name: &str) -> Result<(), PlatformError> {
     let bytes = name.as_bytes();
