@@ -300,6 +300,7 @@ pub(in crate::runtime_bridge) struct EndpointSnapshot {
     pub(in crate::runtime_bridge) socket_path: PathBuf,
     pub(in crate::runtime_bridge) ingress: open_compute_runtime::IngressEndpoint,
     pub(in crate::runtime_bridge) startup_id: Option<open_compute_core::ids::StartupId>,
+    pub(in crate::runtime_bridge) work_guard: Option<open_compute_runtime::ActiveWorkGuard>,
 }
 
 #[cfg(all(test, unix))]

@@ -328,6 +328,18 @@ async fn begin_drain_stops_a_running_generation_gracefully() {
 async fn begin_drain_during_startup_cancels_the_attempt() {
     functional_watchdog::drain_lifecycle::run_during_startup().await;
 }
+#[tokio::test]
+async fn idle_drain_completes_immediately_without_sleeping_timeout() {
+    functional_watchdog::drain_lifecycle::run_idle_drains_immediately().await;
+}
+#[tokio::test]
+async fn drain_waits_for_held_work_guard_then_stops_immediately() {
+    functional_watchdog::drain_lifecycle::run_waits_for_held_work_guard().await;
+}
+#[tokio::test]
+async fn drain_times_out_when_work_guard_is_stuck() {
+    functional_watchdog::drain_lifecycle::run_times_out_stuck_work_guard().await;
+}
 
 mod python_preparation_owner;
 

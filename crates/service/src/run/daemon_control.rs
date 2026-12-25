@@ -39,10 +39,19 @@ pub(crate) struct RegisteredTokens {
 
 struct RegisteredInstance {
     view: InstanceView,
+    config_path: PathBuf,
     tokens: RegisteredTokens,
     public_base_domain: Option<String>,
     external_hostnames: Vec<String>,
     cache: Option<LiveCache>,
+}
+
+/// Local owner-only IPC view exposing a registered instance's exact config path.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+pub(crate) struct RegisteredConfigView {
+    pub(crate) instance_id: String,
+    pub(crate) config_path: PathBuf,
+    pub(crate) state: String,
 }
 
 struct LiveCache {
@@ -74,6 +83,7 @@ pub(crate) struct DaemonCommand {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ControlRequest {
     List,
+    ListRegistrations,
     CaddyStatus,
     CaddyReload,
     CaddyValidate,
@@ -112,6 +122,8 @@ pub(crate) struct ControlResponse {
     pub(crate) ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) instances: Option<Vec<InstanceView>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) registrations: Option<Vec<RegisteredConfigView>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) gateway_status: Option<crate::gateway_control::GatewayStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -158,6 +170,7 @@ impl DaemonApi {
                         state: "stopped".to_owned(),
                         error: None,
                     },
+                    config_path: record.config_path().to_owned(),
                     tokens,
                     public_base_domain: record.public_base_domain.clone(),
                     external_hostnames: record.external_hostnames.clone(),
@@ -215,6 +228,22 @@ impl DaemonApi {
             .map_err(|_| unavailable())?
             .values()
             .map(|entry| entry.view.clone())
+            .collect::<Vec<_>>();
+        views.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
+        Ok(views)
+    }
+
+    pub(crate) fn list_registrations(&self) -> Result<Vec<RegisteredConfigView>, PlatformError> {
+        let mut views = self
+            .instances
+            .read()
+            .map_err(|_| unavailable())?
+            .values()
+            .map(|entry| RegisteredConfigView {
+                instance_id: entry.view.instance_id.clone(),
+                config_path: entry.config_path.clone(),
+                state: entry.view.state.clone(),
+            })
             .collect::<Vec<_>>();
         views.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
         Ok(views)
@@ -312,6 +341,7 @@ impl DaemonApi {
                     state: "stopped".to_owned(),
                     error: None,
                 },
+                config_path: record.config_path().to_owned(),
                 tokens: credentials,
                 public_base_domain: record.public_base_domain.clone(),
                 external_hostnames: record.external_hostnames.clone(),
@@ -635,6 +665,18 @@ async fn dispatch_request(bytes: &[u8], api: &DaemonApi) -> ControlResponse {
             Ok(instances) => ControlResponse {
                 ok: true,
                 instances: Some(instances),
+                registrations: None,
+                gateway_status: None,
+                cache_report: None,
+                error: None,
+            },
+            Err(error) => error_response(&error),
+        },
+        Ok(ControlRequest::ListRegistrations) => match api.list_registrations() {
+            Ok(registrations) => ControlResponse {
+                ok: true,
+                instances: None,
+                registrations: Some(registrations),
                 gateway_status: None,
                 cache_report: None,
                 error: None,
@@ -649,6 +691,7 @@ async fn dispatch_request(bytes: &[u8], api: &DaemonApi) -> ControlResponse {
             Ok(status) => ControlResponse {
                 ok: true,
                 instances: None,
+                registrations: None,
                 gateway_status: Some(status),
                 cache_report: None,
                 error: None,
@@ -665,6 +708,7 @@ fn operation_response(result: Result<Option<CacheCleanReport>, PlatformError>) -
         Ok(report) => ControlResponse {
             ok: true,
             instances: None,
+            registrations: None,
             gateway_status: None,
             cache_report: report,
             error: None,
@@ -677,6 +721,7 @@ fn error_response(error: &PlatformError) -> ControlResponse {
     ControlResponse {
         ok: false,
         instances: None,
+        registrations: None,
         gateway_status: None,
         cache_report: None,
         error: Some(error.code().as_str().to_owned()),

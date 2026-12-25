@@ -59,6 +59,7 @@ impl WebSocketHandshake {
         response: &mut hyper::Response<hyper::body::Incoming>,
         service_lease: Option<crate::service_invocations::ServiceWebSocketLease>,
         execution_pin: Option<open_compute_workers::VersionPin>,
+        work_guard: Option<open_compute_runtime::ActiveWorkGuard>,
     ) -> Result<(), PlatformError> {
         if !token(response.headers(), header::UPGRADE, "websocket")
             || !token(response.headers(), header::CONNECTION, "upgrade")
@@ -73,6 +74,7 @@ impl WebSocketHandshake {
         tokio::spawn(async move {
             let _service_lease = service_lease;
             let _execution_pin = execution_pin;
+            let _work_guard = work_guard;
             // The header deadline also bounds a client disappearing during upgrade.
             let ready = tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, async {
                 tokio::try_join!(self.downstream, upstream)

@@ -2,6 +2,7 @@
 
 mod backoff;
 mod control;
+mod drain;
 mod host_extensions;
 pub(crate) mod logs;
 pub(crate) mod owner;
@@ -37,6 +38,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 #[cfg(any(test, feature = "test-support"))]
 pub use backoff::SequenceJitter;
 pub use backoff::{JitterRng, OsJitter};
+pub use drain::ActiveWorkGuard;
 pub use host_extensions::HostExtensionBrokerRegistry;
 #[cfg(any(test, feature = "test-support"))]
 pub use logs::set_reader_fail_point;
@@ -417,6 +419,7 @@ pub struct WorkerdSupervisor {
     rx: watch::Receiver<SupervisorSnapshot>,
     task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     owners: OwnerRegistry,
+    drain: Arc<drain::DrainTracker>,
     diagnostics: Arc<std::sync::Mutex<Option<ProcessDiagnostics>>>,
     #[cfg(windows)]
     active_mtls: Arc<std::sync::Mutex<Option<Arc<crate::mtls::GenerationMtls>>>>,
@@ -490,6 +493,7 @@ impl WorkerdSupervisor {
         let clock: Arc<dyn Clock> = opts.clock;
         let jitter: Arc<dyn JitterRng> = opts.jitter;
         let owners = OwnerRegistry::default();
+        let drain = drain::DrainTracker::new();
         let diagnostics = Arc::new(std::sync::Mutex::new(None));
         #[cfg(windows)]
         let active_mtls = Arc::new(std::sync::Mutex::new(None));
@@ -502,6 +506,7 @@ impl WorkerdSupervisor {
             runtime: opts.runtime,
             compiler: Arc::new(opts.compiler) as Arc<dyn ConfigCompiler>,
             owners: owners.clone(),
+            drain: drain.clone(),
             config: opts.config,
             clock,
             jitter,
@@ -537,6 +542,7 @@ impl WorkerdSupervisor {
             rx: watch_rx,
             task: std::sync::Mutex::new(Some(task)),
             owners,
+            drain,
             diagnostics,
             #[cfg(windows)]
             active_mtls,
@@ -564,6 +570,7 @@ impl WorkerdSupervisor {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (watch_tx, watch_rx) = watch::channel(snap.clone());
         let owners = OwnerRegistry::default();
+        let drain = drain::DrainTracker::new();
         let diagnostics = Arc::new(std::sync::Mutex::new(None));
         let active_mtls = Arc::new(std::sync::Mutex::new(Some(mtls.clone())));
         let watchdog = Arc::new(std::sync::RwLock::new(WatchdogConfig::default()));
@@ -572,6 +579,7 @@ impl WorkerdSupervisor {
             runtime: opts.runtime,
             compiler: Arc::new(opts.compiler) as Arc<dyn ConfigCompiler>,
             owners: owners.clone(),
+            drain: drain.clone(),
             config: opts.config,
             clock: opts.clock,
             jitter: opts.jitter,
@@ -605,6 +613,7 @@ impl WorkerdSupervisor {
             rx: watch_rx,
             task: std::sync::Mutex::new(Some(task)),
             owners,
+            drain,
             diagnostics,
             active_mtls,
             #[cfg(any(test, feature = "test-support"))]
@@ -694,6 +703,19 @@ impl WorkerdSupervisor {
             .watchdog
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+    }
+
+    /// Register an in-flight work item so graceful drain returns immediately when idle.
+    #[must_use]
+    pub fn track_work(&self) -> ActiveWorkGuard {
+        self.drain.enter()
+    }
+
+    /// Number of active tracked work items.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn active_work_count(&self) -> usize {
+        self.drain.active_count()
     }
 
     /// Enter DRAINING then stop. Idempotent.

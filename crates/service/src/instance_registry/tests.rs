@@ -771,3 +771,111 @@ fn service_scope_and_production_roots_are_stable() {
     );
     assert!(registry.root_for(ServiceScope::User).is_absolute());
 }
+
+#[test]
+fn inspect_scope_entries_classifies_healthy_missing_data_and_invalid() {
+    let (_temp, registry) = registry();
+    let scope = ServiceScope::User;
+    let root = registry.root_for(scope);
+
+    let healthy_data = root.join("instances/healthy/data");
+    let healthy_config = initialized_config(
+        root,
+        &root.join("instances/healthy/compute.toml"),
+        &healthy_data,
+    );
+    let healthy = registry
+        .register(&healthy_config, scope, SystemTime::now())
+        .unwrap();
+
+    let missing_dir_data = root.join("instances/missing-dir/data");
+    let missing_dir_config = initialized_config(
+        root,
+        &root.join("instances/missing-dir/compute.toml"),
+        &missing_dir_data,
+    );
+    let mut cfg: PlatformConfig =
+        toml::from_str(&fs::read_to_string(&missing_dir_config).unwrap()).unwrap();
+    cfg.instance.name = Some("gone-dir".parse().unwrap());
+    fs::write(&missing_dir_config, toml::to_string_pretty(&cfg).unwrap()).unwrap();
+    registry
+        .register(&missing_dir_config, scope, SystemTime::now())
+        .unwrap();
+
+    let missing_db_data = root.join("instances/missing-db/data");
+    let missing_db_config = initialized_config(
+        root,
+        &root.join("instances/missing-db/compute.toml"),
+        &missing_db_data,
+    );
+    let mut cfg: PlatformConfig =
+        toml::from_str(&fs::read_to_string(&missing_db_config).unwrap()).unwrap();
+    cfg.instance.name = Some("gone-db".parse().unwrap());
+    fs::write(&missing_db_config, toml::to_string_pretty(&cfg).unwrap()).unwrap();
+    registry
+        .register(&missing_db_config, scope, SystemTime::now())
+        .unwrap();
+
+    let invalid_data = root.join("instances/invalid/data");
+    let invalid_config = initialized_config(
+        root,
+        &root.join("instances/invalid/compute.toml"),
+        &invalid_data,
+    );
+    registry
+        .register(&invalid_config, scope, SystemTime::now())
+        .unwrap();
+
+    fs::remove_dir_all(&missing_dir_data).unwrap();
+    fs::remove_file(missing_db_data.join("control.sqlite")).unwrap();
+    fs::write(&invalid_config, "not valid toml = [[[").unwrap();
+
+    assert_eq!(
+        registry.list_scope(scope).unwrap_err().code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+
+    let entries = registry.inspect_scope_entries(scope).unwrap();
+    assert_eq!(entries.len(), 4);
+    assert!(matches!(
+        &entries[0],
+        RegisteredEntryInspection::Healthy(record) if record.instance_id == healthy.instance_id
+    ));
+    assert!(matches!(
+        &entries[1],
+        RegisteredEntryInspection::MissingData { config_path, name, data_path }
+            if config_path == &missing_dir_config
+                && name.as_deref() == Some("gone-dir")
+                && data_path == &missing_dir_data.parent().unwrap().canonicalize().unwrap().join("data")
+    ));
+    assert!(matches!(
+        &entries[2],
+        RegisteredEntryInspection::MissingData { config_path, name, data_path }
+            if config_path == &missing_db_config
+                && name.as_deref() == Some("gone-db")
+                && data_path == &missing_db_data.canonicalize().unwrap()
+    ));
+    assert!(matches!(
+        &entries[3],
+        RegisteredEntryInspection::Invalid { config_path, .. } if config_path == &invalid_config
+    ));
+
+    registry
+        .remove_config_path(scope, &missing_dir_config)
+        .unwrap();
+    registry
+        .remove_config_path(scope, &missing_db_config)
+        .unwrap();
+    registry.remove_config_path(scope, &invalid_config).unwrap();
+    assert_eq!(
+        registry
+            .remove_config_path(scope, &missing_dir_config)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InstanceNotFound
+    );
+
+    assert_eq!(registry.list_scope(scope).unwrap(), vec![healthy]);
+    assert!(healthy_config.exists() && healthy_data.join("control.sqlite").exists());
+    assert!(missing_dir_config.exists() && missing_db_config.exists() && invalid_config.exists());
+}

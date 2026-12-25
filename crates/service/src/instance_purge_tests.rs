@@ -381,9 +381,16 @@ fn selection_owned_filter_and_preserving_unregister_cover_exact_entry_points() {
     let (temp, registry, record, config, data, objects) = fixture();
     let selector: InstanceSelector = record.instance_id.parse().unwrap();
     assert_eq!(
-        select_record(None, None, temp.path(), &registry, ServiceScope::User)
-            .unwrap_err()
-            .code(),
+        select_record(
+            None,
+            None,
+            temp.path(),
+            &registry,
+            ServiceScope::User,
+            &mut Vec::new()
+        )
+        .unwrap_err()
+        .code(),
         ErrorCode::ConfigPathInvalid
     );
     assert_eq!(
@@ -392,7 +399,8 @@ fn selection_owned_filter_and_preserving_unregister_cover_exact_entry_points() {
             Some(&selector),
             temp.path(),
             &registry,
-            ServiceScope::User
+            ServiceScope::User,
+            &mut Vec::new(),
         )
         .unwrap_err()
         .code(),
@@ -404,7 +412,8 @@ fn selection_owned_filter_and_preserving_unregister_cover_exact_entry_points() {
             Some(&selector),
             temp.path(),
             &registry,
-            ServiceScope::User
+            ServiceScope::User,
+            &mut Vec::new(),
         )
         .unwrap()
         .instance_id,
@@ -416,7 +425,8 @@ fn selection_owned_filter_and_preserving_unregister_cover_exact_entry_points() {
             None,
             temp.path(),
             &registry,
-            ServiceScope::User
+            ServiceScope::User,
+            &mut Vec::new(),
         )
         .unwrap()
         .instance_id,
@@ -433,7 +443,8 @@ fn selection_owned_filter_and_preserving_unregister_cover_exact_entry_points() {
             None,
             temp.path(),
             &registry,
-            ServiceScope::User
+            ServiceScope::User,
+            &mut Vec::new(),
         )
         .unwrap_err()
         .code(),
@@ -645,7 +656,7 @@ fn purge_path_validation_rejects_ambiguous_targets_and_overlaps() {
     nested.record.instance_id.push('x');
     nested.data_dir = data.join("nested");
     assert_eq!(
-        validate_no_overlaps(&[plan_from(&record), nested], &[])
+        validate_no_overlaps(&[plan_from(&record), nested], &[], &[])
             .unwrap_err()
             .code(),
         ErrorCode::PathInvalid
@@ -654,14 +665,14 @@ fn purge_path_validation_rejects_ambiguous_targets_and_overlaps() {
     protected.instance_id.push('y');
     protected.data_path = data.join("objects").to_string_lossy().into_owned();
     assert_eq!(
-        validate_no_overlaps(&[plan_from(&record)], std::slice::from_ref(&protected))
+        validate_no_overlaps(&[plan_from(&record)], std::slice::from_ref(&protected), &[])
             .unwrap_err()
             .code(),
         ErrorCode::PathInvalid
     );
     protected.data_path = base.join("protected-data").to_string_lossy().into_owned();
     protected.object_authority = RegisteredObjectAuthority::Local;
-    assert!(validate_no_overlaps(&[plan_from(&record)], &[protected]).is_ok());
+    assert!(validate_no_overlaps(&[plan_from(&record)], &[protected], &[]).is_ok());
     let mut s3_protected = record.clone();
     s3_protected.instance_id.push('z');
     s3_protected.data_path = base.join("s3-data").to_string_lossy().into_owned();
@@ -671,7 +682,7 @@ fn purge_path_validation_rejects_ambiguous_targets_and_overlaps() {
         prefix: "system/".to_owned(),
         r2_prefix: "tenant/r2/".to_owned(),
     };
-    assert!(validate_no_overlaps(&[plan_from(&record)], &[s3_protected]).is_ok());
+    assert!(validate_no_overlaps(&[plan_from(&record)], &[s3_protected], &[]).is_ok());
     assert!(overlaps(&data, &data.join("nested")));
     assert!(!overlaps(&data, &base.join("separate")));
 }
@@ -912,4 +923,247 @@ fn malformed_selected_record_fails_closed() {
     assert_eq!(error.code(), ErrorCode::InstanceIdInvalid);
     assert!(config.exists() && data.exists());
     assert_eq!(registry.list_scope(ServiceScope::User).unwrap().len(), 1);
+}
+
+fn named_config(root: &Path, data: &Path, objects: &Path, name: &str) -> PathBuf {
+    let config = write_config(root, data, objects);
+    let mut parsed: open_compute_core::PlatformConfig =
+        toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    parsed.instance.name = Some(name.parse().unwrap());
+    fs::write(&config, toml::to_string_pretty(&parsed).unwrap()).unwrap();
+    config
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dual_instance_purge_diagnoses_missing_data_without_mutation() {
+    let temp = tempfile::Builder::new()
+        .prefix("purge-stale-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let registry =
+        InstanceRegistry::with_roots(base.join("registry/system"), base.join("registry/user"));
+    let healthy_data = base.join("healthy-data");
+    let healthy_config = named_config(
+        &base.join("healthy-cfg"),
+        &healthy_data,
+        &base.join("healthy-objects"),
+        "healthy",
+    );
+    initialize_config(&healthy_config);
+    let stale_data = base.join("stale-data");
+    let stale_config = named_config(
+        &base.join("stale-cfg"),
+        &stale_data,
+        &base.join("stale-objects"),
+        "stale",
+    );
+    initialize_config(&stale_config);
+    let healthy = registry
+        .register(
+            &healthy_config.canonicalize().unwrap(),
+            ServiceScope::User,
+            SystemTime::now(),
+        )
+        .unwrap();
+    let stale = registry
+        .register(
+            &stale_config.canonicalize().unwrap(),
+            ServiceScope::User,
+            SystemTime::now(),
+        )
+        .unwrap();
+    let stale_id: InstanceSelector = stale.instance_id.parse().unwrap();
+    let stale_name: InstanceSelector = "stale".parse().unwrap();
+    fs::remove_file(stale_data.join("control.sqlite")).unwrap();
+
+    let expected_cmd = stale_unregister_command(ServiceScope::User, stale.config_path());
+    let manifest_before =
+        fs::read_to_string(registry.root_for(ServiceScope::User).join("ocd.toml")).unwrap();
+    let manager = FakeServiceManager::default();
+
+    for dry_run in [true, false] {
+        for (cfg, sel) in [
+            (None, Some(&stale_name)),
+            (Some(stale_config.as_path()), None),
+            (None, Some(&stale_id)),
+        ] {
+            let mut diag = Vec::new();
+            let error = run_selected_purge(
+                cfg,
+                sel,
+                &base,
+                &registry,
+                &manager,
+                ServiceScope::User,
+                true,
+                dry_run,
+                &mut diag,
+            )
+            .unwrap_err();
+            let diag = String::from_utf8(diag).unwrap();
+            assert_eq!(error.code(), ErrorCode::InstanceRegistryInvalid);
+            assert!(diag.contains(&stale.canonical_config_path));
+            assert!(diag.contains(&stale.data_path));
+            assert!(diag.contains(&expected_cmd));
+        }
+    }
+    assert!(healthy_config.exists() && healthy_data.join("control.sqlite").exists());
+    assert!(stale_config.exists() && stale_data.exists());
+    assert_eq!(
+        fs::read_to_string(registry.root_for(ServiceScope::User).join("ocd.toml")).unwrap(),
+        manifest_before
+    );
+
+    // With a running daemon exposing the stale runtime's config path, selecting by ID names it exactly.
+    let healthy_id = healthy.instance_id().unwrap();
+    let (api, _commands) = crate::run::daemon_control::DaemonApi::channel(
+        &[healthy, stale.clone()],
+        vec![
+            crate::run::daemon_control::RegisteredTokens {
+                instance_id: healthy_id,
+                deployer: open_compute_core::SecretString::new("d1"),
+                read_only: open_compute_core::SecretString::new("r1"),
+            },
+            crate::run::daemon_control::RegisteredTokens {
+                instance_id: stale.instance_id().unwrap(),
+                deployer: open_compute_core::SecretString::new("d2"),
+                read_only: open_compute_core::SecretString::new("r2"),
+            },
+        ],
+        open_compute_core::SecretString::new("admin"),
+    )
+    .unwrap();
+    let root = registry.root_for(ServiceScope::User);
+    let socket = crate::run::daemon_control::DaemonSocket::bind(root).unwrap();
+    let (stop, receiver) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn(socket.serve(api, receiver));
+    let mut diag = Vec::new();
+    let error = select_record(
+        None,
+        Some(&stale_id),
+        &base,
+        &registry,
+        ServiceScope::User,
+        &mut diag,
+    )
+    .unwrap_err();
+    let diag = String::from_utf8(diag).unwrap();
+    assert_eq!(error.code(), ErrorCode::InstanceRegistryInvalid);
+    assert!(diag.contains(&stale.canonical_config_path));
+    assert!(diag.contains(&stale.data_path));
+    assert!(diag.contains(&expected_cmd));
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[test]
+fn dual_instance_purge_allows_non_overlapping_healthy_and_blocks_overlap_or_ambiguity() {
+    let temp = TempDir::new().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let registry =
+        InstanceRegistry::with_roots(base.join("registry/system"), base.join("registry/user"));
+    let healthy_data = base.join("healthy-data");
+    let healthy_config = named_config(
+        &base.join("healthy-cfg"),
+        &healthy_data,
+        &base.join("healthy-objects"),
+        "healthy",
+    );
+    initialize_config(&healthy_config);
+    let stale_data = base.join("stale-data");
+    let stale_config = named_config(
+        &base.join("stale-cfg"),
+        &stale_data,
+        &base.join("stale-objects"),
+        "stale",
+    );
+    initialize_config(&stale_config);
+    let healthy = registry
+        .register(
+            &healthy_config.canonicalize().unwrap(),
+            ServiceScope::User,
+            SystemTime::now(),
+        )
+        .unwrap();
+    let stale = registry
+        .register(
+            &stale_config.canonicalize().unwrap(),
+            ServiceScope::User,
+            SystemTime::now(),
+        )
+        .unwrap();
+    fs::remove_file(stale_data.join("control.sqlite")).unwrap();
+
+    // Overlapping missing-data sibling must block destructive purge.
+    let mut overlap_cfg: open_compute_core::PlatformConfig =
+        toml::from_str(&fs::read_to_string(&stale_config).unwrap()).unwrap();
+    overlap_cfg.data.path = healthy_data.join("nested");
+    overlap_cfg.data.master_key_file = healthy_data.join("nested/keys/master.key");
+    fs::write(&stale_config, toml::to_string_pretty(&overlap_cfg).unwrap()).unwrap();
+    let healthy_sel: InstanceSelector = "healthy".parse().unwrap();
+    assert_eq!(
+        run_selected_purge(
+            None,
+            Some(&healthy_sel),
+            &base,
+            &registry,
+            &FakeServiceManager::default(),
+            ServiceScope::User,
+            true,
+            false,
+            &mut Vec::new(),
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::PathInvalid
+    );
+    assert!(healthy_config.exists() && healthy_data.join("control.sqlite").exists());
+
+    // Restore non-overlapping stale path, then test mismatched identity rejection.
+    overlap_cfg.data.path = stale_data.clone();
+    overlap_cfg.data.master_key_file = stale_data.join("keys/master.key");
+    fs::write(&stale_config, toml::to_string_pretty(&overlap_cfg).unwrap()).unwrap();
+    let mut mismatched = healthy.clone();
+    mismatched.instance_id = stale.instance_id.clone();
+    assert_eq!(
+        build_plans(std::slice::from_ref(&mismatched), &registry, true)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+
+    // Non-overlapping healthy sibling purges cleanly while leaving stale config and manifest entry intact.
+    run_selected_purge(
+        None,
+        Some(&healthy_sel),
+        &base,
+        &registry,
+        &FakeServiceManager::default(),
+        ServiceScope::User,
+        true,
+        true,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    run_selected_purge(
+        None,
+        Some(&healthy_sel),
+        &base,
+        &registry,
+        &FakeServiceManager::default(),
+        ServiceScope::User,
+        true,
+        false,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(!healthy_config.exists() && !healthy_data.exists());
+    assert!(stale_config.exists());
+    let remaining = registry.inspect_scope_entries(ServiceScope::User).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert!(matches!(
+        &remaining[0],
+        RegisteredEntryInspection::MissingData { config_path, .. } if config_path == stale.config_path()
+    ));
 }

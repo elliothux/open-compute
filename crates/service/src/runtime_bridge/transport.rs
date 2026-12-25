@@ -445,6 +445,7 @@ impl WorkerdTransport {
                 socket_path: socket_path.clone(),
                 ingress: open_compute_runtime::IngressEndpoint::Unix(socket_path.clone()),
                 startup_id: self.test_generation,
+                work_guard: None,
             });
         }
         let supervisor = self
@@ -455,6 +456,11 @@ impl WorkerdTransport {
             .ok_or_else(runtime_unavailable)?;
         let snapshot = supervisor.snapshot();
         if snapshot.state != SupervisorState::Running {
+            return Err(runtime_unavailable());
+        }
+        let work_guard = supervisor.track_work();
+        // Re-check after registering so a concurrent begin_drain() cannot slip past Running.
+        if supervisor.snapshot().state != SupervisorState::Running {
             return Err(runtime_unavailable());
         }
         #[cfg(unix)]
@@ -472,6 +478,7 @@ impl WorkerdTransport {
             socket_path,
             ingress,
             startup_id: snapshot.startup_id,
+            work_guard: Some(work_guard),
         })
     }
 

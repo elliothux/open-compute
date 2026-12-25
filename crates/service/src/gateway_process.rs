@@ -133,7 +133,7 @@ impl GatewayProcess {
             self.child_pid.store(pid, Ordering::Release);
             let mut probe = tokio::time::interval(Duration::from_secs(5));
             probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let restart = loop {
+            let restart = 'supervise: loop {
                 tokio::select! {
                     changed = shutdown.changed() => break changed.is_ok() && !*shutdown.borrow(),
                     _ = process.wait_exited() => break true,
@@ -142,11 +142,14 @@ impl GatewayProcess {
                         let running = process.is_running();
                         let mut qualified = running && !domains.is_empty();
                         for base_domain in &domains {
-                            let tls_ready = crate::gateway_tls::probe_worker_gateway(
-                                self.shared.https_listen,
-                                base_domain,
-                                Duration::from_secs(3),
-                            ).await.is_ok();
+                            let tls_ready = tokio::select! {
+                                _ = shutdown.changed() => break 'supervise false,
+                                result = crate::gateway_tls::probe_worker_gateway(
+                                    self.shared.https_listen,
+                                    base_domain,
+                                    Duration::from_secs(3),
+                                ) => result.is_ok(),
+                            };
                             qualified &= running && tls_ready
                                 && crate::gateway_certificates::record_certified_domain(
                                     &self.gateway_dir,

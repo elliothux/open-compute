@@ -338,7 +338,7 @@ pub enum InstanceCommand {
     /// Stop and remove one registration without deleting config or data.
     Remove {
         /// Registered instance ID or unique display name.
-        selector: InstanceSelector,
+        selector: Option<InstanceSelector>,
     },
 }
 

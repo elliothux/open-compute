@@ -11,7 +11,8 @@ impl WorkerdTransport {
         durable_object_class: bool,
         probe: bool,
     ) -> Result<Response, PlatformError> {
-        let endpoint = self.endpoint()?;
+        let mut endpoint = self.endpoint()?;
+        let mut work_guard = endpoint.work_guard.take();
         let websocket = match websocket::WebSocketHandshake::capture(&mut request) {
             Ok(value) => value,
             Err(status) => return Ok(status.into_response()),
@@ -149,6 +150,7 @@ impl WorkerdTransport {
                 &mut response,
                 service_websocket_lease,
                 execution_pin.take(),
+                work_guard.take(),
             )?;
         }
         let (mut parts, body) = response.into_parts();
@@ -185,11 +187,66 @@ impl WorkerdTransport {
             parts.extensions.insert(outcome);
         }
         let response = Response::from_parts(parts, Body::new(body));
-        Ok(match execution_pin {
+        let response = match execution_pin {
             Some(pin) => crate::asset_backend::pin_response(response, pin),
+            None => response,
+        };
+        Ok(match work_guard {
+            Some(guard) => guard_response(response, guard),
             None => response,
         })
     }
+}
+
+struct GuardedBody {
+    inner: Body,
+    work_guard: Option<open_compute_runtime::ActiveWorkGuard>,
+}
+
+impl hyper::body::Body for GuardedBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let frame = Pin::new(&mut self.inner).poll_frame(cx);
+        let finished = match &frame {
+            std::task::Poll::Ready(None | Some(Err(_))) => true,
+            std::task::Poll::Ready(Some(Ok(_))) => self.inner.is_end_stream(),
+            std::task::Poll::Pending => false,
+        };
+        if finished {
+            self.work_guard.take();
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+fn guard_response(
+    response: Response,
+    work_guard: open_compute_runtime::ActiveWorkGuard,
+) -> Response {
+    if response.body().is_end_stream() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    Response::from_parts(
+        parts,
+        Body::new(GuardedBody {
+            inner: body,
+            work_guard: Some(work_guard),
+        }),
+    )
 }
 
 fn service_websocket_handoff_handles(headers: &HeaderMap) -> Result<Vec<String>, PlatformError> {

@@ -16,6 +16,7 @@ pub(super) struct Actor {
     pub(super) consecutive_failures: u32,
     pub(super) shutting_down: bool,
     pub(super) owners: OwnerRegistry,
+    pub(super) drain: Arc<drain::DrainTracker>,
     pub(super) pending_shutdown_acks: Vec<oneshot::Sender<()>>,
     pub(super) diagnostics: Arc<std::sync::Mutex<Option<ProcessDiagnostics>>>,
     pub(super) last_report: Option<OwnerCompletion>,
@@ -555,7 +556,8 @@ impl Actor {
                 self.snap.pid,
                 self.snap.pgid,
             );
-            tokio::time::sleep(Duration::from_millis(self.config.drain_timeout_ms)).await;
+            let max_drain = Duration::from_millis(self.config.drain_timeout_ms);
+            let _ = tokio::time::timeout(max_drain, self.drain.wait_idle()).await;
             self.transition(
                 SupervisorState::Stopping,
                 ReadinessReason::Draining,
@@ -760,6 +762,7 @@ mod tests {
             consecutive_failures: 0,
             shutting_down: false,
             owners: OwnerRegistry::default(),
+            drain: drain::DrainTracker::new(),
             pending_shutdown_acks: Vec::new(),
             diagnostics: Arc::new(std::sync::Mutex::new(None)),
             last_report: None,

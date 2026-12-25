@@ -235,4 +235,140 @@ pub(crate) mod drain_lifecycle {
         assert!(stopped.pid.is_none());
         sup.shutdown().await;
     }
+
+    pub(crate) async fn run_idle_drains_immediately() {
+        let dir = TempDir::new_in("/tmp").unwrap();
+        let runtime = verified(dir.path()).await;
+        let data = dir.path().join("d");
+        fs::create_dir(&data).unwrap();
+        let cfg = RuntimeConfig {
+            drain_timeout_ms: 15_000,
+            ..small_cfg()
+        };
+        let clock = Arc::new(DeterministicClock::new(UNIX_EPOCH));
+        let sup = WorkerdSupervisor::new(
+            WorkerdSupervisorOptions {
+                runtime,
+                compiler: compiler(data, "ready", None, serde_json::json!({})),
+                config: cfg,
+                clock,
+                jitter: Arc::new(SequenceJitter::new(vec![0])),
+                lease_path: None,
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        sup.start();
+        let running =
+            wait_state_within(&sup, SupervisorState::Running, Duration::from_secs(10)).await;
+        let pid = running.pid.expect("running pid");
+        assert_eq!(sup.active_work_count(), 0);
+
+        let started = std::time::Instant::now();
+        sup.begin_drain();
+        let stopped =
+            wait_state_within(&sup, SupervisorState::Stopped, Duration::from_secs(2)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "idle drain waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(stopped.reason, ReadinessReason::Draining);
+        assert!(stopped.pid.is_none());
+        wait_reaped(pid, Duration::from_secs(5)).unwrap();
+        sup.shutdown().await;
+    }
+
+    pub(crate) async fn run_waits_for_held_work_guard() {
+        let dir = TempDir::new_in("/tmp").unwrap();
+        let runtime = verified(dir.path()).await;
+        let data = dir.path().join("d");
+        fs::create_dir(&data).unwrap();
+        let cfg = RuntimeConfig {
+            drain_timeout_ms: 15_000,
+            ..small_cfg()
+        };
+        let clock = Arc::new(DeterministicClock::new(UNIX_EPOCH));
+        let sup = WorkerdSupervisor::new(
+            WorkerdSupervisorOptions {
+                runtime,
+                compiler: compiler(data, "ready", None, serde_json::json!({})),
+                config: cfg,
+                clock,
+                jitter: Arc::new(SequenceJitter::new(vec![0])),
+                lease_path: None,
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        sup.start();
+        let running =
+            wait_state_within(&sup, SupervisorState::Running, Duration::from_secs(10)).await;
+        let pid = running.pid.expect("running pid");
+        let guard = sup.track_work();
+        assert_eq!(sup.active_work_count(), 1);
+
+        sup.begin_drain();
+        wait_state_within(&sup, SupervisorState::Draining, Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(sup.snapshot().state, SupervisorState::Draining);
+
+        let dropped = std::time::Instant::now();
+        drop(guard);
+        assert_eq!(sup.active_work_count(), 0);
+        let stopped =
+            wait_state_within(&sup, SupervisorState::Stopped, Duration::from_secs(2)).await;
+        assert!(
+            dropped.elapsed() < Duration::from_secs(2),
+            "drain did not finish promptly after guard drop: {:?}",
+            dropped.elapsed()
+        );
+        assert_eq!(stopped.reason, ReadinessReason::Draining);
+        assert!(stopped.pid.is_none());
+        wait_reaped(pid, Duration::from_secs(5)).unwrap();
+        sup.shutdown().await;
+    }
+
+    pub(crate) async fn run_times_out_stuck_work_guard() {
+        let dir = TempDir::new_in("/tmp").unwrap();
+        let runtime = verified(dir.path()).await;
+        let data = dir.path().join("d");
+        fs::create_dir(&data).unwrap();
+        let cfg = RuntimeConfig {
+            drain_timeout_ms: 150,
+            ..small_cfg()
+        };
+        let clock = Arc::new(DeterministicClock::new(UNIX_EPOCH));
+        let sup = WorkerdSupervisor::new(
+            WorkerdSupervisorOptions {
+                runtime,
+                compiler: compiler(data, "ready", None, serde_json::json!({})),
+                config: cfg,
+                clock,
+                jitter: Arc::new(SequenceJitter::new(vec![0])),
+                lease_path: None,
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        sup.start();
+        let running =
+            wait_state_within(&sup, SupervisorState::Running, Duration::from_secs(10)).await;
+        let pid = running.pid.expect("running pid");
+        let _guard = sup.track_work();
+
+        let started = std::time::Instant::now();
+        sup.begin_drain();
+        let stopped =
+            wait_state_within(&sup, SupervisorState::Stopped, Duration::from_secs(5)).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(120),
+            "drain returned before drain_timeout_ms elapsed: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(stopped.reason, ReadinessReason::Draining);
+        assert!(stopped.pid.is_none());
+        wait_reaped(pid, Duration::from_secs(5)).unwrap();
+        sup.shutdown().await;
+    }
 }

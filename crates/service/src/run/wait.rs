@@ -95,13 +95,13 @@ pub(super) async fn wait_instance_and_servers(
         let _ = task.await;
     }
     supervisor.begin_drain();
+    supervisor.shutdown().await;
     let _ = shutdown_tx.send(true);
     if let Some(task) = control_task
         && !task.is_finished()
     {
         let _ = task.await;
     }
-    supervisor.shutdown().await;
     if !runtime_source_task.is_finished() {
         let _ = runtime_source_task.await;
     }

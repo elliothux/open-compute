@@ -66,6 +66,20 @@ pub enum RegisteredObjectAuthority {
     },
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum RegisteredEntryInspection {
+    Healthy(InstanceRecord),
+    MissingData {
+        config_path: PathBuf,
+        name: Option<String>,
+        data_path: PathBuf,
+    },
+    Invalid {
+        config_path: PathBuf,
+        error: PlatformError,
+    },
+}
+
 /// One validated registered instance.
 ///
 /// Only `config` and `autostart` are persisted. Every other field is a
@@ -416,13 +430,71 @@ impl InstanceRegistry {
 
     /// Remove the exact manifest entry represented by an already validated record.
     pub(crate) fn remove_record(&self, record: &InstanceRecord) -> Result<(), PlatformError> {
-        let root = self.root_for(record.service_scope);
+        self.remove_config_path(record.service_scope, record.config_path())
+    }
+
+    /// Inspect every manifest entry in `scope` without letting one missing-data entry mask others.
+    pub(crate) fn inspect_scope_entries(
+        &self,
+        scope: ServiceScope,
+    ) -> Result<Vec<RegisteredEntryInspection>, PlatformError> {
+        let root = self.root_for(scope);
+        let manifest = read_manifest(root)?;
+        let mut entries = Vec::with_capacity(manifest.instances.len());
+        for registration in manifest.instances {
+            let config_path = match resolve_registered_config(root, &registration.config) {
+                Ok(path) => path,
+                Err(error) => {
+                    entries.push(RegisteredEntryInspection::Invalid {
+                        config_path: registration.config,
+                        error,
+                    });
+                    continue;
+                }
+            };
+            match load_record(root, &config_path, scope, registration.autostart) {
+                Ok(record) => entries.push(RegisteredEntryInspection::Healthy(record)),
+                Err(error) => {
+                    if let Ok(loaded) = crate::config_load::load_platform_config_from(
+                        &config_path,
+                        config_base_dir(&config_path, root),
+                    ) && let Ok(data_path) =
+                        validate_instance_data_path(root, &loaded.config.data.path)
+                        && (matches!(
+                            fs::symlink_metadata(&data_path),
+                            Err(io) if io.kind() == std::io::ErrorKind::NotFound
+                        ) || matches!(
+                            fs::symlink_metadata(data_path.join("control.sqlite")),
+                            Err(io) if io.kind() == std::io::ErrorKind::NotFound
+                        ))
+                    {
+                        entries.push(RegisteredEntryInspection::MissingData {
+                            config_path: loaded.path,
+                            name: loaded.config.instance.name.map(|name| name.to_string()),
+                            data_path,
+                        });
+                    } else {
+                        entries.push(RegisteredEntryInspection::Invalid { config_path, error });
+                    }
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Remove the exact manifest entry resolved to `exact_config_path` without reading instance storage.
+    pub(crate) fn remove_config_path(
+        &self,
+        scope: ServiceScope,
+        exact_config_path: &Path,
+    ) -> Result<(), PlatformError> {
+        let root = self.root_for(scope);
         let canonical_root = canonical_existing_dir(root)?;
         let mut manifest = read_manifest(&canonical_root)?;
         let before = manifest.instances.len();
         manifest.instances.retain(|entry| {
             resolve_registered_config(&canonical_root, &entry.config)
-                .map_or(true, |path| path != record.config_path())
+                .map_or(true, |path| path != exact_config_path)
         });
         if manifest.instances.len() == before {
             return Err(PlatformError::new(
@@ -559,7 +631,7 @@ fn resolve_registered_config(root: &Path, path: &Path) -> Result<PathBuf, Platfo
     Ok(parent.join(leaf))
 }
 
-fn validate_unique_records(records: &[InstanceRecord]) -> Result<(), PlatformError> {
+pub(crate) fn validate_unique_records(records: &[InstanceRecord]) -> Result<(), PlatformError> {
     for (index, left) in records.iter().enumerate() {
         for right in &records[index + 1..] {
             if paths_equal_or_alias(left.config_path(), right.config_path(), false) {

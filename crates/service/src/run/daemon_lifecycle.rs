@@ -249,7 +249,8 @@ pub(super) fn handle_daemon_command(
         ));
     };
     match &command.request {
-        daemon_control::ControlRequest::List => Err(PlatformError::new(
+        daemon_control::ControlRequest::List
+        | daemon_control::ControlRequest::ListRegistrations => Err(PlatformError::new(
             ErrorCode::ConfigInvalid,
             "list is not a lifecycle command",
         )),

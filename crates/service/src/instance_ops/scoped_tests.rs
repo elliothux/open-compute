@@ -346,3 +346,288 @@ async fn scoped_cli_fails_closed_on_daemon_rejection_and_failed_runtime() {
     stop.send(true).unwrap();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dual_instance_online_remove_by_config_stops_stale_and_preserves_healthy_sibling() {
+    let temp = tempfile::Builder::new()
+        .prefix("scoped-stale-on-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = temp.path().join("ocd");
+    let registry = InstanceRegistry::with_roots(temp.path().join("system"), root.clone());
+    let healthy_config = temp.path().join("healthy.toml");
+    let healthy_data = temp.path().join("healthy-data");
+    let stale_config = temp.path().join("stale.toml");
+    let stale_data = temp.path().join("stale-data");
+    let healthy_name = "healthy".parse().unwrap();
+    let stale_name = "stale".parse().unwrap();
+    crate::setup::create_instance(
+        &root,
+        ServiceScope::User,
+        &healthy_config,
+        &healthy_data,
+        Some(&healthy_name),
+    )
+    .unwrap();
+    crate::setup::create_instance(
+        &root,
+        ServiceScope::User,
+        &stale_config,
+        &stale_data,
+        Some(&stale_name),
+    )
+    .unwrap();
+    let healthy = registry
+        .register(&healthy_config, ServiceScope::User, SystemTime::now())
+        .unwrap();
+    let stale = registry
+        .register(&stale_config, ServiceScope::User, SystemTime::now())
+        .unwrap();
+    let healthy_id = healthy.instance_id().unwrap();
+    let stale_id = stale.instance_id().unwrap();
+    std::fs::remove_file(stale_data.join("control.sqlite")).unwrap();
+
+    let (api, mut commands) = DaemonApi::channel(
+        &[healthy.clone(), stale.clone()],
+        vec![
+            RegisteredTokens {
+                instance_id: healthy_id,
+                deployer: SecretString::new("d1"),
+                read_only: SecretString::new("r1"),
+            },
+            RegisteredTokens {
+                instance_id: stale_id,
+                deployer: SecretString::new("d2"),
+                read_only: SecretString::new("r2"),
+            },
+        ],
+        SecretString::new("admin"),
+    )
+    .unwrap();
+    api.mark(&healthy_id, "running", None).unwrap();
+    api.mark(&stale_id, "running", None).unwrap();
+    let socket = DaemonSocket::bind(&root).unwrap();
+    let (stop, receiver) = watch::channel(false);
+    let server = tokio::spawn(socket.serve(api.clone(), receiver));
+    let daemon_api = api.clone();
+    let daemon_registry = registry.clone();
+    let stale_clone = stale.clone();
+    let handler = tokio::spawn(async move {
+        for _ in 0..2 {
+            let command = commands.recv().await.unwrap();
+            let result = match command.request {
+                ControlRequest::Stop { instance_id } => {
+                    daemon_api.mark(&instance_id, "stopped", None)
+                }
+                ControlRequest::Remove { instance_id } => {
+                    daemon_registry.remove_record(&stale_clone)?;
+                    daemon_api.remove(&instance_id)
+                }
+                _ => panic!("unexpected lifecycle request"),
+            };
+            command.reply.send(result.map(|()| None)).unwrap();
+        }
+        Ok::<(), PlatformError>(())
+    });
+
+    let expected_cmd = stale_unregister_command(ServiceScope::User, stale.config_path());
+    for sel in [InstanceSelector::from(stale_id), "stale".parse().unwrap()] {
+        let mut diag = Vec::new();
+        let error = remove_registered_instance(&registry, ServiceScope::User, &sel, &mut diag)
+            .await
+            .unwrap_err();
+        let diag = String::from_utf8(diag).unwrap();
+        assert_eq!(error.code(), ErrorCode::InstanceRegistryInvalid);
+        assert!(diag.contains(&stale.canonical_config_path));
+        assert!(diag.contains(&stale.data_path));
+        assert!(diag.contains(&expected_cmd));
+    }
+
+    let manager = crate::service_manager::FakeServiceManager::default();
+    let mut output = Vec::new();
+    remove_registered_instance_by_config(
+        &registry,
+        &manager,
+        ServiceScope::User,
+        &stale_config,
+        temp.path(),
+        &mut output,
+    )
+    .await
+    .unwrap();
+    handler.await.unwrap().unwrap();
+    assert!(
+        String::from_utf8(output)
+            .unwrap()
+            .contains(&format!("INSTANCE_REMOVED {stale_id}"))
+    );
+    assert!(stale_config.exists());
+    assert!(healthy_config.exists() && healthy_data.join("control.sqlite").exists());
+    assert_eq!(
+        registry.list_scope(ServiceScope::User).unwrap(),
+        vec![healthy]
+    );
+    let live = api.list().unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].instance_id, healthy_id.as_str());
+    assert_eq!(live[0].state, "running");
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_remove_by_config_and_healthy_positional_remove_coexist_with_stale_entry() {
+    let temp = tempfile::Builder::new()
+        .prefix("scoped-stale-off-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = temp.path().join("ocd");
+    let registry = InstanceRegistry::with_roots(temp.path().join("system"), root.clone());
+    let healthy_config = temp.path().join("healthy.toml");
+    let healthy_data = temp.path().join("healthy-data");
+    let stale_config = temp.path().join("stale.toml");
+    let stale_data = temp.path().join("stale-data");
+    let healthy_name = "healthy".parse().unwrap();
+    let stale_name = "stale".parse().unwrap();
+    crate::setup::create_instance(
+        &root,
+        ServiceScope::User,
+        &healthy_config,
+        &healthy_data,
+        Some(&healthy_name),
+    )
+    .unwrap();
+    crate::setup::create_instance(
+        &root,
+        ServiceScope::User,
+        &stale_config,
+        &stale_data,
+        Some(&stale_name),
+    )
+    .unwrap();
+    let healthy = registry
+        .register(&healthy_config, ServiceScope::User, SystemTime::now())
+        .unwrap();
+    let stale = registry
+        .register(&stale_config, ServiceScope::User, SystemTime::now())
+        .unwrap();
+    let healthy_id = healthy.instance_id().unwrap();
+    std::fs::remove_file(stale_data.join("control.sqlite")).unwrap();
+
+    // Online daemon without a verified runtime for stale_config must fail closed.
+    let (api, mut commands) = DaemonApi::channel(
+        std::slice::from_ref(&healthy),
+        vec![RegisteredTokens {
+            instance_id: healthy_id,
+            deployer: SecretString::new("d1"),
+            read_only: SecretString::new("r1"),
+        }],
+        SecretString::new("admin"),
+    )
+    .unwrap();
+    let socket = DaemonSocket::bind(&root).unwrap();
+    let (stop, receiver) = watch::channel(false);
+    let server = tokio::spawn(socket.serve(api.clone(), receiver));
+    let manager = crate::service_manager::FakeServiceManager::default();
+    assert_eq!(
+        remove_registered_instance_by_config(
+            &registry,
+            &manager,
+            ServiceScope::User,
+            &stale_config,
+            temp.path(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    // Positional remove of the healthy sibling still works while the stale entry exists.
+    let daemon_api = api.clone();
+    let daemon_registry = registry.clone();
+    let healthy_clone = healthy.clone();
+    let handler = tokio::spawn(async move {
+        let command = commands.recv().await.unwrap();
+        let result = match command.request {
+            ControlRequest::Remove { instance_id } => {
+                daemon_registry.remove_record(&healthy_clone)?;
+                daemon_api.remove(&instance_id)
+            }
+            _ => panic!("unexpected lifecycle request"),
+        };
+        command.reply.send(result.map(|()| None)).unwrap();
+        Ok::<(), PlatformError>(())
+    });
+    let mut out = Vec::new();
+    remove_registered_instance(
+        &registry,
+        ServiceScope::User,
+        &"healthy".parse().unwrap(),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    handler.await.unwrap().unwrap();
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains(&format!("INSTANCE_REMOVED {healthy_id}"))
+    );
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+
+    // Offline remove refuses when the service manager reports active.
+    manager.start(ServiceScope::User).unwrap();
+    assert_eq!(
+        remove_registered_instance_by_config(
+            &registry,
+            &manager,
+            ServiceScope::User,
+            &stale_config,
+            temp.path(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    manager.stop(ServiceScope::User).unwrap();
+
+    // Offline remove succeeds under DaemonLock and preserves config and data.
+    let mut out = Vec::new();
+    remove_registered_instance_by_config(
+        &registry,
+        &manager,
+        ServiceScope::User,
+        &stale_config,
+        temp.path(),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("INSTANCE_REMOVED_CONFIG")
+    );
+    assert!(stale_config.exists() && healthy_config.exists());
+    assert!(healthy_data.join("control.sqlite").exists());
+    assert!(registry.list_scope(ServiceScope::User).unwrap().is_empty());
+    assert_eq!(
+        remove_registered_instance_by_config(
+            &registry,
+            &manager,
+            ServiceScope::User,
+            &stale_config,
+            temp.path(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        ErrorCode::InstanceNotFound
+    );
+    assert!(stale.config_path().exists());
+}

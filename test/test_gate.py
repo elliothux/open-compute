@@ -1020,7 +1020,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(gate.target_timing('runtime', 'win32'), win_timing)
         self.assertEqual(gate.target_once('runtime', 'linux'), gate.ONCE['runtime'])
         self.assertEqual(gate.target_timing('runtime', 'linux'), gate.TIMING['runtime'])
-        self.assertEqual(len(gate.target_once('runtime', 'linux')) + len(gate.target_timing('runtime', 'linux')), 33)
+        self.assertEqual(len(gate.target_once('runtime', 'linux')) + len(gate.target_timing('runtime', 'linux')), 36)
         with tempfile.TemporaryDirectory() as temp:
             log = Path(temp)/'list.log'
             targets = self.targets(['runtime'])

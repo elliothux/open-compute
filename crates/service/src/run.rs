@@ -408,12 +408,13 @@ async fn run_until_signal(
     }
     let mut public_shutdown = shutdown_rx.clone();
     listeners.spawn(async move {
-        http::serve_until(
+        http::serve_until_bounded(
             public_listener,
             routes.router(admin_bound.is_none(), public_bound.port()),
             async move {
                 let _ = public_shutdown.changed().await;
             },
+            Duration::from_secs(2),
         )
         .await
     });
@@ -433,9 +434,14 @@ async fn run_until_signal(
             .clone();
         let mut admin_shutdown = shutdown_rx;
         listeners.spawn(async move {
-            http::serve_until(listener, routes.router(true, admin_port), async move {
-                let _ = admin_shutdown.changed().await;
-            })
+            http::serve_until_bounded(
+                listener,
+                routes.router(true, admin_port),
+                async move {
+                    let _ = admin_shutdown.changed().await;
+                },
+                Duration::from_secs(2),
+            )
             .await
         });
     }
