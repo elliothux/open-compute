@@ -1,8 +1,5 @@
 {
   "schemaVersion": 1,
-  "sourceDigest": "969ed09db15dabb11e4be92cb0f99bacdfdc93ea563a97bf12121443512b155d",
-  "sourceDigestScope": "tracked production, test, toolchain, manifest, and embedded runbook inputs; excludes rule files, .agents/**, .claude/**, other docs, generated Python caches, and test/conformance/baseline.json",
-  "workerdLockSha256": "32abfdc1b63069e37c0edab42837d1ff4c3fba02011e65b5f4adde8dce62ac74",
   "workerd": {
     "release": "v1.20261201.1-open-compute-r27.976935249",
     "revision": "976935249a14daf08ef8bcc846695ae215611c12",
@@ -20,7 +17,6 @@
     "gitHead": "d37a9a309131fec5c6c3a6ea6db15fe42904cd6a",
     "packageSha256": "a35b78f3d4d6c8d7f980a92ca4effd5510f18c2d6364145f62d0aee2014b9aef",
     "astSha256": "6f7954aea43db25769c34591bf88c329af3bdd1afd7192ac4a201f671e6e2c65",
-    "lockSha256": "cbd27422e68dc189473590b4abb53857830bd6d0c5aeef872a6b99c1e2b4a50f",
     "indexSha256": "6a8ef7e49684ca1bb00b9ee9af4f53b75c560e694b3f9c28392e9fbeca80ff5d"
   },
   "workersSdk": {

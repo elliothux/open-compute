@@ -41,17 +41,15 @@ submodule 仓库构建并发布四目标 Release，再同步 gitlink、lock 和�
 ## 三条工作流
 
 `.github/workflows/ci.yml` 只在 `main` push 和以 `main` 为 base 的 pull request 上执行静态资格：
-所有变更先在同一个只读 `failfast` job 中完成路径分类、`sourceDigest` 和 release-tool contracts；通过后再按路径选择
+所有变更先在同一个只读 `failfast` job 中完成路径分类、baseline 身份和 release-tool contracts；通过后再按路径选择
 runtime/tooling build 与 typecheck、快速 JS/Python 测试、format、clippy、no-default-features、
 Rust 1.100.1 workspace/all-targets check、production hygiene、metadata 和依赖边界。普通 CI 不执行完整
 workspace Gate、coverage 或发行打包。
 full scope 将 core checks、Clippy 与 production executable hygiene 分成三个并行 matrix leg；每个 Cargo leg
 都先执行完整 `bun run build`，汇总 `ci` 只有在三者全部成功后才通过。
 只修改 release/recovery workflow、本地 Docker release 诊断、release assembler/test 和随附文档时使用 `release-tooling`
-scope，只执行 TypeScript、format、文档与 release contract；修改 `ci.yml`、共享 setup action、Rust/runtime
-或未明确归属的路径仍执行 full scope。baseline 只有 `sourceDigest` 字段变化时是随附身份更新，不会单独扩大
-owning change 的 scope；若它作为修复提交单独 push，分类器会回溯到上一次 baseline revision，并对期间所有
-owning files 重新分类。baseline 任何其他字段变化或无法证明来源时仍 fail closed 到 full scope。文档与 frontend
+scope，只执行 TypeScript、format、文档与 release contract；修改 `ci.yml`、共享 setup action、Rust/runtime、
+`baseline.json` 或未明确归属的路径仍执行 full scope。文档与 frontend
 混合时执行对应 frontend build 和文档检查，不为此启动 Rust。
 release PR 复用其 main head 已通过的 push check，不再重复执行相同检查；tag 触发的 release workflow
 会校验 release merge commit 对应的 main source commit 已通过该 pre-check。各 PR 与分支使用独立
@@ -84,7 +82,7 @@ macOS 入口先在 `container-images.yml` 的手动入口为同一候选构建�
 上述规则由唯一的 `failfast` job 持有，所有 coverage、package 和 SDK package job 都只在它
 成功后启动。该 job 绑定 `release` environment，并只做秒级检查：tag/release/source identity、版本与干净
 checkout、main CI 证据、release notes 章节和占位符、Workerd 章节的精确 gitlink 或
-`submodule revision is unchanged` 句子、Thanks、`sourceDigest`、release-tool 单元契约、
+`submodule revision is unchanged` 句子、Thanks、baseline 身份、release-tool 单元契约、
 `NPM_ACCESS_TOKEN`/`npm whoami` 以及目标 npm 版本尚未发布。SDK report 由 packaging 与 assembler 共用同一个
 parser，producer 在写报告前即调用 consumer parser；schema 漂移不再等到三平台产物完成后才发现。
 `failfast` 不拉取 LFS、不构建 Rust/workerd、不跑 coverage 或完整 Gate。
@@ -166,8 +164,7 @@ vinext/Next.js 端到端或 hosted Cloudflare differential。其冻结摘要和�
    git lfs push origin --all
    ```
 
-4. 按[测试说明](testing.md#按输入选择测试)刷新 baseline 的 `sourceDigest` 并核对身份。完成
-   [完整静态检查、coverage 和最终单轮 Gate](testing.md#完整检查与最终验收)后才能 push/tag；
+4. 完成[完整静态检查、coverage 和最终单轮 Gate](testing.md#完整检查与最终验收)后才能 push/tag；
    冻结源码已有同输入成功证据时直接复用。需要额外验证 Linux ARM64 package 路径时，经授权运行一次
    `./scripts/release-dry-run.sh`；本地诊断不替代 tag workflow 的独立 runner 资格。
 5. 新建 `docs/releases/X.Y.Z.md` 并加入 `docs/releases/README.md`。该文件是 GitHub Release 的正文片段，
@@ -188,7 +185,7 @@ vinext/Next.js 端到端或 hosted Cloudflare differential。其冻结摘要和�
    维护者自己提出的 issue 写进 Fixed 或 What's new 即可，不要感谢自己。若这段时间没有外部提出者的已完成 issue，
    本章必须写精确句子 `No external issue reports were closed in this release.`，不能省略章节或留空。
 
-6. 提交版本变更与 release notes 到 `main`，等待 main 的静态 `ci` 通过。main CI 先完成 `sourceDigest` 与
+6. 提交版本变更与 release notes 到 `main`，等待 main 的静态 `ci` 通过。main CI 先完成 baseline 身份与
    release-tool contract fail-fast，再完成 build、快速
    JS/Python、fmt、clippy、no-default-features、Rust 1.100.1 workspace check、production hygiene、metadata
    和边界检查；coverage、完整 workspace Gate、Linux egress、四个正式平台打包和发布验证由 tag
