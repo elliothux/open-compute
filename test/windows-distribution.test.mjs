@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -325,7 +326,9 @@ test(
     ]);
     assert.equal(parseResult.trim(), "0");
 
-    const root = await mkdtemp(join(tmpdir(), "oc-install-ps1-"));
+    const root = realpathSync.native(
+      await mkdtemp(join(tmpdir(), "oc-install-ps1-")),
+    );
     try {
       const localAppData = join(root, "LocalAppData");
       const customDest = join(root, "custom", "ocd.exe");
