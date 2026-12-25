@@ -59,10 +59,12 @@ fn command(binary: &Path) -> Command {
         .env("HOME", binary.parent().unwrap().join("home"))
         .env("TMPDIR", std::env::temp_dir());
     // Forward Windows system roots so Winsock initializes while keeping PATH empty,
-    // and set TEMP/TMP so Win32 GetTempPathW does not fall back to unwritable C:\Windows.
+    // forward ProgramData/LOCALAPPDATA for production Windows data roots when
+    // OPEN_COMPUTE_PACKAGE_GATE_USER_ROOT=1, and set TEMP/TMP so Win32 GetTempPathW
+    // does not fall back to unwritable C:\Windows.
     #[cfg(windows)]
     {
-        for key in ["SystemRoot", "WINDIR"] {
+        for key in ["SystemRoot", "WINDIR", "ProgramData", "LOCALAPPDATA"] {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
             }

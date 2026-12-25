@@ -231,7 +231,7 @@ fn offline_cli_dispatch_rejects_incompatible_selectors() {
             "instance add requires --config",
         ),
         (
-            vec!["--config", "unused.toml", "instance", "remove", "fixture"],
+            vec!["--config", "unused.toml", "instance", "start", "fixture"],
             "instance command selection conflicts with global --config or --instance",
         ),
     ] {
@@ -245,6 +245,17 @@ fn offline_cli_dispatch_rejects_incompatible_selectors() {
         assert!(error.contains(diagnostic), "{error}");
         assert!(output.stdout.is_empty());
     }
+    let remove_conflict = offline_command(&dir, env!("CARGO_BIN_EXE_ocd"))
+        .args(["--config", "unused.toml", "instance", "remove", "fixture"])
+        .output()
+        .unwrap();
+    let remove_error = String::from_utf8(remove_conflict.stderr).unwrap();
+    assert_eq!(remove_conflict.status.code(), Some(2), "{remove_error}");
+    assert!(
+        remove_error.contains("instance remove selector conflicts with --config"),
+        "{remove_error}"
+    );
+    assert!(remove_conflict.stdout.is_empty());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
