@@ -163,6 +163,11 @@ path = "tests/p1_snapshot_restore/mod.rs"
 required-features = ["test-support"]
 
 [[test]]
+name = "p3_assets_gate"
+path = "tests/p3_assets_gate.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "p3_cache_images_gate"
 path = "tests/p3_cache_images_gate/mod.rs"
 required-features = ["test-support"]

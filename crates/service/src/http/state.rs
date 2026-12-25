@@ -334,7 +334,7 @@ impl HttpState {
     }
 
     /// Attach a generic supervised-runtime restart hook to test-support builds.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(all(test, unix), feature = "test-support"))]
     #[must_use]
     pub(crate) fn with_test_runtime_restart(
         mut self,

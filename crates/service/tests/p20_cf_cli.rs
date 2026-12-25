@@ -185,6 +185,7 @@ fn target_commands_and_cf_wrapper_preserve_the_day1_boundary() {
     assert!(cross_major_stderr.contains("certified_cf=1.0.0-rc.7"));
     assert!(!cross_major_stderr.contains("fixture-deployer-token"));
 
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut terminated = ocd(&config_home)
         .args(["cf", "--target", "remote", "--project"])
         .arg(&project)

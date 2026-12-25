@@ -148,7 +148,7 @@ def export(source, destination, architecture, engine_image_id=None):
     oci.require(source.is_absolute() and source.resolve() == source
                 and destination.is_absolute() and destination.parent.resolve() == destination.parent
                 and not os.path.lexists(destination), 'SAVE_CANONICAL_AND_FRESH_PATHS')
-    descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    descriptor = oci.open_readonly_nofollow(source)
     with os.fdopen(descriptor, 'rb') as file:
         before = os.fstat(file.fileno())
         oci.require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= LIMIT,

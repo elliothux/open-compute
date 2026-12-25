@@ -4,3 +4,8 @@
 
 # Preserve captured HTTP multipart bytes and their verified digests across checkout.
 /test/fixtures/**/*.multipart binary
+
+# Preserve exact LF bytes for OCI fixture source inputs hashed on Linux and verified on all OSes.
+/test/containers-fixture/Dockerfile.* text eol=lf
+/test/applications/containers/Dockerfile text eol=lf
+/test/applications/containers/serve.sh text eol=lf
