@@ -1,15 +1,15 @@
 # I202 官方构建工具链与双语文档
 
-**待实施。** [#211](https://github.com/elliothux/open-compute/issues/211) 和 [#212](https://github.com/elliothux/open-compute/issues/212) 共用一套经过实际构建与部署验证的官方工具。先独立修复 [#213](https://github.com/elliothux/open-compute/issues/213) 中影响当前发行版的升级提示和示例，再随工具链切换更新当前文档。生产路径只支持选定的新接口。
+**§1（[#213](https://github.com/elliothux/open-compute/issues/213)）已在 `dev` 交付（`0869175`）；§2–§3（[#211](https://github.com/elliothux/open-compute/issues/211)、[#212](https://github.com/elliothux/open-compute/issues/212)）留待 Phase 3 实施。** [#211](https://github.com/elliothux/open-compute/issues/211) 和 [#212](https://github.com/elliothux/open-compute/issues/212) 共用一套经过实际构建与部署验证的官方工具，随工具链切换同步更新当前文档。生产路径只支持选定的新接口。
 
 ## 1. 先纠正当前使用说明
 
-- [ ] 在中英文 README、安装页和运维页的命令前写明 [v0.4.1 升级条件](releases/0.4.1.md)。分别解释 DO 百分比旧键、保留 Worker 版本和同版本快照恢复。列出预检拒绝后的保留与恢复步骤，链接 [R5](r5-upgrade-reliability.md)。新流程上线前只描述已交付的操作。
-- [ ] Quickstart 先指向有实际构建脚本的项目。区分 daemon 在线、入口就绪和经认证的实例 `/health/status`。故障手册对齐 `DISK_SOFT_LIMIT`、`DISK_HARD_LIMIT`。无登记实例时注明 capabilities 所需的显式配置。
-- [ ] 从[网站源码](../apps/website/src/content/docs/)逐段提取完整的 `cloudflare.config.ts`，按语言和文件定位。用锁定加载器在临时目录验证，不执行普通示例片段。现有 40 段中两种语言各有 13 段缺 `worker.compatibilityDate`。AI Search 改用 `worker.env` 下的 `bindings.aiSearchNamespace` 和 `bindings.aiSearch`，Cache 改用 `crossVersionCache`。协议字段保留各自拼写。
-- [ ] 将示例解析加入网站检查，缺必填项、未知字段、同页某一语言漏测均要报错。核对 D1、DO、Limits、兼容标志与 Python Build Output v1 路径。站内链接通过不能代替实际加载。
-- [ ] 按[生成 API](../openapi/open-compute-sdk.json)核对 SDK README、Containers、Browser Run、Cache、DO、Dynamic Worker 限制和每个成员的支持状态。区分 SDK 操作、运行时能力、Broker 依赖及已验证平台。分别说明 Gateway 和外部反向代理的适用地址。
-- [ ] 校准首页、两份 README、发布索引、`llms.txt` 和安装目标。发布接口不可用时链接正式 Releases，移除过期版本兜底。保留历史发布正文与捕获，内存问题引用 [#201 的关闭结论](https://github.com/elliothux/open-compute/issues/201)，只写已测时长。
+- [x] 在中英文 README、安装页和运维页的命令前写明 [v0.4.1 升级条件](releases/0.4.1.md)。分别解释 DO 百分比旧键、保留 Worker 版本和同版本快照恢复。列出预检拒绝后的保留与恢复步骤，链接 [R5](r5-upgrade-reliability.md)。新流程上线前只描述已交付的操作。
+- [x] Quickstart 先指向有实际构建脚本的项目。区分 daemon 在线、入口就绪和经认证的实例 `/health/status`。故障手册对齐 `DISK_SOFT_LIMIT`、`DISK_HARD_LIMIT`。无登记实例时注明 capabilities 所需的显式配置。
+- [x] 从[网站源码](../apps/website/src/content/docs/)逐段提取完整的 `cloudflare.config.ts`，按语言和文件定位。用锁定加载器在临时目录验证，不执行普通示例片段。现有 40 段中两种语言各有 13 段缺 `worker.compatibilityDate`。AI Search 改用 `worker.env` 下的 `bindings.aiSearchNamespace` 和 `bindings.aiSearch`，Cache 改用 `crossVersionCache`。协议字段保留各自拼写。
+- [x] 将示例解析加入网站检查，缺必填项、未知字段、同页某一语言漏测均要报错。核对 D1、DO、Limits、兼容标志与 Python Build Output v1 路径。站内链接通过不能代替实际加载。
+- [x] 按[生成 API](../openapi/open-compute-sdk.json)核对 SDK README、Containers、Browser Run、Cache、DO、Dynamic Worker 限制和每个成员的支持状态。区分 SDK 操作、运行时能力、Broker 依赖及已验证平台。分别说明 Gateway 和外部反向代理的适用地址。
+- [x] 校准首页、两份 README、发布索引、`llms.txt` 和安装目标。发布接口不可用时链接正式 Releases，移除过期版本兜底。保留历史发布正文与捕获，内存问题引用 [#201 的关闭结论](https://github.com/elliothux/open-compute/issues/201)，只写已测时长。
 
 ## 2. 选定同一组构建输入
 
@@ -33,6 +33,6 @@
 
 ## 4. 关闭条件
 
-- **#213** 两种语言的完整示例均可解析，网站构建、链接、锚点和生成声明核对通过。用相应发行版复核安装、健康和升级说明。
+- **#213（已在 `0869175` 交付）** 两种语言的完整示例均可解析，网站构建、链接、锚点和生成声明核对通过。用相应发行版复核安装、健康和升级说明。
 - **#211** 新版本锁、生成物、实际 CLI 请求和使用说明一致。cf 切换必须同时通过 #212 的构建与上传部分，避免只升级 JavaScript 路径。
 - **#212** 按[七个 Python 目标](references/testing.md)验证真实预构建部署、准备产物、冷请求、绑定、重启和回滚。覆盖 Flask 并发上下文、断开回收、FormData、原生 wheel，分别记录构建来源和嵌入 Pyodide。当前限制下重测 Dynamic Python 冷启动，后续语言能力归 [I203](i203-worker-languages.md)。

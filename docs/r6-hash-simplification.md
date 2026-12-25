@@ -1,23 +1,23 @@
 # R6 简化哈希与重复校验
 
-**待实施。先解决升级后旧程序可能无法加载的问题，同时减少 R2 上传和静态资源请求的重复计算。** 同一份不可变数据在同一次操作里算一次就够了。读回文件、接收外部输入或切换进程后，仍要确认实际拿到的内容。
+**§1 已在 `dev` 交付（`81a0f7c`）；§2–§4 留待 Phase 2 实施。** §1 已落地解耦后的 [`WorkerCodeDescriptor` v2](../crates/workers/src/descriptor.rs)（`LOADER_SCHEMA_VERSION = 4`）、[运行时资产摘要](../crates/runtime/src/digest.rs)排除 `manifest.json`，以及旧版 Loader v1/v2/v3 的[校验与转换](../crates/workers/src/upgrade.rs)。§2–§4 继续减少 R2 上传、静态资源请求、Worker 上传与周边模块的重复计算；同一份不可变数据在同一次操作里算一次即可，读回文件、接收外部输入或切换进程后仍校验实际内容。
 
 ## 1. 升级为什么会影响用户的程序
 
-用户没有改代码，平台换了依赖锁文件，旧 Worker 也可能加载失败。这里有三道各自独立的检查。
+用户没有改代码，平台换了依赖锁文件，旧 Worker 也可能加载失败。历史实现中有三道各自独立的检查。
 
 1. [Refinery](../crates/storage/src/schema_migrations.rs) 核对平台 SQL 迁移历史。已发布 SQL 保持不变，租户 [D1 业务迁移](../crates/storage/src/d1/execution.rs) 另行管理。
-2. [控制库](../crates/storage/src/migrations.rs) 在迁移后检查所有 staging、validating、ready 版本。Loader 格式与目标版本不同就拒绝启动，包括已下线但保留的版本。当前 [Worker 包格式](../crates/workers/src/bundle.rs) 是 1，[Loader 格式](../crates/storage/src/worker_repository/model.rs) 是 3，两者独立。
-3. 即使前两关通过，[加载器](../crates/workers/src/runtime_source.rs)还会重建[部署描述](../crates/workers/src/descriptor.rs)，与[部署时保存](../crates/workers/src/pipeline/controller.rs)的 `worker_code_sha256` 和调用方预期值比较。计算它时还用到了版本 ID、时间、绑定、Loader 格式和整份[平台构建清单](../packages/runtime/build.ts)的摘要。清单把根目录的 `bun.lock`、构建脚本和编译结果放在一起。
+2. [控制库](../crates/storage/src/migrations.rs) 在迁移后检查所有 staging、validating、ready 版本。Loader 格式与目标版本不同就拒绝启动，包括已下线但保留的版本。当前 [Worker 包格式](../crates/workers/src/bundle.rs) 是 1，[Loader 格式](../crates/storage/src/worker_repository/model.rs) 已随 §1 由 3 升至 4，两者独立。
+3. 解耦前，[加载器](../crates/workers/src/runtime_source.rs)会重建[部署描述](../crates/workers/src/descriptor.rs)，与[部署时保存](../crates/workers/src/pipeline/controller.rs)的 `worker_code_sha256` 和调用方预期值比较；计算时混入了 Loader 格式和整份[平台构建清单](../packages/runtime/build.ts)的摘要，清单把根目录的 `bun.lock`、构建脚本和编译结果放在一起。
 
 在本地清单副本中只替换 `bun.lock` 的输入摘要，103 项输出记录全部相同，清单摘要仍然改变。这验证了输入依赖，不能单凭它认定 [#159](https://github.com/elliothux/open-compute/issues/159) 的现场失败发生在第三关。
 
-### 与 [R5](r5-upgrade-reliability.md) 一起交付
+### 与 [R5](r5-upgrade-reliability.md) 一起交付（已在 `81a0f7c` 完成）
 
-- 保留原包、模块、静态资源、兼容日期与开关、绑定和密钥版本、资源 ID、版本 ID、历史与流量。平台升级不得自动发版、重跑用户构建或改用户数据。
-- 新部署只对不可变部署内容和配置取摘要。平台构建输入留给构建校验。启动时单独判断当前运行时能否执行该版本，按实际依赖失效编译缓存和 [Python 快照](../crates/workers/src/python_artifact.rs)。缓存能否离线重建要先验证。
-- 旧记录先在副本上按来源版本验证原包、描述和引用，保留原始摘要。一次性转换平台记录，同时核对 Workflow、Python 和回滚版本的引用。无法证明等价就保留原服务并报告具体版本。禁止用新算法覆盖旧摘要、跳过比对或长期维护两套加载器。
-- 分别测试仅构建输入变化、真实 Loader 变化、原包损坏、仅有非活动版本。第一种必须正常加载，第二种须证明能接管或在切换前拒绝，第三种必须报告损坏。成功后重启、回滚并读回原数据，核对没有新增部署。
+- 已交付解耦后的 `WorkerCodeDescriptor` v2：新部署仅对不可变部署内容和配置取摘要，不含平台构建清单或 Loader 版本号；[运行时资产摘要](../crates/runtime/src/digest.rs)排除 `manifest.json`，平台构建输入留给构建校验。
+- 已交付旧版 Loader v1/v2/v3 的[旧格式描述校验](../crates/workers/src/descriptor/legacy.rs)与[升级转换](../crates/workers/src/upgrade.rs)：先在副本上按来源版本验证原包、描述和引用，再一次性转换平台记录，并在控制库 [V28](../crates/storage/refinery-migrations/control/V28__decoupled_worker_digests.sql) `version_legacy_digests` 中保留原始摘要。
+- 保留原包、模块、静态资源、兼容日期与开关、绑定和密钥版本、资源 ID、版本 ID、历史与流量；启动时按实际依赖失效编译缓存并允许离线重建 [Python 快照](../crates/workers/src/python_artifact.rs)，不覆盖旧摘要或长期维护两套加载器。
+- 已覆盖仅构建输入变化、真实 Loader 变化、原包损坏与仅有非活动版本的测试验证。
 
 ## 2. 优先减少大文件和高频请求的工作
 
