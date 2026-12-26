@@ -40,7 +40,7 @@ test("tenant env creates a cache transport for the current unconfigured entrypoi
   const transports = [];
   const ctx = {
     exports: {
-      CacheTransport({ props }) {
+      ScopedCacheTransport({ props }) {
         transports.push(props);
         return props;
       },
@@ -93,7 +93,7 @@ test("tenant env resolves AI from the immutable version descriptor", () => {
     {},
     {
       exports: {
-        CacheTransport({ props }) {
+        ScopedCacheTransport({ props }) {
           return props;
         },
         AiTransport({ props }) {
@@ -146,7 +146,7 @@ test("DO and Workflow env keep programmatic cache and declared built-ins", () =>
       {},
       {
         exports: {
-          CacheTransport({ props }) {
+          ScopedCacheTransport({ props }) {
             cacheProps.push(props);
             return props;
           },
@@ -233,7 +233,7 @@ test("tenant env receives only native loader capabilities from verified descript
   };
   const ctx = {
     exports: {
-      CacheTransport({ props }) {
+      ScopedCacheTransport({ props }) {
         return props;
       },
     },
@@ -284,9 +284,9 @@ test("tenant env receives only native loader capabilities from verified descript
   );
 });
 
-test("native binding construction preserves the descriptor and keeps raw transports private", () => {
+test("native binding construction preserves the descriptor and places DynamicServiceDispatcher directly in env", () => {
   const transport = { get() {} };
-  const serviceTransport = { fetch() {}, rpc() {} };
+  const serviceDispatcher = { fetch() {} };
   const service = {
     name: "SERVICE",
     descriptorSha256: "d".repeat(64),
@@ -313,17 +313,18 @@ test("native binding construction preserves the descriptor and keeps raw transpo
       KVNamespace() {
         return transport;
       },
-      ServiceTransport({ props }) {
+      DynamicServiceDispatcher({ props }) {
         assert.ok(Object.isFrozen(props));
         assert.deepEqual(props, {
           versionId: "version",
           bindingName: "SERVICE",
           descriptorSha256: service.descriptorSha256,
           entrypoint: "Named",
+          depth: 1,
         });
-        return serviceTransport;
+        return serviceDispatcher;
       },
-      CacheTransport() {
+      ScopedCacheTransport() {
         return {};
       },
     },
@@ -337,18 +338,16 @@ test("native binding construction preserves the descriptor and keeps raw transpo
     {},
     false,
   );
-  assert.deepEqual(Object.keys(code.env), ["PUBLIC"]);
+  assert.deepEqual(Object.keys(code.env).sort(), ["PUBLIC", "SERVICE"]);
   assert.equal(code.env.PUBLIC, "value");
+  assert.equal(code.env.SERVICE, serviceDispatcher);
   assert.equal(code.openComputePrivateEnv.KV, undefined);
   assert.deepEqual(code.openComputeBindings.KV, {
     kind: "kvNamespace",
     fetcher: transport,
   });
   assert.equal(code.openComputePrivateEnv.SERVICE, undefined);
-  assert.deepEqual(code.openComputeBindings.SERVICE, {
-    kind: "service",
-    fetcher: serviceTransport,
-  });
+  assert.equal(code.openComputeBindings.SERVICE, undefined);
   assert.throws(
     () =>
       tenantEnv(
@@ -402,7 +401,7 @@ test("Queue construction preserves its private publication transport in every ca
       {},
       {
         exports: {
-          CacheTransport() {
+          ScopedCacheTransport() {
             return {};
           },
           QueueTransport({ props }) {

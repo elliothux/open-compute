@@ -9,7 +9,8 @@ pub(super) struct BoundPlatform {
     pub(super) scheduler_store: Arc<open_compute_storage::scheduler::SchedulerStore>,
     pub(super) observability: Arc<ObservabilityService>,
     pub(super) cache: Arc<ArtifactCache>,
-    pub(super) response_cache: Arc<CacheBindingService>,
+    pub(super) workerd_cache_dir: std::path::PathBuf,
+    pub(super) pending_cache_purges: Vec<(InstanceId, open_compute_core::WorkerId)>,
     pub(super) images: Arc<ImageBindingService>,
     pub(super) browser: Option<Arc<crate::browser::BrowserService>>,
     pub(super) document_parser: Arc<DocumentParserBindingService>,
@@ -81,7 +82,8 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         scheduler_store,
         observability,
         cache,
-        response_cache,
+        workerd_cache_dir,
+        pending_cache_purges,
         images,
         browser,
         document_parser,
@@ -210,7 +212,6 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
             Some(scheduler_store),
             binding_assets,
             binding_service_invocations,
-            Some(response_cache),
             Some(binding_images),
             binding_document_parser,
             binding_ai_search,
@@ -239,6 +240,10 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
     let broker = host_extension_broker.clone();
     let broker_shutdown = shutdown_rx.clone();
     let host_extension_broker_task = tokio::spawn(async move { broker.run(broker_shutdown).await });
+    let directory_services = vec![
+        DirectoryServicePath::local("do-storage", &durable_object_storage)?,
+        DirectoryServicePath::cache_dir(&workerd_cache_dir)?,
+    ];
     #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new_with_host_extension_broker(
         WorkerdSupervisorOptions {
@@ -255,10 +260,7 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
             &observability_backend_addr,
         )?
         .to_vec(),
-        vec![DirectoryServicePath::local(
-            "do-storage",
-            &durable_object_storage,
-        )?],
+        directory_services,
         host_extension_socket_registry,
     ));
     #[cfg(windows)]
@@ -277,10 +279,7 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
             &observability_backend_addr,
         )?
         .to_vec(),
-        vec![DirectoryServicePath::local(
-            "do-storage",
-            &durable_object_storage,
-        )?],
+        directory_services,
         Some(host_extension_socket_registry),
         mtls,
     ));
@@ -317,6 +316,8 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         version_pins: version_pins.clone(),
         images,
         browser: browser.clone(),
+        transport,
+        pending_cache_purges,
         descriptor: control_descriptor,
         diagnostics_root: loaded.config.data.path.clone(),
         supervisor: supervisor.clone(),
@@ -363,6 +364,8 @@ struct SupervisorWatch {
     version_pins: VersionPins,
     images: Arc<ImageBindingService>,
     browser: Option<Arc<crate::browser::BrowserService>>,
+    transport: WorkerdTransport,
+    pending_cache_purges: Vec<(InstanceId, open_compute_core::WorkerId)>,
     descriptor: Option<crate::instance_control::GenerationDescriptor>,
     diagnostics_root: std::path::PathBuf,
     supervisor: Arc<WorkerdSupervisor>,
@@ -436,6 +439,24 @@ fn spawn_supervisor_watch(mut watch: SupervisorWatch) -> tokio::task::JoinHandle
             }
             watch.metrics.observe_supervisor(&snapshot);
             let generation_update = generation_resources.observe(&snapshot);
+            if snapshot.state == SupervisorState::Running && !watch.pending_cache_purges.is_empty()
+            {
+                let mut remaining = Vec::new();
+                for (purge_instance, purge_worker) in watch.pending_cache_purges.drain(..) {
+                    if let Err(error) = watch
+                        .transport
+                        .purge_worker_cache(purge_instance, purge_worker)
+                        .await
+                    {
+                        tracing::warn!(
+                            code = error.code().as_str(),
+                            "failed to purge recovered force-deleted Worker cache via runtime bridge"
+                        );
+                        remaining.push((purge_instance, purge_worker));
+                    }
+                }
+                watch.pending_cache_purges = remaining;
+            }
             if snapshot.state == SupervisorState::Running
                 && generation_update.child_changed
                 && DurableObjectRepository::new(&watch.storage)

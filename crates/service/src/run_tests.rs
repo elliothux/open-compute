@@ -135,8 +135,6 @@ async fn worker_maintenance_recovers_a_timed_out_delete_and_reclaims_only_its_ar
         )
         .unwrap(),
     );
-    let response_cache =
-        Arc::new(CacheManager::open(&config.data.path, config.response_cache.clone()).unwrap());
     let metrics = Arc::new(MetricsRegistry::new(&config.metrics, "test", "workerd").unwrap());
     let policy = open_compute_core::WorkersConfig {
         retain_ready_versions: 1,
@@ -221,12 +219,13 @@ async fn worker_maintenance_recovers_a_timed_out_delete_and_reclaims_only_its_ar
         .unwrap();
     }
 
+    let transport = WorkerdTransport::new(Arc::new(Mutex::new(None)));
     let in_flight = pins.pin(old).unwrap();
     run_worker_maintenance(
         &storage,
         &store,
         &cache,
-        &response_cache,
+        &transport,
         &pins,
         &policy,
         &SnapshotPins::Unavailable,
@@ -286,15 +285,9 @@ async fn worker_maintenance_recovers_a_timed_out_delete_and_reclaims_only_its_ar
         (SnapshotPins::empty(), 0, true),
     ] {
         assert_eq!(
-            gc_worker_artifacts(
-                &storage,
-                &store,
-                &policy,
-                &snapshot_pins,
-                Some(response_cache.clone())
-            )
-            .await
-            .unwrap(),
+            gc_worker_artifacts(&storage, &store, &policy, &snapshot_pins)
+                .await
+                .unwrap(),
             expected
         );
         assert!(store.is_absent(&unpinned_artifact).await.unwrap());

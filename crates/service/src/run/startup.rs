@@ -33,8 +33,7 @@ pub(super) struct ObjectPlatform {
 pub(super) struct PreparedPlatform {
     pub(super) base: ObjectPlatform,
     pub(super) cache: Arc<ArtifactCache>,
-    pub(super) response_cache: Arc<CacheBindingService>,
-    pub(super) response_cache_manager: Arc<CacheManager>,
+    pub(super) workerd_cache_dir: std::path::PathBuf,
     pub(super) images: Arc<ImageBindingService>,
     pub(super) document_parser: Arc<DocumentParserBindingService>,
     #[cfg(unix)]
@@ -493,6 +492,20 @@ async fn load_pins(
 }
 
 async fn open_cache(base: ObjectPlatform) -> Result<PreparedCache, PlatformError> {
+    let data_root = base.base.base.storage.data_dir().root();
+    crate::workerd_cache::retire_legacy_response_cache_dirs(data_root).inspect_err(|_| {
+        base.base
+            .base
+            .metrics
+            .inc_start(StartResult::Failure, StartStage::Cache);
+    })?;
+    let workerd_cache_dir = crate::workerd_cache::prepare_workerd_cache_dir(data_root)
+        .inspect_err(|_| {
+            base.base
+                .base
+                .metrics
+                .inc_start(StartResult::Failure, StartStage::Cache);
+        })?;
     let cache = ArtifactCache::open(
         base.base.base.storage.data_dir().artifact_cache_dir(),
         base.base.base.loaded.config.cache.clone(),
@@ -505,16 +518,6 @@ async fn open_cache(base: ObjectPlatform) -> Result<PreparedCache, PlatformError
             .metrics
             .inc_start(StartResult::Failure, StartStage::Cache);
     })?;
-    let response_cache = Arc::new(
-        CacheBindingService::new(
-            base.base.base.storage.clone(),
-            base.store.clone(),
-            cache.clone(),
-            base.base.base.loaded.config.response_cache.clone(),
-        )?
-        .with_metrics(base.base.base.metrics.clone()),
-    );
-    let response_cache_manager = response_cache.manager();
     let images = Arc::new(
         ImageBindingService::new(
             base.base.base.storage.clone(),
@@ -551,8 +554,7 @@ async fn open_cache(base: ObjectPlatform) -> Result<PreparedCache, PlatformError
     Ok(PreparedCache {
         base,
         cache,
-        response_cache,
-        response_cache_manager,
+        workerd_cache_dir,
         images,
         document_parser,
     })
@@ -561,8 +563,7 @@ async fn open_cache(base: ObjectPlatform) -> Result<PreparedCache, PlatformError
 struct PreparedCache {
     base: ObjectPlatform,
     cache: Arc<ArtifactCache>,
-    response_cache: Arc<CacheBindingService>,
-    response_cache_manager: Arc<CacheManager>,
+    workerd_cache_dir: std::path::PathBuf,
     images: Arc<ImageBindingService>,
     document_parser: Arc<DocumentParserBindingService>,
 }
@@ -674,8 +675,7 @@ async fn bind_private_runtime(base: PreparedCache) -> Result<PreparedPlatform, P
     Ok(PreparedPlatform {
         base: base.base,
         cache: base.cache,
-        response_cache: base.response_cache,
-        response_cache_manager: base.response_cache_manager,
+        workerd_cache_dir: base.workerd_cache_dir,
         images: base.images,
         document_parser: base.document_parser,
         runtime_source_listener,

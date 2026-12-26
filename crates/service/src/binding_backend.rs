@@ -114,7 +114,6 @@ struct BackendState {
     workflow: Option<Arc<crate::workflow_backend::WorkflowBindingService>>,
     assets: Option<Arc<crate::asset_backend::AssetBindingService>>,
     services: Option<Arc<crate::service_invocations::ServiceInvocationRegistry>>,
-    cache: Option<Arc<crate::cache_backend::CacheBindingService>>,
     images: Option<Arc<crate::images_backend::ImageBindingService>>,
     document_parser: Option<Arc<crate::document_parser_backend::DocumentParserBindingService>>,
     ai_search: Option<Arc<crate::ai_search_backend::AiSearchBindingService>>,

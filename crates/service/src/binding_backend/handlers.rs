@@ -119,12 +119,6 @@ pub(super) fn handle(
                 None => StatusCode::NOT_FOUND.into_response(),
             };
         }
-        if request.uri().path().starts_with("/internal/cache/v1/") {
-            return match &state.cache {
-                Some(cache) => cache.handle(request).await,
-                None => StatusCode::NOT_FOUND.into_response(),
-            };
-        }
         if request.uri().path().starts_with("/internal/images/v1/") {
             return match &state.images {
                 Some(images) => images.handle(request).await,

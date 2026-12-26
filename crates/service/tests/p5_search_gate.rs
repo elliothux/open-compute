@@ -780,7 +780,6 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
                 assets,
                 services,
                 None,
-                None,
                 parser,
                 ai,
                 objects,
@@ -815,6 +814,13 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
             runtime.version_output(),
         )
         .unwrap();
+    let cache_dir =
+        open_compute_service::workerd_cache::prepare_workerd_cache_dir(storage.data_dir().root())
+            .unwrap();
+    let directory_services = vec![
+        DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+        DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+    ];
     #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
         WorkerdSupervisorOptions {
@@ -826,7 +832,7 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
             lease_path: Some(storage.data_dir().runtime_dir().join("p5-search.lease")),
         },
         external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        directory_services,
     ));
     #[cfg(windows)]
     let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
@@ -839,7 +845,7 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
             lease_path: Some(storage.data_dir().runtime_dir().join("p5-search.lease")),
         },
         external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        directory_services,
         Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
         mtls,
     ));

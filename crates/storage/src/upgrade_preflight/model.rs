@@ -19,6 +19,8 @@ pub const DEFAULT_MAX_DATABASE_DURATION: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_TOTAL_DURATION: Duration = Duration::from_secs(120);
 /// Maximum affected Worker samples included in one finding.
 pub const MAX_SAMPLE_WORKERS: usize = 32;
+/// Maximum offending schema object names included in one finding.
+pub(super) const MAX_OFFENDING_OBJECTS: usize = 32;
 
 /// Resource and time bounds enforced while inspecting one instance.
 #[derive(Clone, Debug)]
@@ -148,6 +150,8 @@ pub enum PreflightFindingCategory {
     MigrationRejectedRetainedVersions,
     /// Retained Worker versions use an older or unsupported Loader schema version.
     LoaderSchemaMismatch,
+    /// Healthy D1 database contains views or triggers exceeding `workerd`'s `SQLITE_LIMIT_COMPOUND_SELECT = 5`.
+    D1CompoundSelectLimitExceeded,
     /// An expected existing database file is missing and must not be recreated empty.
     MissingDatabase,
     /// Configured master key file or env value is absent or unreadable.
@@ -188,6 +192,7 @@ impl PreflightFindingCategory {
             Self::SchemaHistoryMismatch => "schema_history_mismatch",
             Self::MigrationRejectedRetainedVersions => "migration_rejected_retained_versions",
             Self::LoaderSchemaMismatch => "loader_schema_mismatch",
+            Self::D1CompoundSelectLimitExceeded => "d1_compound_select_limit_exceeded",
             Self::MissingDatabase => "missing_database",
             Self::MasterKeyMissing => "master_key_missing",
             Self::MasterKeyMismatch => "master_key_mismatch",
@@ -218,7 +223,7 @@ pub struct PreflightDatabaseSummary {
     pub current_version: Option<i64>,
     /// Target embedded Refinery version in this binary, if applicable.
     pub target_version: Option<i64>,
-    /// Short outcome token (`ok`, `pending_migration`, `rejected`, `missing`, `corrupt`).
+    /// Short outcome token (`ok`, `pending_migration`, `rejected`, `blocked`, `missing`, `corrupt`).
     pub status: String,
 }
 
@@ -287,6 +292,9 @@ pub struct PreflightFinding {
     /// Bounded sample of affected Worker versions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sample_workers: Vec<PreflightAffectedWorker>,
+    /// Bounded, sanitized list of offending schema object identifiers (e.g. `view:summary`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offending_objects: Vec<String>,
     /// Sanitized human-readable summary (never contains raw SQL, config, or secrets).
     pub summary: String,
     /// Sanitized actionable next step for the operator.
@@ -468,6 +476,10 @@ impl UpgradePreflightReport {
                 ErrorCode::MigrationFailed,
                 "stored Worker loader schema is not supported by this release",
             ),
+            PreflightFindingCategory::D1CompoundSelectLimitExceeded => (
+                ErrorCode::SchemaUnsupported,
+                "D1 database contains views or triggers exceeding SQLITE_LIMIT_COMPOUND_SELECT = 5",
+            ),
             PreflightFindingCategory::MissingDatabase => (
                 ErrorCode::MigrationFailed,
                 "expected existing database file is missing and cannot be initialized as fresh",
@@ -575,6 +587,7 @@ impl PreflightFinding {
             affected_workers: 0,
             affected_resources: 0,
             sample_workers: Vec::new(),
+            offending_objects: Vec::new(),
             summary: summary.into(),
             next_step: next_step.into(),
         }

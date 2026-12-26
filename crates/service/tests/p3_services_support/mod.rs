@@ -8,14 +8,13 @@ use open_compute_artifacts::{
 };
 use open_compute_core::{
     CacheConfig, DataConfig, DurableObjectsConfig, LocalExtensionConfig, PlatformConfig, Redactor,
-    ResponseCacheConfig, RuntimeConfig, StartupId, SystemClock,
+    RuntimeConfig, StartupId, SystemClock,
 };
 use open_compute_runtime::{
     DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
     WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
 };
 use open_compute_service::asset_backend::AssetBindingService;
-use open_compute_service::cache_backend::CacheBindingService;
 use open_compute_service::runtime_bridge::{WorkerdTransport, serve_runtime_source};
 use open_compute_service::runtime_generation::RuntimeGenerationResources;
 use open_compute_service::service_invocations::ServiceInvocationRegistry;
@@ -177,15 +176,6 @@ impl Harness {
 
             let pins = version_pins.clone();
             let services = service_invocations.clone();
-            let response_cache = Arc::new(
-                CacheBindingService::new(
-                    storage.clone(),
-                    artifacts.clone(),
-                    artifact_cache.clone(),
-                    ResponseCacheConfig::default(),
-                )
-                .unwrap(),
-            );
             let asset_service = Arc::new(AssetBindingService::new(
                 storage.clone(),
                 artifacts.clone(),
@@ -210,7 +200,6 @@ impl Harness {
                     None,
                     asset_service,
                     services,
-                    Some(response_cache),
                     None,
                     async move {
                         let _ = binding_shutdown.changed().await;
@@ -255,8 +244,14 @@ impl Harness {
                     .join(format!("{release}.lease")),
             ),
         };
-        let directory_services =
-            vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()];
+        let cache_dir = open_compute_service::workerd_cache::prepare_workerd_cache_dir(
+            storage.data_dir().root(),
+        )
+        .unwrap();
+        let directory_services = vec![
+            DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+            DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+        ];
 
         #[cfg(unix)]
         let supervisor = Arc::new(match &local_extension {

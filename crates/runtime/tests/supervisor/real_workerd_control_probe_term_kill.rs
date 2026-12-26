@@ -22,8 +22,10 @@ pub(super) async fn run() {
     let dir = TempDir::new_in("/tmp").unwrap();
     let data = dir.path().join("runtime");
     let do_storage = dir.path().join("do-storage");
+    let cache_dir = dir.path().join("cache-workerd");
     fs::create_dir(&data).unwrap();
     fs::create_dir(&do_storage).unwrap();
+    fs::create_dir(&cache_dir).unwrap();
     let compiler = open_compute_runtime::StaticConfigCompiler::new(
         runtime.clone(),
         lock_path,
@@ -60,7 +62,10 @@ pub(super) async fn run() {
             ExternalServiceAddress::unix("binding-backend", &binding_backend_addr).unwrap(),
             ExternalServiceAddress::unix("observability-backend", &binding_backend_addr).unwrap(),
         ],
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        vec![
+            DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+            DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+        ],
     );
     sup.start();
     let snap = wait_state_within(&sup, SupervisorState::Running, running_timeout).await;

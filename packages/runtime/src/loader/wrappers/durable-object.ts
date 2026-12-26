@@ -16,9 +16,7 @@ import type {
   TenantDoAuthority,
 } from "../../durable-objects/protocol.js";
 import { privateWeakMap } from "../../private-weak-map.js";
-import { completeServiceScope } from "../../services/facade.js";
 import { serviceRpcMember } from "../../services/rpc-member.js";
-import { currentServiceFrame } from "../../services/scope.js";
 import type { NativeHostFacets } from "../protocol.js";
 import {
   tenantConstructor,
@@ -146,30 +144,6 @@ function prepareTenantDoState(
       : (fn) => runWithOutputGate(prepared.gate, fn),
     trustedExports,
   );
-  const blockConcurrencyWhile = context.blockConcurrencyWhile;
-  if (
-    !nativeDefine(context, "blockConcurrencyWhile", {
-      configurable: true,
-      writable: true,
-      value(callback: unknown) {
-        if (typeof callback !== "function")
-          return nativeApply(blockConcurrencyWhile, context, [callback]);
-        const frame = currentServiceFrame();
-        return nativeApply(blockConcurrencyWhile, context, [
-          async () => {
-            try {
-              return await nativeApply(callback, undefined, []);
-            } catch (error) {
-              // Native input-gate failure shuts down the actor without rejecting its returned promise.
-              await completeServiceScope(wrapped, frame).catch(() => undefined);
-              throw error;
-            }
-          },
-        ]);
-      },
-    })
-  )
-    throw new Error("DO_RUNTIME_EXCEPTION");
   const safeExports: unknown = nativeGet(
     tracked.context,
     "exports",

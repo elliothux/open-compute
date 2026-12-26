@@ -38,7 +38,6 @@ async fn worker_artifact_gc_skips_when_final_reference_snapshot_fails() {
         &store,
         &workers,
         &crate::snapshot_pins::SnapshotPins::empty(),
-        None,
     )
     .await
     .unwrap_err();

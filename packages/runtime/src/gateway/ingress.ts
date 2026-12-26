@@ -20,6 +20,8 @@ const INTERNAL_PATHS = new Set([
   "/internal/workflow",
   "/internal/validate-workflow",
   "/internal/worker-loaders/revoke",
+  "/internal/admin/cache/purge",
+  "/internal/admin/cache/stats",
 ]);
 const DO_ADMIN_PATH = "/internal/do-delete";
 const DO_CONTROL_PATHS = new Set([

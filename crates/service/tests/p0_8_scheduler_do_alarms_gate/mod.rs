@@ -59,6 +59,26 @@ fn durable_objects_config() -> DurableObjectsConfig {
     }
 }
 
+fn runtime_directory_services(
+    storage: &PlatformStorage,
+    workerd_version: &str,
+) -> Vec<DirectoryServicePath> {
+    let do_storage = storage
+        .data_dir()
+        .prepare_durable_object_storage(
+            &storage.identity().instance_id.to_string(),
+            workerd_version,
+        )
+        .unwrap();
+    let cache_dir =
+        open_compute_service::workerd_cache::prepare_workerd_cache_dir(storage.data_dir().root())
+            .unwrap();
+    vec![
+        DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+        DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+    ]
+}
+
 fn create_namespace(
     storage: &PlatformStorage,
     pins: ResourcePins,

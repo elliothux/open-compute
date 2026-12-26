@@ -26,14 +26,15 @@ export { FacetManager } from "./facet-manager.js";
 
 export { AiSearchTransport } from "../ai-search/host.js";
 export { AiTransport } from "../ai/host.js";
-export { CacheTransport, CacheWriteTransport } from "../cache/host.js";
+export { ScopedCacheTransport } from "../cache/host.js";
 export { ImageTransport } from "../images/host.js";
 export { KVNamespace } from "../kv/transport.js";
 export {
+  DynamicServiceDispatcher,
   ExtensionCacheTransport,
   PrivateHttpTransport,
+  ServiceBackgroundSignal,
   ServiceFetchCompletion,
-  ServiceTransport,
 } from "../services/transport.js";
 export { VectorizeTransport } from "../vectorize/host.js";
 export { WorkflowBindingTransport } from "../workflows/binding.js";

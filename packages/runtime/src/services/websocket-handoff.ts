@@ -64,3 +64,11 @@ export function serviceWebSocketHandoffHandles(
   if (!response.webSocket) throw failure("SERVICE_UNAVAILABLE");
   return parseServiceWebSocketHandoffs(raw);
 }
+
+/** Remove the internal handoff header before returning a WebSocket response to a caller. */
+export function detachServiceWebSocketHandoffs(response: Response): Response {
+  if (!response.headers.has(SERVICE_WEBSOCKET_HANDOFF_HEADER)) return response;
+  const headers = new Headers(response.headers);
+  headers.delete(SERVICE_WEBSOCKET_HANDOFF_HEADER);
+  return responseWithHeaders(response, headers);
+}

@@ -57,33 +57,6 @@ const nativeWorkers = moduleUrl(`
     return waitUntilObservers.run(observer, fn);
   } };
 `);
-const wrapped = moduleUrl(`
-  export default { createServiceRpcStub: value => value };
-`);
-const serviceFacade = moduleUrl(`
-  export const completions = [];
-  export const channelWebSocketHandoffs = () => [];
-  export const detachChannelWebSocketHandoffs = response => response;
-  export const completeServiceScope = async (_env, frame) => { completions.push(frame.scopeId); };
-  export const decodeServiceValue = value => value;
-  export const encodeServiceValue = value => value;
-  export const serviceCapabilityController = (reporter, createStub) => ({ ...reporter, createStub });
-  export const attachServiceWebSocketHandoffs = value => value;
-`);
-const actualServiceScope = moduleUrl(
-  await compileRuntime("services/scope.ts", {
-    "cloudflare:workers": cloudflare,
-  }),
-);
-const serviceScope = moduleUrl(`
-  import * as actual from ${JSON.stringify(actualServiceScope)};
-  export { captureServiceEnvironment, rootServiceFrame, childServiceFrame, currentServiceFrame } from ${JSON.stringify(actualServiceScope)};
-  export let scopeRuns = 0;
-  export const withServiceScope = (env, frame, action) => {
-    scopeRuns += 1;
-    return actual.withServiceScope(env, frame, action);
-  };
-`);
 const workflowFacade = moduleUrl(`
   export const scheduledCalls = [];
   export async function triggerWorkflowSchedule(binding, schedule) {
@@ -97,23 +70,18 @@ const loopbackUrl = moduleUrl(
 );
 const loopbackModule = await import(loopbackUrl);
 const completionUrl = moduleUrl(
-  await compileRuntime("loader/wrappers/completion.ts", {
-    "../../services/facade.js": serviceFacade,
-  }),
+  await compileRuntime("loader/wrappers/completion.ts"),
+);
+const handoffUrl = moduleUrl(
+  await compileRuntime("services/websocket-handoff.ts"),
 );
 const runtimeUrl = moduleUrl(
   await compileRuntime("loader/wrappers/runtime.ts", {
     "cloudflare-internal:workers": nativeWorkers,
-    "cloudflare-internal:wrapped-binding": wrapped,
     "cloudflare:workers": cloudflare,
     "./completion.js": completionUrl,
     "./loopback.js": loopbackUrl,
-    "../../services/capabilities.js": serviceFacade,
-    "../../services/facade.js": serviceFacade,
-    "../../services/rpc-member.js": moduleUrl(
-      await compileRuntime("services/rpc-member.ts"),
-    ),
-    "../../services/scope.js": serviceScope,
+    "../../services/websocket-handoff.js": handoffUrl,
   }),
 );
 const {
@@ -123,8 +91,6 @@ const {
   wrapDefaultService,
   wrapEntrypoint,
 } = await import(runtimeUrl);
-const { completions } = await import(serviceFacade);
-const serviceScopeState = await import(serviceScope);
 const workflowFacadeState = await import(workflowFacade);
 const { createWorkflowEntrypoint } = await importRuntime(
   "loader/wrappers/workflow.ts",
@@ -178,8 +144,6 @@ const { wrapDurableObject } = await importRuntime(
     "../../services/rpc-member.js": moduleUrl(
       await compileRuntime("services/rpc-member.ts"),
     ),
-    "../../services/facade.js": serviceFacade,
-    "../../services/scope.js": serviceScope,
     "./runtime.js": runtimeUrl,
   },
 );
@@ -272,10 +236,10 @@ test("context waitUntil overrides retain borrowed tasks without mutating the nat
 });
 
 test("imported waitUntil drains nested and failed work in its own HTTP root", async () => {
-  const before = completions.length;
   const events = [Promise.withResolvers(), Promise.withResolvers()];
   const nested = Promise.withResolvers();
   const waits = [[], []];
+  const settled = [false, false];
   const wrapped = wrapDefault({
     async fetch(request) {
       const index = Number(new URL(request.url).pathname.slice(1));
@@ -311,25 +275,30 @@ test("imported waitUntil drains nested and failed work in its own HTTP root", as
       },
     );
     assert.equal(await response.text(), "returned");
+    Promise.all(waits[index]).then(() => {
+      settled[index] = true;
+    });
   }
-  assert.equal(completions.length, before);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(settled, [false, false]);
   events[1].resolve();
   await Promise.all(waits[1]);
-  assert.equal(completions.length, before + 1);
+  assert.deepEqual(settled, [false, true]);
   events[0].resolve();
   await events[0].promise;
-  assert.equal(completions.length, before + 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(settled, [false, true]);
   nested.resolve();
   await Promise.all(waits[0]);
-  assert.equal(completions.length, before + 2);
+  assert.deepEqual(settled, [true, true]);
   assert.equal(cloudflareModule.waitUntilObservers.getStore(), undefined);
 });
 
 test("HTTP root retains imported work registered while producing the response stream", async () => {
-  const before = completions.length;
   const stream = Promise.withResolvers();
   const background = Promise.withResolvers();
   const waits = [];
+  let done = false;
   const wrapped = wrapDefault({
     fetch() {
       return new Response(
@@ -354,21 +323,24 @@ test("HTTP root retains imported work registered while producing the response st
       },
     },
   );
-  assert.equal(completions.length, before);
+  Promise.all(waits).then(() => {
+    done = true;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(done, false);
   stream.resolve();
   assert.equal(await response.text(), "streamed");
   await new Promise((resolve) => setImmediate(resolve));
   try {
-    assert.equal(completions.length, before);
+    assert.equal(done, false);
   } finally {
     background.resolve();
     await Promise.all(waits);
   }
-  assert.equal(completions.length, before + 1);
+  assert.equal(done, true);
 });
 
 test("saved contexts register background work in the current HTTP root", async () => {
-  const before = completions.length;
   const background = Promise.withResolvers();
   const waits = [[], []];
   let saved;
@@ -393,36 +365,36 @@ test("saved contexts register background work in the current HTTP root", async (
     assert.equal(await response.text(), "returned");
     if (index === 0) await Promise.all(waits[0]);
   }
+  let secondDone = false;
+  Promise.all(waits[1]).then(() => {
+    secondDone = true;
+  });
   await new Promise((resolve) => setImmediate(resolve));
   try {
-    assert.equal(completions.length, before + 1);
+    assert.equal(secondDone, false);
   } finally {
     background.resolve();
     await Promise.all(waits.flat());
   }
-  assert.equal(completions.length, before + 2);
+  assert.equal(secondDone, true);
 });
 
 test("entrypoint constructors retain imported and context background work", async () => {
-  const before = completions.length;
   const tasks = [
     Promise.withResolvers(),
     Promise.withResolvers(),
     Promise.withResolvers(),
   ];
   const waits = [];
-  const frames = [];
   class Tenant extends cloudflareModule.WorkerEntrypoint {
     constructor(ctx, env) {
       super(ctx, env);
-      frames.push(serviceScopeState.currentServiceFrame());
       cloudflareModule.waitUntil(
         tasks[0].promise.then(() => ctx.waitUntil(tasks[2].promise)),
       );
       ctx.waitUntil(tasks[1].promise);
     }
     fetch() {
-      frames.push(serviceScopeState.currentServiceFrame());
       return new Response("returned");
     }
   }
@@ -440,29 +412,24 @@ test("entrypoint constructors retain imported and context background work", asyn
     await (await instance.fetch(new Request("https://test/"))).text(),
     "returned",
   );
-  assert.equal(completions.length, before);
+  let drained = false;
+  const completion = waits.at(-1).then(() => {
+    drained = true;
+  });
   tasks[0].resolve();
   await new Promise((resolve) => setImmediate(resolve));
   try {
-    assert.equal(completions.length, before);
+    assert.equal(drained, false);
   } finally {
     tasks[1].resolve();
     tasks[2].resolve();
+    await completion;
     await Promise.all(waits);
   }
-  assert.equal(completions.length, before + 1);
-  assert.equal(frames[0], frames[1]);
-  await (await instance.fetch(new Request("https://test/again"))).text();
-  await Promise.all(waits);
-  assert.notEqual(frames[1].scopeId, frames[2].scopeId);
-  assert.throws(
-    () => serviceScopeState.currentServiceFrame(),
-    /SERVICE_BINDING_DENIED/,
-  );
+  assert.equal(drained, true);
 });
 
 test("reused entrypoints keep background tasks in their own dispatch root", async () => {
-  const before = completions.length;
   const tasks = [Promise.withResolvers(), Promise.withResolvers()];
   const waits = [];
   class Tenant extends cloudflareModule.WorkerEntrypoint {
@@ -486,15 +453,25 @@ test("reused entrypoints keep background tasks in their own dispatch root", asyn
     await Promise.all([instance.hold(0), instance.hold(1)]),
     [0, 1],
   );
+  let firstDone = false;
+  let secondDone = false;
+  const firstDrain = waits[2].then(() => {
+    firstDone = true;
+  });
+  const secondDrain = waits[3].then(() => {
+    secondDone = true;
+  });
   tasks[1].resolve();
-  await new Promise((resolve) => setImmediate(resolve));
+  await secondDrain;
   try {
-    assert.equal(completions.length, before + 1);
+    assert.equal(secondDone, true);
+    assert.equal(firstDone, false);
   } finally {
     tasks[0].resolve();
+    await firstDrain;
     await Promise.all(waits);
   }
-  assert.equal(completions.length, before + 2);
+  assert.equal(firstDone, true);
 });
 
 test("tenant ctx.exports and importable exports expose no private generated entrypoints", async () => {
@@ -941,172 +918,64 @@ test("class construction, async RPC and private fields keep their native receive
 });
 
 for (const operation of ["rpc", "getter", "getter failure"]) {
-  test(`Service ${operation} preserves host methods on constructor proxies and returns before background drains`, async () => {
-    const before = completions.length;
-    const frame = { scopeId: crypto.randomUUID(), frame: crypto.randomUUID() };
+  test(`Service ${operation} hides transport props and signals backgroundSignal after waitUntil drains`, async () => {
     const constructorTask = Promise.withResolvers();
-    let finish;
-    const background = new Promise((resolve) => {
-      finish = resolve;
-    });
+    const background = Promise.withResolvers();
+    let signaled = 0;
+    const pending = [];
     class Tenant {
       constructor(ctx) {
         this.ctx = ctx;
-        assert.deepEqual(serviceScopeState.currentServiceFrame(), {
-          scopeId: frame.scopeId,
-          parentFrame: frame.frame,
-        });
         assert.deepEqual(ctx.props, { tenant: true });
         ctx.waitUntil(constructorTask.promise);
-        return new Proxy(this, {
-          get(target, key, receiver) {
-            if (typeof key === "string" && key.startsWith("__openCompute"))
-              return () => {
-                throw new Error("host method reached tenant proxy");
-              };
-            return Reflect.get(target, key, receiver);
-          },
-        });
       }
       operation() {
         return this.property;
       }
       get property() {
-        assert.deepEqual(serviceScopeState.currentServiceFrame(), {
-          scopeId: frame.scopeId,
-          parentFrame: frame.frame,
-        });
-        cloudflareModule.waitUntil(background);
+        cloudflareModule.waitUntil(background.promise);
         if (operation === "getter failure") throw new Error("property failed");
         return 42;
       }
     }
     const context = {
       props: {
-        __OPEN_COMPUTE_SERVICE_CONTEXT: frame,
+        __OPEN_COMPUTE_SERVICE_CONTEXT: {
+          scopeId: crypto.randomUUID(),
+          frame: crypto.randomUUID(),
+          backgroundSignal: {
+            async fetch() {
+              signaled += 1;
+              return new Response(null, { status: 204 });
+            },
+          },
+        },
         userProps: { tenant: true },
       },
       waitUntil(promise) {
         cloudflareModule.waitUntil(promise);
+        pending.push(promise);
         promise.catch(() => undefined);
       },
     };
     const instance = new (wrapEntrypoint(Tenant))(context, {});
-    const reporter = {
-      beginCapability() {},
-      releaseRetention() {},
-      completeOperation() {},
-      retainCapability() {},
-      dup() {
-        return this;
-      },
-      [Symbol.dispose]() {},
-    };
-    const envelope =
-      operation === "rpc"
-        ? await instance.__openComputeServiceRpc(
-            frame.scopeId,
-            frame.frame,
-            reporter,
-            "operation",
-            [],
-          )
-        : await instance.__openComputeServiceGet(
-            frame.scopeId,
-            frame.frame,
-            reporter,
-            "property",
-          );
-    assert.equal(envelope.ok, operation !== "getter failure");
-    if (envelope.ok) assert.equal(envelope.value, 42);
-    else assert.equal(envelope.error.message, "property failed");
-    const reader = envelope.background.getReader();
-    let drained = false;
-    const read = reader.read().then((part) => {
-      drained = part.done;
-    });
-    await Promise.resolve();
-    assert.equal(drained, false);
-    finish();
+    if (operation === "rpc") {
+      assert.equal(instance.operation(), 42);
+    } else if (operation === "getter") {
+      assert.equal(instance.property, 42);
+    } else {
+      assert.throws(() => instance.property, /property failed/);
+    }
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(drained, false);
-    assert.equal(completions.length, before);
+    assert.equal(signaled, 0);
+    background.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(signaled, 0);
     constructorTask.resolve();
-    await read;
-    assert.equal(drained, true);
-    assert.equal(completions.length, before);
+    await Promise.all(pending);
+    assert.equal(signaled, 1);
   });
 }
-
-test("Service entrypoint visibility rejects class own fields without evaluating them", async () => {
-  let effects = 0;
-  class Tenant extends cloudflareModule.WorkerEntrypoint {
-    data = 9;
-    arrow = () => {
-      effects++;
-      return 9;
-    };
-    constructor(ctx, env) {
-      super(ctx, env);
-      Object.defineProperty(this, "ownAccessor", {
-        get() {
-          effects++;
-          return 9;
-        },
-      });
-    }
-    get value() {
-      return 3;
-    }
-    inherited() {
-      return 4;
-    }
-  }
-  const context = {
-    props: {},
-    waitUntil(promise) {
-      promise.catch(() => undefined);
-    },
-  };
-  const reporter = {
-    retainCapability() {},
-    beginCapability() {},
-    releaseRetention() {},
-    completeOperation() {},
-  };
-  for (const [operation, member] of [
-    ["get", "data"],
-    ["call", "arrow"],
-    ["get", "ownAccessor"],
-    ["get", "value"],
-    ["call", "inherited"],
-  ]) {
-    const instance = new (wrapEntrypoint(Tenant))(context, {});
-    const scopeId = crypto.randomUUID(),
-      frame = crypto.randomUUID();
-    const envelope =
-      operation === "call"
-        ? await instance.__openComputeServiceRpc(
-            scopeId,
-            frame,
-            reporter,
-            member,
-            [],
-          )
-        : await instance.__openComputeServiceGet(
-            scopeId,
-            frame,
-            reporter,
-            member,
-          );
-    const visible = member === "value" || member === "inherited";
-    assert.equal(envelope.ok, visible);
-    if (visible) assert.equal(envelope.value, member === "value" ? 3 : 4);
-    else assert.ok(envelope.error instanceof TypeError);
-    assert.equal((await envelope.background.getReader().read()).done, true);
-  }
-  assert.equal(effects, 0);
-});
 
 test("object and function default Service fetches receive the target env and context", async () => {
   const pending = [];
@@ -1217,14 +1086,14 @@ test("object default Service connect receives the native socket, target env, and
 });
 
 test("Workflow entrypoints give the private controller only to the runner", async () => {
-  const priorScopes = serviceScopeState.scopeRuns;
-  const priorCompletions = completions.length;
   const controller = { privateGrant: "private" };
   const target = class {};
+  const waits = [];
   const context = {
     context: true,
     waitUntil(promise) {
       cloudflareModule.waitUntil(promise);
+      waits.push(promise);
       promise.catch(() => undefined);
     },
   };
@@ -1258,24 +1127,13 @@ test("Workflow entrypoints give the private controller only to the runner", asyn
     (await entry.execute({ payloadJson: "null" }, controller)).outcome,
     "complete",
   );
-  for (
-    let attempt = 0;
-    attempt < 10 && completions.length === priorCompletions;
-    attempt += 1
-  ) {
-    await new Promise((resolve) => setImmediate(resolve));
-  }
-  assert.equal(serviceScopeState.scopeRuns, priorScopes + 1);
-  assert.equal(completions.length, priorCompletions + 1);
+  await Promise.all(waits);
   assert.equal(cacheEnvironments.length, 1);
   assert.equal(cacheEnvironments[0], undefined);
   assert.equal(scope.getStore(), undefined);
 });
 
-test("Durable Object methods share the root Service scope and tracked waitUntil lifecycle", async () => {
-  const priorScopes = serviceScopeState.scopeRuns;
-  const priorCompletions = completions.length;
-  const frames = [];
+test("Durable Object methods preserve tracked waitUntil lifecycle and hide private exports", async () => {
   class Capability {
     constructor(raw) {
       this.value = raw;
@@ -1289,7 +1147,6 @@ test("Durable Object methods share the root Service scope and tracked waitUntil 
       return "rpc-property";
     }
     constructor(ctx, env) {
-      frames.push(serviceScopeState.currentServiceFrame());
       this.ctx = ctx;
       this.env = env;
       this.privateExportsHidden =
@@ -1316,7 +1173,6 @@ test("Durable Object methods share the root Service scope and tracked waitUntil 
     }
     async fetch() {
       await Promise.resolve();
-      frames.push(serviceScopeState.currentServiceFrame());
       this.ctx.waitUntil(Promise.resolve());
       return `${this.env.VALUE}:${this.ctx.storage}:${this.env.OBJECTS.value}:${this.privateExportsHidden}`;
     }
@@ -1383,16 +1239,6 @@ test("Durable Object methods share the root Service scope and tracked waitUntil 
     Object.getOwnPropertyDescriptor(context, "exports").configurable,
     false,
   );
-  for (
-    let attempt = 0;
-    attempt < 10 && completions.length === priorCompletions;
-    attempt += 1
-  ) {
-    await new Promise((resolve) => setImmediate(resolve));
-  }
-  assert.equal(serviceScopeState.scopeRuns, priorScopes + 2);
-  assert.equal(frames[0], frames[1]);
-  assert.equal(completions.length, priorCompletions + 1);
   assert.equal(contextWaits, 2);
   assert.equal(cacheEnvironments.length, 1);
   assert.equal(cacheEnvironments[0], undefined);
@@ -1448,7 +1294,6 @@ test("Durable Object methods share the root Service scope and tracked waitUntil 
 });
 
 test("Durable Object WebSocket responses hand ownership to native hibernation", async () => {
-  const priorCompletions = completions.length;
   class Tenant {
     fetch() {
       const response = new Response(null, { status: 200 });
@@ -1497,14 +1342,7 @@ test("Durable Object WebSocket responses hand ownership to native hibernation", 
   );
   const response = instance.fetch();
   assert.ok(response.webSocket instanceof EventTarget);
-  for (
-    let attempt = 0;
-    attempt < 10 && completions.length === priorCompletions;
-    attempt += 1
-  ) {
-    await new Promise((resolve) => setImmediate(resolve));
-  }
-  assert.equal(completions.length, priorCompletions + 1);
+  await Promise.all(waits);
   assert.equal(waits.length, 1);
 });
 
@@ -1782,14 +1620,11 @@ test("tenant global edits cannot observe private Service request context", () =>
   assert.deepEqual(leaks, []);
 });
 
-test("failed constructors finish their root after retained background work", async () => {
-  const before = completions.length;
+test("failed constructors finish retained background work", async () => {
   const task = Promise.withResolvers();
   const pending = [];
-  let frame;
   class Tenant {
     constructor(ctx) {
-      frame = serviceScopeState.currentServiceFrame();
       ctx.waitUntil(task.promise);
       throw new Error("constructor failed");
     }
@@ -1808,10 +1643,15 @@ test("failed constructors finish their root after retained background work", asy
       ),
     /constructor failed/,
   );
-  assert.equal(completions.length, before);
+  let drained = false;
+  const drain = pending.at(-1).then(() => {
+    drained = true;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(drained, false);
   task.resolve();
-  await Promise.all(pending);
-  assert.deepEqual(completions.slice(before), [frame.scopeId]);
+  await drain;
+  assert.equal(drained, true);
 });
 
 test("Service constructor context rejects malformed completion capabilities", () => {
@@ -1843,79 +1683,8 @@ test("Service constructor context rejects malformed completion capabilities", ()
   assert.equal(constructed, false);
 });
 
-test("DO constructor input-gate failure completes its scope before native actor reset", async () => {
-  const before = completions.length;
-  const failed = Promise.withResolvers();
-  let frame;
-  let initialized;
-  let nativeResult;
-  class Tenant {
-    constructor(ctx) {
-      frame = serviceScopeState.currentServiceFrame();
-      assert.throws(
-        () => ctx.blockConcurrencyWhile(null),
-        /native callback required/,
-      );
-      initialized = ctx.blockConcurrencyWhile(async () => 42);
-      assert.equal(initialized, nativeResult);
-      ctx.blockConcurrencyWhile(async () => {
-        await Promise.resolve();
-        throw new Error("initialization failed");
-      });
-    }
-  }
-  const context = {
-    blockConcurrencyWhile(callback) {
-      assert.equal(this, context);
-      if (typeof callback !== "function")
-        throw new TypeError("native callback required");
-      const nativePromise = Promise.withResolvers();
-      nativeResult = nativePromise.promise;
-      const execute = async () => {
-        try {
-          await Promise.resolve();
-          nativePromise.resolve(await callback());
-        } catch (error) {
-          assert.deepEqual(completions.slice(before), [frame.scopeId]);
-          failed.resolve(error);
-        }
-      };
-      void execute();
-      // Native input-gate failure terminates the actor without rejecting this promise.
-      return nativePromise.promise;
-    },
-    waitUntil(promise) {
-      cloudflareModule.waitUntil(promise);
-    },
-  };
-  const privateEnvironment = {
-    __OPEN_COMPUTE_PRIVATE_ALARM_INDEX: {
-      begin() {},
-      upsert() {},
-      delete() {},
-      clear() {},
-    },
-    __OPEN_COMPUTE_PRIVATE_FACET_MANAGER: {
-      __openComputeFacetCall() {},
-      __openComputeFacetClone() {},
-    },
-    __OPEN_COMPUTE_PRIVATE_FACET_AUTHORITY: {
-      instanceId: "account",
-      workerId: "worker",
-      versionId: "version",
-      workerCodeSha256: "a".repeat(64),
-      className: "Object",
-    },
-    __OPEN_COMPUTE_PRIVATE_NATIVE_FACETS: { create() {}, revoke() {} },
-  };
-  new (wrapDurableObject(Tenant, privateEnvironment, "Object"))(context, {});
-  assert.equal((await failed.promise).message, "initialization failed");
-  assert.equal(await initialized, 42);
-  assert.equal(completions.length, before + 1);
-});
-
 test("Service entrypoints preserve arbitrary native method and getter property names", async () => {
-  const names = ["中文", "with-hyphen", "", "x".repeat(129), "prototype"];
+  const names = ["中文", "with-hyphen", "", "x".repeat(129)];
   class Tenant {
     #value = 20;
     value(number) {
@@ -1938,44 +1707,34 @@ test("Service entrypoints preserve arbitrary native method and getter property n
       Object.getOwnPropertyDescriptor(Getter.prototype, "value"),
     );
   }
-  const frame = { scopeId: crypto.randomUUID(), frame: crypto.randomUUID() };
+  let signals = 0;
+  const pending = [];
   const context = {
-    props: { __OPEN_COMPUTE_SERVICE_CONTEXT: frame },
-    waitUntil: (promise) => cloudflareModule.waitUntil(promise),
-  };
-  const reporter = {
-    beginCapability() {},
-    releaseRetention() {},
-    completeOperation() {},
-    retainCapability() {},
-    dup() {
-      return this;
+    props: {
+      __OPEN_COMPUTE_SERVICE_CONTEXT: {
+        scopeId: crypto.randomUUID(),
+        frame: crypto.randomUUID(),
+        backgroundSignal: {
+          async fetch() {
+            signals += 1;
+            return new Response(null, { status: 204 });
+          },
+        },
+      },
     },
-    [Symbol.dispose]() {},
+    waitUntil(promise) {
+      cloudflareModule.waitUntil(promise);
+      pending.push(promise);
+    },
   };
   const instance = new (wrapEntrypoint(Tenant))(context, {});
   const getter = new (wrapEntrypoint(Getter))(context, {});
   for (const name of names) {
-    const result = await instance.__openComputeServiceRpc(
-      frame.scopeId,
-      frame.frame,
-      reporter,
-      name,
-      [2],
-    );
-    assert.equal(result.ok, true, name);
-    assert.equal(result.value, 22);
-    assert.equal((await result.background.getReader().read()).done, true);
-    const property = await getter.__openComputeServiceGet(
-      frame.scopeId,
-      frame.frame,
-      reporter,
-      name,
-    );
-    assert.equal(property.ok, true, name);
-    assert.equal(property.value, 20);
-    assert.equal((await property.background.getReader().read()).done, true);
+    assert.equal(instance[name](2), 22, name);
+    assert.equal(getter[name], 20, name);
   }
+  await Promise.all(pending);
+  assert.equal(signals, names.length * 2);
 });
 
 test("class admission rejects missing/nonconstructible exports without tenant construction", async () => {

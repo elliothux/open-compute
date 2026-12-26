@@ -86,7 +86,10 @@ enum ExternalServiceEndpoint {
     },
 }
 
-/// Absolute local directory mapped to one named workerd disk service.
+/// Cap'n Proto service name of workerd's in-process `CacheDirectory` service.
+pub const CACHE_DIR_SERVICE_NAME: &str = "cache-dir";
+
+/// Absolute local directory mapped to one named workerd disk or cache service.
 #[derive(Clone, Eq, PartialEq)]
 pub struct DirectoryServicePath {
     name: String,
@@ -104,19 +107,38 @@ impl Debug for DirectoryServicePath {
 impl DirectoryServicePath {
     /// Validate an already-created absolute local directory mapping.
     pub fn local(name: &str, path: &Path) -> Result<Self, PlatformError> {
+        Self::validated(name, path, directory_invalid)
+    }
+
+    /// Validate the per-instance local directory backing workerd's `CacheDirectory` service.
+    pub fn cache_dir(path: &Path) -> Result<Self, PlatformError> {
+        Self::validated(CACHE_DIR_SERVICE_NAME, path, cache_directory_invalid)
+    }
+
+    /// Service name in the workerd configuration.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn validated(
+        name: &str,
+        path: &Path,
+        invalid: fn() -> PlatformError,
+    ) -> Result<Self, PlatformError> {
         validate_service_name(name)?;
         if !path.is_absolute() {
-            return Err(directory_invalid());
+            return Err(invalid());
         }
-        let metadata = std::fs::metadata(path).map_err(|_| directory_invalid())?;
+        let metadata = std::fs::metadata(path).map_err(|_| invalid())?;
         if !metadata.is_dir() {
-            return Err(directory_invalid());
+            return Err(invalid());
         }
-        let canonical = std::fs::canonicalize(path).map_err(|_| directory_invalid())?;
+        let canonical = std::fs::canonicalize(path).map_err(|_| invalid())?;
         #[cfg(windows)]
         let canonical = crate::fsutil::normalize_disk_path(&canonical);
         if canonical.to_str().is_none() {
-            return Err(directory_invalid());
+            return Err(invalid());
         }
         Ok(Self {
             name: name.to_owned(),
@@ -214,6 +236,13 @@ fn directory_invalid() -> PlatformError {
     PlatformError::new(
         ErrorCode::DoStorageUnavailable,
         "workerd Durable Object directory mapping is invalid",
+    )
+}
+
+fn cache_directory_invalid() -> PlatformError {
+    PlatformError::new(
+        ErrorCode::CacheUnavailable,
+        "workerd CacheDirectory mapping is invalid",
     )
 }
 

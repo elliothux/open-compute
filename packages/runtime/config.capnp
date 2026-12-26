@@ -46,6 +46,7 @@ const config :Workerd.Config = (
     (name = "browser-actions", worker = .browserActionsWorker),
     (name = "do-router", worker = .doHostWorker),
     (name = "do-storage", disk = (writable = true, allowDotfiles = true)),
+    (name = "cache-dir", cache = ()),
     # The address is deliberately omitted from the compiled config. ocd
     # injects a private Unix listener with --external-addr.
     (name = "runtime-source", external = (http = ())),
@@ -72,6 +73,7 @@ const prepareConfig :Workerd.Config = (
     (name = "ingress", worker = .ingressWorker),
     (name = "loader-host", worker = .loaderHostWorker),
     (name = "browser-actions", worker = .browserActionsWorker),
+    (name = "cache-dir", worker = .noCacheWorker),
     (name = "do-router", external = (http = (
       capnpConnectHost = .doRouterRpcHost,
     ))),
@@ -86,6 +88,13 @@ const prepareConfig :Workerd.Config = (
   ],
   sockets = [
     (name = "http", address = .ingressAddress, http = (), service = "ingress"),
+  ],
+);
+
+const noCacheWorker :Workerd.Worker = (
+  compatibilityDate = .systemCompatibilityDate,
+  modules = [
+    (name = "no-cache.js", esModule = "export default { fetch() { return new Response(null, { status: 503 }); } };"),
   ],
 );
 
@@ -121,18 +130,15 @@ const loaderHostWorker :Workerd.Worker = (
     (name = "bindings/private-transport.js", esModule = embed "dist/bindings/private-transport.js"),
     (name = "bindings/rpc-disposal.js", esModule = embed "dist/bindings/rpc-disposal.js"),
     (name = "cache/host.js", esModule = embed "dist/cache/host.js"),
-    (name = "cache/native-adapter.js", esModule = embed "dist/cache/native-adapter.js"),
     (name = "browser/host.js", esModule = embed "dist/browser/host.js"),
     (name = "images/host.js", esModule = embed "dist/images/host.js"),
     (name = "ai/host.js", esModule = embed "dist/ai/host.js"),
     (name = "vectorize/host.js", esModule = embed "dist/vectorize/host.js"),
     (name = "ai-search/host.js", esModule = embed "dist/ai-search/host.js"),
     (name = "observability/collector.js", esModule = embed "dist/observability/collector.js"),
-    (name = "services/capability-transfer.js", esModule = embed "dist/services/capability-transfer.js"),
     (name = "services/control.js", esModule = embed "dist/services/control.js"),
     (name = "services/deadline.js", esModule = embed "dist/services/deadline.js"),
     (name = "services/rpc-member.js", esModule = embed "dist/services/rpc-member.js"),
-    (name = "services/scope.js", esModule = embed "dist/services/scope.js"),
     (name = "services/transport.js", esModule = embed "dist/services/transport.js"),
     (name = "services/websocket-handoff.js", esModule = embed "dist/services/websocket-handoff.js"),
     (name = "assets/router.js", esModule = embed "dist/assets/router.js"),
@@ -174,6 +180,7 @@ const loaderHostWorker :Workerd.Worker = (
     (name = "RUNTIME_SOURCE", service = "runtime-source"),
     (name = "BINDING_BACKEND", service = "binding-backend"),
     (name = "OBSERVABILITY_BACKEND", service = "observability-backend"),
+    (name = "CACHE_DIR", service = "cache-dir"),
     (name = "DO_ROUTER", service = "do-router"),
     (name = "OUTBOUND_NETWORK", service = "outbound-network"),
     (name = "DO_MAX_OBJECT_NAME_BYTES", text = .doMaxObjectNameBytes),
@@ -183,7 +190,7 @@ const loaderHostWorker :Workerd.Worker = (
     (name = "SYSTEM_COMPATIBILITY_DATE", text = .systemCompatibilityDate),
     (name = "SYSTEM_COMPATIBILITY_FLAGS", json = .systemCompatibilityFlagsJson),
   ],
-  cacheApiOutbound = (name = "loader-host", entrypoint = "CacheWriteTransport"),
+  cacheApiOutbound = "cache-dir",
   globalOutbound = "outbound-network",
 );
 
@@ -211,18 +218,15 @@ const doHostWorker :Workerd.Worker = (
     (name = "bindings/private-transport.js", esModule = embed "dist/bindings/private-transport.js"),
     (name = "bindings/rpc-disposal.js", esModule = embed "dist/bindings/rpc-disposal.js"),
     (name = "cache/host.js", esModule = embed "dist/cache/host.js"),
-    (name = "cache/native-adapter.js", esModule = embed "dist/cache/native-adapter.js"),
     (name = "browser/host.js", esModule = embed "dist/browser/host.js"),
     (name = "images/host.js", esModule = embed "dist/images/host.js"),
     (name = "ai/host.js", esModule = embed "dist/ai/host.js"),
     (name = "vectorize/host.js", esModule = embed "dist/vectorize/host.js"),
     (name = "ai-search/host.js", esModule = embed "dist/ai-search/host.js"),
     (name = "observability/collector.js", esModule = embed "dist/observability/collector.js"),
-    (name = "services/capability-transfer.js", esModule = embed "dist/services/capability-transfer.js"),
     (name = "services/control.js", esModule = embed "dist/services/control.js"),
     (name = "services/deadline.js", esModule = embed "dist/services/deadline.js"),
     (name = "services/rpc-member.js", esModule = embed "dist/services/rpc-member.js"),
-    (name = "services/scope.js", esModule = embed "dist/services/scope.js"),
     (name = "services/transport.js", esModule = embed "dist/services/transport.js"),
     (name = "services/websocket-handoff.js", esModule = embed "dist/services/websocket-handoff.js"),
     (name = "assets/router.js", esModule = embed "dist/assets/router.js"),
@@ -264,6 +268,7 @@ const doHostWorker :Workerd.Worker = (
     (name = "RUNTIME_SOURCE", service = "runtime-source"),
     (name = "BINDING_BACKEND", service = "binding-backend"),
     (name = "OBSERVABILITY_BACKEND", service = "observability-backend"),
+    (name = "CACHE_DIR", service = "cache-dir"),
     (name = "DO_ROUTER", service = "do-router"),
     (name = "DO_HOST", durableObjectNamespace = "DoHost"),
     (name = "NATIVE_DO_ID", wrapped = (moduleName = "cloudflare-internal:open-compute-do-id")),
@@ -286,7 +291,7 @@ const doHostWorker :Workerd.Worker = (
   ],
   __OPEN_COMPUTE_CONTAINER_ENGINE__,
   durableObjectStorage = (localDisk = "do-storage"),
-  cacheApiOutbound = (name = "do-router", entrypoint = "CacheWriteTransport"),
+  cacheApiOutbound = "cache-dir",
   globalOutbound = "outbound-network",
 );
 

@@ -741,6 +741,27 @@ pub(super) fn check_product_databases(
             &resource_id.to_string(),
         ) {
             Ok((applied, target)) => {
+                if db_kind == PreflightDatabaseKind::D1 {
+                    match check_d1_compound_select_for_preflight(
+                        &snapshot,
+                        &resource_id.to_string(),
+                        applied,
+                        target,
+                    ) {
+                        Ok(()) => {}
+                        Err((status, finding)) => {
+                            databases.push(PreflightDatabaseSummary {
+                                kind: db_kind,
+                                logical_id: resource_id.to_string(),
+                                current_version: Some(applied),
+                                target_version: Some(target),
+                                status,
+                            });
+                            findings.push(*finding);
+                            continue;
+                        }
+                    }
+                }
                 if db_kind == PreflightDatabaseKind::AiSearch {
                     collect_ai_search_refs(&snapshot, &mut inventory.immutable_references);
                 }
@@ -768,6 +789,102 @@ pub(super) fn check_product_databases(
                 findings.push(*finding);
             }
         }
+    }
+}
+
+fn check_d1_compound_select_for_preflight(
+    snapshot: &Connection,
+    logical_id: &str,
+    applied: i64,
+    target: i64,
+) -> Result<(), (String, Box<PreflightFinding>)> {
+    match crate::d1::check_d1_compound_select_snapshot(snapshot) {
+        Ok(report) if report.is_compatible() => Ok(()),
+        Ok(report) => {
+            let total = report.offenders.len();
+            let offending_objects: Vec<String> = report
+                .offenders
+                .iter()
+                .take(super::model::MAX_OFFENDING_OBJECTS)
+                .map(|offender| {
+                    format!(
+                        "{}:{}",
+                        offender.object_type,
+                        sanitize_schema_object_name(&offender.name)
+                    )
+                })
+                .collect();
+            let preview = offending_objects.join(", ");
+            let suffix = if total > offending_objects.len() {
+                format!(", ... ({total} total)")
+            } else {
+                String::new()
+            };
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::D1CompoundSelectLimitExceeded,
+                PreflightDatabaseKind::D1,
+                "d1_compound_select_verify",
+                format!(
+                    "D1 database schema has {total} view/trigger object(s) exceeding SQLITE_LIMIT_COMPOUND_SELECT = {} ({preview}{suffix})",
+                    crate::d1::D1_TARGET_COMPOUND_SELECT_LIMIT
+                ),
+                "refactor the listed D1 views or triggers to use at most 5 compound SELECT terms before upgrading; the existing D1 database remains healthy and readable",
+            );
+            finding.logical_id = Some(logical_id.to_owned());
+            finding.current_version = Some(applied);
+            finding.target_version = Some(target);
+            finding.affected_resources = 1;
+            finding.offending_objects = offending_objects;
+            Err(("blocked".to_owned(), Box::new(finding)))
+        }
+        Err(error) if error.code() == open_compute_core::ErrorCode::D1DatabaseCorrupt => {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::Corruption,
+                PreflightDatabaseKind::D1,
+                "d1_compound_select_verify",
+                "D1 database integrity check failed at legacy compound SELECT limit",
+                "retain the original installation and restore from a verified backup",
+            );
+            finding.logical_id = Some(logical_id.to_owned());
+            finding.current_version = Some(applied);
+            finding.target_version = Some(target);
+            finding.affected_resources = 1;
+            Err(("corrupt".to_owned(), Box::new(finding)))
+        }
+        Err(_) => {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::PreflightTimeout,
+                PreflightDatabaseKind::D1,
+                "d1_compound_select_verify",
+                "D1 compound SELECT compatibility check could not complete",
+                "retry upgrade preflight after quiescing writes; the existing D1 database was not modified",
+            );
+            finding.logical_id = Some(logical_id.to_owned());
+            finding.current_version = Some(applied);
+            finding.target_version = Some(target);
+            finding.affected_resources = 1;
+            Err(("blocked".to_owned(), Box::new(finding)))
+        }
+    }
+}
+
+fn sanitize_schema_object_name(name: &str) -> String {
+    const MAX_LEN: usize = 64;
+    let mut sanitized = String::with_capacity(name.len().min(MAX_LEN));
+    for ch in name.chars() {
+        if sanitized.len() >= MAX_LEN {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    if sanitized.is_empty() {
+        "<unnamed>".to_owned()
+    } else {
+        sanitized
     }
 }
 

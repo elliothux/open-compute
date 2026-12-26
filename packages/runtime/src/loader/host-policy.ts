@@ -14,10 +14,6 @@ import {
   durableObjectChannelCallbacks,
 } from "../durable-objects/stub.js";
 import { QueuePublisher } from "../queues/publisher.js";
-import {
-  serviceChannelCallbacks,
-  createServiceBinding as servicePolicy,
-} from "../services/facade.js";
 import { triggerWorkflowSchedule, WorkflowImpl } from "../workflows/facade.js";
 import { runWorkflow, validateWorkflowClass } from "../workflows/runner.js";
 import { PRIVATE_POLICY, type WorkerPolicy } from "./policy.js";
@@ -33,8 +29,6 @@ import {
 } from "./wrappers/runtime.js";
 import { createWorkflowEntrypoint } from "./wrappers/workflow.js";
 
-export { registerServiceBinding } from "../services/facade.js";
-
 const createNativeServiceStub = wrapped.createServiceRpcStub.bind(wrapped);
 const copyPrivateTransport = wrapped.createPrivateTransport.bind(wrapped);
 const createPrivateTransport = (transport: unknown): object =>
@@ -43,7 +37,6 @@ const nativeFreeze = Object.freeze;
 const validatePublicTransport = wrapped.validatePublicTransport.bind(wrapped);
 const fetchPublicTransport = wrapped.fetchPublicTransport.bind(wrapped);
 const connectPublicTransport = wrapped.connectPublicTransport.bind(wrapped);
-const admitSubrequest = wrapped.admitSubrequest.bind(wrapped);
 
 function createPublicTransport(transport: unknown): PublicTransport {
   validatePublicTransport(transport);
@@ -71,20 +64,9 @@ const doFactories = {
 const installQueuePolicy = wrapped.installQueuePolicy.bind(wrapped);
 const queueCodec = { decodeV8: wrapped.decodeQueueV8.bind(wrapped) };
 
-/** Give the private Service policy the native factory from this INTERNAL closure. */
-export function createServiceBinding(env: { fetcher: unknown }): object {
-  return servicePolicy(
-    createNativeServiceStub,
-    createPrivateTransport(env.fetcher),
-    admitSubrequest,
-    createPublicTransport(env.fetcher),
-  );
-}
-
 /** Native channel extraction can only dispatch through an issued private binding policy. */
 export function createBindingChannelCallbacks(policy: object) {
-  const callbacks =
-    serviceChannelCallbacks(policy) ?? durableObjectChannelCallbacks(policy);
+  const callbacks = durableObjectChannelCallbacks(policy);
   if (callbacks === null) throw new TypeError("SERVICE_BINDING_DENIED");
   return createPolicyChannelCallbacks(callbacks);
 }

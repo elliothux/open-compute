@@ -4,7 +4,7 @@ pub(super) async fn run_worker_maintenance(
     storage: &Arc<PlatformStorage>,
     store: &ArtifactStore,
     cache: &Arc<ArtifactCache>,
-    response_cache: &Arc<CacheManager>,
+    transport: &WorkerdTransport,
     pins: &VersionPins,
     config: &open_compute_core::WorkersConfig,
     snapshot_pins: &SnapshotPins,
@@ -84,15 +84,7 @@ pub(super) async fn run_worker_maintenance(
             tracing::warn!("Worker retention finalization failed");
         }
     }
-    if let Err(error) = gc_worker_artifacts(
-        storage,
-        store,
-        config,
-        snapshot_pins,
-        Some(response_cache.clone()),
-    )
-    .await
-    {
+    if let Err(error) = gc_worker_artifacts(storage, store, config, snapshot_pins).await {
         tracing::warn!(
             code = error.code().as_str(),
             "Worker artifact GC pass failed"
@@ -104,12 +96,22 @@ pub(super) async fn run_worker_maintenance(
             "Worker cache eviction pass failed"
         );
     }
-    match response_cache.stats(open_compute_core::wall_time_ms()) {
-        Ok(stats) => metrics.set_response_cache_stats(stats),
-        Err(error) => tracing::warn!(
-            code = error.code().as_str(),
-            "Response cache metrics inspection failed"
-        ),
+    if transport.is_runtime_attached() {
+        match transport.cache_stats(None, None).await {
+            Ok(stats) => {
+                metrics.set_response_cache_stats(open_compute_storage::cache::CacheStats {
+                    entries: stats.entries,
+                    body_bytes: stats.body_bytes,
+                    metadata_bytes: stats.metadata_bytes,
+                    active_refreshes: 0,
+                    open_databases: 0,
+                });
+            }
+            Err(error) => tracing::warn!(
+                code = error.code().as_str(),
+                "Response cache metrics inspection failed"
+            ),
+        }
     }
 }
 
@@ -118,7 +120,6 @@ pub(crate) async fn gc_worker_artifacts(
     store: &ArtifactStore,
     config: &open_compute_core::WorkersConfig,
     snapshot_pins: &SnapshotPins,
-    response_cache: Option<Arc<CacheManager>>,
 ) -> Result<u64, PlatformError> {
     let gc_fence = store.fence_version_gc().await;
     let storage_for_refs = storage.clone();
@@ -140,27 +141,6 @@ pub(crate) async fn gc_worker_artifacts(
     for (digest, size) in references {
         if let Ok(reference) = ArtifactRef::new(ARTIFACT_KEY_VERSION, &hex::encode(digest), size) {
             retained.insert(reference);
-        }
-    }
-    if let Some(response_cache) = response_cache {
-        let cache_references =
-            match tokio::task::spawn_blocking(move || response_cache.referenced_bodies()).await {
-                Ok(Ok(references)) => references,
-                Ok(Err(error)) => return Err(error),
-                Err(_) => {
-                    return Err(PlatformError::new(
-                        ErrorCode::CacheUnavailable,
-                        "cache reference inspection failed",
-                    ));
-                }
-            };
-        for body in cache_references {
-            match ArtifactRef::new(ARTIFACT_KEY_VERSION, &body.sha256, body.size) {
-                Ok(reference) => {
-                    retained.insert(reference);
-                }
-                Err(error) => return Err(error),
-            }
         }
     }
     snapshot_pins.extend_artifacts(&mut retained)?;

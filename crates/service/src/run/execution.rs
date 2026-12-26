@@ -123,8 +123,8 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         scheduler_store,
         observability,
         cache,
-        response_cache,
-        response_cache_manager,
+        workerd_cache_dir,
+        pending_cache_purges,
         images,
         browser,
         document_parser,
@@ -258,7 +258,7 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
     let maintenance_storage = storage.clone();
     let maintenance_store = store.clone();
     let maintenance_cache = cache.clone();
-    let maintenance_response_cache = response_cache_manager.clone();
+    let maintenance_transport = transport.clone();
     let maintenance_config = loaded.config.workers.clone();
     let maintenance_kv_config = loaded.config.kv.clone();
     let maintenance_r2_config = loaded.config.r2.clone();
@@ -288,7 +288,7 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
                             &maintenance_storage,
                             &maintenance_store,
                             &maintenance_cache,
-                            &maintenance_response_cache,
+                            &maintenance_transport,
                             &maintenance_pins,
                             &maintenance_config,
                             &maintenance_snapshot_pins,
@@ -356,7 +356,8 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         scheduler_store,
         observability,
         cache,
-        response_cache,
+        workerd_cache_dir,
+        pending_cache_purges,
         images,
         browser,
         document_parser,

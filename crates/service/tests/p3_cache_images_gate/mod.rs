@@ -15,15 +15,14 @@ use open_compute_artifacts::{
     ArtifactCache, ArtifactStore, MapEnv, MockS3, ObjectBackend, resolve_s3_credentials_with,
 };
 use open_compute_core::{
-    CacheConfig, DataConfig, ImagesConfig, PlatformConfig, Redactor, RequestId,
-    ResponseCacheConfig, RuntimeConfig, StartupId, SystemClock,
+    CacheConfig, DataConfig, ImagesConfig, PlatformConfig, Redactor, RequestId, RuntimeConfig,
+    StartupId, SystemClock,
 };
 use open_compute_runtime::{
     DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
     WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
 };
 use open_compute_service::asset_backend::AssetBindingService;
-use open_compute_service::cache_backend::CacheBindingService;
 use open_compute_service::images_backend::ImageBindingService;
 use open_compute_service::runtime_bridge::{
     DispatchTarget, WorkerdTransport, serve_runtime_source,
@@ -31,7 +30,6 @@ use open_compute_service::runtime_bridge::{
 use open_compute_service::service_invocations::ServiceInvocationRegistry;
 use open_compute_service::{SqliteKvBindingExecutor, serve_binding_backend_with_assets};
 use open_compute_storage::PlatformStorage;
-use open_compute_storage::cache::CacheManager;
 use open_compute_storage::runtime_features::{BuiltinBindingKind, version_runtime_features};
 use open_compute_storage::services::ServiceTarget;
 use open_compute_storage::worker_repository::WorkerRepository;
@@ -44,7 +42,7 @@ use open_compute_workers::{
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const TARGET_SOURCE: &str = r##"
 import { WorkerEntrypoint } from "cloudflare:workers";
@@ -124,6 +122,58 @@ export default class Main extends WorkerEntrypoint {
     if (path === "/api-delete") {
       return Response.json({ deleted: await caches.default.delete("https://cache-key.example/value") });
     }
+    if (path === "/api-concurrent-put") {
+      const results = await Promise.all(
+        Array.from({ length: 8 }, async (_, idx) => {
+          const key = `https://cache-key.example/concurrent/${idx}`;
+          await caches.default.put(
+            key,
+            new Response(`conc-${LABEL}-${idx}`, {
+              headers: { "cache-control": "max-age=120" },
+            }),
+          );
+          const matched = await caches.default.match(key);
+          return matched ? await matched.text() : null;
+        }),
+      );
+      return Response.json({ results });
+    }
+    if (path === "/api-cache-key") {
+      const base = "https://cache-key.example/cf-key";
+      await caches.default.put(
+        new Request(base, { cf: { cacheKey: "https://cache-key.example/custom-k1" } }),
+        new Response(`cf-key-1-${LABEL}`, { headers: { "cache-control": "max-age=120" } }),
+      );
+      await caches.default.put(
+        new Request(base, { cf: { cacheKey: "https://cache-key.example/custom-k2" } }),
+        new Response(`cf-key-2-${LABEL}`, { headers: { "cache-control": "max-age=120" } }),
+      );
+      const m1 = await caches.default.match(
+        new Request(base, { cf: { cacheKey: "https://cache-key.example/custom-k1" } }),
+      );
+      const m2 = await caches.default.match(
+        new Request(base, { cf: { cacheKey: "https://cache-key.example/custom-k2" } }),
+      );
+      const plain = await caches.default.match(base);
+      return Response.json({
+        k1: m1 ? await m1.text() : null,
+        k2: m2 ? await m2.text() : null,
+        plain: plain ? await plain.text() : null,
+      });
+    }
+    if (path === "/api-admin-target-put") {
+      await caches.default.put(
+        "https://cache-key.example/admin-purge-me",
+        new Response(`admin-val-${LABEL}`, { headers: { "cache-control": "max-age=120" } }),
+      );
+      return new Response("admin-put");
+    }
+    if (path === "/api-admin-target-match") {
+      const value = await caches.default.match("https://cache-key.example/admin-purge-me");
+      return value
+        ? new Response(await value.text(), { headers: { "cache-control": "no-store" } })
+        : new Response("missing", { status: 404, headers: { "cache-control": "no-store" } });
+    }
     if (path === "/ctx") {
       const value = await this.ctx.exports.Named.fetch(new Request("https://ctx.example/auto"));
       return new Response(await value.text());
@@ -157,10 +207,19 @@ export class Named extends WorkerEntrypoint {
 const CALLER_SOURCE: &str = r#"
 import { WorkerEntrypoint } from "cloudflare:workers";
 export default class Caller extends WorkerEntrypoint {
-  fetch(request) {
+  async fetch(request) {
     const path = new URL(request.url).pathname;
     if (path === "/service") return this.env.TARGET.fetch("https://service.example/auto");
     if (path === "/rpc") return Promise.resolve(this.env.TARGET.rpcValue()).then(value => new Response(String(value)));
+    if (path === "/cache-isolation") {
+      const defaultHit = await caches.default.match("https://cache-key.example/value");
+      const named = await caches.open("reports:中文 /");
+      const namedHit = await named.match("https://cache-key.example/encoded");
+      return Response.json({
+        defaultFound: defaultHit !== undefined,
+        namedFound: namedHit !== undefined,
+      });
+    }
     return new Response("caller");
   }
 }
@@ -428,7 +487,7 @@ async fn wait_pid_change(supervisor: &WorkerdSupervisor, old_pid: i32, timeout: 
 }
 
 async fn wait_cache_entries(
-    manager: &CacheManager,
+    transport: &WorkerdTransport,
     account: open_compute_core::InstanceId,
     worker: open_compute_core::WorkerId,
     minimum: u64,
@@ -437,8 +496,9 @@ async fn wait_cache_entries(
 ) {
     let deadline = Instant::now() + timeout;
     loop {
-        let stats = manager
-            .worker_stats(account, worker, wall_now_ms())
+        let stats = transport
+            .cache_stats(Some(account), Some(worker))
+            .await
             .unwrap();
         if stats.entries >= minimum {
             return;
@@ -457,25 +517,16 @@ async fn wait_cache_entries(
     }
 }
 
-fn cache_entries(
-    manager: &CacheManager,
+async fn cache_entries(
+    transport: &WorkerdTransport,
     account: open_compute_core::InstanceId,
     worker: open_compute_core::WorkerId,
 ) -> u64 {
-    manager
-        .worker_stats(account, worker, wall_now_ms())
+    transport
+        .cache_stats(Some(account), Some(worker))
+        .await
         .unwrap()
         .entries
-}
-
-fn wall_now_ms() -> i64 {
-    i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(i64::MAX)
 }
 
 fn runtime_config() -> RuntimeConfig {

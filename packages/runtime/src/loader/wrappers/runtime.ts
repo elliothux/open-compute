@@ -1,6 +1,6 @@
 import entrypoints from "cloudflare-internal:workers";
-import wrapped from "cloudflare-internal:wrapped-binding";
 import {
+  env as currentEnv,
   exports as currentExports,
   waitUntil,
   withEnv,
@@ -10,34 +10,18 @@ import {
 import type { CacheRuntime, CacheRuntimeFactory } from "../../cache/facade.js";
 import { privateWeakMap } from "../../private-weak-map.js";
 import {
-  decodeServiceValue,
-  encodeServiceValue,
-  serviceCapabilityController,
-} from "../../services/capabilities.js";
-import {
-  channelWebSocketHandoffs,
-  detachChannelWebSocketHandoffs,
-} from "../../services/facade.js";
-import { serviceRpcMember } from "../../services/rpc-member.js";
-import {
-  captureServiceEnvironment,
-  childServiceFrame,
-  rootServiceFrame,
-  withServiceScope,
-  type ServiceFrame,
-} from "../../services/scope.js";
+  detachServiceWebSocketHandoffs,
+  serviceWebSocketHandoffHandles,
+} from "../../services/websocket-handoff.js";
 import {
   drainTrackedTasks,
   resultDrain,
   rootResult,
   scheduleRootCompletion,
-  serviceFailure,
-  serviceSuccess,
 } from "./completion.js";
 import { tenantExports } from "./loopback.js";
 import type {
   Callable,
-  CompletionReporter,
   Environment,
   TenantConstructor,
   TrackedContext,
@@ -64,6 +48,7 @@ interface ScheduledWorkflowRuntime {
 }
 const nativeApply = Reflect.apply;
 const nativePush = Array.prototype.push;
+const nativeIncludes = Array.prototype.includes;
 const ownHas = Object.hasOwn;
 const nativeGet = Reflect.get;
 const NativeProxy = Proxy;
@@ -74,25 +59,55 @@ const nativeDescriptor = Reflect.getOwnPropertyDescriptor;
 const nativeSet = Reflect.set;
 const nativeReflectDefine = Reflect.defineProperty;
 const nativeDelete = Reflect.deleteProperty;
-const createServiceStub = wrapped.createServiceRpcStub.bind(wrapped);
 
-const SERVICE_RPC = "__openComputeServiceRpc";
-const SERVICE_GET = "__openComputeServiceGet";
 const SCHEDULED_WORKFLOW_BINDING = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
-const RESERVED_METHODS = new Set([
+const NON_RPC_PROPERTIES = new Set([
+  "then",
+  "catch",
+  "finally",
   "constructor",
   "__proto__",
-  "then",
-  SERVICE_RPC,
-  SERVICE_GET,
+  "prototype",
+  "toJSON",
+  "valueOf",
+  "toString",
+  "ctx",
+  "env",
+  "fetch",
+  "connect",
 ]);
+
 interface NativeServiceContext {
   scopeId: string;
   frame: string;
   completion?: Fetcher;
+  backgroundSignal?: Fetcher;
+  rpcGetter?: boolean;
 }
 const nativeServiceContexts = privateWeakMap<object, NativeServiceContext>();
-const constructorFrames = privateWeakMap<TrackedContext, ServiceFrame>();
+
+function copyCurrentEnvironment(): Environment {
+  if (
+    currentEnv === null ||
+    (typeof currentEnv !== "object" && typeof currentEnv !== "function")
+  ) {
+    return {};
+  }
+  const copy: Environment = {};
+  for (const key of nativeOwnKeys(currentEnv)) {
+    const descriptor = Object.getOwnPropertyDescriptor(currentEnv, key);
+    if (descriptor) Object.defineProperty(copy, key, descriptor);
+  }
+  return copy;
+}
+
+function isFetcherLike(value: unknown): value is Fetcher {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    callable(nativeGet(value, "fetch"))
+  );
+}
 
 function serviceContext(ctx: object): {
   context: object;
@@ -103,12 +118,11 @@ function serviceContext(ctx: object): {
   const native: unknown = nativeGet(props, "__OPEN_COMPUTE_SERVICE_CONTEXT");
   if (native === null || typeof native !== "object") return { context: ctx };
   const completion: unknown = nativeGet(native, "completion");
-  if (
-    completion !== undefined &&
-    (completion === null ||
-      typeof completion !== "object" ||
-      !callable(nativeGet(completion, "fetch")))
-  )
+  const backgroundSignal: unknown = nativeGet(native, "backgroundSignal");
+  const rpcGetter: unknown = nativeGet(native, "rpcGetter");
+  if (completion !== undefined && !isFetcherLike(completion))
+    throw new Error("SERVICE_BINDING_DENIED");
+  if (backgroundSignal !== undefined && !isFetcherLike(backgroundSignal))
     throw new Error("SERVICE_BINDING_DENIED");
   if (
     typeof nativeGet(native, "scopeId") !== "string" ||
@@ -128,9 +142,9 @@ function serviceContext(ctx: object): {
     native: {
       scopeId: nativeGet(native, "scopeId"),
       frame: nativeGet(native, "frame"),
-      ...(completion === undefined
-        ? {}
-        : { completion: completion as Fetcher }),
+      ...(completion === undefined ? {} : { completion }),
+      ...(backgroundSignal === undefined ? {} : { backgroundSignal }),
+      ...(typeof rpcGetter === "boolean" ? { rpcGetter } : {}),
     },
   };
 }
@@ -147,26 +161,20 @@ async function nativeServiceFetch(
 ): Promise<Response> {
   const completion = native.completion;
   if (!completion) throw new Error("SERVICE_BINDING_DENIED");
-  constructorFrames.delete(tracked);
   tracked = takeDispatchContext(tracked);
   let drained: Promise<void> = Promise.resolve();
   let handoffWebSocket = false;
   try {
     const invokeOrigin = () =>
-      withServiceScope(
+      withTenantEnvironment(
         env,
-        childServiceFrame(native.scopeId, native.frame),
-        (scoped) =>
-          withTenantEnvironment(
-            scoped,
-            () =>
-              nativeApply(
-                fn,
-                owner,
-                objectHandler ? [request, scoped, tracked.context] : [request],
-              ),
-            tracked,
+        () =>
+          nativeApply(
+            fn,
+            owner,
+            objectHandler ? [request, env, tracked.context] : [request],
           ),
+        tracked,
       );
     const value: unknown = await (cache === undefined
       ? invokeOrigin()
@@ -193,6 +201,15 @@ async function nativeServiceFetch(
           }),
     );
   }
+}
+
+function notifyBackgroundDone(tracked: TrackedContext, signal: Fetcher): void {
+  const dispatchTracked = takeDispatchContext(tracked);
+  dispatchTracked.extendLifetime(
+    drainTrackedTasks(dispatchTracked)
+      .then(() => signal.fetch("https://service-completion.internal/"))
+      .catch(() => undefined),
+  );
 }
 
 const trackedContexts = privateWeakMap<object, TrackedContext>();
@@ -254,19 +271,11 @@ export function tenantConstructor(value: unknown): TenantConstructor {
         ctx !== null && typeof ctx === "object"
           ? trackedContexts.get(ctx)
           : undefined;
-      const frame =
-        (tracked && constructorFrames.get(tracked)) ?? rootServiceFrame();
-      if (tracked) constructorFrames.set(tracked, frame);
       try {
-        const instance: unknown = withServiceScope(
+        const instance: unknown = withTenantEnvironment(
           env as Environment,
-          frame,
-          (scoped) =>
-            withTenantEnvironment(
-              scoped,
-              () => Reflect.construct(target, args, newTarget),
-              tracked,
-            ),
+          () => Reflect.construct(target, args, newTarget),
+          tracked,
         );
         if (
           instance === null ||
@@ -276,8 +285,7 @@ export function tenantConstructor(value: unknown): TenantConstructor {
         }
         return instance;
       } catch (error) {
-        if (frame.parentFrame === null)
-          scheduleRootCompletion(env as Environment, frame, tracked);
+        scheduleRootCompletion(tracked);
         throw error;
       }
     },
@@ -313,8 +321,14 @@ export function trackExecutionContext<Context extends object>(
         waitUntil(promise);
       };
   const exports = tenantExports(trustedExports ?? currentExports);
+  let trackedRef: TrackedContext<Context> | undefined;
   const trackedWaitUntil = (promise: Promise<unknown>) => {
-    extendLifetime(Promise.resolve(promise));
+    const task = Promise.resolve(promise);
+    extendLifetime(task);
+    const activeTasks = trackedRef?.tasks ?? tasks;
+    if (!nativeApply(nativeIncludes, activeTasks, [task])) {
+      nativeApply(nativePush, activeTasks, [task]);
+    }
   };
   const context = new NativeProxy(Object.create(null) as Context, {
     get(target, property, receiver) {
@@ -401,6 +415,7 @@ export function trackExecutionContext<Context extends object>(
     extendLifetime,
     ...(runScope === undefined ? {} : { runScope }),
   };
+  trackedRef = tracked;
   trackedContexts.set(ctx, tracked);
   trackedContexts.set(context, tracked);
   return tracked;
@@ -424,30 +439,25 @@ function invoke(
     (owner !== null && typeof owner === "object"
       ? trackedInstances.get(owner)
       : undefined);
-  const frame = (source && constructorFrames.get(source)) ?? rootServiceFrame();
-  if (source) constructorFrames.delete(source);
-  const rootScope = frame.parentFrame === null ? frame : null;
   const tracked =
     source === undefined ? undefined : takeDispatchContext(source);
   const run = () => {
     try {
-      const value = withServiceScope(env, frame, (scoped) =>
-        withTenantEnvironment(
-          scoped,
-          () => nativeApply(fn, owner, args),
-          tracked,
-        ),
+      const value = withTenantEnvironment(
+        env,
+        () => nativeApply(fn, owner, args),
+        tracked,
       );
-      return rootResult(value, env, rootScope, tracked);
+      return rootResult(value, tracked);
     } catch (error) {
-      scheduleRootCompletion(env, rootScope, tracked);
+      scheduleRootCompletion(tracked);
       throw error;
     }
   };
   return tracked?.runScope ? tracked.runScope(run) : run();
 }
 
-/** Give each delivered native policy callback a fresh root scope and normal completion. */
+/** Give each delivered native DO policy callback a fresh tracked scope and normal completion. */
 export function createPolicyChannelCallbacks(callbacks: {
   readonly fetch: (request: Request) => Promise<Response>;
   readonly connect: (address: string) => Socket;
@@ -455,7 +465,7 @@ export function createPolicyChannelCallbacks(callbacks: {
     handles: readonly string[],
   ) => Promise<ReadableStream<Uint8Array>>;
 }) {
-  const env = captureServiceEnvironment();
+  const env = copyCurrentEnvironment();
   return {
     fetch(request: Request): Promise<{
       response: Response;
@@ -468,7 +478,7 @@ export function createPolicyChannelCallbacks(callbacks: {
         undefined,
         async () => {
           const response = await callbacks.fetch(request);
-          const handles = channelWebSocketHandoffs(response);
+          const handles = serviceWebSocketHandoffHandles(response);
           if (handles.length > 0) {
             try {
               const held = await callbacks.hold(handles);
@@ -478,8 +488,7 @@ export function createPolicyChannelCallbacks(callbacks: {
             } catch {
               errorCode = "SERVICE_UNAVAILABLE";
             }
-            // Activation has completed or failed; either packet retains resources for native cleanup.
-            return detachChannelWebSocketHandoffs(response);
+            return detachServiceWebSocketHandoffs(response);
           }
           return response;
         },
@@ -491,7 +500,7 @@ export function createPolicyChannelCallbacks(callbacks: {
         if (!(response instanceof Response))
           throw new TypeError("SERVICE_BINDING_DENIED");
         return {
-          response: detachChannelWebSocketHandoffs(response),
+          response: detachServiceWebSocketHandoffs(response),
           leaseBody,
           errorCode,
         };
@@ -522,82 +531,6 @@ export function createPolicyChannelCallbacks(callbacks: {
   };
 }
 
-function serviceMethod(owner: object, method: string): Callable {
-  if (typeof method !== "string" || RESERVED_METHODS.has(method))
-    throw new Error("SERVICE_ENTRYPOINT_NOT_FOUND");
-  return serviceRpcMember(owner, method, "call");
-}
-
-async function invokeService(
-  owner: object,
-  method: string,
-  rawArgs: unknown[],
-  env: Environment,
-  frame: ServiceFrame,
-  reporter: CompletionReporter,
-  tracked: TrackedContext,
-): Promise<unknown> {
-  constructorFrames.delete(tracked);
-  tracked = takeDispatchContext(tracked);
-  try {
-    const controller = serviceCapabilityController(reporter, createServiceStub);
-    const args = decodeServiceValue(
-      rawArgs,
-      privateWeakMap<object, unknown>(),
-      controller,
-    );
-    if (!Array.isArray(args)) throw new Error("SERVICE_BINDING_DENIED");
-    const value = await withServiceScope(env, frame, (scoped) =>
-      withTenantEnvironment(
-        scoped,
-        async () => {
-          const value = await nativeApply(
-            serviceMethod(owner, method),
-            owner,
-            args,
-          );
-          return encodeServiceValue(value, controller);
-        },
-        tracked,
-      ),
-    );
-    return serviceSuccess(value, tracked);
-  } catch (error) {
-    return serviceFailure(error, tracked);
-  }
-}
-
-async function getService(
-  owner: object,
-  property: string,
-  env: Environment,
-  frame: ServiceFrame,
-  reporter: CompletionReporter,
-  tracked: TrackedContext,
-): Promise<unknown> {
-  constructorFrames.delete(tracked);
-  tracked = takeDispatchContext(tracked);
-  if (typeof property !== "string" || RESERVED_METHODS.has(property)) {
-    throw new Error("SERVICE_ENTRYPOINT_NOT_FOUND");
-  }
-  try {
-    const controller = serviceCapabilityController(reporter, createServiceStub);
-    const value = await withServiceScope(env, frame, (scoped) =>
-      withTenantEnvironment(
-        scoped,
-        async () => {
-          const value = await serviceRpcMember(owner, property, "get");
-          return encodeServiceValue(value, controller);
-        },
-        tracked,
-      ),
-    );
-    return serviceSuccess(value, tracked);
-  } catch (error) {
-    return serviceFailure(error, tracked);
-  }
-}
-
 /** Preserve native/private-field receivers while restoring the tenant env scope. */
 export function wrapInstance<T extends object>(
   instance: T,
@@ -613,20 +546,54 @@ export function wrapInstance<T extends object>(
   }
   return new NativeProxy(instance, {
     get(target, property) {
-      const value: unknown =
-        hostMethods &&
+      const native = nativeServiceContexts.get(target);
+      const isHostMethod =
+        hostMethods !== undefined &&
         typeof property === "string" &&
-        ownHas(hostMethods, property)
-          ? hostMethods[property]
-          : nativeGet(target, property, target);
-      if (!callable(value)) return value;
-      if (property === SERVICE_RPC || property === SERVICE_GET)
-        return (...args: unknown[]) => nativeApply(value, target, args);
+        ownHas(hostMethods, property);
+      const rpcSignal =
+        native?.backgroundSignal !== undefined &&
+        tracked !== undefined &&
+        typeof property === "string" &&
+        !NON_RPC_PROPERTIES.has(property)
+          ? native.backgroundSignal
+          : undefined;
+      let value: unknown;
+      if (isHostMethod) {
+        value = hostMethods[property];
+      } else if (rpcSignal !== undefined && tracked !== undefined) {
+        try {
+          value = withTenantEnvironment(
+            env,
+            () => nativeGet(target, property, target),
+            tracked,
+          );
+        } catch (error) {
+          notifyBackgroundDone(tracked, rpcSignal);
+          throw error;
+        }
+      } else {
+        value = nativeGet(target, property, target);
+      }
+      if (!callable(value)) {
+        if (
+          rpcSignal !== undefined &&
+          tracked !== undefined &&
+          native?.rpcGetter !== false
+        ) {
+          if (value instanceof Promise) {
+            return value.finally(() =>
+              notifyBackgroundDone(tracked, rpcSignal),
+            );
+          }
+          notifyBackgroundDone(tracked, rpcSignal);
+        }
+        return value;
+      }
       return (...args: unknown[]) => {
-        const native = nativeServiceContexts.get(target);
         if (
           property === "fetch" &&
-          native &&
+          native?.completion &&
           args[0] instanceof Request &&
           tracked
         ) {
@@ -640,6 +607,26 @@ export function wrapInstance<T extends object>(
             false,
             cache,
           );
+        }
+        if (rpcSignal !== undefined && tracked !== undefined) {
+          let result: unknown;
+          try {
+            result = withTenantEnvironment(
+              env,
+              () => nativeApply(value, target, args),
+              tracked,
+            );
+          } catch (error) {
+            notifyBackgroundDone(tracked, rpcSignal);
+            throw error;
+          }
+          if (result instanceof Promise) {
+            return result.finally(() =>
+              notifyBackgroundDone(tracked, rpcSignal),
+            );
+          }
+          notifyBackgroundDone(tracked, rpcSignal);
+          return result;
         }
         if (
           property === "fetch" &&
@@ -668,7 +655,7 @@ export function wrapInstance<T extends object>(
   });
 }
 
-/** Invoke a system-owned entrypoint adapter with the same root Service lifecycle as public events. */
+/** Invoke a system-owned entrypoint adapter with the same root lifecycle as public events. */
 export function invokeEntrypoint(
   owner: unknown,
   fn: Callable,
@@ -829,11 +816,6 @@ export function wrapEntrypoint(
         undefined,
         trustedExports,
       );
-      if (service.native)
-        constructorFrames.set(
-          tracked,
-          childServiceFrame(service.native.scopeId, service.native.frame),
-        );
       super(tracked.context, wrapped);
       trackedInstances.set(this, tracked);
       instanceEnvironments.set(this, wrapped);
@@ -860,54 +842,8 @@ export function wrapEntrypoint(
       }
       return wrapInstance(this, wrapped, tracked, boundCache, methods);
     }
-
-    [SERVICE_RPC](
-      scopeId: string,
-      frame: string,
-      reporter: CompletionReporter,
-      method: string,
-      args: unknown[],
-    ) {
-      const tracked = trackedInstances.get(this);
-      if (!tracked) throw new Error("SERVICE_BINDING_DENIED");
-      const environment = instanceEnvironments.get(this);
-      if (!environment) throw new Error("SERVICE_BINDING_DENIED");
-      return invokeService(
-        this,
-        method,
-        args,
-        environment,
-        childServiceFrame(scopeId, frame),
-        reporter,
-        tracked,
-      );
-    }
-
-    [SERVICE_GET](
-      scopeId: string,
-      frame: string,
-      reporter: CompletionReporter,
-      property: string,
-    ) {
-      const tracked = trackedInstances.get(this);
-      if (!tracked) throw new Error("SERVICE_BINDING_DENIED");
-      const environment = instanceEnvironments.get(this);
-      if (!environment) throw new Error("SERVICE_BINDING_DENIED");
-      return getService(
-        this,
-        property,
-        environment,
-        childServiceFrame(scopeId, frame),
-        reporter,
-        tracked,
-      );
-    }
   };
-  // Capture host methods before a tenant constructor can return a Proxy that hides overrides.
-  const hostMethods: Record<string, unknown> = {
-    [SERVICE_RPC]: Wrapped.prototype[SERVICE_RPC],
-    [SERVICE_GET]: Wrapped.prototype[SERVICE_GET],
-  };
+  const hostMethods: Record<string, unknown> = {};
   if (name !== undefined)
     Object.defineProperty(Wrapped, "name", { value: name });
   if (scheduledWorkflows === undefined) return Wrapped;

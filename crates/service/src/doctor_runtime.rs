@@ -222,6 +222,16 @@ pub(super) async fn run_full_extras(
             return;
         }
     };
+    let doctor_cache_dir = root.root.join("cache-workerd");
+    let cache_directory = match open_compute_storage::fs::ensure_dir_secure(&doctor_cache_dir)
+        .and_then(|()| DirectoryServicePath::cache_dir(&doctor_cache_dir))
+    {
+        Ok(directory) => directory,
+        Err(error) => {
+            checks.push(failed("runtime_cycle", error.code(), error.message(), None));
+            return;
+        }
+    };
     #[cfg(unix)]
     let (supervisor, _listeners_guard) = {
         let runtime_source_addr = sockets.join("doctor-source.sock");
@@ -256,7 +266,7 @@ pub(super) async fn run_full_extras(
                 lease_path: Some(lease_path),
             },
             external,
-            vec![directory],
+            vec![directory, cache_directory],
         );
         (
             supervisor,
@@ -312,7 +322,7 @@ pub(super) async fn run_full_extras(
                 lease_path: Some(lease_path),
             },
             external,
-            vec![directory],
+            vec![directory, cache_directory],
             Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
             mtls,
         );

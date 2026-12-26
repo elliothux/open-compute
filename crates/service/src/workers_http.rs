@@ -24,7 +24,6 @@ pub struct WorkerApiState {
     artifacts: ArtifactStore,
     browser: Option<Arc<crate::browser::BrowserService>>,
     containers: Option<Arc<crate::containers::ContainerService>>,
-    response_cache: Option<Arc<open_compute_storage::cache::CacheManager>>,
     transport: WorkerdTransport,
     pins: VersionPins,
     bundle_limits: BundleLimits,
@@ -71,7 +70,6 @@ impl WorkerApiState {
         Self {
             storage,
             artifacts,
-            response_cache: None,
             browser: None,
             containers: None,
             transport,
@@ -153,16 +151,6 @@ impl WorkerApiState {
     ) -> Option<open_compute_storage::services::ServiceTarget> {
         self.local_extensions
             .service_target(name, account_id, worker_id, version_id, entrypoint)
-    }
-
-    /// Attach the response-cache authority for Script deletion fencing and cleanup.
-    #[must_use]
-    pub fn with_response_cache(
-        mut self,
-        response_cache: Arc<open_compute_storage::cache::CacheManager>,
-    ) -> Self {
-        self.response_cache = Some(response_cache);
-        self
     }
 
     /// Apply the installation-local Queue consumer concurrency ceiling.

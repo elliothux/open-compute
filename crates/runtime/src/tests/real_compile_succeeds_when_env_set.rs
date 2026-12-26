@@ -45,6 +45,11 @@ async fn real_compile_succeeds_when_env_set() {
             .windows(b"do-storage".len())
             .any(|window| window == b"do-storage")
     );
+    assert!(
+        bytes
+            .windows(b"cache-dir".len())
+            .any(|window| window == b"cache-dir")
+    );
     let mut prepare_request = compile_req(
         &runtime,
         &lock_path,

@@ -7,6 +7,7 @@ export interface LoaderEnv extends QueueTransportEnv, DoPolicyEnv {
   WORKER_LOADER_FACTORY: NativeWorkerLoaderFactory;
   HOST_EXTENSION_FACTORY: NativeHostExtensionFactory;
   RUNTIME_SOURCE: Fetcher;
+  CACHE_DIR: Fetcher;
   DO_ROUTER: DoRouterRpc;
   OUTBOUND_NETWORK: Fetcher;
   SYSTEM_COMPATIBILITY_DATE: string;

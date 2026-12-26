@@ -413,12 +413,21 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             let http_text = http_res.text().await?;
 
             // Invoke JS RPC method `rpcAdd(19, 23)` directly on the Service binding Fetcher.
+            // Stock workerd Fetcher RPC properties are JSG_CALLABLE (`typeof === "function"`)
+            // rather than `instanceof Function`, so invoke via `Reflect.apply`.
             let raw_fetcher: JsValue = peer.into();
-            let rpc_fn = js_sys::Reflect::get(&raw_fetcher, &JsValue::from_str("rpcAdd"))?
-                .dyn_into::<js_sys::Function>()
-                .map_err(|_| Error::RustError("rpcAdd method missing on JS_PEER".into()))?;
-            let promise = rpc_fn.call2(&raw_fetcher, &JsValue::from_f64(19.0), &JsValue::from_f64(23.0))?;
-            let rpc_result = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise)).await?;
+            let rpc_fn = js_sys::Reflect::get(&raw_fetcher, &JsValue::from_str("rpcAdd"))?;
+            if !rpc_fn.is_function() {
+                return Err(Error::RustError("rpcAdd method missing on JS_PEER".into()));
+            }
+            let args = js_sys::Array::of2(&JsValue::from_f64(19.0), &JsValue::from_f64(23.0));
+            let promise = js_sys::Reflect::apply(
+                rpc_fn.unchecked_ref::<js_sys::Function>(),
+                &raw_fetcher,
+                &args,
+            )?;
+            let rpc_result: JsValue =
+                wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise)).await?;
             let sum = rpc_result.as_f64().unwrap_or(-1.0);
 
             Response::from_json(&json!({
@@ -438,16 +447,22 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .get_async("/call-wasm", |_req, ctx| async move {
             let wasm = ctx.service("WASM_PEER")?;
             let raw: JsValue = wasm.into();
-            let rpc_fn = js_sys::Reflect::get(&raw, &JsValue::from_str("wasmCompute"))?
-                .dyn_into::<js_sys::Function>()
-                .map_err(|_| Error::RustError("wasmCompute missing on WASM_PEER".into()))?;
-            let promise = rpc_fn.call3(
-                &raw,
+            let rpc_fn = js_sys::Reflect::get(&raw, &JsValue::from_str("wasmCompute"))?;
+            if !rpc_fn.is_function() {
+                return Err(Error::RustError("wasmCompute missing on WASM_PEER".into()));
+            }
+            let args = js_sys::Array::of3(
                 &JsValue::from_f64(10.0),
                 &JsValue::from_f64(11.0),
                 &JsValue::from_f64(2.0),
+            );
+            let promise = js_sys::Reflect::apply(
+                rpc_fn.unchecked_ref::<js_sys::Function>(),
+                &raw,
+                &args,
             )?;
-            let value = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise)).await?;
+            let value: JsValue =
+                wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise)).await?;
             let json_str = js_sys::JSON::stringify(&value)?
                 .as_string()
                 .unwrap_or_else(|| "null".into());

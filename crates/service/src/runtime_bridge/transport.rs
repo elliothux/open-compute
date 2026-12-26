@@ -156,6 +156,19 @@ impl WorkerdTransport {
         Ok(())
     }
 
+    /// Whether a live runtime supervisor (or test runtime endpoint) is attached.
+    #[must_use]
+    pub fn is_runtime_attached(&self) -> bool {
+        #[cfg(all(test, unix))]
+        if self.test_endpoint.is_some() {
+            return true;
+        }
+        self.supervisor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
     /// Rotate the single supervised runtime generation and wait for readiness.
     pub async fn rotate_generation(&self, timeout: Duration) -> Result<(), PlatformError> {
         let supervisor = self

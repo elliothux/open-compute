@@ -8,9 +8,9 @@ import {
 
 // Unrelated entrypoints are not invoked by cancellation; only module loading is stubbed.
 const unused = moduleUrl(`
-export const DoHost=class {}, FacetManager=class {}, AiSearchTransport=class {}, AiTransport=class {}, CacheTransport=class {},
-CacheWriteTransport=class {}, ImageTransport=class {}, KVNamespace=class {}, ExtensionCacheTransport=class {},
-PrivateHttpTransport=class {}, ServiceFetchCompletion=class {}, ServiceTransport=class {}, VectorizeTransport=class {},
+export const DoHost=class {}, FacetManager=class {}, AiSearchTransport=class {}, AiTransport=class {}, ScopedCacheTransport=class {},
+ImageTransport=class {}, KVNamespace=class {}, ExtensionCacheTransport=class {},
+PrivateHttpTransport=class {}, ServiceBackgroundSignal=class {}, ServiceFetchCompletion=class {}, DynamicServiceDispatcher=class {}, VectorizeTransport=class {},
 WorkflowBindingTransport=class {}, AlarmIndex=class {}, ArtifactsTransport=class {}, AssetTransport=class {},
 D1Transport=class {}, DoTransport=class {}, QueueTransport=class {}, R2Transport=class {}, BrowserTransport=class {};
 `);

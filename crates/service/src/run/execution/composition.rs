@@ -10,8 +10,8 @@ pub(super) struct ComposedPlatform {
     pub(super) scheduler_store: Arc<open_compute_storage::scheduler::SchedulerStore>,
     pub(super) observability: Arc<ObservabilityService>,
     pub(super) cache: Arc<ArtifactCache>,
-    pub(super) response_cache: Arc<CacheBindingService>,
-    pub(super) response_cache_manager: Arc<CacheManager>,
+    pub(super) workerd_cache_dir: std::path::PathBuf,
+    pub(super) pending_cache_purges: Vec<(InstanceId, open_compute_core::WorkerId)>,
     pub(super) images: Arc<ImageBindingService>,
     pub(super) browser: Option<Arc<crate::browser::BrowserService>>,
     pub(super) document_parser: Arc<DocumentParserBindingService>,
@@ -73,16 +73,11 @@ pub(super) struct ComposedPlatform {
 
 fn recover_force_delete_intents(
     storage: &PlatformStorage,
-    response_cache_manager: &CacheManager,
-) -> Result<(), PlatformError> {
+) -> Result<Vec<(InstanceId, open_compute_core::WorkerId)>, PlatformError> {
     let repository = WorkerRepository::new(storage.db());
     let instance_id = storage.identity().instance_id;
+    let mut purged_workers = Vec::new();
     for intent in repository.force_delete_intents()? {
-        response_cache_manager.purge_worker(
-            instance_id,
-            intent.worker_id,
-            open_compute_core::wall_time_ms(),
-        )?;
         let versions = repository
             .list_versions(instance_id, intent.worker_id)?
             .into_iter()
@@ -96,8 +91,9 @@ fn recover_force_delete_intents(
             intent.request_id,
             open_compute_core::wall_time_ms(),
         )?;
+        purged_workers.push((instance_id, intent.worker_id));
     }
-    Ok(())
+    Ok(purged_workers)
 }
 
 fn worker_bundle_limits(max_total_module_bytes: u64) -> Result<BundleLimits, PlatformError> {
@@ -287,8 +283,7 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
     let PreparedPlatform {
         base,
         cache,
-        response_cache,
-        response_cache_manager,
+        workerd_cache_dir,
         images,
         document_parser,
         runtime_source_listener,
@@ -417,7 +412,7 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         .with_r2_source_backing(r2_objects.clone(), loaded.config.r2.clone())
         .with_metrics(metrics.clone()),
     );
-    recover_force_delete_intents(&storage, &response_cache_manager)?;
+    let pending_cache_purges = recover_force_delete_intents(&storage)?;
     let containers = if let Some((service, native_config)) = compose_containers(
         &loaded.config,
         &runtime,
@@ -444,7 +439,6 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
     .with_browser(browser.clone())
     .with_containers(containers.clone())
     .with_local_extensions(local_extensions)
-    .with_response_cache(response_cache_manager.clone())
     .with_queue_consumer_limit(loaded.config.queues.max_consumer_concurrency)
     .with_observability(observability.clone());
     let generation_startup_id = StartupId::generate();
@@ -485,7 +479,7 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         scheduler: scheduler_service.clone(),
         cache_images_api: Arc::new(CacheImagesApiState::new(
             storage.clone(),
-            response_cache_manager.clone(),
+            transport.clone(),
             images.clone(),
             store.clone(),
             loaded.config.workers.clone(),
@@ -527,8 +521,8 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         scheduler_store,
         observability,
         cache,
-        response_cache,
-        response_cache_manager,
+        workerd_cache_dir,
+        pending_cache_purges,
         images,
         document_parser,
         runtime_source_listener,

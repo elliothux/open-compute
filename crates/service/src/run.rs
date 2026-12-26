@@ -6,7 +6,6 @@ use crate::asset_backend::AssetBindingService;
 #[cfg(unix)]
 use crate::binding_backend::bind_binding_backend;
 use crate::binding_backend::serve_binding_backend_with_ai_search_and_snapshot_pins;
-use crate::cache_backend::CacheBindingService;
 use crate::cache_images_http::CacheImagesApiState;
 use crate::capabilities::{platform_capabilities, platform_release_metadata_from_release};
 use crate::config_load::LoadedConfig;
@@ -61,7 +60,6 @@ use open_compute_runtime::{
     WorkerdSupervisorOptions,
 };
 use open_compute_storage::PlatformStorage;
-use open_compute_storage::cache::CacheManager;
 use open_compute_storage::durable_objects::DurableObjectRepository;
 use open_compute_storage::observability::ObservabilityStore;
 use open_compute_storage::worker_repository::WorkerRepository;

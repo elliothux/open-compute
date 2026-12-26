@@ -320,7 +320,7 @@ async fn cache_status(State(state): State<HttpState>, request: Request) -> Respo
         Ok(value) => value,
         Err(response) => return response.into_response(),
     };
-    cache_response(&state, context)
+    cache_response(&state, context).await
 }
 
 async fn cache_garbage_collection(State(state): State<HttpState>, request: Request) -> Response {
@@ -331,11 +331,11 @@ async fn cache_garbage_collection(State(state): State<HttpState>, request: Reque
     if let Err(error) = state.cache_images_api().garbage_collect().await {
         return platform_error(&error, context);
     }
-    cache_response(&state, context)
+    cache_response(&state, context).await
 }
 
-fn cache_response(state: &HttpState, context: V4RequestContext) -> Response {
-    match state.cache_images_api().cache_stats() {
+async fn cache_response(state: &HttpState, context: V4RequestContext) -> Response {
+    match state.cache_images_api().cache_stats().await {
         Ok(stats) => success_response(
             context,
             CacheStatus {

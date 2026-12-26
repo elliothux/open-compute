@@ -16,6 +16,11 @@ pub use engine::{
     D1Engine, D1ExecResult, D1Meta, D1Migration, D1MigrationRecord, D1QueryLimits, D1QueryTimings,
     D1Statement, D1StatementResult, D1Value,
 };
+pub(crate) use hardening::check_d1_compound_select_snapshot;
+pub use hardening::{
+    D1_LEGACY_COMPOUND_SELECT_LIMIT, D1_TARGET_COMPOUND_SELECT_LIMIT, D1CompoundSelectOffender,
+    D1CompoundSelectReport, check_d1_compound_select_compatibility,
+};
 pub use history::{
     D1RestoreIntent, D1SnapshotRecord, D1SnapshotRepository, D1TransferAction, D1TransferKind,
     D1TransferRecord, D1TransferState, NewD1Transfer,

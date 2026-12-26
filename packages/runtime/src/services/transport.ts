@@ -1,4 +1,9 @@
-import { RpcTarget, waitUntil, WorkerEntrypoint } from "cloudflare:workers";
+import {
+  RpcStub,
+  RpcTarget,
+  waitUntil,
+  WorkerEntrypoint,
+} from "cloudflare:workers";
 import { routeDefaultHttp } from "../assets/router.js";
 import type { BindingEnv, ServiceBindingProps } from "../bindings/protocol.js";
 import { tenantEnv } from "../loader/bindings.js";
@@ -23,20 +28,30 @@ import {
   inboundSocketTargetAddress,
   tunnelSockets,
 } from "../sockets/tunnel.js";
-import {
-  activateCapabilities,
-  holdServiceWebSocketHandoff,
-  retainServiceCapability,
-  retryServiceControl,
-  ServiceCompletionReporter,
-  serviceControl,
-  serviceFrame,
-  type CapabilityAdmission,
-  type ServiceRetentionController,
-} from "./control.js";
+import { retryServiceControl, serviceControl } from "./control.js";
 import { serviceDeadline, serviceDeadlineAt } from "./deadline.js";
-import type { ServiceFrame } from "./scope.js";
 import { appendServiceWebSocketHandoff } from "./websocket-handoff.js";
+
+const MAX_SERVICE_DEPTH = 16;
+
+const RPC_RESERVED = new Set([
+  "then",
+  "catch",
+  "finally",
+  "fetch",
+  "connect",
+  "scheduled",
+  "queue",
+  "tail",
+  "constructor",
+  "__proto__",
+  "dup",
+  "toJSON",
+  "valueOf",
+  "toString",
+  "ctx",
+  "env",
+]);
 
 interface ServiceAdmission {
   handle: string;
@@ -67,101 +82,14 @@ interface ServiceAdmission {
         sessionIdentity: string;
       };
 }
-interface ServiceDispatchEnvelope {
-  ok: boolean;
-  value?: unknown;
-  error?: unknown;
-  background: ReadableStream<Uint8Array>;
+
+interface ServiceTargetContext {
+  scopeId: string;
+  frame: string;
+  completion?: Fetcher;
+  backgroundSignal?: Fetcher;
+  rpcGetter?: boolean;
 }
-
-interface ServiceRoot {
-  frame: string | null;
-  expiresAt: number;
-  pending: Promise<void>;
-  closing: boolean;
-  completion?: Promise<void>;
-}
-const serviceRoots = new Map<string, ServiceRoot>();
-
-/** Keep root cleanup in the host when the caller's native execution context ends. */
-class ServiceRootLease extends RpcTarget {
-  readonly #transport: ServiceTransport;
-  readonly #scopeId: string;
-  readonly #released: () => void;
-  #closed = false;
-  #pending = 0;
-
-  constructor(
-    transport: ServiceTransport,
-    scopeId: string,
-    released: () => void,
-  ) {
-    super();
-    this.#transport = transport;
-    this.#scopeId = scopeId;
-    this.#released = released;
-  }
-
-  #check(frame: ServiceFrame): void {
-    if (
-      this.#closed ||
-      !serviceFrame(frame) ||
-      frame.scopeId !== this.#scopeId ||
-      frame.parentFrame !== null
-    )
-      throw bindingError("SERVICE_BINDING_DENIED");
-  }
-
-  async #run<T>(action: () => Promise<T>): Promise<T> {
-    this.#pending++;
-    try {
-      return await action();
-    } finally {
-      try {
-        // A canceled caller may leave an admission already in flight on the host.
-        if (this.#closed) await this.#transport.completeRoot(this.#scopeId);
-      } finally {
-        this.#pending--;
-        this.#finish();
-      }
-    }
-  }
-
-  #finish(): void {
-    if (this.#closed && this.#pending === 0) this.#released();
-  }
-
-  rpc(frame: ServiceFrame, method: string, args: unknown[]): Promise<unknown> {
-    this.#check(frame);
-    return this.#run(() => this.#transport.rpc(frame, method, args));
-  }
-
-  get(frame: ServiceFrame, property: string): Promise<unknown> {
-    this.#check(frame);
-    return this.#run(() => this.#transport.get(frame, property));
-  }
-
-  ready(): void {
-    if (this.#closed) throw bindingError("SERVICE_BINDING_DENIED");
-  }
-
-  [Symbol.dispose](): void {
-    if (this.#closed) return;
-    this.#closed = true;
-    waitUntil(
-      this.#transport.completeRoot(this.#scopeId).finally(() => this.#finish()),
-    );
-  }
-}
-const SERVICE_RESERVED = new Set([
-  "constructor",
-  "__proto__",
-  "then",
-  "dup",
-  "__openComputeServiceRpc",
-  "__openComputeServiceFetch",
-  "__openComputeServiceGet",
-]);
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -179,6 +107,49 @@ function serviceCallable(
   return typeof value === "function";
 }
 
+const RpcStubCtor: unknown = RpcStub;
+
+function isRpcStubValue(value: unknown): value is object & {
+  dup?: () => unknown;
+  [Symbol.dispose]?: () => void;
+} {
+  if (!serviceObject(value)) return false;
+  if (
+    typeof RpcStubCtor === "function" &&
+    value instanceof (RpcStubCtor as new (...args: unknown[]) => object)
+  ) {
+    return true;
+  }
+  const candidate = value as Record<PropertyKey, unknown>;
+  return (
+    typeof candidate.dup === "function" &&
+    typeof candidate[Symbol.dispose] === "function"
+  );
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+async function completeInvocation(
+  env: BindingEnv,
+  handle: string,
+  callerFrame: string,
+): Promise<void> {
+  try {
+    await retryServiceControl(env, "/internal/services/v1/complete", {
+      handle,
+    });
+  } finally {
+    await retryServiceControl(env, "/internal/services/v1/root/complete", {
+      frame: callerFrame,
+    }).catch(() => undefined);
+  }
+}
+
 async function finalizeServiceConnect(
   env: BindingEnv,
   admission: ServiceAdmission,
@@ -192,13 +163,15 @@ async function finalizeServiceConnect(
 class ServiceDrain {
   readonly #env: BindingEnv;
   readonly #handle: string;
+  readonly #callerFrame: string;
   #background = false;
   #result = false;
   #completed = false;
 
-  constructor(env: BindingEnv, handle: string) {
+  constructor(env: BindingEnv, handle: string, callerFrame: string) {
     this.#env = env;
     this.#handle = handle;
+    this.#callerFrame = callerFrame;
   }
 
   backgroundDone(): Promise<void> {
@@ -208,7 +181,7 @@ class ServiceDrain {
 
   resultDone(): void {
     this.#result = true;
-    waitUntil(this.#complete());
+    waitUntil(this.#complete().catch(() => undefined));
   }
 
   forceDone(): Promise<void> {
@@ -220,55 +193,206 @@ class ServiceDrain {
   async #complete(): Promise<void> {
     if (this.#completed || !this.#background || !this.#result) return;
     this.#completed = true;
-    await retryServiceControl(this.#env, "/internal/services/v1/complete", {
-      handle: this.#handle,
-    });
+    activeDrains.delete(this.#handle);
+    await completeInvocation(this.#env, this.#handle, this.#callerFrame);
   }
 }
 
-function serviceDispatchEnvelope(
-  value: unknown,
-): value is ServiceDispatchEnvelope {
-  return (
-    record(value) &&
-    typeof value.ok === "boolean" &&
-    value.background instanceof ReadableStream
-  );
-}
+const activeDrains = new Map<string, ServiceDrain>();
 
-function startServiceBackground(
-  envelope: ServiceDispatchEnvelope,
-  drain: ServiceDrain,
-): void {
-  const reader = envelope.background.getReader();
-  const completion = (async () => {
-    try {
-      for (;;) {
-        const part = await reader.read();
-        if (part.done) break;
-      }
-      await drain.backgroundDone();
-    } finally {
-      reader.releaseLock();
+class RetentionLease {
+  readonly #env: BindingEnv;
+  readonly #retention: string;
+  #count = 0;
+  #released = false;
+
+  constructor(env: BindingEnv, retention: string) {
+    this.#env = env;
+    this.#retention = retention;
+  }
+
+  acquire(): void {
+    this.#count += 1;
+  }
+
+  release(): void {
+    if (this.#count > 0) this.#count -= 1;
+    if (this.#count === 0 && !this.#released) {
+      this.#released = true;
+      waitUntil(
+        retryServiceControl(this.#env, "/internal/services/v1/release", {
+          handle: this.#retention,
+        }).catch(() => undefined),
+      );
     }
-  })();
-  waitUntil(completion.catch(() => undefined));
+  }
 }
 
-async function unwrapServiceDispatch(
+function wrapRetainedNested(
   value: unknown,
-  drain: ServiceDrain,
-): Promise<unknown> {
-  try {
-    if (!serviceDispatchEnvelope(value))
-      throw bindingError("SERVICE_UNAVAILABLE");
-    startServiceBackground(value, drain);
-  } catch {
-    await drain.forceDone();
-    throw bindingError("SERVICE_UNAVAILABLE");
+  lease: RetentionLease,
+  seen = new WeakMap<object, unknown>(),
+): unknown {
+  if (isRpcStubValue(value)) {
+    return wrapRetainedStub(value, lease);
   }
-  if (!value.ok) throw value.error;
-  return value.value;
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return seen.get(value);
+    const out: unknown[] = [];
+    seen.set(value, out);
+    for (let i = 0; i < value.length; i += 1) {
+      out[i] = wrapRetainedNested(value[i], lease, seen);
+    }
+    return out;
+  }
+  if (isPlainObject(value)) {
+    if (seen.has(value)) return seen.get(value);
+    const out: Record<string, unknown> =
+      Object.getPrototypeOf(value) === null ? Object.create(null) : {};
+    seen.set(value, out);
+    for (const [k, v] of Object.entries(value)) {
+      Object.defineProperty(out, k, {
+        value: wrapRetainedNested(v, lease, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Wrap any returned workerd JsRpcStub (note: every JsRpcStub has typeof === "function")
+ * in a callable Proxy whose prototype is RpcTarget.prototype, then wrap in native RpcStub.
+ * Supports methods (stub.ping()), getters (await stub.label), direct calls (stub()),
+ * nested returned stubs, and native refcounted dup() / [Symbol.dispose]().
+ */
+function wrapRetainedStub(
+  stub: object & { dup?: () => unknown; [Symbol.dispose]?: () => void },
+  lease: RetentionLease,
+): unknown {
+  lease.acquire();
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      stub[Symbol.dispose]?.();
+    } finally {
+      lease.release();
+    }
+  };
+  const callMember = async (prop: string, args: unknown[]) => {
+    if (disposed) throw new TypeError("RPC stub used after being disposed.");
+    const fn = Reflect.get(stub, prop);
+    if (typeof fn !== "function") {
+      throw new TypeError(
+        `The RPC receiver does not implement the method "${prop}".`,
+      );
+    }
+    const result = await Reflect.apply(fn, stub, args);
+    return wrapRetainedNested(result, lease);
+  };
+  const getMember = async (prop: string) => {
+    if (disposed) throw new TypeError("RPC stub used after being disposed.");
+    const result = await Promise.resolve(Reflect.get(stub, prop));
+    return wrapRetainedNested(result, lease);
+  };
+  const carrier = function retainedRpcCarrier() {};
+  Object.setPrototypeOf(carrier, RpcTarget.prototype);
+  const proxy = new Proxy(carrier, {
+    getOwnPropertyDescriptor() {
+      return undefined;
+    },
+    getPrototypeOf() {
+      return RpcTarget.prototype;
+    },
+    async apply(_target, _thisArg, args: unknown[]) {
+      if (disposed) throw new TypeError("RPC stub used after being disposed.");
+      const result = await Reflect.apply(
+        stub as (...a: unknown[]) => unknown,
+        undefined,
+        args,
+      );
+      return wrapRetainedNested(result, lease);
+    },
+    get(_target, prop) {
+      if (prop === "then") return undefined;
+      if (prop === Symbol.dispose) return dispose;
+      if (typeof prop === "symbol") return undefined;
+      if (prop === "constructor" || prop === "__proto__") {
+        return Reflect.get(RpcTarget.prototype, prop);
+      }
+      const member = (...args: unknown[]) => callMember(prop, args);
+      member.then = (
+        onFulfilled?: ((value: unknown) => unknown) | null,
+        onRejected?: ((reason: unknown) => unknown) | null,
+      ) => getMember(prop).then(onFulfilled, onRejected);
+      return member;
+    },
+  });
+  return typeof RpcStubCtor === "function"
+    ? new (RpcStubCtor as new (value: object) => object)(proxy)
+    : proxy;
+}
+
+async function retainReturnedCapabilities(
+  env: BindingEnv,
+  handle: string,
+  value: unknown,
+): Promise<unknown> {
+  let lease: RetentionLease | undefined;
+  const ensureLease = async (): Promise<RetentionLease> => {
+    if (!lease) {
+      const retained = await serviceControl<{ retention: string }>(
+        env,
+        "/internal/services/v1/retain",
+        { handle, owner: "target" },
+      );
+      if (!record(retained) || typeof retained.retention !== "string") {
+        throw bindingError("SERVICE_UNAVAILABLE");
+      }
+      lease = new RetentionLease(env, retained.retention);
+    }
+    return lease;
+  };
+  const visit = async (
+    current: unknown,
+    seen: WeakMap<object, unknown>,
+  ): Promise<unknown> => {
+    if (isRpcStubValue(current)) {
+      const activeLease = await ensureLease();
+      return wrapRetainedStub(current, activeLease);
+    }
+    if (Array.isArray(current)) {
+      if (seen.has(current)) return seen.get(current);
+      const out: unknown[] = new Array(current.length);
+      seen.set(current, out);
+      for (let i = 0; i < current.length; i += 1) {
+        out[i] = await visit(current[i], seen);
+      }
+      return out;
+    }
+    if (isPlainObject(current)) {
+      if (seen.has(current)) return seen.get(current);
+      const out: Record<string, unknown> =
+        Object.getPrototypeOf(current) === null ? Object.create(null) : {};
+      seen.set(current, out);
+      for (const [k, v] of Object.entries(current)) {
+        Object.defineProperty(out, k, {
+          value: await visit(v, seen),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return out;
+    }
+    return current;
+  };
+  return visit(value, new WeakMap());
 }
 
 function drainedStream(
@@ -405,7 +529,8 @@ async function loadedServiceTarget(
   env: LoaderEnv,
   ctx: ExecutionContext,
   admission: ServiceAdmission,
-  serviceContext?: { scopeId: string; frame: string; completion?: Fetcher },
+  depth: number,
+  serviceContext?: ServiceTargetContext,
 ): Promise<{ snapshot: RuntimeSnapshot; target: Fetcher }> {
   if (admission.target.kind === "private_http") {
     return {
@@ -530,9 +655,10 @@ async function loadedServiceTarget(
   if (snapshot.contentKind !== "worker")
     throw bindingError("SERVICE_ENTRYPOINT_NOT_FOUND");
   const entrypoint = worker.entrypoint;
+  const depthSuffix = depth > 1 ? `/d${depth}` : "";
   const runtimeKey =
     `service/${worker.loaderKey}/${worker.workerCodeSha256}` +
-    `/${entrypoint || "default"}`;
+    `/${worker.routeGeneration}/${entrypoint || "default"}${depthSuffix}`;
   const stub = env.LOADER.get(runtimeKey, async () => {
     const code = await assembleOnce(runtimeKey, async () => {
       const built = modulesFor(snapshot, false, entrypoint);
@@ -550,6 +676,7 @@ async function loadedServiceTarget(
           doPolicy(env),
           false,
           entrypoint ?? "default",
+          depth,
         ),
         globalOutbound: tenantGlobalOutbound(env, false),
       };
@@ -579,15 +706,31 @@ async function loadedServiceTarget(
   };
 }
 
-/** Completion capability is created by the admitted transport and hidden from tenant props. */
+/** Completion capability for Service fetch; completes operation + root once target drains. */
 export class ServiceFetchCompletion extends WorkerEntrypoint<
+  LoaderEnv,
+  { handle: string; callerFrame: string }
+> {
+  async fetch(): Promise<Response> {
+    await completeInvocation(
+      this.env,
+      this.ctx.props.handle,
+      this.ctx.props.callerFrame,
+    );
+    return new Response(null, { status: 204 });
+  }
+}
+
+/** In-process signal invoked by target entrypoint once its waitUntil tasks settle. */
+export class ServiceBackgroundSignal extends WorkerEntrypoint<
   LoaderEnv,
   { handle: string }
 > {
   async fetch(): Promise<Response> {
-    await retryServiceControl(this.env, "/internal/services/v1/complete", {
-      handle: this.ctx.props.handle,
-    });
+    const drain = activeDrains.get(this.ctx.props.handle);
+    if (drain) {
+      await drain.backgroundDone();
+    }
     return new Response(null, { status: 204 });
   }
 }
@@ -598,11 +741,7 @@ export class ExtensionCacheTransport extends WorkerEntrypoint {
     throw bindingError("CACHE_UNAVAILABLE");
   }
 
-  put(): never {
-    throw bindingError("CACHE_UNAVAILABLE");
-  }
-
-  delete(): never {
+  putAutomatic(): never {
     throw bindingError("CACHE_UNAVAILABLE");
   }
 
@@ -638,22 +777,47 @@ export class PrivateHttpTransport extends WorkerEntrypoint<
   }
 }
 
-/** Generation-authenticated native Service Binding transport. */
-export class ServiceTransport extends WorkerEntrypoint<
+/**
+ * Stock transferable Fetcher Service Binding dispatcher.
+ * Placed directly in WorkerCode.env (no OPEN_COMPUTE_SERVICE_FETCHER / PrivatePolicy).
+ * Resolves the target Worker's active version via LOADER.get() per call.
+ */
+export class DynamicServiceDispatcher extends WorkerEntrypoint<
   LoaderEnv,
   ServiceBindingProps
 > {
-  root(scopeId: string): ServiceRootLease {
-    this.#props();
-    if (!/^[0-9a-f-]{36}$/.test(scopeId))
-      throw bindingError("SERVICE_BINDING_DENIED");
-    const released = Promise.withResolvers<void>();
-    // RPC disconnect cancels a callee context unless its cleanup owns waitUntil work.
-    this.ctx.waitUntil(released.promise);
-    return new ServiceRootLease(this, scopeId, released.resolve);
+  constructor(ctx: ExecutionContext<ServiceBindingProps>, env: LoaderEnv) {
+    super(ctx, env);
+    return new Proxy(this, {
+      getOwnPropertyDescriptor(target, prop) {
+        if (typeof prop === "string" && !Object.hasOwn(target, prop)) {
+          return undefined;
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+      get(target, prop, receiver) {
+        if (
+          typeof prop === "symbol" ||
+          prop in target ||
+          RPC_RESERVED.has(prop)
+        ) {
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === "function" ? val.bind(target) : val;
+        }
+        // Callable + thenable: supports both method calls (Operation::CALL_WITH_ARGS)
+        // and property/getter reads (Operation::GET_PROPERTY via js.toPromise).
+        const member = (...args: unknown[]) =>
+          target.#invokeRpc(prop, args, false);
+        member.then = (
+          onFulfilled?: ((value: unknown) => unknown) | null,
+          onRejected?: ((reason: unknown) => unknown) | null,
+        ) => target.#invokeRpc(prop, [], true).then(onFulfilled, onRejected);
+        return member;
+      },
+    });
   }
 
-  #props(): ServiceBindingProps {
+  #props(): ServiceBindingProps & { depth: number } {
     const props = this.ctx.props;
     if (
       !props ||
@@ -663,245 +827,125 @@ export class ServiceTransport extends WorkerEntrypoint<
     ) {
       throw bindingError("SERVICE_BINDING_DENIED");
     }
-    return props;
-  }
-
-  async #parent(frame: ServiceFrame): Promise<string | null> {
-    if (!serviceFrame(frame)) throw bindingError("SERVICE_BINDING_DENIED");
-    if (frame.parentFrame) return frame.parentFrame;
-    const root = serviceRoots.get(frame.scopeId);
-    if (!root) return null;
-    await root.pending;
-    if (root.closing || root.frame === null)
-      throw bindingError("SERVICE_BINDING_DENIED");
-    // Keep the deadline fence until event completion; absence would admit a fresh root.
-    if (Date.now() >= root.expiresAt) throw bindingError("SERVICE_TIMEOUT");
-    return root.frame;
+    const depth =
+      typeof props.depth === "number" &&
+      Number.isSafeInteger(props.depth) &&
+      props.depth >= 1
+        ? props.depth
+        : 1;
+    return { ...props, depth };
   }
 
   async #admit(
-    frame: ServiceFrame,
     operation: "default_fetch" | "named_fetch" | "rpc" | "connect",
-  ): Promise<ServiceAdmission> {
+  ): Promise<{ admitted: ServiceAdmission; depth: number }> {
     const props = this.#props();
-    if (!serviceFrame(frame)) throw bindingError("SERVICE_BINDING_DENIED");
-    let root =
-      frame.parentFrame === null ? serviceRoots.get(frame.scopeId) : undefined;
-    let first: ReturnType<typeof Promise.withResolvers<void>> | undefined;
-    if (frame.parentFrame === null && !root) {
-      first = Promise.withResolvers<void>();
-      root = {
-        frame: null,
-        expiresAt: 0,
-        pending: first.promise,
-        closing: false,
-      };
-      // Publish before awaiting the private hop so siblings cannot create a second root.
-      serviceRoots.set(frame.scopeId, root);
+    if (props.depth > MAX_SERVICE_DEPTH) {
+      throw bindingError("SERVICE_LIMIT_EXCEEDED");
     }
-    try {
-      const parentFrame = first ? null : await this.#parent(frame);
-      const admitted = await serviceControl<ServiceAdmission>(
-        this.env,
-        "/internal/services/v1/resolve",
-        {
-          callerVersionId: props.versionId,
-          bindingName: props.bindingName,
-          descriptorSha256: props.descriptorSha256,
-          parentFrame,
-          operation,
-        },
-      );
-      if (
-        !record(admitted) ||
-        typeof admitted.handle !== "string" ||
-        typeof admitted.frame !== "string" ||
-        typeof admitted.callerFrame !== "string" ||
-        !record(admitted.target)
-      )
-        throw bindingError("SERVICE_UNAVAILABLE");
-      if (first && root) {
-        root.frame = admitted.callerFrame;
-        root.expiresAt = Date.now() + admitted.deadlineMs;
-      }
-      if (root?.closing) {
-        await retryServiceControl(this.env, "/internal/services/v1/complete", {
-          handle: admitted.handle,
-        });
-        throw bindingError("SERVICE_BINDING_DENIED");
-      }
-      return admitted;
-    } finally {
-      first?.resolve();
-    }
-  }
-
-  rpc(frame: ServiceFrame, method: string, args: unknown[]): Promise<unknown> {
-    return this.#invoke(frame, method, args, false);
-  }
-
-  get(frame: ServiceFrame, property: string): Promise<unknown> {
-    return this.#invoke(frame, property, [], true);
-  }
-
-  connect(socket: Socket): Promise<void> {
-    const completion = this.#connect(socket);
-    // Native CONNECT cancellation must not discard the registry finalization request.
-    this.ctx.waitUntil(completion);
-    return completion;
-  }
-
-  async #connect(socket: Socket): Promise<void> {
-    let admitted: ServiceAdmission | undefined;
-    let target: Socket | undefined;
-    const frame = Object.freeze({
-      scopeId: crypto.randomUUID(),
-      parentFrame: null,
-    });
-    try {
-      const address = await inboundSocketTargetAddress(socket);
-      const admission = await this.#admit(frame, "connect");
-      admitted = admission;
-      const deadlineAt = serviceDeadlineAt(admission.deadlineMs);
-      const loaded = await serviceDeadline(
-        () =>
-          loadedServiceTarget(this.env, this.ctx, admission, {
-            scopeId: frame.scopeId,
-            frame: admission.frame,
-          }),
-        deadlineAt,
-      );
-      if (
-        !serviceObject(loaded.target) ||
-        !serviceCallable(Reflect.get(loaded.target, "connect"))
-      ) {
-        throw bindingError("SERVICE_ENTRYPOINT_NOT_FOUND");
-      }
-      const connected = await serviceDeadline(async () => {
-        const opened = (loaded.target as Fetcher).connect(address, {
-          allowHalfOpen: true,
-        });
-        target = opened;
-        await opened.opened;
-        return opened;
-      }, deadlineAt);
-      // The startup deadline does not limit an established TCP tunnel's lifetime.
-      await tunnelSockets(socket, connected);
-    } catch {
-      await socket.close().catch(() => undefined);
-      await target?.close().catch(() => undefined);
+    const admitted = await serviceControl<ServiceAdmission>(
+      this.env,
+      "/internal/services/v1/resolve",
+      {
+        callerVersionId: props.versionId,
+        bindingName: props.bindingName,
+        descriptorSha256: props.descriptorSha256,
+        parentFrame: null,
+        operation,
+      },
+    );
+    if (
+      !record(admitted) ||
+      typeof admitted.handle !== "string" ||
+      typeof admitted.frame !== "string" ||
+      typeof admitted.callerFrame !== "string" ||
+      !record(admitted.target)
+    ) {
       throw bindingError("SERVICE_UNAVAILABLE");
-    } finally {
-      if (admitted) {
-        try {
-          await finalizeServiceConnect(this.env, admitted);
-        } finally {
-          serviceRoots.delete(frame.scopeId);
-        }
-      } else await this.completeRoot(frame.scopeId);
     }
+    return { admitted, depth: props.depth };
   }
 
-  async #invoke(
-    frame: ServiceFrame,
+  async #invokeRpc(
     method: string,
     args: unknown[],
     getter: boolean,
   ): Promise<unknown> {
-    if (
-      typeof method !== "string" ||
-      SERVICE_RESERVED.has(method) ||
-      !Array.isArray(args)
-    ) {
+    if (typeof method !== "string" || RPC_RESERVED.has(method)) {
       throw bindingError("SERVICE_BINDING_DENIED");
     }
-    const admitted = await this.#admit(frame, "rpc");
-    const drain = new ServiceDrain(this.env, admitted.handle);
-    const reporter = new ServiceCompletionReporter(
+    const { admitted, depth } = await this.#admit("rpc");
+    const drain = new ServiceDrain(
       this.env,
-      () => serviceRoots.get(frame.scopeId)?.frame ?? null,
+      admitted.handle,
+      admitted.callerFrame,
     );
+    activeDrains.set(admitted.handle, drain);
     let dispatched = false;
     try {
       const deadlineAt = serviceDeadlineAt(admitted.deadlineMs);
-      await activateCapabilities(
-        this.env,
-        args,
-        admitted.handle,
-        "caller",
-        deadlineAt,
-      );
+      const backgroundSignal = this.ctx.exports.ServiceBackgroundSignal({
+        props: { handle: admitted.handle },
+      });
       const loaded = await serviceDeadline(
         () =>
-          loadedServiceTarget(this.env, this.ctx, admitted, {
-            scopeId: frame.scopeId,
+          loadedServiceTarget(this.env, this.ctx, admitted, depth, {
+            scopeId: crypto.randomUUID(),
             frame: admitted.frame,
+            backgroundSignal,
+            rpcGetter: getter,
           }),
         deadlineAt,
       );
-      const call = Reflect.get(
-        loaded.target,
-        getter ? "__openComputeServiceGet" : "__openComputeServiceRpc",
-      );
-      if (!serviceCallable(call))
+      if (admitted.target.kind === "private_http") {
         throw bindingError("SERVICE_ENTRYPOINT_NOT_FOUND");
-      const value = await serviceDeadline(() => {
-        const invocation = getter
-          ? Reflect.apply(call, loaded.target, [
-              frame.scopeId,
-              admitted.frame,
-              reporter,
-              method,
-            ])
-          : Reflect.apply(call, loaded.target, [
-              frame.scopeId,
-              admitted.frame,
-              reporter,
-              method,
-              args,
-            ]);
+      }
+      const value = await serviceDeadline(async () => {
         dispatched = true;
-        const dispatch = Promise.resolve(invocation).then(
-          (value) => unwrapServiceDispatch(value, drain),
-          async (error: unknown) => {
-            await drain.forceDone();
-            throw error;
-          },
-        );
-        return dispatch;
+        if (getter) {
+          return await Promise.resolve(Reflect.get(loaded.target, method));
+        }
+        const fn = Reflect.get(loaded.target, method);
+        if (!serviceCallable(fn)) {
+          throw bindingError("SERVICE_ENTRYPOINT_NOT_FOUND");
+        }
+        return await Promise.resolve(Reflect.apply(fn, loaded.target, args));
       }, deadlineAt);
-      await activateCapabilities(
+      const retained = await retainReturnedCapabilities(
         this.env,
-        value,
         admitted.handle,
-        "target",
-        deadlineAt,
+        value,
       );
-      return trackServiceResult(value, drain);
+      return trackServiceResult(retained, drain);
     } catch (error) {
-      drain.resultDone();
-      if (!dispatched) await drain.forceDone();
+      if (!dispatched) {
+        await drain.forceDone().catch(() => undefined);
+      } else {
+        // Target may have thrown before or after wrapInstance; ensure result side finishes,
+        // and if workerd rejected before entering wrapInstance (e.g. missing method), force done.
+        const message = String(error instanceof Error ? error.message : error);
+        if (
+          message.includes("does not implement the method") ||
+          message.includes("is not a function")
+        ) {
+          await drain.forceDone().catch(() => undefined);
+        } else {
+          drain.resultDone();
+        }
+      }
       throw error;
     }
   }
 
   override fetch(request: Request): Promise<Response> {
     const completion = this.#fetch(request);
-    // As with CONNECT, caller cancellation must not discard in-flight admission cleanup.
     this.ctx.waitUntil(completion);
     return completion;
   }
 
   async #fetch(request: Request): Promise<Response> {
-    const raw: unknown = JSON.parse(
-      request.headers.get("x-open-compute-service-frame") ?? "null",
-    );
-    if (!serviceFrame(raw)) {
-      throw bindingError("SERVICE_BINDING_DENIED");
-    }
     const props = this.#props();
-    const admitted = await this.#admit(
-      raw,
+    const { admitted, depth } = await this.#admit(
       props.entrypoint ? "named_fetch" : "default_fetch",
     );
     let dispatched = false;
@@ -947,22 +991,41 @@ export class ServiceTransport extends WorkerEntrypoint<
             deadlineAt,
           );
         } finally {
-          // The Rust-owned asset body retains its own version pin.
           dispatched = true;
-          await retryServiceControl(
+          await completeInvocation(
             this.env,
-            "/internal/services/v1/complete",
-            { handle: admitted.handle },
+            admitted.handle,
+            admitted.callerFrame,
           );
         }
       }
+      if (target.kind === "private_http") {
+        const drain = new ServiceDrain(
+          this.env,
+          admitted.handle,
+          admitted.callerFrame,
+        );
+        const loaded = await serviceDeadline(
+          () => loadedServiceTarget(this.env, this.ctx, admitted, depth),
+          deadlineAt,
+        );
+        const response = await serviceDeadline(() => {
+          dispatched = true;
+          return loaded.target.fetch(request);
+        }, deadlineAt);
+        void drain.backgroundDone();
+        return trackServiceResult(response, drain) as Response;
+      }
       const completion = this.ctx.exports.ServiceFetchCompletion({
-        props: { handle: admitted.handle },
+        props: {
+          handle: admitted.handle,
+          callerFrame: admitted.callerFrame,
+        },
       });
       const loaded = await serviceDeadline(
         () =>
-          loadedServiceTarget(this.env, this.ctx, admitted, {
-            scopeId: raw.scopeId,
+          loadedServiceTarget(this.env, this.ctx, admitted, depth, {
+            scopeId: crypto.randomUUID(),
             frame: admitted.frame,
             completion,
           }),
@@ -974,93 +1037,78 @@ export class ServiceTransport extends WorkerEntrypoint<
       }, deadlineAt);
       if (!response.webSocket) return response;
       try {
+        // Close root anchor while keeping admitted.handle alive for WebSocket handoff lease.
+        await retryServiceControl(
+          this.env,
+          "/internal/services/v1/root/complete",
+          { frame: admitted.callerFrame },
+        );
         return appendServiceWebSocketHandoff(response, admitted.handle);
       } catch (error) {
-        await retryServiceControl(this.env, "/internal/services/v1/complete", {
-          handle: admitted.handle,
-        });
+        await completeInvocation(
+          this.env,
+          admitted.handle,
+          admitted.callerFrame,
+        );
         throw error;
       }
     } catch (error) {
-      if (!dispatched)
-        await retryServiceControl(this.env, "/internal/services/v1/complete", {
-          handle: admitted.handle,
-        });
+      if (!dispatched) {
+        await completeInvocation(
+          this.env,
+          admitted.handle,
+          admitted.callerFrame,
+        ).catch(() => undefined);
+      }
       throw error;
     }
   }
 
-  async beginCapability(
-    retention: string,
-    frame: ServiceFrame,
-  ): Promise<CapabilityAdmission> {
-    return serviceControl(
-      this.env,
-      "/internal/services/v1/capabilities/begin",
-      {
-        retention,
-        parentFrame: await this.#parent(frame),
-      },
-    );
+  connect(socket: Socket): Promise<void> {
+    const completion = this.#connect(socket);
+    this.ctx.waitUntil(completion);
+    return completion;
   }
 
-  releaseRetention(retention: string): Promise<unknown> {
-    return serviceControl(this.env, "/internal/services/v1/release", {
-      handle: retention,
-    });
-  }
-
-  completeOperation(handle: string): Promise<unknown> {
-    return serviceControl(this.env, "/internal/services/v1/complete", {
-      handle,
-    });
-  }
-
-  async retainCapability(
-    handle: string,
-    owner: "caller" | "target",
-    deadlineAt: number,
-  ): Promise<ServiceRetentionController> {
-    if (!/^[0-9a-f-]{36}$/.test(handle))
-      throw bindingError("SERVICE_BINDING_DENIED");
-    return retainServiceCapability(
-      this.env,
-      handle,
-      owner,
-      () => null,
-      deadlineAt,
-    );
-  }
-
-  /** Private channel owner; the issued policy never exposes this method. */
-  holdWebSocketHandoff(
-    handles: readonly string[],
-  ): Promise<ReadableStream<Uint8Array>> {
-    return holdServiceWebSocketHandoff(this.env, handles);
-  }
-
-  async completeRoot(scopeId: string): Promise<void> {
-    if (!/^[0-9a-f-]{36}$/.test(scopeId))
-      throw bindingError("SERVICE_BINDING_DENIED");
-    const root = serviceRoots.get(scopeId);
-    if (!root) return;
-    root.closing = true;
-    root.completion ??= (async () => {
-      try {
-        await root.pending;
-        if (root.frame !== null)
-          await retryServiceControl(
-            this.env,
-            "/internal/services/v1/root/complete",
-            {
-              frame: root.frame,
-            },
-          );
-        serviceRoots.delete(scopeId);
-      } finally {
-        delete root.completion;
+  async #connect(socket: Socket): Promise<void> {
+    let admitted: ServiceAdmission | undefined;
+    let target: Socket | undefined;
+    try {
+      const address = await inboundSocketTargetAddress(socket);
+      const result = await this.#admit("connect");
+      admitted = result.admitted;
+      const deadlineAt = serviceDeadlineAt(admitted.deadlineMs);
+      const loaded = await serviceDeadline(
+        () =>
+          loadedServiceTarget(this.env, this.ctx, admitted!, result.depth, {
+            scopeId: crypto.randomUUID(),
+            frame: admitted!.frame,
+          }),
+        deadlineAt,
+      );
+      if (
+        !serviceObject(loaded.target) ||
+        !serviceCallable(Reflect.get(loaded.target, "connect"))
+      ) {
+        throw bindingError("SERVICE_ENTRYPOINT_NOT_FOUND");
       }
-    })();
-    await root.completion;
+      const connected = await serviceDeadline(async () => {
+        const opened = (loaded.target as Fetcher).connect(address, {
+          allowHalfOpen: true,
+        });
+        target = opened;
+        await opened.opened;
+        return opened;
+      }, deadlineAt);
+      await tunnelSockets(socket, connected);
+    } catch {
+      await socket.close().catch(() => undefined);
+      await target?.close().catch(() => undefined);
+      throw bindingError("SERVICE_UNAVAILABLE");
+    } finally {
+      if (admitted) {
+        await finalizeServiceConnect(this.env, admitted);
+      }
+    }
   }
 }

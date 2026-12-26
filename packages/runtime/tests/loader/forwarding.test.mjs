@@ -246,10 +246,11 @@ test("product roots use the single native or wrapped implementation", () => {
     env[kind.toUpperCase()] = facade;
   }
   const code = loadWorker(loader, { ...input(undefined), env }, roots, owner);
-  assert.deepEqual(Object.keys(code.env), []);
+  assert.deepEqual(Object.keys(code.env), ["SERVICE"]);
+  assert.equal(code.env.SERVICE, "service-transport");
   assert.equal(Object.keys(code.openComputePrivateEnv).length, 4);
-  assert.equal(Object.keys(code.openComputeBindings).length, 12);
-  assert.equal(code.openComputeBindings.SERVICE.kind, "service");
+  assert.equal(Object.keys(code.openComputeBindings).length, 11);
+  assert.equal(code.openComputeBindings.SERVICE, undefined);
   assert.equal(code.openComputeBindings.B4.kind, "queue");
   for (const [name, module] of [
     ["B9", "artifacts"],
@@ -267,6 +268,11 @@ test("product roots use the single native or wrapped implementation", () => {
     assert.equal(code.openComputePrivateEnv[name], undefined);
   }
   for (const name of Object.keys(env)) {
+    if (name === "SERVICE") {
+      assert.equal(code.env[name], roots.get(env[name]).transport);
+      assert.equal(code.openComputePrivateEnv[name], undefined);
+      continue;
+    }
     const native = code.openComputeBindings[name];
     if (native) {
       assert.equal(native.fetcher, roots.get(env[name]).transport);
@@ -284,10 +290,7 @@ test("product roots use the single native or wrapped implementation", () => {
       assert.ok(
         code.openComputePrivateEnv.__OPEN_COMPUTE_PRIVATE_POLICY.bindings.some(
           (binding) => binding.name === name,
-        ) ||
-          code.openComputePrivateEnv.__OPEN_COMPUTE_PRIVATE_POLICY.services.some(
-            (service) => service.name === name,
-          ),
+        ),
       );
     }
   }
@@ -586,8 +589,8 @@ test("host forwarding registry rejects incomplete authority and registers all de
     env: { ...env, LOADER: undefined },
   });
   assert.equal(code.openComputePrivateEnv.SERVICE, undefined);
-  assert.equal(code.openComputeBindings.SERVICE.kind, "service");
-  assert.equal(code.openComputeBindings.SERVICE.fetcher, transports.SERVICE);
+  assert.equal(code.openComputeBindings.SERVICE, undefined);
+  assert.equal(code.env.SERVICE, env.SERVICE);
   for (const kind of ["ASSETS", "IMAGES", "AI"])
     assert.equal(code.openComputeBindings[kind].fetcher, transports[kind]);
 });

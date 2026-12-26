@@ -38,9 +38,7 @@ mod service;
 #[path = "metrics_workflow.rs"]
 mod workflow;
 use cache_images::write_cache_images_metrics;
-pub(crate) use cache_images::{
-    CacheMetricOperation, CacheObjectOperation, ImageMetricOperation, ImageMetricOutcome,
-};
+pub(crate) use cache_images::{ImageMetricOperation, ImageMetricOutcome};
 use d1::write_d1_metrics;
 pub(crate) use d1::{D1Lifecycle, D1LifecycleGuard, D1Operation};
 use durable_objects::write_do_metrics;

@@ -63,8 +63,8 @@ pub(crate) async fn delete_script(
         }
         return platform_error(context.request_id(), &error);
     }
-    if let Some(cache) = &api.response_cache
-        && let Err(error) = cache.purge_worker(account, worker.id, now)
+    if api.transport.current_generation().is_some()
+        && let Err(error) = api.transport.purge_worker_cache(account, worker.id).await
     {
         if !force {
             for version in &versions {

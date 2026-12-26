@@ -56,3 +56,37 @@ fn workerd_child_roots_follow_only_its_owned_instance_lease() {
         ErrorCode::PathInvalid
     );
 }
+
+#[test]
+fn cache_dir_directory_service_validates_and_renders_directory_path_flag() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache_dir = temp.path().join("cache-workerd");
+    assert_eq!(
+        DirectoryServicePath::cache_dir(&cache_dir)
+            .unwrap_err()
+            .code(),
+        ErrorCode::CacheUnavailable
+    );
+    assert_eq!(
+        DirectoryServicePath::cache_dir(Path::new("relative/cache"))
+            .unwrap_err()
+            .code(),
+        ErrorCode::CacheUnavailable
+    );
+    create_dir_secure(&cache_dir).unwrap();
+    let canonical = std::fs::canonicalize(&cache_dir).unwrap();
+    let service = DirectoryServicePath::cache_dir(&cache_dir).unwrap();
+    assert_eq!(service.name(), crate::CACHE_DIR_SERVICE_NAME);
+
+    let lock_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/runtime/workerd.lock.json")
+        .canonicalize()
+        .unwrap();
+    let (lock, _) = crate::lock::load_runtime_lock(&lock_path).unwrap();
+    let argv = serve_argv_with_services(&lock, None, &[], &[service], true);
+    let expected = format!("--directory-path=cache-dir={}", canonical.display());
+    assert!(
+        argv.contains(&expected),
+        "missing cache-dir flag in argv: {argv:?}"
+    );
+}

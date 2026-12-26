@@ -49,9 +49,9 @@ pub use process::{clear_signal_log, set_reap_probe_fail, take_signal_log};
 #[cfg(any(test, feature = "test-support"))]
 pub use supervisor::FnCompiler;
 pub use supervisor::{
-    ActiveWorkGuard, ConfigCompiler, DirectoryServicePath, ExternalServiceAddress,
-    HostExtensionBrokerRegistry, IngressEndpoint, JitterRng, LIVE_PATH, OsJitter,
-    ProcessDiagnostics, PythonPreparationOptions, PythonPreparationProcess, READY_PATH,
+    ActiveWorkGuard, CACHE_DIR_SERVICE_NAME, ConfigCompiler, DirectoryServicePath,
+    ExternalServiceAddress, HostExtensionBrokerRegistry, IngressEndpoint, JitterRng, LIVE_PATH,
+    OsJitter, ProcessDiagnostics, PythonPreparationOptions, PythonPreparationProcess, READY_PATH,
     RuntimeFailureEvidence, StaticConfigCompiler, SupervisorSnapshot, SupervisorState,
     WatchdogConfig, WorkerdSupervisor, WorkerdSupervisorOptions, probe_ready, probe_ready_endpoint,
     serve_argv,

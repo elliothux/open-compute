@@ -1,3 +1,4 @@
+import { handleCacheAdminPurge, handleCacheAdminStats } from "../cache/host.js";
 import { handleWorkflow } from "../workflows/host.js";
 import {
   handleDispatch,
@@ -34,12 +35,13 @@ export {
   tenantGlobalOutbound,
 } from "./shared.js";
 export {
+  DynamicServiceDispatcher,
   ExtensionCacheTransport,
   PrivateHttpTransport,
-  ServiceTransport,
+  ServiceBackgroundSignal,
   ServiceFetchCompletion,
 } from "../services/transport.js";
-export { CacheTransport, CacheWriteTransport } from "../cache/host.js";
+export { ScopedCacheTransport } from "../cache/host.js";
 export { ImageTransport } from "../images/host.js";
 export { BrowserTransport } from "../browser/host.js";
 export { AiTransport } from "../ai/host.js";
@@ -59,6 +61,12 @@ export default {
       path === "/internal/worker-loaders/revoke"
     ) {
       return revokeWorkerLoaders(request, env.WORKER_LOADER_FACTORY);
+    }
+    if (request.method === "POST" && path === "/internal/admin/cache/purge") {
+      return handleCacheAdminPurge(request, env);
+    }
+    if (request.method === "POST" && path === "/internal/admin/cache/stats") {
+      return handleCacheAdminStats(request, env);
     }
     if (
       request.method === "POST" &&

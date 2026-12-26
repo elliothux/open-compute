@@ -2,20 +2,19 @@
 
 use super::state::{HttpProducts, ProductState};
 use super::*;
-use crate::cache_backend::CacheBindingService;
 use crate::d1_backend::D1BindingService;
 use crate::images_backend::ImageBindingService;
 use crate::kv_backend::SqliteKvBindingExecutor;
 use crate::runtime_bridge::WorkerdTransport;
 use crate::snapshot_pins::SnapshotPins;
 use open_compute_artifacts::{
-    ArtifactCache, ArtifactStore, ObjectBackend, R2_MAX_MULTIPART_OBJECT_BYTES, R2ObjectStore,
+    ArtifactStore, ObjectBackend, R2_MAX_MULTIPART_OBJECT_BYTES, R2ObjectStore,
 };
 use open_compute_core::config::{
-    ArtifactsConfig, CacheConfig, D1Config, DataConfig, ImagesConfig, KvConfig,
-    LocalObjectStorageConfig, R2Config, ResponseCacheConfig, SchedulerConfig, WorkersConfig,
+    ArtifactsConfig, D1Config, DataConfig, ImagesConfig, KvConfig, LocalObjectStorageConfig,
+    R2Config, SchedulerConfig, WorkersConfig,
 };
-use open_compute_core::{StartupId, SystemClock, SystemSchedulerClock, WorkflowsConfig};
+use open_compute_core::{SystemClock, SystemSchedulerClock, WorkflowsConfig};
 use open_compute_storage::scheduler::SchedulerStore;
 use open_compute_workers::{BundleLimits, ResourcePins, VersionPins};
 use std::sync::Mutex;
@@ -141,31 +140,16 @@ pub(super) fn products_for_storage(
     let workflow_api = Arc::new(WorkflowApiState::new(
         storage.clone(),
         scheduler_store,
-        transport,
+        transport.clone(),
         WorkflowsConfig::default(),
     ));
-    let cache = Arc::new(
-        ArtifactCache::open(
-            storage.data_dir().artifact_cache_dir(),
-            CacheConfig::default(),
-            StartupId::generate(),
-        )
-        .expect("open test ArtifactCache"),
-    );
-    let response_cache = CacheBindingService::new(
-        storage.clone(),
-        store.clone(),
-        cache,
-        ResponseCacheConfig::default(),
-    )
-    .expect("create test CacheBindingService");
     let images = Arc::new(ImageBindingService::new(
         storage.clone(),
         ImagesConfig::default(),
     ));
     let cache_images_api = Arc::new(CacheImagesApiState::new(
         storage.clone(),
-        response_cache.manager(),
+        transport,
         images,
         store,
         WorkersConfig::default(),

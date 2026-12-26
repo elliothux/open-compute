@@ -5,18 +5,54 @@ use super::engine::{
     D1QueryLimits, corrupt_error, limit_error, map_open_error,
 };
 use open_compute_core::{ErrorCode, PlatformError};
-use rusqlite::Connection;
+use rusqlite::backup::StepResult;
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
+use rusqlite::{Connection, OpenFlags};
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Legacy runtime `SQLITE_LIMIT_COMPOUND_SELECT` kept until D1 cuts over to `workerd`.
+pub const D1_LEGACY_COMPOUND_SELECT_LIMIT: i32 = 100;
+/// Target `workerd` `D1Database` Durable Object `SQLITE_LIMIT_COMPOUND_SELECT`.
+pub const D1_TARGET_COMPOUND_SELECT_LIMIT: i32 = 5;
+
+const PREFLIGHT_BACKUP_PAGES_PER_STEP: i32 = 256;
+const PREFLIGHT_BACKUP_RETRY_SLEEP: Duration = Duration::from_millis(5);
+const PREFLIGHT_BACKUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 const INTERRUPT_NONE: u8 = 0;
 const INTERRUPT_TIMEOUT: u8 = 1;
 const INTERRUPT_VM_LIMIT: u8 = 2;
 const INTERRUPT_AUTHORIZER: u8 = 3;
+
+/// One schema object (`view` or `trigger`) exceeding `D1_TARGET_COMPOUND_SELECT_LIMIT`.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct D1CompoundSelectOffender {
+    /// SQLite schema object type (`"view"` or `"trigger"`).
+    pub object_type: String,
+    /// Unquoted schema object name from `sqlite_schema`.
+    pub name: String,
+}
+
+/// Read-only compatibility report for `workerd`'s `SQLITE_LIMIT_COMPOUND_SELECT = 5` ceiling.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct D1CompoundSelectReport {
+    /// Views and triggers that fail to compile at `SQLITE_LIMIT_COMPOUND_SELECT = 5`.
+    pub offenders: Vec<D1CompoundSelectOffender>,
+}
+
+impl D1CompoundSelectReport {
+    /// True when every `view` and `trigger` compiles within `D1_TARGET_COMPOUND_SELECT_LIMIT`.
+    #[must_use]
+    pub fn is_compatible(&self) -> bool {
+        self.offenders.is_empty()
+    }
+}
 
 /// SQL authority mode installed only around untrusted compilation/execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,7 +166,10 @@ fn set_runtime_limits(connection: &Connection) -> Result<(), PlatformError> {
         (Limit::SQLITE_LIMIT_FUNCTION_ARG, 127),
         (Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 50),
         (Limit::SQLITE_LIMIT_ATTACHED, 0),
-        (Limit::SQLITE_LIMIT_COMPOUND_SELECT, 100),
+        (
+            Limit::SQLITE_LIMIT_COMPOUND_SELECT,
+            usize::try_from(D1_LEGACY_COMPOUND_SELECT_LIMIT).map_err(|_| limit_error())?,
+        ),
         (Limit::SQLITE_LIMIT_TRIGGER_DEPTH, 32),
         (Limit::SQLITE_LIMIT_EXPR_DEPTH, 1000),
         (Limit::SQLITE_LIMIT_WORKER_THREADS, 0),
@@ -395,4 +434,248 @@ fn unavailable() -> PlatformError {
         ErrorCode::ResourceUnavailable,
         "D1 database hardening failed",
     )
+}
+
+/// Validate a D1 SQLite file read-only on an in-memory snapshot for `workerd` `COMPOUND_SELECT = 5`.
+///
+/// Opens the source file read-only, copies it via SQLite's online backup API, verifies integrity at
+/// `SQLITE_LIMIT_COMPOUND_SELECT = 100` so a healthy database is never misclassified as corrupt,
+/// then lowers `SQLITE_LIMIT_COMPOUND_SELECT` to `5` and validates every `view` and `trigger`.
+pub fn check_d1_compound_select_compatibility(
+    path: &Path,
+) -> Result<D1CompoundSelectReport, PlatformError> {
+    crate::fs::validate_owned_file(path)?;
+    let open_path = crate::control_db::canonical_database_path(path)?;
+    let source = Connection::open_with_flags(
+        open_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| map_open_error(&error))?;
+    let _ = source.busy_timeout(Duration::from_millis(5_000));
+    let mut snapshot = Connection::open_in_memory().map_err(|_| unavailable())?;
+    let deadline = Instant::now()
+        .checked_add(PREFLIGHT_BACKUP_TIMEOUT)
+        .unwrap_or_else(Instant::now);
+    {
+        let backup = rusqlite::backup::Backup::new(&source, &mut snapshot)
+            .map_err(|error| map_open_error(&error))?;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(PlatformError::new(
+                    ErrorCode::D1Timeout,
+                    "D1 compatibility preflight snapshot timed out",
+                ));
+            }
+            match backup.step(PREFLIGHT_BACKUP_PAGES_PER_STEP) {
+                Ok(StepResult::Done) => break,
+                Ok(StepResult::More) => {}
+                Ok(StepResult::Busy | StepResult::Locked) => {
+                    std::thread::sleep(PREFLIGHT_BACKUP_RETRY_SLEEP);
+                }
+                Ok(_) => return Err(unavailable()),
+                Err(error) => return Err(map_open_error(&error)),
+            }
+        }
+    }
+    check_d1_compound_select_snapshot(&snapshot)
+}
+
+/// Validate an already-snapshotted in-memory D1 connection without mutating its committed state.
+pub(crate) fn check_d1_compound_select_snapshot(
+    snapshot: &Connection,
+) -> Result<D1CompoundSelectReport, PlatformError> {
+    snapshot
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .map_err(|_| unavailable())?;
+    snapshot
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+        .map_err(|_| unavailable())?;
+    snapshot
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL, false)
+        .map_err(|_| unavailable())?;
+    snapshot
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
+        .map_err(|_| unavailable())?;
+    snapshot
+        .set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
+        .map_err(|_| unavailable())?;
+    snapshot
+        .set_limit(Limit::SQLITE_LIMIT_WORKER_THREADS, 0)
+        .map_err(|_| unavailable())?;
+    snapshot
+        .set_limit(
+            Limit::SQLITE_LIMIT_COMPOUND_SELECT,
+            D1_LEGACY_COMPOUND_SELECT_LIMIT,
+        )
+        .map_err(|_| unavailable())?;
+
+    // Confirm the database is healthy at the legacy limit before probing the stricter ceiling.
+    let quick: String = snapshot
+        .pragma_query_value(None, "quick_check", |row| row.get(0))
+        .map_err(|error| map_open_error(&error))?;
+    if quick != "ok" {
+        return Err(corrupt_error());
+    }
+
+    let objects = read_views_and_triggers(snapshot)?;
+    if objects.is_empty() {
+        return Ok(D1CompoundSelectReport {
+            offenders: Vec::new(),
+        });
+    }
+
+    let mut view_columns: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (object_type, name, _) in &objects {
+        if object_type == "view" {
+            view_columns.insert(name.clone(), read_view_columns(snapshot, name));
+        }
+    }
+
+    snapshot
+        .execute_batch("SAVEPOINT __open_compute_d1_compound_check")
+        .map_err(|error| map_open_error(&error))?;
+    let outcome = validate_objects_at_target_limit(snapshot, &objects, &view_columns);
+    let _ = snapshot.set_limit(
+        Limit::SQLITE_LIMIT_COMPOUND_SELECT,
+        D1_LEGACY_COMPOUND_SELECT_LIMIT,
+    );
+    let _ = snapshot.execute_batch(
+        "ROLLBACK TO SAVEPOINT __open_compute_d1_compound_check;
+         RELEASE SAVEPOINT __open_compute_d1_compound_check;",
+    );
+    let offenders = outcome?;
+    Ok(D1CompoundSelectReport { offenders })
+}
+
+fn read_views_and_triggers(
+    connection: &Connection,
+) -> Result<Vec<(String, String, String)>, PlatformError> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_schema
+             WHERE type IN ('view', 'trigger') AND sql IS NOT NULL
+             ORDER BY type, name",
+        )
+        .map_err(|error| map_open_error(&error))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|error| map_open_error(&error))?;
+    let mut objects = Vec::new();
+    for row in rows {
+        objects.push(row.map_err(|error| map_open_error(&error))?);
+    }
+    Ok(objects)
+}
+
+fn read_view_columns(connection: &Connection, view_name: &str) -> Vec<String> {
+    let pragma = format!("PRAGMA table_info({})", escape_sqlite_ident(view_name));
+    let Ok(mut stmt) = connection.prepare(&pragma) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}
+
+fn validate_objects_at_target_limit(
+    snapshot: &Connection,
+    objects: &[(String, String, String)],
+    view_columns: &BTreeMap<String, Vec<String>>,
+) -> Result<Vec<D1CompoundSelectOffender>, PlatformError> {
+    // Drop cached views and triggers while the legacy limit is still active so SQLite cannot
+    // reuse parsed ASTs cached at limit 100 or abort on the first offending object.
+    for target_type in ["trigger", "view"] {
+        let keyword = if target_type == "trigger" {
+            "TRIGGER"
+        } else {
+            "VIEW"
+        };
+        for (object_type, name, _) in objects {
+            if object_type == target_type {
+                let drop_sql = format!("DROP {keyword} IF EXISTS {}", escape_sqlite_ident(name));
+                snapshot
+                    .execute(&drop_sql, [])
+                    .map_err(|error| map_open_error(&error))?;
+            }
+        }
+    }
+
+    snapshot
+        .set_limit(
+            Limit::SQLITE_LIMIT_COMPOUND_SELECT,
+            D1_TARGET_COMPOUND_SELECT_LIMIT,
+        )
+        .map_err(|_| unavailable())?;
+
+    let mut offenders = Vec::new();
+    for (object_type, name, sql) in objects {
+        if object_type != "view" {
+            continue;
+        }
+        match snapshot.execute(sql, []) {
+            Ok(_) => {}
+            Err(error) => {
+                if is_compound_select_limit_failure(&error) {
+                    offenders.push(D1CompoundSelectOffender {
+                        object_type: "view".to_owned(),
+                        name: name.clone(),
+                    });
+                }
+                create_placeholder_view(snapshot, name, view_columns.get(name));
+            }
+        }
+    }
+
+    for (object_type, name, sql) in objects {
+        if object_type != "trigger" {
+            continue;
+        }
+        if let Err(error) = snapshot.prepare(sql)
+            && is_compound_select_limit_failure(&error)
+        {
+            offenders.push(D1CompoundSelectOffender {
+                object_type: "trigger".to_owned(),
+                name: name.clone(),
+            });
+        }
+    }
+
+    offenders.sort();
+    Ok(offenders)
+}
+
+fn create_placeholder_view(connection: &Connection, name: &str, columns: Option<&Vec<String>>) {
+    let select_list = match columns {
+        Some(cols) if !cols.is_empty() => cols
+            .iter()
+            .map(|col| format!("NULL AS {}", escape_sqlite_ident(col)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => "1".to_owned(),
+    };
+    let placeholder = format!(
+        "CREATE VIEW IF NOT EXISTS {} AS SELECT {select_list}",
+        escape_sqlite_ident(name)
+    );
+    let _ = connection.execute(&placeholder, []);
+}
+
+fn is_compound_select_limit_failure(error: &rusqlite::Error) -> bool {
+    let (rusqlite::Error::SqliteFailure(_, Some(message))
+    | rusqlite::Error::SqlInputError { msg: message, .. }) = error
+    else {
+        return false;
+    };
+    message.contains("too many terms in compound SELECT")
+}
+
+fn escape_sqlite_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }

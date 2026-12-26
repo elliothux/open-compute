@@ -459,8 +459,23 @@ async fn verify_rust_worker_features(fixture: &Fixture) {
     }
 
     // Rust -> JS HTTP & JS RPC, Rust -> Python, Rust -> Wasm RPC.
+    let (peer_status, _, peer_body) = fixture
+        .request(
+            "/service-peer",
+            "GET",
+            "application/json",
+            Vec::new(),
+            RequestTarget::Worker(RUST_SCRIPT),
+        )
+        .await;
     assert_eq!(
-        fixture.invoke(RUST_SCRIPT, "/service-peer").await,
+        peer_status,
+        200,
+        "Rust /service-peer failed: {}",
+        String::from_utf8_lossy(&peer_body)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&peer_body).unwrap(),
         json!({"httpPeer": "js-pong:rust", "rpcSum": 42})
     );
     let py_call = fixture.invoke(RUST_SCRIPT, "/call-python").await;

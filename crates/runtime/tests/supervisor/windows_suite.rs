@@ -172,8 +172,10 @@ async fn real_workerd_mtls_control_probe_rotate_drain_reap() {
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("runtime");
     let do_storage = dir.path().join("do-storage");
+    let cache_dir = dir.path().join("cache-workerd");
     fs::create_dir(&data).unwrap();
     fs::create_dir(&do_storage).unwrap();
+    fs::create_dir(&cache_dir).unwrap();
 
     let mtls = Arc::new(GenerationMtls::generate().unwrap());
     let (src_addr, bind_addr, obs_addr, _listeners) = bind_callback_listeners().await;
@@ -203,7 +205,10 @@ async fn real_workerd_mtls_control_probe_rotate_drain_reap() {
             lease_path: Some(data.join("runtime.lease")),
         },
         external_services(src_addr, bind_addr, obs_addr),
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        vec![
+            DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+            DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+        ],
         Some(broker.clone()),
         mtls.clone(),
     );
@@ -321,9 +326,11 @@ async fn real_workerd_python_preparation_mtls_lifecycle() {
     let data = dir.path().join("runtime");
     let prep_dir = dir.path().join("prep").join("runtime");
     let do_storage = dir.path().join("do-storage");
+    let cache_dir = dir.path().join("cache-workerd");
     fs::create_dir(&data).unwrap();
     fs::create_dir_all(&prep_dir).unwrap();
     fs::create_dir(&do_storage).unwrap();
+    fs::create_dir(&cache_dir).unwrap();
 
     let main_mtls = Arc::new(GenerationMtls::generate().unwrap());
     let (src_addr, bind_addr, obs_addr, _listeners) = bind_callback_listeners().await;
@@ -354,7 +361,10 @@ async fn real_workerd_python_preparation_mtls_lifecycle() {
             lease_path: Some(data.join("runtime.lease")),
         },
         main_services.clone(),
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        vec![
+            DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+            DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+        ],
         Some(main_broker),
         main_mtls.clone(),
     );
@@ -462,8 +472,10 @@ async fn real_workerd_drop_reaps_child() {
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("runtime");
     let do_storage = dir.path().join("do-storage");
+    let cache_dir = dir.path().join("cache-workerd");
     fs::create_dir(&data).unwrap();
     fs::create_dir(&do_storage).unwrap();
+    fs::create_dir(&cache_dir).unwrap();
     let (src_addr, bind_addr, obs_addr, _listeners) = bind_callback_listeners().await;
     let compiler = StaticConfigCompiler::new(
         runtime.clone(),
@@ -489,7 +501,10 @@ async fn real_workerd_drop_reaps_child() {
             lease_path: Some(data.join("runtime.lease")),
         },
         external_services(src_addr, bind_addr, obs_addr),
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        vec![
+            DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+            DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+        ],
     );
     sup.start();
     let snap = wait_state_within(&sup, SupervisorState::Running, running_timeout).await;

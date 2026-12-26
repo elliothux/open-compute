@@ -60,17 +60,6 @@ pub(super) async fn run() {
         )
         .unwrap(),
     );
-    let cache_service = Arc::new(
-        CacheBindingService::new(
-            storage.clone(),
-            artifacts.clone(),
-            artifact_cache.clone(),
-            ResponseCacheConfig::default(),
-        )
-        .unwrap()
-        .with_metrics(cache_metrics.clone()),
-    );
-    let cache_manager = cache_service.manager();
     let image_service = Arc::new(ImageBindingService::new(
         storage.clone(),
         ImagesConfig::default(),
@@ -83,7 +72,6 @@ pub(super) async fn run() {
         let storage = storage.clone();
 
         let pins = version_pins.clone();
-        let cache_service = cache_service.clone();
         let images = image_service.clone();
         let assets = Arc::new(AssetBindingService::new(
             storage.clone(),
@@ -110,7 +98,6 @@ pub(super) async fn run() {
                 None,
                 assets,
                 services,
-                Some(cache_service),
                 Some(images),
                 async move {
                     let _ = binding_shutdown.changed().await;
@@ -141,6 +128,13 @@ pub(super) async fn run() {
             runtime.version_output(),
         )
         .unwrap();
+    let cache_dir =
+        open_compute_service::workerd_cache::prepare_workerd_cache_dir(storage.data_dir().root())
+            .unwrap();
+    let directory_services = vec![
+        DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+        DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+    ];
     #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
         WorkerdSupervisorOptions {
@@ -157,7 +151,7 @@ pub(super) async fn run() {
             ),
         },
         external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        directory_services,
     ));
     #[cfg(windows)]
     let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
@@ -175,7 +169,7 @@ pub(super) async fn run() {
             ),
         },
         external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        directory_services,
         Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
         mtls,
     ));
@@ -256,7 +250,7 @@ pub(super) async fn run() {
     assert_eq!(first.2.as_deref(), Some("MISS"));
     assert!(first.3.is_none(), "Cache-Tag must not reach the client");
     wait_cache_entries(
-        &cache_manager,
+        &transport,
         account,
         target.id,
         1,
@@ -294,6 +288,36 @@ pub(super) async fn run() {
     );
     let range = dispatch(&transport, &repo, account, target.id, &a, "/api-range").await;
     assert_eq!((range.0, range.1.as_str()), (206, "tor"));
+    let concurrent: serde_json::Value = serde_json::from_str(
+        &dispatch(
+            &transport,
+            &repo,
+            account,
+            target.id,
+            &a,
+            "/api-concurrent-put",
+        )
+        .await
+        .1,
+    )
+    .unwrap();
+    assert_eq!(
+        concurrent["results"],
+        serde_json::json!([
+            "conc-A-0", "conc-A-1", "conc-A-2", "conc-A-3", "conc-A-4", "conc-A-5", "conc-A-6",
+            "conc-A-7"
+        ])
+    );
+    let cf_key: serde_json::Value = serde_json::from_str(
+        &dispatch(&transport, &repo, account, target.id, &a, "/api-cache-key")
+            .await
+            .1,
+    )
+    .unwrap();
+    assert_eq!(
+        cf_key,
+        serde_json::json!({ "k1": "cf-key-1-A", "k2": "cf-key-2-A", "plain": null })
+    );
     assert_eq!(
         dispatch(
             &transport,
@@ -312,7 +336,7 @@ pub(super) async fn run() {
         ("/automatic-encoding", Some("MISS")),
         ("/automatic-encoding", Some("HIT")),
     ] {
-        let before = cache_entries(&cache_manager, account, target.id);
+        let before = cache_entries(&transport, account, target.id).await;
         let response = dispatch(&transport, &repo, account, target.id, &a, path).await;
         assert_eq!(response.0, 200);
         let value: serde_json::Value = serde_json::from_str(&response.1).unwrap();
@@ -326,7 +350,7 @@ pub(super) async fn run() {
             assert_eq!(value["status"].as_str(), expected_status);
             if expected_status == Some("MISS") {
                 wait_cache_entries(
-                    &cache_manager,
+                    &transport,
                     account,
                     target.id,
                     before + 1,
@@ -376,11 +400,11 @@ pub(super) async fn run() {
     assert_eq!(image["contentType"], "image/png");
     assert!(image["outputBytes"].as_u64().unwrap() > 0);
 
-    let entries_before_ctx = cache_entries(&cache_manager, account, target.id);
+    let entries_before_ctx = cache_entries(&transport, account, target.id).await;
     let ctx_first = dispatch(&transport, &repo, account, target.id, &a, "/ctx").await;
     assert_eq!(ctx_first.1, "A-named:1");
     wait_cache_entries(
-        &cache_manager,
+        &transport,
         account,
         target.id,
         entries_before_ctx + 1,
@@ -448,14 +472,14 @@ pub(super) async fn run() {
         &supervisor,
     )
     .await;
-    let entries_before_shared = cache_entries(&cache_manager, account, target.id);
+    let entries_before_shared = cache_entries(&transport, account, target.id).await;
     let shared_miss = dispatch(&transport, &repo, account, target.id, &shared_c, "/auto").await;
     assert_eq!(
         (shared_miss.1.as_str(), shared_miss.2.as_deref()),
         ("C:1", Some("MISS"))
     );
     wait_cache_entries(
-        &cache_manager,
+        &transport,
         account,
         target.id,
         entries_before_shared + 1,
@@ -512,7 +536,25 @@ pub(super) async fn run() {
         &supervisor,
     )
     .await;
-    let entries_before_service = cache_entries(&cache_manager, account, target.id);
+    let isolation: serde_json::Value = serde_json::from_str(
+        &dispatch(
+            &transport,
+            &repo,
+            account,
+            caller.id,
+            &caller_version,
+            "/cache-isolation",
+        )
+        .await
+        .1,
+    )
+    .unwrap();
+    assert_eq!(
+        isolation,
+        serde_json::json!({ "defaultFound": false, "namedFound": false }),
+        "cross-Worker cache entries must remain isolated"
+    );
+    let entries_before_service = cache_entries(&transport, account, target.id).await;
     let service_first = dispatch(
         &transport,
         &repo,
@@ -523,7 +565,7 @@ pub(super) async fn run() {
     )
     .await;
     wait_cache_entries(
-        &cache_manager,
+        &transport,
         account,
         target.id,
         entries_before_service + 1,
@@ -576,11 +618,11 @@ pub(super) async fn run() {
     .unwrap();
     assert_eq!(purged["success"], true);
     assert!(purged["deleted"].as_u64().unwrap() >= 2);
-    let entries_before_refill = cache_entries(&cache_manager, account, target.id);
+    let entries_before_refill = cache_entries(&transport, account, target.id).await;
     let after_purge = dispatch(&transport, &repo, account, target.id, &a, "/auto").await;
     assert_eq!(after_purge.2.as_deref(), Some("MISS"));
     wait_cache_entries(
-        &cache_manager,
+        &transport,
         account,
         target.id,
         entries_before_refill + 1,
@@ -604,6 +646,66 @@ pub(super) async fn run() {
         dispatch(&transport, &repo, account, target.id, &a, "/api-match")
             .await
             .0,
+        404
+    );
+
+    // Exercise admin single-URL purge over the private runtime bridge.
+    assert_eq!(
+        dispatch(
+            &transport,
+            &repo,
+            account,
+            target.id,
+            &a,
+            "/api-admin-target-put"
+        )
+        .await
+        .1,
+        "admin-put"
+    );
+    assert_eq!(
+        dispatch(
+            &transport,
+            &repo,
+            account,
+            target.id,
+            &a,
+            "/api-admin-target-match"
+        )
+        .await
+        .1,
+        "admin-val-A"
+    );
+    let admin_purge = transport
+        .purge_cache(
+            &open_compute_service::runtime_bridge::CacheAdminPurgeRequest {
+                instance_id: account,
+                worker_id: target.id,
+                version_id: None,
+                entrypoint: None,
+                cross_version_cache: None,
+                cache_name: None,
+                target_url: Some("https://cache-key.example/admin-purge-me".to_owned()),
+                tags: Vec::new(),
+                path_prefixes: Vec::new(),
+                purge_everything: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(admin_purge.success);
+    assert_eq!(admin_purge.deleted, 1);
+    assert_eq!(
+        dispatch(
+            &transport,
+            &repo,
+            account,
+            target.id,
+            &a,
+            "/api-admin-target-match"
+        )
+        .await
+        .0,
         404
     );
 
@@ -681,6 +783,18 @@ pub(super) async fn run() {
     assert_eq!(restarted_image["contentType"], "image/png");
     assert!(restarted_image["outputBytes"].as_u64().unwrap() > 0);
     assert_eq!(image_service.capacity().unwrap().active_sessions, 0);
+
+    // Exercise admin worker-wide purge over the private runtime bridge after restart.
+    let purged_worker = transport
+        .purge_worker_cache(account, target.id)
+        .await
+        .unwrap();
+    assert!(
+        purged_worker >= 1,
+        "expected worker-wide purge to delete entries"
+    );
+    let after_worker_purge = dispatch(&transport, &repo, account, target.id, &a, "/auto").await;
+    assert_eq!(after_worker_purge.2.as_deref(), Some("MISS"));
 
     supervisor.shutdown().await;
     assert_eq!(supervisor.owner_registry_len(), 0);

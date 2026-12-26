@@ -88,29 +88,22 @@ impl<'a> WorkerRepository<'a> {
         worker_id: WorkerId,
         version_id: VersionId,
     ) -> Result<(), PlatformError> {
+        self.begin_version_delete_checked(instance_id, worker_id, version_id, None)
+    }
+
+    /// Fence a non-active version inside one `BEGIN IMMEDIATE` transaction with optional rollback-window protection.
+    pub fn begin_version_delete_checked(
+        &self,
+        instance_id: InstanceId,
+        worker_id: WorkerId,
+        version_id: VersionId,
+        rollback_policy: Option<VersionRollbackPolicy>,
+    ) -> Result<(), PlatformError> {
         self.db.with_immediate(|tx| {
             // Tombstoned Workers keep their versions until retention. The live-worker
             // guard would make those versions unreachable and pin their artifacts.
             let worker = read_worker_tx(tx, instance_id, worker_id)?;
-            if worker.active_version_id == Some(version_id) {
-                return Err(PlatformError::new(
-                    ErrorCode::VersionActive,
-                    "active version cannot be deleted",
-                ));
-            }
-            let referenced: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM version_referrers WHERE version_id = ?1)",
-                    [version_id],
-                    |row| row.get(0),
-                )
-                .map_err(|_| db_error())?;
-            if referenced {
-                return Err(PlatformError::new(
-                    ErrorCode::VersionReferenced,
-                    "version still has registered referrers",
-                ));
-            }
+            check_version_deletable_tx(tx, &worker, version_id, rollback_policy)?;
             let state: Option<String> = tx
                 .query_row(
                     "SELECT state FROM worker_versions WHERE id = ?1 AND worker_id = ?2",
@@ -146,7 +139,7 @@ impl<'a> WorkerRepository<'a> {
         now_ms: i64,
     ) -> Result<(), PlatformError> {
         self.db.with_immediate(|tx| {
-            read_worker_tx(tx, instance_id, worker_id)?;
+            let worker = read_worker_tx(tx, instance_id, worker_id)?;
             let deleting: bool = tx
                 .query_row(
                     "SELECT EXISTS(
@@ -160,19 +153,7 @@ impl<'a> WorkerRepository<'a> {
             if !deleting {
                 return Err(version_not_found());
             }
-            let referenced: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM version_referrers WHERE version_id = ?1)",
-                    [version_id],
-                    |row| row.get(0),
-                )
-                .map_err(|_| db_error())?;
-            if referenced {
-                return Err(PlatformError::new(
-                    ErrorCode::VersionReferenced,
-                    "version acquired a registered referrer while deleting",
-                ));
-            }
+            check_version_deletable_tx(tx, &worker, version_id, None)?;
             delete_version_products(tx, version_id)?;
             let changed = tx
                 .execute(
@@ -206,8 +187,70 @@ impl<'a> WorkerRepository<'a> {
         request_id: RequestId,
         now_ms: i64,
     ) -> Result<(), PlatformError> {
-        self.begin_version_delete(instance_id, worker_id, version_id)?;
-        self.finalize_version_delete(instance_id, worker_id, version_id, request_id, now_ms)
+        self.tombstone_version_checked(instance_id, worker_id, version_id, None, request_id, now_ms)
+    }
+
+    /// Centralized atomic version, asset, and secret cleanup inside one `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Blocks deletion of versions referenced by active deployments, the optional rollback window,
+    /// `version_referrers`, or unreleased `workflow_instance_referrers`.
+    pub fn tombstone_version_checked(
+        &self,
+        instance_id: InstanceId,
+        worker_id: WorkerId,
+        version_id: VersionId,
+        rollback_policy: Option<VersionRollbackPolicy>,
+        request_id: RequestId,
+        now_ms: i64,
+    ) -> Result<(), PlatformError> {
+        self.db.with_immediate(|tx| {
+            let worker = read_worker_tx(tx, instance_id, worker_id)?;
+            check_version_deletable_tx(tx, &worker, version_id, rollback_policy)?;
+            let state: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM worker_versions WHERE id = ?1 AND worker_id = ?2",
+                    params![version_id, worker_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| db_error())?;
+            match state.as_deref() {
+                Some("ready" | "rejected") => {
+                    let fenced = tx
+                        .execute(
+                            "UPDATE worker_versions SET state = 'deleting'
+                             WHERE id = ?1 AND worker_id = ?2 AND state IN ('ready', 'rejected')",
+                            params![version_id, worker_id],
+                        )
+                        .map_err(|_| db_error())?;
+                    if fenced != 1 {
+                        return Err(version_not_found());
+                    }
+                }
+                Some("deleting") => {}
+                _ => return Err(version_not_found()),
+            }
+            delete_version_products(tx, version_id)?;
+            let changed = tx
+                .execute(
+                    "UPDATE worker_versions SET state = 'tombstoned', deleted_at_ms = ?1
+                     WHERE id = ?2 AND worker_id = ?3 AND state = 'deleting'",
+                    params![now_ms, version_id, worker_id],
+                )
+                .map_err(|_| db_error())?;
+            if changed != 1 {
+                return Err(version_not_found());
+            }
+            audit(
+                tx,
+                "version.delete",
+                "version",
+                &version_id.to_string(),
+                request_id,
+                br#"{"state":"tombstoned"}"#,
+                now_ms,
+            )
+        })
     }
 
     /// List crash-recovery candidates left in `deleting`.
@@ -244,7 +287,16 @@ impl<'a> WorkerRepository<'a> {
                          FROM worker_versions d
                          WHERE d.state = 'deleting'
                            AND NOT EXISTS (
+                             SELECT 1 FROM workers w
+                             JOIN worker_deployments active ON active.id = w.active_deployment_id
+                             WHERE active.version_id = d.id
+                           )
+                           AND NOT EXISTS (
                              SELECT 1 FROM version_referrers r WHERE r.version_id = d.id
+                           )
+                           AND NOT EXISTS (
+                             SELECT 1 FROM workflow_instance_referrers wir
+                             WHERE wir.worker_version_id = d.id AND wir.state != 'released'
                            )
                          ORDER BY d.id LIMIT ?1",
                     )
@@ -386,6 +438,10 @@ impl<'a> WorkerRepository<'a> {
                        AND NOT EXISTS (
                          SELECT 1 FROM version_referrers r WHERE r.version_id = d.id
                        )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM workflow_instance_referrers wir
+                         WHERE wir.worker_version_id = d.id AND wir.state != 'released'
+                       )
                        AND (
                          w.deleted_at_ms IS NOT NULL
                          OR
@@ -488,6 +544,114 @@ impl<'a> WorkerRepository<'a> {
             Ok(out)
         })
     }
+}
+
+fn check_version_deletable_tx(
+    tx: &Transaction<'_>,
+    worker: &WorkerRecord,
+    version_id: VersionId,
+    rollback_policy: Option<VersionRollbackPolicy>,
+) -> Result<(), PlatformError> {
+    let active_in_deployment: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM workers w
+                JOIN worker_deployments d ON d.id = w.active_deployment_id
+                WHERE d.version_id = ?1
+            )",
+            [version_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| db_error())?;
+    if worker.active_version_id == Some(version_id) || active_in_deployment {
+        return Err(PlatformError::new(
+            ErrorCode::VersionActive,
+            "active version cannot be deleted",
+        ));
+    }
+    let referenced: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM version_referrers WHERE version_id = ?1)",
+            [version_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| db_error())?;
+    if referenced {
+        return Err(PlatformError::new(
+            ErrorCode::VersionReferenced,
+            "version still has registered referrers",
+        ));
+    }
+    let workflow_referenced: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM workflow_instance_referrers
+                WHERE worker_version_id = ?1 AND state != 'released'
+            )",
+            [version_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| db_error())?;
+    if workflow_referenced {
+        return Err(PlatformError::new(
+            ErrorCode::VersionReferenced,
+            "version still has unreleased Workflow instance referrers",
+        ));
+    }
+    if let Some(policy) = rollback_policy {
+        if policy.retain_ready == 0
+            || policy.retain_rejected == 0
+            || policy.min_age_ms > i64::MAX as u64
+        {
+            return Err(PlatformError::new(
+                ErrorCode::LimitInvalid,
+                "version retention policy is invalid",
+            ));
+        }
+        if worker.deleted_at_ms.is_none() {
+            let meta: Option<(String, i64, i64)> = tx
+                .query_row(
+                    "SELECT state, version_number, created_at_ms
+                     FROM worker_versions WHERE id = ?1 AND worker_id = ?2",
+                    params![version_id, worker.id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|_| db_error())?;
+            if let Some((state, version_number, created_at_ms)) = meta {
+                let min_age = i64::try_from(policy.min_age_ms).map_err(|_| invariant())?;
+                let cutoff = policy.now_ms.saturating_sub(min_age);
+                if created_at_ms > cutoff {
+                    return Err(PlatformError::new(
+                        ErrorCode::VersionReferenced,
+                        "version is within the minimum retention age",
+                    ));
+                }
+                let required_newer = match state.as_str() {
+                    "ready" => Some(i64::from(policy.retain_ready)),
+                    "rejected" => Some(i64::from(policy.retain_rejected)),
+                    _ => None,
+                };
+                if let Some(required) = required_newer {
+                    let newer_count: i64 = tx
+                        .query_row(
+                            "SELECT count(*) FROM worker_versions
+                             WHERE worker_id = ?1 AND state = ?2 AND version_number > ?3",
+                            params![worker.id, state, version_number],
+                            |row| row.get(0),
+                        )
+                        .map_err(|_| db_error())?;
+                    if newer_count < required {
+                        return Err(PlatformError::new(
+                            ErrorCode::VersionReferenced,
+                            "version is protected by the Worker rollback window",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn delete_version_products(tx: &Transaction<'_>, version: VersionId) -> Result<(), PlatformError> {

@@ -43,7 +43,6 @@ pub async fn serve_binding_backend(
         None,
         None,
         None,
-        None,
         shutdown,
     )
     .await
@@ -64,7 +63,6 @@ pub async fn serve_binding_backend_with_assets(
     scheduler: Option<Arc<SchedulerStore>>,
     assets: Arc<crate::asset_backend::AssetBindingService>,
     services: Arc<crate::service_invocations::ServiceInvocationRegistry>,
-    cache: Option<Arc<crate::cache_backend::CacheBindingService>>,
     images: Option<Arc<crate::images_backend::ImageBindingService>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), PlatformError> {
@@ -82,7 +80,6 @@ pub async fn serve_binding_backend_with_assets(
         scheduler,
         Some(assets),
         Some(services),
-        cache,
         images,
         None,
         None,
@@ -108,7 +105,6 @@ pub(super) async fn serve_binding_backend_inner(
     scheduler: Option<Arc<SchedulerStore>>,
     assets: Option<Arc<crate::asset_backend::AssetBindingService>>,
     services: Option<Arc<crate::service_invocations::ServiceInvocationRegistry>>,
-    cache: Option<Arc<crate::cache_backend::CacheBindingService>>,
     images: Option<Arc<crate::images_backend::ImageBindingService>>,
     document_parser: Option<Arc<crate::document_parser_backend::DocumentParserBindingService>>,
     ai_search: Option<Arc<crate::ai_search_backend::AiSearchBindingService>>,
@@ -171,7 +167,6 @@ pub(super) async fn serve_binding_backend_inner(
         workflow,
         assets,
         services,
-        cache,
         images,
         document_parser,
         ai_search,

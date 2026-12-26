@@ -690,6 +690,56 @@ pub struct RetentionCandidate {
     pub version_id: VersionId,
 }
 
+/// One weighted target version in a deployment traffic assignment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeploymentSplit {
+    /// Target ready version owned by the Worker.
+    pub version_id: VersionId,
+    /// Positive traffic weight percentage (`1..=100`); all splits must sum to `100`.
+    pub weight_percent: u8,
+}
+
+/// Centralized input for atomic deployment publication inside one `BEGIN IMMEDIATE` transaction.
+#[derive(Clone, Debug)]
+pub struct PublishDeploymentInput<'a> {
+    /// Owning instance boundary.
+    pub instance_id: InstanceId,
+    /// Owning live Worker.
+    pub worker_id: WorkerId,
+    /// Non-empty unique target version splits whose weights sum to `100`.
+    pub splits: &'a [DeploymentSplit],
+    /// Optional compare-and-swap precondition on the currently active version.
+    pub expected_active: Option<VersionId>,
+    /// Optional compare-and-swap precondition on `workers.route_generation`.
+    pub expected_route_generation: Option<u64>,
+    /// Deployment creation source.
+    pub source: DeploymentSource,
+    /// Closed Cloudflare deployment annotations.
+    pub annotations: &'a BTreeMap<String, String>,
+    /// Optional observability settings patch applied atomically with publication.
+    pub observability: Option<&'a WorkerObservabilityPatch>,
+    /// Audit request identity.
+    pub request_id: RequestId,
+    /// Commit timestamp in Unix milliseconds.
+    pub now_ms: i64,
+    /// Runtime startup identity recording the dispatchable assessment.
+    pub runtime_startup_id: open_compute_core::StartupId,
+}
+
+/// Rollback-window guard enforced inside centralized version cleanup transactions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VersionRollbackPolicy {
+    /// Reference timestamp in Unix milliseconds for minimum retention age.
+    pub now_ms: i64,
+    /// Minimum age in milliseconds before an inactive version may be deleted.
+    pub min_age_ms: u64,
+    /// Minimum number of newest `ready` versions retained for a live Worker.
+    pub retain_ready: u32,
+    /// Minimum number of newest `rejected` versions retained for a live Worker.
+    pub retain_rejected: u32,
+}
+
 /// Input for an immutable staging version transaction.
 #[derive(Clone, Debug)]
 pub struct NewVersion {

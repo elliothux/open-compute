@@ -137,7 +137,6 @@ async fn p3_assets_real_runtime_routing_binding_immutability_and_lifecycle() {
                 asset_service,
                 service_invocations,
                 None,
-                None,
                 async move {
                     let _ = binding_shutdown.changed().await;
                 },
@@ -168,6 +167,13 @@ async fn p3_assets_real_runtime_routing_binding_immutability_and_lifecycle() {
             runtime.version_output(),
         )
         .unwrap();
+    let cache_dir =
+        open_compute_service::workerd_cache::prepare_workerd_cache_dir(storage.data_dir().root())
+            .unwrap();
+    let directory_services = vec![
+        DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+        DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+    ];
     #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
         WorkerdSupervisorOptions {
@@ -184,7 +190,7 @@ async fn p3_assets_real_runtime_routing_binding_immutability_and_lifecycle() {
             ),
         },
         external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        directory_services,
     ));
     #[cfg(windows)]
     let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
@@ -202,7 +208,7 @@ async fn p3_assets_real_runtime_routing_binding_immutability_and_lifecycle() {
             ),
         },
         external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        directory_services,
         Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
         mtls,
     ));

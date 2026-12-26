@@ -161,6 +161,13 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
             runtime.version_output(),
         )
         .unwrap();
+    let cache_dir =
+        open_compute_service::workerd_cache::prepare_workerd_cache_dir(storage.data_dir().root())
+            .unwrap();
+    let directory_services = vec![
+        DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+        DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+    ];
     #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
         WorkerdSupervisorOptions {
@@ -172,7 +179,7 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
             lease_path: Some(storage.data_dir().runtime_dir().join("p0-6-gate.lease")),
         },
         external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        directory_services,
     ));
     #[cfg(windows)]
     let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
@@ -185,7 +192,7 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
             lease_path: Some(storage.data_dir().runtime_dir().join("p0-6-gate.lease")),
         },
         external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        directory_services,
         Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
         mtls,
     ));

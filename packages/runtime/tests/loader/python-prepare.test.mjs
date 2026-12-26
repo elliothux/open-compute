@@ -129,7 +129,7 @@ function host({
   };
   const ctx = {
     exports: {
-      CacheTransport() {
+      ScopedCacheTransport() {
         return {};
       },
     },

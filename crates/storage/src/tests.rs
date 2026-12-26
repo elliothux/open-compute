@@ -296,3 +296,7 @@ mod p1_concurrent_resource_creates_never_exceed_the_account_kind_limit;
 mod worker_observability_settings_are_day1_authority_and_invalidate_runtime_generation;
 
 mod atomic_queue_cron_promotion;
+
+mod r8_3_atomic_publish_and_cleanup;
+
+mod r8_3_d1_compound_select_preflight;

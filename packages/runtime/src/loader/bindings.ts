@@ -149,6 +149,7 @@ export function tenantEnv(
   policy: DoPolicy,
   durableObject = false,
   currentEntrypoint = "default",
+  serviceDepth = 0,
 ): {
   env: Record<string, unknown>;
   openComputePrivateEnv: Record<string, unknown>;
@@ -220,7 +221,8 @@ export function tenantEnv(
   for (const service of snapshot.services) {
     if (Object.prototype.hasOwnProperty.call(env, service.name))
       throw bindingError("VERSION_INVARIANT_VIOLATION");
-    env[service.name] = ctx.exports.ServiceTransport({
+    // Stock transferable Fetcher directly in WorkerCode.env (no OPEN_COMPUTE_SERVICE_FETCHER).
+    env[service.name] = ctx.exports.DynamicServiceDispatcher({
       props: Object.freeze({
         versionId,
         bindingName: service.name,
@@ -228,12 +230,9 @@ export function tenantEnv(
         ...(service.entrypoint === undefined
           ? {}
           : { entrypoint: service.entrypoint }),
+        depth: serviceDepth + 1,
       }),
     });
-    const native = nativeBinding("service", env[service.name]);
-    if (!native) throw bindingError("VERSION_INVARIANT_VIOLATION");
-    openComputeBindings[service.name] = native;
-    privateNames.add(service.name);
   }
   const cacheTransports: Record<string, Fetcher> = {};
   const defaultCachePolicy = {
@@ -246,7 +245,7 @@ export function tenantEnv(
     [currentEntrypoint]:
       snapshot.cachePolicy.entrypoints[currentEntrypoint] ?? defaultCachePolicy,
   })) {
-    cacheTransports[cacheEntrypoint] = ctx.exports.CacheTransport({
+    cacheTransports[cacheEntrypoint] = ctx.exports.ScopedCacheTransport({
       props: Object.freeze({
         instanceId,
         workerId,
