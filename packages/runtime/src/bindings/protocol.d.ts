@@ -13,6 +13,8 @@ export interface BindingProps {
 export interface AssetBindingProps {
   versionId: string;
   descriptorSha256: string;
+  loaderKey?: string;
+  routeGeneration?: number;
 }
 export interface CacheTransportProps {
   instanceId: string;

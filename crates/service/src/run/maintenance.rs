@@ -147,99 +147,28 @@ pub(crate) async fn gc_worker_artifacts(
     let grace = SystemTime::now()
         .checked_sub(Duration::from_millis(config.artifact_gc_grace_ms))
         .unwrap_or(SystemTime::UNIX_EPOCH);
-    store.gc_unreferenced(&gc_fence, &retained, grace).await
-}
-
-pub(crate) async fn run_kv_maintenance(
-    storage: &Arc<PlatformStorage>,
-    pins: &ResourcePins,
-    config: &open_compute_core::KvConfig,
-    metrics: &Arc<MetricsRegistry>,
-) {
-    let storage = storage.clone();
-    let pins = pins.clone();
-    let metrics = metrics.clone();
-    let batch = usize::try_from(config.max_connections.min(64)).unwrap_or(64);
-    let pass = tokio::task::spawn_blocking(move || {
-        let instance_id = storage.identity().instance_id;
-        let catalog = open_compute_storage::kv::KvNamespaceRepository::new(storage.db());
-        let resources = open_compute_storage::resources::ResourceRepository::new(storage.db());
-        let paths = open_compute_storage::kv::KvPaths::open(storage.data_dir().root())?;
-        let now = open_compute_core::wall_time_ms();
-        for record in catalog.list(instance_id)?.into_iter().take(batch) {
-            if record.resource.state != open_compute_core::ResourceState::Ready
-                || pins.count(record.resource.id) != 0
-            {
-                continue;
-            }
-            let path = paths.resolve_storage_key(
-                &record.storage_key,
-                record.resource.instance_id,
-                record.resource.id,
-            )?;
-            let engine = match open_compute_storage::kv::KvEngine::from_record(
-                path,
-                &record,
-                Arc::new(open_compute_storage::kv::KvConnectionPool::new(2)),
-            ) {
-                Ok(engine) => engine,
-                Err(error) => {
-                    metrics.inc_kv_corruption(2);
-                    let code = if error.code() == ErrorCode::KvCorrupt {
-                        "KV_CORRUPT"
-                    } else {
-                        "KV_UNAVAILABLE"
-                    };
-                    let _ = resources.set_availability(
-                        record.resource.instance_id,
-                        record.resource.id,
-                        open_compute_core::ResourceAvailability::Unavailable,
-                        Some(code),
-                        now,
-                    );
-                    continue;
-                }
-            };
-            if let Ok(wal_bytes) = engine.wal_bytes() {
-                metrics.observe_kv_wal_bytes(wal_bytes);
-            }
-            metrics.inc_kv_maintenance(KvMaintenance::Gc, engine.gc_expired(now, 256).is_ok());
-            if record
-                .last_quick_check_ms
-                .is_none_or(|last| now.saturating_sub(last) >= 60 * 60 * 1000)
-            {
-                match engine.quick_check() {
-                    Ok(()) => {
-                        let _ = catalog.record_quick_check(record.resource.id, now);
-                    }
-                    Err(error) => {
-                        metrics.inc_sqlite_check_failure();
-                        metrics.inc_kv_corruption(2);
-                        let code = if error.code() == ErrorCode::KvCorrupt {
-                            "KV_CORRUPT"
-                        } else {
-                            "KV_UNAVAILABLE"
-                        };
-                        let _ = resources.set_availability(
-                            record.resource.instance_id,
-                            record.resource.id,
-                            open_compute_core::ResourceAvailability::Unavailable,
-                            Some(code),
-                            now,
-                        );
-                    }
-                }
-            }
-            metrics.inc_kv_maintenance(KvMaintenance::Checkpoint, engine.checkpoint(false).is_ok());
-        }
-        Ok::<_, PlatformError>(())
+    let removed = store.gc_unreferenced(&gc_fence, &retained, grace).await?;
+    let retained_sha256s: HashSet<String> = retained
+        .iter()
+        .map(|artifact| artifact.sha256_hex().to_owned())
+        .collect();
+    let data_root = storage.data_dir().root().to_path_buf();
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        crate::workerd_assets::gc_unreferenced_workerd_assets(&data_root, &retained_sha256s, grace)
     })
-    .await;
-    match pass {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(code = error.code().as_str(), "KV maintenance pass failed");
-        }
-        Err(_) => tracing::warn!("KV maintenance task failed"),
+    .await
+    .map_err(|_| {
+        PlatformError::new(
+            ErrorCode::AssetStorageUnavailable,
+            "workerd assets GC task failed",
+        )
+    })
+    .and_then(|res| res)
+    {
+        tracing::warn!(
+            code = error.code().as_str(),
+            "Materialized workerd Static Assets GC failed"
+        );
     }
+    Ok(removed)
 }

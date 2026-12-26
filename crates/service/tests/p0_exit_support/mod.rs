@@ -28,7 +28,7 @@ use open_compute_service::runtime_bridge::{
 use open_compute_service::scheduler::SchedulerService;
 use open_compute_service::{
     D1ApiState, D1BindingService, HealthCoordinator, KvApiState, MetricsRegistry, R2ApiState,
-    R2BindingService, SqliteKvBindingExecutor, serve_binding_backend,
+    R2BindingService, serve_binding_backend,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::d1::{D1DatabaseRepository, D1Paths};
@@ -235,8 +235,6 @@ impl GateStack {
         });
         let binding_task = tokio::spawn({
             let backend_storage = storage.clone();
-            let executor_storage = storage.clone();
-
             let backend_pins = pins.clone();
             let d1 = d1.clone();
             let scheduler_store = scheduler_store.clone();
@@ -245,10 +243,6 @@ impl GateStack {
                     binding_listener,
                     backend_storage,
                     backend_pins,
-                    Arc::new(SqliteKvBindingExecutor::new(
-                        executor_storage,
-                        Arc::new(SystemClock),
-                    )),
                     None,
                     Some(r2),
                     Some(d1),
@@ -289,9 +283,19 @@ impl GateStack {
             storage.data_dir().root(),
         )
         .unwrap();
+        let kv_dirs =
+            open_compute_service::workerd_kv::prepare_workerd_kv_dirs(storage.data_dir().root())
+                .unwrap();
+        let assets_dir = open_compute_service::workerd_assets::prepare_workerd_assets_dir(
+            storage.data_dir().root(),
+        )
+        .unwrap();
         let directory_services = vec![
             DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
             DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+            DirectoryServicePath::kv_do_storage(&kv_dirs.do_storage).unwrap(),
+            DirectoryServicePath::kv_blobs(&kv_dirs.blobs).unwrap(),
+            DirectoryServicePath::assets_disk(&assets_dir).unwrap(),
         ];
         #[cfg(unix)]
         let supervisor = Arc::new(WorkerdSupervisor::new(
@@ -377,10 +381,6 @@ pub(super) fn admin_router(
     let metrics = Arc::new(
         MetricsRegistry::new(&MetricsConfig::default(), "p0-exit-gate", "pinned-workerd").unwrap(),
     );
-    let kv_executor = Arc::new(SqliteKvBindingExecutor::new(
-        storage.clone(),
-        Arc::new(SystemClock),
-    ));
     let state = HttpState::for_test(
         HealthCoordinator::new(),
         metrics,
@@ -391,7 +391,7 @@ pub(super) fn admin_router(
         storage.clone(),
         artifacts.clone(),
         pins.clone(),
-        kv_executor,
+        stack.transport.clone(),
         kv_config(),
         1_000,
         Duration::from_secs(2),

@@ -1,9 +1,17 @@
-//! Durable KV backup and restore workflows shared by the active management API.
+//! Durable KV backup and restore workflows routed through `WorkerdTransport`.
 
 use super::*;
 use crate::metrics::MetricsRegistry;
+use crate::runtime_bridge::{KvAdminSnapshotEntry, kv_admin_namespace_name};
+use base64::Engine as _;
+use open_compute_storage::kv::KvPutOptions;
+use std::path::Path;
 
-/// Create or replay one immutable KV namespace backup.
+const EXPORT_PAGE_LIMIT: u16 = 256;
+const IMPORT_BATCH_ENTRIES: usize = 256;
+const IMPORT_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Create or replay one immutable KV namespace backup without opening `workerd`'s DO SQLite files.
 pub(crate) async fn create_backup(
     api: &KvApiState,
     instance_id: InstanceId,
@@ -55,23 +63,15 @@ pub(crate) async fn create_backup(
         .data_dir()
         .backup_staging_dir()
         .join(format!("{backup_id}.sqlite"));
-    let stage_for_backup = stage.clone();
-    let prepared = tokio::task::spawn_blocking(move || {
-        crate::sqlite_staging::remove_sqlite_staging(&stage_for_backup);
-        let paths = KvPaths::open(storage.data_dir().root())?;
-        let database =
-            paths.resolve_storage_key(&namespace.storage_key, instance_id, resource_id)?;
-        KvEngine::from_record(
-            database,
-            &namespace,
-            Arc::new(open_compute_storage::kv::KvConnectionPool::new(2)),
-        )?
-        .online_backup(&stage_for_backup)?;
-        hash_file(&stage_for_backup)
-    })
-    .await
-    .map_err(|_| internal())
-    .and_then(|result| result);
+    let prepared = export_namespace_to_staging(
+        api,
+        instance_id,
+        resource_id,
+        namespace.quota_bytes,
+        now_ms,
+        &stage,
+    )
+    .await;
     let (digest, size) = match prepared {
         Ok(value) => value,
         Err(error) => {
@@ -145,7 +145,93 @@ pub(crate) async fn create_backup(
     }
 }
 
-/// Restore a ready KV backup as a new namespace and return its immutable ID.
+async fn export_namespace_to_staging(
+    api: &KvApiState,
+    instance_id: InstanceId,
+    resource_id: ResourceId,
+    quota_bytes: u64,
+    now_ms: i64,
+    stage: &Path,
+) -> Result<([u8; 32], u64), PlatformError> {
+    let work_stage = stage.with_extension("work.sqlite");
+    let stage_init = stage.to_path_buf();
+    let work_init = work_stage.clone();
+    let engine = tokio::task::spawn_blocking(move || {
+        crate::sqlite_staging::remove_sqlite_staging(&stage_init);
+        crate::sqlite_staging::remove_sqlite_staging(&work_init);
+        KvEngine::create(&work_init, instance_id, resource_id, now_ms, quota_bytes)
+    })
+    .await
+    .map_err(|_| internal())??;
+    let engine = Arc::new(engine);
+
+    let namespace_name = kv_admin_namespace_name(instance_id, resource_id);
+    let mut cursor: Option<String> = None;
+    let export_result: Result<(), PlatformError> = async {
+        loop {
+            let page = api
+                .transport()
+                .kv_export_page(&namespace_name, cursor.as_deref(), Some(EXPORT_PAGE_LIMIT))
+                .await?;
+            if !page.entries.is_empty() {
+                let engine_write = engine.clone();
+                let entries = page.entries;
+                tokio::task::spawn_blocking(move || {
+                    for entry in entries {
+                        let value = base64::engine::general_purpose::STANDARD
+                            .decode(&entry.value_base64)
+                            .map_err(|_| internal())?;
+                        let options = KvPutOptions {
+                            expires_at_ms: entry.expiration_ms.filter(|ms| *ms > 0),
+                            metadata_json: entry.metadata_json.map(String::into_bytes),
+                        };
+                        engine_write.put(&entry.key, &value, &options, now_ms.max(0))?;
+                    }
+                    Ok::<_, PlatformError>(())
+                })
+                .await
+                .map_err(|_| internal())??;
+            }
+            if page.list_complete {
+                break;
+            }
+            let next = page.cursor.filter(|value| !value.is_empty());
+            if next.is_none() || next == cursor {
+                return Err(PlatformError::new(
+                    ErrorCode::KvUnavailable,
+                    "KV export pagination did not advance",
+                ));
+            }
+            cursor = next;
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = export_result {
+        drop(engine);
+        crate::sqlite_staging::remove_sqlite_staging(&work_stage);
+        return Err(error);
+    }
+
+    let stage_final = stage.to_path_buf();
+    let work_cleanup = work_stage.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        engine.quick_check()?;
+        engine.online_backup(&stage_final)?;
+        drop(engine);
+        crate::sqlite_staging::remove_sqlite_staging(&work_cleanup);
+        hash_file(&stage_final)
+    })
+    .await
+    .map_err(|_| internal())?;
+    if result.is_err() {
+        crate::sqlite_staging::remove_sqlite_staging(&work_stage);
+    }
+    result
+}
+
+/// Restore a ready KV backup (new or legacy SQLite) as a new Hybrid KV namespace.
 pub(crate) async fn restore_backup(
     api: &KvApiState,
     metrics: &MetricsRegistry,
@@ -244,7 +330,6 @@ pub(crate) async fn restore_backup(
         "restore-{}",
         hex::encode(sha2::Sha256::digest(key.as_bytes()))
     );
-    let storage = api.storage.clone();
     let operation = RestoreOperation {
         instance_id,
         source_account: source.instance_id,
@@ -257,12 +342,7 @@ pub(crate) async fn restore_backup(
         quota_bytes: api.config.namespace_quota_bytes,
         max_resources_per_instance: api.max_resources_per_instance,
     };
-    let stage_for_restore = stage.clone();
-    let restored = tokio::task::spawn_blocking(move || {
-        restore_downloaded_namespace(&storage, &stage_for_restore, &operation)
-    })
-    .await
-    .map_err(|_| internal())?;
+    let restored = restore_downloaded_namespace(api, &stage, &operation).await;
     crate::sqlite_staging::remove_sqlite_staging(&stage);
     match restored? {
         CreateResourceOutcome::Applied(result) => Ok(result.resource_id),
@@ -287,39 +367,177 @@ struct RestoreOperation {
     max_resources_per_instance: u32,
 }
 
-fn restore_downloaded_namespace(
-    storage: &PlatformStorage,
-    source: &std::path::Path,
+enum ReservedRestore {
+    Replay(Vec<u8>),
+    Pending {
+        resource: open_compute_storage::resources::ResourceRecord,
+        fingerprint: [u8; 32],
+    },
+}
+
+async fn restore_downloaded_namespace(
+    api: &KvApiState,
+    source: &Path,
     operation: &RestoreOperation,
 ) -> Result<CreateResourceOutcome, PlatformError> {
-    let operation_now = operation.now_ms;
+    // 1. Validate downloaded backup SQLite file via KvEngine::restore into a private temp file.
+    let source_path = source.to_path_buf();
+    let verify_stage = api
+        .storage
+        .data_dir()
+        .backup_staging_dir()
+        .join(format!("{}.verify", uuid::Uuid::now_v7().hyphenated()));
+    let source_account = operation.source_account;
+    let source_resource = operation.source_resource;
+    let backup_id_for_read = operation.backup_id.clone();
+    let now_for_read = operation.now_ms;
+    let quota_for_read = operation.quota_bytes;
+    let entries = tokio::task::spawn_blocking(move || {
+        let res = read_and_validate_backup_sqlite(
+            &source_path,
+            &verify_stage,
+            source_account,
+            source_resource,
+            &backup_id_for_read,
+            now_for_read,
+            quota_for_read,
+        );
+        crate::sqlite_staging::remove_sqlite_staging(&verify_stage);
+        res
+    })
+    .await
+    .map_err(|_| internal())??;
+
+    // 2. Reserve target namespace resource + catalog row in control.sqlite.
+    let storage = api.storage.clone();
+    let instance_id = operation.instance_id;
+    let backup_id = operation.backup_id.clone();
+    let new_name = operation.new_name.clone();
+    let idempotency_key = operation.idempotency_key.clone();
+    let request_id = operation.request_id;
+    let now_ms = operation.now_ms;
+    let quota_bytes = operation.quota_bytes;
+    let max_resources = operation.max_resources_per_instance;
+    let reserved = tokio::task::spawn_blocking(move || {
+        reserve_restore_namespace(
+            &storage,
+            instance_id,
+            &backup_id,
+            &new_name,
+            &idempotency_key,
+            request_id,
+            now_ms,
+            quota_bytes,
+            max_resources,
+        )
+    })
+    .await
+    .map_err(|_| internal())??;
+
+    let (resource, fingerprint) = match reserved {
+        ReservedRestore::Replay(bytes) => return Ok(CreateResourceOutcome::Replay(bytes)),
+        ReservedRestore::Pending {
+            resource,
+            fingerprint,
+        } => (resource, fingerprint),
+    };
+
+    // 3. Import live entries in bounded batches into the target workerd KV DO.
+    let target_namespace = kv_admin_namespace_name(resource.instance_id, resource.id);
+    let mut batch = Vec::new();
+    let mut batch_bytes = 0_usize;
+    for entry in entries {
+        let entry_bytes = entry.key.len().saturating_add(entry.value_base64.len());
+        if !batch.is_empty()
+            && (batch.len() >= IMPORT_BATCH_ENTRIES
+                || batch_bytes.saturating_add(entry_bytes) > IMPORT_BATCH_BYTES)
+        {
+            api.transport()
+                .kv_import_entries(&target_namespace, &batch)
+                .await?;
+            batch.clear();
+            batch_bytes = 0;
+        }
+        batch_bytes = batch_bytes.saturating_add(entry_bytes);
+        batch.push(entry);
+    }
+    if !batch.is_empty() {
+        api.transport()
+            .kv_import_entries(&target_namespace, &batch)
+            .await?;
+    }
+
+    // 4. Mark target namespace Ready and finalize idempotency record.
+    let storage = api.storage.clone();
+    let idempotency_key = operation.idempotency_key.clone();
+    let now_ms = operation.now_ms;
+    tokio::task::spawn_blocking(move || {
+        let repository = ResourceRepository::new(storage.db());
+        if resource.state == ResourceState::Creating {
+            repository.mark_ready(resource.id, now_ms)?;
+        } else if resource.state != ResourceState::Ready {
+            return Err(PlatformError::new(
+                ErrorCode::ResourceNotReady,
+                "KV restore cannot resume from this resource state",
+            ));
+        }
+        let result = CreateResourceResult {
+            resource_id: resource.id,
+            state: ResourceState::Ready,
+        };
+        let response = serde_json::to_vec(&result).map_err(|_| internal())?;
+        repository.complete_create(
+            resource.instance_id,
+            &idempotency_key,
+            &fingerprint,
+            resource.id,
+            &response,
+        )?;
+        Ok(CreateResourceOutcome::Applied(result))
+    })
+    .await
+    .map_err(|_| internal())?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserve_restore_namespace(
+    storage: &PlatformStorage,
+    instance_id: InstanceId,
+    backup_id: &str,
+    new_name: &str,
+    idempotency_key: &str,
+    request_id: RequestId,
+    now_ms: i64,
+    quota_bytes: u64,
+    max_resources_per_instance: u32,
+) -> Result<ReservedRestore, PlatformError> {
     let mut canonical = b"open-compute/kv-restore/v1\0".to_vec();
-    canonical.extend_from_slice(operation.instance_id.as_uuid().as_bytes());
-    canonical.extend_from_slice(operation.backup_id.as_bytes());
+    canonical.extend_from_slice(instance_id.as_uuid().as_bytes());
+    canonical.extend_from_slice(backup_id.as_bytes());
     canonical.push(0);
-    canonical.extend_from_slice(operation.new_name.as_bytes());
-    canonical.extend_from_slice(&operation.quota_bytes.to_be_bytes());
+    canonical.extend_from_slice(new_name.as_bytes());
+    canonical.extend_from_slice(&quota_bytes.to_be_bytes());
     let fingerprint = storage.crypto().fingerprint_request(&canonical);
     let repository = ResourceRepository::new(storage.db());
     let reservation = repository.reserve_create(
         &ReserveResourceCreate {
-            instance_id: operation.instance_id,
+            instance_id,
             kind: BindingKind::KvNamespace,
-            name: &operation.new_name,
-            idempotency_key: &operation.idempotency_key,
+            name: new_name,
+            idempotency_key,
             fingerprint_key_id: storage.crypto().fingerprint_key_id(),
             request_fingerprint: &fingerprint,
             resource_id: ResourceId::generate(),
             driver_schema_version: open_compute_storage::kv::KV_SCHEMA_VERSION,
-            request_id: operation.request_id,
-            now_ms: operation_now,
-            expires_at_ms: operation_now.saturating_add(24 * 60 * 60 * 1000),
+            request_id,
+            now_ms,
+            expires_at_ms: now_ms.saturating_add(24 * 60 * 60 * 1000),
         },
-        operation.max_resources_per_instance,
+        max_resources_per_instance,
     )?;
     let resource = match reservation {
         ResourceCreateReservation::Complete(response) => {
-            return Ok(CreateResourceOutcome::Replay(response));
+            return Ok(ReservedRestore::Replay(response));
         }
         ResourceCreateReservation::Reserved(resource)
         | ResourceCreateReservation::Continue(resource) => resource,
@@ -331,105 +549,81 @@ fn restore_downloaded_namespace(
             &resource,
             &storage_key,
             open_compute_storage::kv::KV_SCHEMA_VERSION,
-            operation.quota_bytes,
-            &operation.backup_id,
+            quota_bytes,
+            backup_id,
         )?
     } else {
         catalog.get(resource.instance_id, resource.id)?
     };
-    if record.restore_backup_id.as_deref() != Some(operation.backup_id.as_str()) {
+    if record.restore_backup_id.as_deref() != Some(backup_id) {
         return Err(PlatformError::new(
             ErrorCode::ResourceInvariantViolation,
             "KV restore intent does not match durable authority",
         ));
     }
-    let paths = KvPaths::open(storage.data_dir().root())?;
-    let live = paths.resolve_storage_key(&storage_key, resource.instance_id, resource.id)?;
-    if live.exists() {
-        let engine = KvEngine::from_record(
-            live,
-            &record,
-            Arc::new(open_compute_storage::kv::KvConnectionPool::new(2)),
-        )?;
-        if engine.restore_backup_id()?.as_deref() != Some(operation.backup_id.as_str()) {
-            return Err(PlatformError::new(
-                ErrorCode::ResourceInvariantViolation,
-                "KV restore database does not match durable intent",
-            ));
-        }
-    } else {
-        let candidates = paths.namespace_staging_candidates(resource.id)?;
-        if candidates.len() > 1 {
-            return Err(PlatformError::new(
-                ErrorCode::ResourceInvariantViolation,
-                "KV restore has multiple physical candidates",
-            ));
-        }
-        let staging = if let Some(staging) = candidates.first() {
-            let valid = KvEngine::from_record(
-                staging.join("data.sqlite"),
-                &record,
-                Arc::new(open_compute_storage::kv::KvConnectionPool::new(2)),
-            )
-            .and_then(|engine| engine.restore_backup_id())
-            .is_ok_and(|marker| marker.as_deref() == Some(operation.backup_id.as_str()));
-            if valid {
-                staging.clone()
-            } else {
-                paths.remove_namespace_staging(staging)?;
-                create_restored_staging(source, operation, &resource, &paths)?
-            }
-        } else {
-            create_restored_staging(source, operation, &resource, &paths)?
-        };
-        paths.publish_staging(&staging, resource.instance_id, resource.id)?;
-    }
-    if resource.state == ResourceState::Creating {
-        repository.mark_ready(resource.id, operation.now_ms)?;
-    } else if resource.state != ResourceState::Ready {
-        return Err(PlatformError::new(
-            ErrorCode::ResourceNotReady,
-            "KV restore cannot resume from this resource state",
-        ));
-    }
-    let result = CreateResourceResult {
-        resource_id: resource.id,
-        state: ResourceState::Ready,
-    };
-    let response = serde_json::to_vec(&result).map_err(|_| internal())?;
-    repository.complete_create(
-        resource.instance_id,
-        &operation.idempotency_key,
-        &fingerprint,
-        resource.id,
-        &response,
-    )?;
-    Ok(CreateResourceOutcome::Applied(result))
+    Ok(ReservedRestore::Pending {
+        resource,
+        fingerprint,
+    })
 }
 
-fn create_restored_staging(
-    source: &std::path::Path,
-    operation: &RestoreOperation,
-    resource: &open_compute_storage::resources::ResourceRecord,
-    paths: &KvPaths,
-) -> Result<std::path::PathBuf, PlatformError> {
-    let staging = paths.create_namespace_staging(resource.id)?;
-    let result = KvEngine::restore(
+fn read_and_validate_backup_sqlite(
+    source: &Path,
+    verify_stage: &Path,
+    expected_instance: InstanceId,
+    expected_resource: ResourceId,
+    backup_id: &str,
+    now_ms: i64,
+    quota_bytes: u64,
+) -> Result<Vec<KvAdminSnapshotEntry>, PlatformError> {
+    crate::sqlite_staging::remove_sqlite_staging(verify_stage);
+    let engine = KvEngine::restore(
         source,
-        &staging.join("data.sqlite"),
-        operation.source_account,
-        operation.source_resource,
-        resource.instance_id,
-        resource.id,
-        &operation.backup_id,
-        operation.now_ms,
-        operation.quota_bytes,
-    );
-    if let Err(error) = result {
-        let _ = paths.remove_namespace_staging(&staging);
-        return Err(error);
+        verify_stage,
+        expected_instance,
+        expected_resource,
+        expected_instance,
+        ResourceId::generate(),
+        backup_id,
+        now_ms.max(0),
+        quota_bytes,
+    )?;
+    let mut out = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let page = engine.list("", after.as_deref(), 1000, now_ms.max(0))?;
+        for row in &page.rows {
+            let key = String::from_utf8(row.key.clone()).map_err(|_| corrupt_backup())?;
+            if let Some(entry) = engine.get(&key, now_ms.max(0))? {
+                let metadata_json = entry
+                    .metadata_json
+                    .map(String::from_utf8)
+                    .transpose()
+                    .map_err(|_| corrupt_backup())?;
+                out.push(KvAdminSnapshotEntry {
+                    key,
+                    value_base64: base64::engine::general_purpose::STANDARD.encode(&entry.value),
+                    expiration_ms: entry.expires_at_ms,
+                    metadata_json,
+                });
+            }
+        }
+        if page.complete {
+            break;
+        }
+        after = page.rows.last().map(|row| row.key.clone());
+        if after.is_none() {
+            break;
+        }
     }
-    Ok(staging)
+    Ok(out)
+}
+
+fn corrupt_backup() -> PlatformError {
+    PlatformError::new(
+        ErrorCode::KvCorrupt,
+        "KV backup SQLite snapshot failed integrity validation",
+    )
 }
 
 async fn fail_backup(
@@ -476,7 +670,7 @@ fn kv_error_code(value: &str) -> ErrorCode {
     .unwrap_or(ErrorCode::Internal)
 }
 
-pub(super) fn hash_file(path: &std::path::Path) -> Result<([u8; 32], u64), PlatformError> {
+pub(super) fn hash_file(path: &Path) -> Result<([u8; 32], u64), PlatformError> {
     let mut file = std::fs::File::open(path).map_err(|_| internal())?;
     let mut hasher = sha2::Sha256::new();
     let mut total = 0_u64;

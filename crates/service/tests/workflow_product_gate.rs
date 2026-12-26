@@ -22,8 +22,6 @@ fn start_backend(
     limits: &open_compute_core::WorkflowsConfig,
     metrics: &std::sync::Arc<open_compute_service::metrics::MetricsRegistry>,
 ) -> tokio::task::JoinHandle<Result<(), open_compute_core::PlatformError>> {
-    use std::sync::Arc;
-
     let listener = harness.binding_listener.take().unwrap();
     let mut shutdown = harness.shutdown.subscribe();
     tokio::spawn(
@@ -31,12 +29,6 @@ fn start_backend(
             listener,
             harness.storage.clone(),
             open_compute_workers::ResourcePins::new(),
-            Arc::new(
-                open_compute_service::kv_backend::SqliteKvBindingExecutor::new(
-                    harness.storage.clone(),
-                    Arc::new(open_compute_core::SystemClock),
-                ),
-            ),
             Some(metrics.clone()),
             None,
             None,

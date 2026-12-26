@@ -4,6 +4,7 @@ import {
   waitUntil,
   WorkerEntrypoint,
 } from "cloudflare:workers";
+import { registerVersionAssets } from "../assets/host.js";
 import { routeDefaultHttp } from "../assets/router.js";
 import type { BindingEnv, ServiceBindingProps } from "../bindings/protocol.js";
 import { tenantEnv } from "../loader/bindings.js";
@@ -978,13 +979,23 @@ export class DynamicServiceDispatcher extends WorkerEntrypoint<
         routeDefaultHttp(snapshot, request) === "asset"
       ) {
         try {
+          const assetVersionId = target.loaderKey.split("/")[2]!;
+          if (snapshot.assets) {
+            registerVersionAssets(
+              assetVersionId,
+              target.workerCodeSha256,
+              snapshot.assets,
+            );
+          }
           return await serviceDeadline(
             () =>
               this.ctx.exports
                 .AssetTransport({
                   props: Object.freeze({
-                    versionId: target.loaderKey.split("/")[2]!,
+                    versionId: assetVersionId,
                     descriptorSha256: target.workerCodeSha256,
+                    loaderKey: target.loaderKey,
+                    routeGeneration: target.routeGeneration,
                   }),
                 })
                 .fetch(request),

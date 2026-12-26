@@ -24,9 +24,7 @@ use open_compute_runtime::{
 use open_compute_service::runtime_bridge::{
     DispatchTarget, LoaderOutcome, WorkerdTransport, serve_runtime_source,
 };
-use open_compute_service::{
-    D1BindingService, R2BindingService, SqliteKvBindingExecutor, serve_binding_backend,
-};
+use open_compute_service::{D1BindingService, R2BindingService, serve_binding_backend};
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::d1::D1_DATABASE_SCHEMA_VERSION;
 use open_compute_storage::r2::R2_SCHEMA_VERSION;
@@ -113,18 +111,12 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
     let d1_service_for_backend = d1_service.clone();
     let binding_task = tokio::spawn({
         let backend_storage = storage.clone();
-        let executor_storage = storage.clone();
-
         let pins = pins.clone();
         async move {
             serve_binding_backend(
                 binding_listener,
                 backend_storage,
                 pins,
-                Arc::new(SqliteKvBindingExecutor::new(
-                    executor_storage,
-                    Arc::new(SystemClock),
-                )),
                 None,
                 Some(r2_service),
                 Some(d1_service_for_backend),
@@ -164,9 +156,18 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
     let cache_dir =
         open_compute_service::workerd_cache::prepare_workerd_cache_dir(storage.data_dir().root())
             .unwrap();
+    let kv_dirs =
+        open_compute_service::workerd_kv::prepare_workerd_kv_dirs(storage.data_dir().root())
+            .unwrap();
+    let assets_dir =
+        open_compute_service::workerd_assets::prepare_workerd_assets_dir(storage.data_dir().root())
+            .unwrap();
     let directory_services = vec![
         DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
         DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+        DirectoryServicePath::kv_do_storage(&kv_dirs.do_storage).unwrap(),
+        DirectoryServicePath::kv_blobs(&kv_dirs.blobs).unwrap(),
+        DirectoryServicePath::assets_disk(&assets_dir).unwrap(),
     ];
     #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(

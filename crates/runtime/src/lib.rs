@@ -17,6 +17,7 @@ pub mod process;
 pub mod supervisor;
 mod verify;
 #[rustfmt::skip]
+#[allow(clippy::unwrap_used)]
 mod workerd_capnp;
 
 mod digest;
@@ -49,9 +50,10 @@ pub use process::{clear_signal_log, set_reap_probe_fail, take_signal_log};
 #[cfg(any(test, feature = "test-support"))]
 pub use supervisor::FnCompiler;
 pub use supervisor::{
-    ActiveWorkGuard, CACHE_DIR_SERVICE_NAME, ConfigCompiler, DirectoryServicePath,
-    ExternalServiceAddress, HostExtensionBrokerRegistry, IngressEndpoint, JitterRng, LIVE_PATH,
-    OsJitter, ProcessDiagnostics, PythonPreparationOptions, PythonPreparationProcess, READY_PATH,
+    ASSETS_DISK_SERVICE_NAME, ActiveWorkGuard, CACHE_DIR_SERVICE_NAME, ConfigCompiler,
+    DirectoryServicePath, ExternalServiceAddress, HostExtensionBrokerRegistry, IngressEndpoint,
+    JitterRng, KV_BLOBS_SERVICE_NAME, KV_DO_STORAGE_SERVICE_NAME, LIVE_PATH, OsJitter,
+    ProcessDiagnostics, PythonPreparationOptions, PythonPreparationProcess, READY_PATH,
     RuntimeFailureEvidence, StaticConfigCompiler, SupervisorSnapshot, SupervisorState,
     WatchdogConfig, WorkerdSupervisor, WorkerdSupervisorOptions, probe_ready, probe_ready_endpoint,
     serve_argv,

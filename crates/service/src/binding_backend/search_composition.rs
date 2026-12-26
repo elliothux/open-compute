@@ -1,6 +1,6 @@
 //! Search-product composition entry points for the private binding backend.
 
-use super::{KvBindingExecutor, serve_binding_backend_inner};
+use super::serve_binding_backend_inner;
 use crate::d1_backend::D1BindingService;
 use crate::metrics::MetricsRegistry;
 use crate::r2_backend::R2BindingService;
@@ -12,11 +12,11 @@ use std::future::Future;
 use std::sync::Arc;
 
 /// Serve every product plane, including version-scoped Markdown Conversion.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_binding_backend_with_document_parser(
     listener: crate::http::InternalListener,
     storage: Arc<PlatformStorage>,
     pins: ResourcePins,
-    executor: Arc<dyn KvBindingExecutor>,
     metrics: Option<Arc<MetricsRegistry>>,
     r2: Option<Arc<R2BindingService>>,
     d1: Option<Arc<D1BindingService>>,
@@ -24,7 +24,6 @@ pub async fn serve_binding_backend_with_document_parser(
     queue_config: QueuesConfig,
     workflow_config: open_compute_core::WorkflowsConfig,
     scheduler: Option<Arc<SchedulerStore>>,
-    assets: Arc<crate::asset_backend::AssetBindingService>,
     services: Arc<crate::service_invocations::ServiceInvocationRegistry>,
     images: Option<Arc<crate::images_backend::ImageBindingService>>,
     document_parser: Arc<crate::document_parser_backend::DocumentParserBindingService>,
@@ -34,7 +33,6 @@ pub async fn serve_binding_backend_with_document_parser(
         listener,
         storage,
         pins,
-        executor,
         metrics,
         r2,
         d1,
@@ -42,7 +40,6 @@ pub async fn serve_binding_backend_with_document_parser(
         queue_config,
         workflow_config,
         scheduler,
-        Some(assets),
         Some(services),
         images,
         Some(document_parser),
@@ -58,11 +55,11 @@ pub async fn serve_binding_backend_with_document_parser(
 /// Serve every product plane, including Markdown Conversion and AI Search,
 /// for an isolated environment without retained platform snapshots.
 #[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_binding_backend_with_ai_search(
     listener: crate::http::InternalListener,
     storage: Arc<PlatformStorage>,
     pins: ResourcePins,
-    executor: Arc<dyn KvBindingExecutor>,
     metrics: Option<Arc<MetricsRegistry>>,
     r2: Option<Arc<R2BindingService>>,
     d1: Option<Arc<D1BindingService>>,
@@ -70,7 +67,6 @@ pub async fn serve_binding_backend_with_ai_search(
     queue_config: QueuesConfig,
     workflow_config: open_compute_core::WorkflowsConfig,
     scheduler: Option<Arc<SchedulerStore>>,
-    assets: Arc<crate::asset_backend::AssetBindingService>,
     services: Arc<crate::service_invocations::ServiceInvocationRegistry>,
     images: Option<Arc<crate::images_backend::ImageBindingService>>,
     document_parser: Arc<crate::document_parser_backend::DocumentParserBindingService>,
@@ -98,7 +94,6 @@ pub async fn serve_binding_backend_with_ai_search(
         listener,
         storage,
         pins,
-        executor,
         metrics,
         r2,
         d1,
@@ -106,7 +101,6 @@ pub async fn serve_binding_backend_with_ai_search(
         queue_config,
         workflow_config,
         scheduler,
-        assets,
         services,
         images,
         document_parser,
@@ -120,11 +114,11 @@ pub async fn serve_binding_backend_with_ai_search(
 }
 
 /// Production AI Search composition with authenticated snapshot pins.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_binding_backend_with_ai_search_and_snapshot_pins(
     listener: crate::http::InternalListener,
     storage: Arc<PlatformStorage>,
     pins: ResourcePins,
-    executor: Arc<dyn KvBindingExecutor>,
     metrics: Option<Arc<MetricsRegistry>>,
     r2: Option<Arc<R2BindingService>>,
     d1: Option<Arc<D1BindingService>>,
@@ -132,7 +126,6 @@ pub(crate) async fn serve_binding_backend_with_ai_search_and_snapshot_pins(
     queue_config: QueuesConfig,
     workflow_config: open_compute_core::WorkflowsConfig,
     scheduler: Option<Arc<SchedulerStore>>,
-    assets: Arc<crate::asset_backend::AssetBindingService>,
     services: Arc<crate::service_invocations::ServiceInvocationRegistry>,
     images: Option<Arc<crate::images_backend::ImageBindingService>>,
     document_parser: Arc<crate::document_parser_backend::DocumentParserBindingService>,
@@ -146,7 +139,6 @@ pub(crate) async fn serve_binding_backend_with_ai_search_and_snapshot_pins(
         listener,
         storage,
         pins,
-        executor,
         metrics,
         r2,
         d1,
@@ -154,7 +146,6 @@ pub(crate) async fn serve_binding_backend_with_ai_search_and_snapshot_pins(
         queue_config,
         workflow_config,
         scheduler,
-        Some(assets),
         Some(services),
         images,
         Some(document_parser),

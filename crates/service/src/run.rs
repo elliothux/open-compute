@@ -2,7 +2,6 @@
 
 use crate::D1ApiState;
 use crate::ai_search_backend::AiSearchBindingService;
-use crate::asset_backend::AssetBindingService;
 #[cfg(unix)]
 use crate::binding_backend::bind_binding_backend;
 use crate::binding_backend::serve_binding_backend_with_ai_search_and_snapshot_pins;
@@ -20,11 +19,8 @@ use crate::instance_registry::{
     DaemonArtifactsConfig, DaemonMetricsConfig, InstanceRecord, InstanceRegistry, ServiceScope,
 };
 use crate::kv_api::KvApiState;
-use crate::kv_backend::SqliteKvBindingExecutor;
 use crate::local_extensions::LocalExtensionRegistry;
-use crate::metrics::{
-    DoFacetReloadReason, KvMaintenance, MetricsRegistry, SqliteOp, StartResult, StartStage,
-};
+use crate::metrics::{DoFacetReloadReason, MetricsRegistry, SqliteOp, StartResult, StartStage};
 use crate::object_storage::connect_object_backend;
 use crate::observability::ObservabilityService;
 #[cfg(unix)]
@@ -83,8 +79,8 @@ pub(crate) use daemon_lifecycle::OfflineInstanceOwner;
 pub(crate) use daemon_lifecycle::validate_registered_tokens;
 use daemon_lifecycle::{DaemonPlan, handle_daemon_command, spawn_runtime};
 use execution::run_prepared;
+pub(crate) use maintenance::gc_worker_artifacts;
 use maintenance::run_worker_maintenance;
-pub(crate) use maintenance::{gc_worker_artifacts, run_kv_maintenance};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};

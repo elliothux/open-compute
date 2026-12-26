@@ -46,6 +46,7 @@ const shared = moduleUrl(
 const { handleDispatch, validateDurableObjectClass } = await importRuntime(
   "loader/dispatch.ts",
   {
+    "../assets/host.js": moduleUrl("export function registerVersionAssets() {}"),
     "../assets/router.js": moduleUrl(
       "export function routeDefaultHttp() { return 'worker'; }",
     ),

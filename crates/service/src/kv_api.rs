@@ -1,6 +1,6 @@
-//! Workers KV composition state shared by the v4 API and runtime bindings.
+//! Workers KV composition state shared by the v4 API and backup workflows.
 
-use crate::kv_backend::SqliteKvBindingExecutor;
+use crate::runtime_bridge::WorkerdTransport;
 use crate::snapshot_pins::SnapshotPins;
 use open_compute_artifacts::ArtifactStore;
 use open_compute_core::{
@@ -44,7 +44,7 @@ pub struct KvApiState {
     storage: Arc<PlatformStorage>,
     artifacts: ArtifactStore,
     pins: ResourcePins,
-    executor: Arc<SqliteKvBindingExecutor>,
+    transport: WorkerdTransport,
     config: KvConfig,
     max_resources_per_instance: u32,
     delete_drain_timeout: Duration,
@@ -62,13 +62,13 @@ impl std::fmt::Debug for KvApiState {
 }
 
 impl KvApiState {
-    /// Bind central authority, object-backed backup storage, pins, and product limits.
+    /// Bind central authority, object-backed backup storage, pins, runtime transport, and limits.
     #[must_use]
     pub fn new(
         storage: Arc<PlatformStorage>,
         artifacts: ArtifactStore,
         pins: ResourcePins,
-        executor: Arc<SqliteKvBindingExecutor>,
+        transport: WorkerdTransport,
         config: KvConfig,
         max_resources_per_instance: u32,
         delete_drain_timeout: Duration,
@@ -77,7 +77,7 @@ impl KvApiState {
             storage,
             artifacts,
             pins,
-            executor,
+            transport,
             config,
             max_resources_per_instance,
             delete_drain_timeout,
@@ -100,8 +100,8 @@ impl KvApiState {
         &self.pins
     }
 
-    pub(crate) fn executor(&self) -> &Arc<SqliteKvBindingExecutor> {
-        &self.executor
+    pub(crate) fn transport(&self) -> &WorkerdTransport {
+        &self.transport
     }
 
     pub(crate) const fn config(&self) -> &KvConfig {

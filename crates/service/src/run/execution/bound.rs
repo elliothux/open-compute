@@ -10,6 +10,8 @@ pub(super) struct BoundPlatform {
     pub(super) observability: Arc<ObservabilityService>,
     pub(super) cache: Arc<ArtifactCache>,
     pub(super) workerd_cache_dir: std::path::PathBuf,
+    pub(super) workerd_kv_dirs: crate::workerd_kv::WorkerdKvDirs,
+    pub(super) workerd_assets_dir: std::path::PathBuf,
     pub(super) pending_cache_purges: Vec<(InstanceId, open_compute_core::WorkerId)>,
     pub(super) images: Arc<ImageBindingService>,
     pub(super) browser: Option<Arc<crate::browser::BrowserService>>,
@@ -56,7 +58,6 @@ pub(super) struct BoundPlatform {
     pub(super) resource_pins: ResourcePins,
     pub(super) r2_backend: Arc<R2BindingService>,
     pub(super) d1_backend: Arc<D1BindingService>,
-    pub(super) binding_executor: Arc<SqliteKvBindingExecutor>,
     pub(super) binding_ai_search: Arc<AiSearchBindingService>,
     pub(super) state: HttpState,
     pub(super) instance_id: InstanceId,
@@ -83,6 +84,8 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         observability,
         cache,
         workerd_cache_dir,
+        workerd_kv_dirs,
+        workerd_assets_dir,
         pending_cache_purges,
         images,
         browser,
@@ -111,7 +114,6 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         resource_pins,
         r2_backend,
         d1_backend,
-        binding_executor,
         binding_ai_search,
         state,
         instance_id,
@@ -181,12 +183,6 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
     let binding_do_config = loaded.config.durable_objects.clone();
     let binding_queue_config = loaded.config.queues.clone();
     let binding_workflow_config = loaded.config.workflows.clone();
-    let binding_assets = Arc::new(AssetBindingService::new(
-        storage.clone(),
-        store.clone(),
-        cache.clone(),
-        version_pins.clone(),
-    ));
     let binding_service_invocations = service_invocations.clone();
     let binding_images = images.clone();
     let binding_document_parser = document_parser.clone();
@@ -202,7 +198,6 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
             binding_backend_listener,
             binding_storage,
             resource_pins,
-            binding_executor,
             Some(binding_metrics),
             Some(r2_backend),
             Some(d1_backend),
@@ -210,7 +205,6 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
             binding_queue_config,
             binding_workflow_config,
             Some(scheduler_store),
-            binding_assets,
             binding_service_invocations,
             Some(binding_images),
             binding_document_parser,
@@ -243,6 +237,9 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
     let directory_services = vec![
         DirectoryServicePath::local("do-storage", &durable_object_storage)?,
         DirectoryServicePath::cache_dir(&workerd_cache_dir)?,
+        DirectoryServicePath::kv_do_storage(&workerd_kv_dirs.do_storage)?,
+        DirectoryServicePath::kv_blobs(&workerd_kv_dirs.blobs)?,
+        DirectoryServicePath::assets_disk(&workerd_assets_dir)?,
     ];
     #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new_with_host_extension_broker(

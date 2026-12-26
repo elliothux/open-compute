@@ -24,11 +24,18 @@ function workerModules(config, worker) {
   const end = config.indexOf("  bindings = [", start);
   assert.notEqual(start, -1, `missing ${worker}`);
   assert.notEqual(end, -1, `missing ${worker} bindings`);
-  return new Set(
-    [...config.slice(start, end).matchAll(/name = "([^"]+)", esModule/g)].map(
+  const section = config.slice(start, end);
+  const embedded = new Set(
+    [...section.matchAll(/name = "([^"]+)", esModule/g)].map(
       (match) => match[1],
     ),
   );
+  const bundled = new Set(
+    [...section.matchAll(/name = "([^"]+)", bundled = "\/workerd\/[^"]+"/g)].map(
+      (match) => match[1],
+    ),
+  );
+  return { embedded, bundled };
 }
 
 async function assertEmbeddedClosure(directory, entry, configured) {
@@ -36,7 +43,7 @@ async function assertEmbeddedClosure(directory, entry, configured) {
   const visited = new Set();
   while (pending.length > 0) {
     const name = pending.pop();
-    if (visited.has(name)) continue;
+    if (visited.has(name) || configured.bundled.has(name)) continue;
     visited.add(name);
     const source = await readFile(join(directory, name), "utf8");
     for (const match of source.matchAll(
@@ -45,7 +52,11 @@ async function assertEmbeddedClosure(directory, entry, configured) {
       const dependency = posix.normalize(
         posix.join(posix.dirname(name), match[1]),
       );
-      assert.ok(configured.has(dependency), `${entry} omits ${dependency}`);
+      assert.ok(
+        configured.embedded.has(dependency) ||
+          configured.bundled.has(dependency),
+        `${entry} omits ${dependency}`,
+      );
       pending.push(dependency);
     }
   }
@@ -73,7 +84,9 @@ test("runtime assets are reproducible and stale or unexpected output fails close
     .map((name) => name.replaceAll("\\", "/"))
     .filter((name) => name.endsWith(".js"))
     .sort();
-  assert.ok(names.includes("kv/transport.js"));
+  assert.ok(names.includes("kv/host.js"));
+  assert.ok(names.includes("kv/admin.js"));
+  assert.ok(names.includes("assets/host.js"));
   assert.ok(names.includes("loader/snapshot.js"));
   assert.match(
     await readFile(join(directory, "loader/host.js"), "utf8"),

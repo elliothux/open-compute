@@ -33,7 +33,6 @@ pub(super) fn handle(
     request: Request,
 ) -> Pin<Box<dyn Future<Output = Response> + Send>> {
     Box::pin(async move {
-        let headers = request.headers();
         if request
             .uri()
             .path()
@@ -113,12 +112,6 @@ pub(super) fn handle(
                 None => StatusCode::NOT_FOUND.into_response(),
             };
         }
-        if request.uri().path() == "/internal/assets/v1/fetch" {
-            return match &state.assets {
-                Some(assets) => assets.handle(request).await,
-                None => StatusCode::NOT_FOUND.into_response(),
-            };
-        }
         if request.uri().path().starts_with("/internal/images/v1/") {
             return match &state.images {
                 Some(images) => images.handle(request).await,
@@ -183,133 +176,10 @@ pub(super) fn handle(
                 None => StatusCode::NOT_FOUND.into_response(),
             };
         }
-        if declared_too_large(headers) {
-            return backend_error(
-                ErrorCode::BindingLimitExceeded,
-                StatusCode::PAYLOAD_TOO_LARGE,
-            );
+        if let Some(metrics) = &state.metrics {
+            metrics.inc_binding_protocol_error();
         }
-        let Some((binding_id, operation)) = parse_path(request.uri().path()) else {
-            if let Some(metrics) = &state.metrics {
-                metrics.inc_binding_protocol_error();
-            }
-            return backend_error(ErrorCode::BindingProtocolError, StatusCode::NOT_FOUND);
-        };
-        let started = Instant::now();
-        let ingress_bytes = request
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
-        let observe = |response: Response| {
-            if let Some(metrics) = &state.metrics {
-                let egress_bytes = response
-                    .headers()
-                    .get(header::CONTENT_LENGTH)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(0);
-                if response
-                    .headers()
-                    .get(ERROR_HEADER)
-                    .is_some_and(|value| value == ErrorCode::BindingProtocolError.as_str())
-                {
-                    metrics.inc_binding_protocol_error();
-                }
-                metrics.observe_binding_backend(
-                    operation.metric(),
-                    response.status().is_success(),
-                    ingress_bytes,
-                    egress_bytes,
-                );
-                metrics.observe_kv_operation(
-                    operation.kv_metric(),
-                    response.status().is_success(),
-                    ingress_bytes,
-                    egress_bytes,
-                    started.elapsed(),
-                );
-                if response
-                    .headers()
-                    .get(ERROR_HEADER)
-                    .is_some_and(|value| value == ErrorCode::KvCorrupt.as_str())
-                {
-                    metrics.inc_kv_corruption(2);
-                }
-            }
-            response
-        };
-        let version_id = match parse_header::<VersionId>(headers, VERSION_HEADER) {
-            Ok(value) => value,
-            Err(error) => return observe(platform_error(&error)),
-        };
-        if !valid_request_id(headers) {
-            return observe(backend_error(
-                ErrorCode::BindingProtocolError,
-                StatusCode::BAD_REQUEST,
-            ));
-        }
-        let request_id = header_text(headers, REQUEST_HEADER)
-            .unwrap_or("")
-            .to_owned();
-        let descriptor_sha256 = match parse_digest(headers) {
-            Ok(value) => value,
-            Err(error) => return observe(platform_error(&error)),
-        };
-        if !content_type_is(headers, FRAME_CONTENT_TYPE) {
-            return observe(backend_error(
-                ErrorCode::BindingProtocolError,
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            ));
-        }
-        let storage = state.storage.clone();
-        let binding = match tokio::time::timeout(
-            BACKEND_TIMEOUT,
-            tokio::task::spawn_blocking(move || {
-                BindingRepository::new(storage.db()).authorize(
-                    binding_id,
-                    version_id,
-                    &descriptor_sha256,
-                )
-            }),
-        )
-        .await
-        {
-            Ok(Ok(Ok(binding))) => binding,
-            Ok(Ok(Err(error))) => return observe(platform_error(&error)),
-            Ok(Err(_)) => {
-                return observe(backend_error(
-                    ErrorCode::BindingProtocolError,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                ));
-            }
-            Err(_) => {
-                return observe(backend_error(
-                    ErrorCode::ResourceUnavailable,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                ));
-            }
-        };
-        if binding.binding.kind != BindingKind::KvNamespace
-            || binding.binding.capability_version != 1
-        {
-            return observe(backend_error(
-                ErrorCode::BindingCapabilityUnsupported,
-                StatusCode::UNPROCESSABLE_ENTITY,
-            ));
-        }
-        if !permission_allows(&binding, operation) {
-            return observe(backend_error(
-                ErrorCode::BindingPermissionDenied,
-                StatusCode::FORBIDDEN,
-            ));
-        }
-        let pin = match state.pins.try_pin(binding.resource.id) {
-            Ok(pin) => pin,
-            Err(error) => return observe(platform_error(&error)),
-        };
-        observe(dispatch(state.clone(), binding, operation, request_id, request, pin).await)
+        backend_error(ErrorCode::BindingProtocolError, StatusCode::NOT_FOUND)
     })
 }
 

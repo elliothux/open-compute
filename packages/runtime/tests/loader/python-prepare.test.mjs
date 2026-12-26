@@ -28,6 +28,9 @@ const { preparePython } = await importRuntime("loader/python-prepare.ts", {
   ),
   "./bindings.js": moduleUrl(
     await compileRuntime("loader/bindings.ts", {
+      "../assets/host.js": moduleUrl(
+        "export function registerVersionAssets() {}",
+      ),
       "../bindings/native-construction.js": await leaf(
         "bindings/native-construction.ts",
       ),

@@ -41,6 +41,16 @@ pub use cache::{
 };
 mod custom_events;
 mod dispatch;
+pub(crate) use dispatch::pin_response;
+mod kv;
+#[cfg(all(test, unix))]
+pub(crate) mod kv_test_mock;
+pub use kv::{
+    KvAdminBulkGetEntry, KvAdminBulkMutationResponse, KvAdminBulkPutItem,
+    KvAdminDeleteNamespaceResponse, KvAdminExportResponse, KvAdminImportResponse, KvAdminListKey,
+    KvAdminListKeysRequest, KvAdminListKeysResponse, KvAdminPutValueRequest, KvAdminSnapshotEntry,
+    KvAdminValueResponse, kv_admin_namespace_name,
+};
 pub(crate) mod python_preparation;
 mod websocket;
 #[path = "runtime_bridge/worker_loaders.rs"]

@@ -1,9 +1,5 @@
 import { RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
-import type {
-  AssetBindingProps,
-  BindingEnv,
-  ResourceBindingProps,
-} from "../bindings/protocol.js";
+import type { BindingEnv, ResourceBindingProps } from "../bindings/protocol.js";
 import { makeD1TransportBase } from "../d1/transport.js";
 import {
   encodeObjectIdentity,
@@ -26,9 +22,10 @@ import {
   type SocketAuthorityWire,
 } from "../sockets/tunnel.js";
 import type { LoaderEnv, RuntimeObservabilityIdentity } from "./protocol.js";
-import { bindingError, INTERNAL_HEADERS, isRecord } from "./shared.js";
+import { bindingError, INTERNAL_HEADERS } from "./shared.js";
 
 export { ArtifactsTransport } from "../artifacts/transport.js";
+export { AssetTransport } from "../assets/host.js";
 export { QueueTransport } from "../queues/transport.js";
 
 /** Direct main-module entrypoint used by Worker Loader tail service stubs. */
@@ -92,95 +89,6 @@ export class R2Transport extends R2TransportBase {}
 const D1TransportBase = makeD1TransportBase(bindingError);
 
 export class D1Transport extends D1TransportBase {}
-
-export class AssetTransport extends WorkerEntrypoint<
-  BindingEnv,
-  AssetBindingProps
-> {
-  #props() {
-    const props = this.ctx.props;
-    if (
-      !props ||
-      typeof props.versionId !== "string" ||
-      typeof props.descriptorSha256 !== "string" ||
-      !/^[0-9a-f]{64}$/.test(props.descriptorSha256)
-    ) {
-      throw bindingError("VERSION_INVARIANT_VIOLATION");
-    }
-    return props;
-  }
-
-  async fetchAsset(input: unknown): Promise<Response> {
-    if (
-      !isRecord(input) ||
-      typeof input.url !== "string" ||
-      typeof input.method !== "string" ||
-      !Array.isArray(input.headers) ||
-      input.headers.length > 256
-    ) {
-      throw bindingError("BINDING_PROTOCOL_ERROR");
-    }
-    const headers = new Headers();
-    for (const pair of input.headers) {
-      if (
-        !Array.isArray(pair) ||
-        pair.length !== 2 ||
-        typeof pair[0] !== "string" ||
-        typeof pair[1] !== "string"
-      ) {
-        throw bindingError("BINDING_PROTOCOL_ERROR");
-      }
-      headers.append(pair[0], pair[1]);
-    }
-    return this.#fetch(
-      new Request(input.url, { method: input.method, headers }),
-    );
-  }
-
-  fetch(request: Request): Promise<Response> {
-    return this.#fetch(request);
-  }
-
-  async #fetch(request: Request): Promise<Response> {
-    const props = this.#props();
-    const headers = new Headers(request.headers);
-    for (const name of INTERNAL_HEADERS) headers.delete(name);
-
-    headers.set("x-open-compute-version-id", props.versionId);
-    headers.set("x-open-compute-descriptor-sha256", props.descriptorSha256);
-    headers.set("x-open-compute-request-id", crypto.randomUUID());
-    headers.set("x-open-compute-asset-method", request.method);
-    headers.set("x-open-compute-asset-url", request.url);
-    const response = await this.env.BINDING_BACKEND.fetch(
-      "http://binding-backend/internal/assets/v1/fetch",
-      { method: "POST", headers, redirect: "manual" },
-    );
-    if (!response.ok && response.headers.has("x-open-compute-error-code")) {
-      throw bindingError(
-        response.headers.get("x-open-compute-error-code") ||
-          "ASSET_STORAGE_UNAVAILABLE",
-      );
-    }
-    const responseHeaders = new Headers(response.headers);
-    const representationLength =
-      responseHeaders.get("x-open-compute-asset-representation-length") ??
-      responseHeaders.get("content-length");
-    if (representationLength) {
-      responseHeaders.set(
-        "x-open-compute-asset-representation-length",
-        representationLength,
-      );
-    }
-    const forwarded = new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: responseHeaders,
-    });
-    if (representationLength)
-      forwarded.headers.set("content-length", representationLength);
-    return forwarded;
-  }
-}
 
 function doTransportProps(
   props: ResourceBindingProps | undefined,

@@ -60,8 +60,6 @@ pub(super) async fn run() {
     });
     let binding_task = tokio::spawn({
         let backend_storage = storage.clone();
-        let executor_storage = storage.clone();
-
         let pins = resource_pins.clone();
         let scheduler = scheduler_store.clone();
         async move {
@@ -69,10 +67,6 @@ pub(super) async fn run() {
                 binding_listener,
                 backend_storage,
                 pins,
-                Arc::new(SqliteKvBindingExecutor::new(
-                    executor_storage,
-                    Arc::new(SystemClock),
-                )),
                 None,
                 None,
                 None,

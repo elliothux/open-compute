@@ -666,6 +666,19 @@ pub(super) fn check_product_databases(
     }
     let rows = query_ready_product_resources(control_snapshot);
     for (kind, resource_id) in rows {
+        if kind == "kv_namespace"
+            && check_workerd_kv_namespace_if_present(
+                root,
+                instance,
+                resource_id,
+                busy_timeout_ms,
+                budget,
+                databases,
+                findings,
+            )
+        {
+            continue;
+        }
         let (product_dir, db_kind, refinery_kind) = match kind.as_str() {
             "kv_namespace" => ("kv", PreflightDatabaseKind::Kv, DatabaseKind::Kv),
             "d1_database" => ("d1", PreflightDatabaseKind::D1, DatabaseKind::D1),
@@ -790,6 +803,119 @@ pub(super) fn check_product_databases(
             }
         }
     }
+}
+
+/// Validate a Hybrid `workerd` KV DO database when present (or lazy-empty under `kv/workerd-do`).
+/// Returns `true` if handled as Hybrid KV, or `false` to fall back to legacy KV SQLite preflight.
+fn check_workerd_kv_namespace_if_present(
+    root: &Path,
+    instance: InstanceId,
+    resource_id: ResourceId,
+    busy_timeout_ms: u64,
+    budget: &mut PreflightBudget,
+    databases: &mut Vec<PreflightDatabaseSummary>,
+    findings: &mut Vec<PreflightFinding>,
+) -> bool {
+    let namespace_name = crate::kv::workerd_kv_namespace_name(instance, resource_id);
+    let actor_hex = crate::kv::workerd_actor_id_hex(crate::kv::KV_DO_UNIQUE_KEY, &namespace_name);
+    let do_root = crate::kv::workerd_kv_do_storage_root(root);
+    let do_db_path = crate::kv::workerd_kv_actor_sqlite_path(&do_root, &actor_hex);
+    let legacy_db_path = root
+        .join("kv")
+        .join(instance.to_string())
+        .join(resource_id.to_string())
+        .join("data.sqlite");
+
+    if std::fs::symlink_metadata(&do_db_path).is_err() {
+        if std::fs::symlink_metadata(&legacy_db_path).is_ok() {
+            return false;
+        }
+        if do_root.is_dir() {
+            databases.push(PreflightDatabaseSummary {
+                kind: PreflightDatabaseKind::Kv,
+                logical_id: resource_id.to_string(),
+                current_version: Some(1),
+                target_version: Some(1),
+                status: "ok".to_owned(),
+            });
+            return true;
+        }
+        return false;
+    }
+
+    if crate::fs::validate_contained(root, &do_db_path).is_err() {
+        let mut finding = PreflightFinding::new(
+            PreflightFindingCategory::MissingDatabase,
+            PreflightDatabaseKind::Kv,
+            "product_verify",
+            "cataloged workerd KV Durable Object path escaped the data root",
+            "verify data directory layout before retrying upgrade",
+        );
+        finding.logical_id = Some(resource_id.to_string());
+        finding.affected_resources = 1;
+        findings.push(finding);
+        return true;
+    }
+
+    let snapshot = match snapshot_sqlite_in_memory(
+        &do_db_path,
+        busy_timeout_ms,
+        PreflightDatabaseKind::Kv,
+        Some(&resource_id.to_string()),
+        budget,
+    ) {
+        Ok(conn) => conn,
+        Err(err) => {
+            let (status, mut finding) = snapshot_error_to_finding(
+                err,
+                PreflightDatabaseKind::Kv,
+                Some(&resource_id.to_string()),
+            );
+            finding.affected_resources = 1;
+            databases.push(PreflightDatabaseSummary {
+                kind: PreflightDatabaseKind::Kv,
+                logical_id: resource_id.to_string(),
+                current_version: None,
+                target_version: Some(1),
+                status,
+            });
+            findings.push(finding);
+            return true;
+        }
+    };
+
+    let blobs_root = crate::kv::workerd_kv_blobs_root(root);
+    if crate::kv::verify_workerd_kv_do_preflight_snapshot(&snapshot, &blobs_root, &actor_hex)
+        .is_err()
+    {
+        let mut finding = PreflightFinding::new(
+            PreflightFindingCategory::Corruption,
+            PreflightDatabaseKind::Kv,
+            "workerd_kv_verify",
+            "workerd KV Durable Object schema or referenced external blob is missing or corrupt",
+            "retain the original installation and restore from a verified backup",
+        );
+        finding.logical_id = Some(resource_id.to_string());
+        finding.affected_resources = 1;
+        databases.push(PreflightDatabaseSummary {
+            kind: PreflightDatabaseKind::Kv,
+            logical_id: resource_id.to_string(),
+            current_version: None,
+            target_version: Some(1),
+            status: "corrupt".to_owned(),
+        });
+        findings.push(finding);
+        return true;
+    }
+
+    databases.push(PreflightDatabaseSummary {
+        kind: PreflightDatabaseKind::Kv,
+        logical_id: resource_id.to_string(),
+        current_version: Some(1),
+        target_version: Some(1),
+        status: "ok".to_owned(),
+    });
+    true
 }
 
 fn check_d1_compound_select_for_preflight(

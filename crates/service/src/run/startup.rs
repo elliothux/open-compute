@@ -34,6 +34,8 @@ pub(super) struct PreparedPlatform {
     pub(super) base: ObjectPlatform,
     pub(super) cache: Arc<ArtifactCache>,
     pub(super) workerd_cache_dir: std::path::PathBuf,
+    pub(super) workerd_kv_dirs: crate::workerd_kv::WorkerdKvDirs,
+    pub(super) workerd_assets_dir: std::path::PathBuf,
     pub(super) images: Arc<ImageBindingService>,
     pub(super) document_parser: Arc<DocumentParserBindingService>,
     #[cfg(unix)]
@@ -506,12 +508,50 @@ async fn open_cache(base: ObjectPlatform) -> Result<PreparedCache, PlatformError
                 .metrics
                 .inc_start(StartResult::Failure, StartStage::Cache);
         })?;
+    let storage_for_kv = base.base.base.storage.clone();
+    let (workerd_kv_dirs, _kv_migration_summary) = tokio::task::spawn_blocking(move || {
+        crate::workerd_kv::prepare_and_migrate_workerd_kv(&storage_for_kv)
+    })
+    .await
+    .map_err(|_| {
+        PlatformError::new(
+            ErrorCode::KvUnavailable,
+            "KV workerd storage migration task failed",
+        )
+    })
+    .and_then(|res| res)
+    .inspect_err(|_| {
+        base.base
+            .base
+            .metrics
+            .inc_start(StartResult::Failure, StartStage::Cache);
+    })?;
     let cache = ArtifactCache::open(
         base.base.base.storage.data_dir().artifact_cache_dir(),
         base.base.base.loaded.config.cache.clone(),
         StartupId::generate(),
     )
     .map(Arc::new)
+    .inspect_err(|_| {
+        base.base
+            .base
+            .metrics
+            .inc_start(StartResult::Failure, StartStage::Cache);
+    })?;
+    let workerd_assets_dir = crate::workerd_assets::prepare_workerd_assets_dir(data_root)
+        .inspect_err(|_| {
+            base.base
+                .base
+                .metrics
+                .inc_start(StartResult::Failure, StartStage::Cache);
+        })?;
+    crate::workerd_assets::materialize_instance_assets(
+        data_root,
+        &base.base.base.storage,
+        &base.store,
+        Some(&cache),
+    )
+    .await
     .inspect_err(|_| {
         base.base
             .base
@@ -555,6 +595,8 @@ async fn open_cache(base: ObjectPlatform) -> Result<PreparedCache, PlatformError
         base,
         cache,
         workerd_cache_dir,
+        workerd_kv_dirs,
+        workerd_assets_dir,
         images,
         document_parser,
     })
@@ -564,6 +606,8 @@ struct PreparedCache {
     base: ObjectPlatform,
     cache: Arc<ArtifactCache>,
     workerd_cache_dir: std::path::PathBuf,
+    workerd_kv_dirs: crate::workerd_kv::WorkerdKvDirs,
+    workerd_assets_dir: std::path::PathBuf,
     images: Arc<ImageBindingService>,
     document_parser: Arc<DocumentParserBindingService>,
 }
@@ -676,6 +720,8 @@ async fn bind_private_runtime(base: PreparedCache) -> Result<PreparedPlatform, P
         base: base.base,
         cache: base.cache,
         workerd_cache_dir: base.workerd_cache_dir,
+        workerd_kv_dirs: base.workerd_kv_dirs,
+        workerd_assets_dir: base.workerd_assets_dir,
         images: base.images,
         document_parser: base.document_parser,
         runtime_source_listener,

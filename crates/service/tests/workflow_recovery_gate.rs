@@ -24,8 +24,8 @@ use open_compute_service::runtime_bridge::{
     DispatchTarget, WorkflowDispatchResult, WorkflowOutcome, WorkflowRunRequest,
 };
 use open_compute_service::scheduler::SchedulerService;
+use open_compute_service::serve_binding_backend;
 use open_compute_service::workflow_http::WorkflowApiState;
-use open_compute_service::{SqliteKvBindingExecutor, serve_binding_backend};
 use open_compute_storage::scheduler::SchedulerStore;
 use open_compute_storage::scheduler::{WorkflowCompletion, WorkflowState};
 use open_compute_storage::worker_repository::VersionState;
@@ -98,9 +98,8 @@ fn start_backend(
         async move {
             serve_binding_backend(
                 listener,
-                storage.clone(),
+                storage,
                 ResourcePins::new(),
-                Arc::new(SqliteKvBindingExecutor::new(storage, Arc::new(SystemClock))),
                 None,
                 None,
                 None,

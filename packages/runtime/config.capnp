@@ -43,10 +43,14 @@ const config :Workerd.Config = (
   services = [
     (name = "ingress", worker = .ingressWorker),
     (name = "loader-host", worker = .loaderHostWorker),
+    (name = "builtin-kv", worker = .builtinKvWorker),
     (name = "browser-actions", worker = .browserActionsWorker),
     (name = "do-router", worker = .doHostWorker),
     (name = "do-storage", disk = (writable = true, allowDotfiles = true)),
+    (name = "kv-do-storage", disk = (writable = true)),
+    (name = "kv-blobs", disk = (writable = true)),
     (name = "cache-dir", cache = ()),
+    (name = "assets-disk", disk = (writable = false)),
     # The address is deliberately omitted from the compiled config. ocd
     # injects a private Unix listener with --external-addr.
     (name = "runtime-source", external = (http = ())),
@@ -72,8 +76,11 @@ const prepareConfig :Workerd.Config = (
   services = [
     (name = "ingress", worker = .ingressWorker),
     (name = "loader-host", worker = .loaderHostWorker),
+    (name = "builtin-kv", worker = .noKvWorker),
     (name = "browser-actions", worker = .browserActionsWorker),
     (name = "cache-dir", worker = .noCacheWorker),
+    (name = "kv-blobs", worker = .noCacheWorker),
+    (name = "assets-disk", worker = .noCacheWorker),
     (name = "do-router", external = (http = (
       capnpConnectHost = .doRouterRpcHost,
     ))),
@@ -95,6 +102,35 @@ const noCacheWorker :Workerd.Worker = (
   compatibilityDate = .systemCompatibilityDate,
   modules = [
     (name = "no-cache.js", esModule = "export default { fetch() { return new Response(null, { status: 503 }); } };"),
+  ],
+);
+
+const noKvWorker :Workerd.Worker = (
+  compatibilityDate = .systemCompatibilityDate,
+  compatibilityFlags = ["experimental", "rpc"],
+  modules = [
+    (name = "no-kv.js", esModule = "export class KVNamespace { fetch() { return new Response(null, { status: 503 }); } } export default { fetch() { return new Response(null, { status: 503 }); } };"),
+  ],
+  durableObjectNamespaces = [(
+    className = "KVNamespace",
+    uniqueKey = "open-compute-kv-prepare-v1",
+  )],
+  durableObjectStorage = (inMemory = void),
+);
+
+const builtinKvWorker :Workerd.Worker = (
+  compatibilityDate = .systemCompatibilityDate,
+  compatibilityFlags = ["experimental", "rpc"],
+  modules = [(name = "kv.js", bundled = "/workerd/kv.js")],
+  durableObjectNamespaces = [(
+    className = "KVNamespace",
+    uniqueKey = "open-compute-kv-v1",
+    enableSql = true,
+  )],
+  durableObjectStorage = (localDisk = "kv-do-storage"),
+  bindings = [
+    (name = "SHARD", durableObjectNamespace = "KVNamespace"),
+    (name = "BLOBS", service = "kv-blobs"),
   ],
 );
 
@@ -141,6 +177,7 @@ const loaderHostWorker :Workerd.Worker = (
     (name = "services/rpc-member.js", esModule = embed "dist/services/rpc-member.js"),
     (name = "services/transport.js", esModule = embed "dist/services/transport.js"),
     (name = "services/websocket-handoff.js", esModule = embed "dist/services/websocket-handoff.js"),
+    (name = "assets/host.js", esModule = embed "dist/assets/host.js"),
     (name = "assets/router.js", esModule = embed "dist/assets/router.js"),
     (name = "workflows/host.js", esModule = embed "dist/workflows/host.js"),
     (name = "workflows/controller.js", esModule = embed "dist/workflows/controller.js"),
@@ -148,8 +185,9 @@ const loaderHostWorker :Workerd.Worker = (
     (name = "loader/modules.js", esModule = embed "dist/loader/modules.js"),
     (name = "loader/module-values.js", esModule = embed "dist/loader/module-values.js"),
     (name = "loader/snapshot.js", esModule = embed "dist/loader/snapshot.js"),
-    (name = "kv/transport.js", esModule = embed "dist/kv/transport.js"),
-    (name = "kv/native-adapter.js", esModule = embed "dist/kv/native-adapter.js"),
+    (name = "builtin/kv.js", bundled = "/workerd/kv.js"),
+    (name = "kv/host.js", esModule = embed "dist/kv/host.js"),
+    (name = "kv/admin.js", esModule = embed "dist/kv/admin.js"),
     (name = "bindings/json-body.js", esModule = embed "dist/bindings/json-body.js"),
     (name = "artifacts/transport.js", esModule = embed "dist/artifacts/transport.js"),
     (name = "serialization/codec.js", esModule = embed "dist/serialization/codec.js"),
@@ -181,6 +219,9 @@ const loaderHostWorker :Workerd.Worker = (
     (name = "BINDING_BACKEND", service = "binding-backend"),
     (name = "OBSERVABILITY_BACKEND", service = "observability-backend"),
     (name = "CACHE_DIR", service = "cache-dir"),
+    (name = "SHARD", durableObjectNamespace = (className = "KVNamespace", serviceName = "builtin-kv")),
+    (name = "BLOBS", service = "kv-blobs"),
+    (name = "ASSETS_DISK", service = "assets-disk"),
     (name = "DO_ROUTER", service = "do-router"),
     (name = "OUTBOUND_NETWORK", service = "outbound-network"),
     (name = "DO_MAX_OBJECT_NAME_BYTES", text = .doMaxObjectNameBytes),
@@ -229,6 +270,7 @@ const doHostWorker :Workerd.Worker = (
     (name = "services/rpc-member.js", esModule = embed "dist/services/rpc-member.js"),
     (name = "services/transport.js", esModule = embed "dist/services/transport.js"),
     (name = "services/websocket-handoff.js", esModule = embed "dist/services/websocket-handoff.js"),
+    (name = "assets/host.js", esModule = embed "dist/assets/host.js"),
     (name = "assets/router.js", esModule = embed "dist/assets/router.js"),
     (name = "workflows/host.js", esModule = embed "dist/workflows/host.js"),
     (name = "workflows/controller.js", esModule = embed "dist/workflows/controller.js"),
@@ -236,8 +278,9 @@ const doHostWorker :Workerd.Worker = (
     (name = "loader/modules.js", esModule = embed "dist/loader/modules.js"),
     (name = "loader/module-values.js", esModule = embed "dist/loader/module-values.js"),
     (name = "loader/snapshot.js", esModule = embed "dist/loader/snapshot.js"),
-    (name = "kv/transport.js", esModule = embed "dist/kv/transport.js"),
-    (name = "kv/native-adapter.js", esModule = embed "dist/kv/native-adapter.js"),
+    (name = "builtin/kv.js", bundled = "/workerd/kv.js"),
+    (name = "kv/host.js", esModule = embed "dist/kv/host.js"),
+    (name = "kv/admin.js", esModule = embed "dist/kv/admin.js"),
     (name = "bindings/json-body.js", esModule = embed "dist/bindings/json-body.js"),
     (name = "artifacts/transport.js", esModule = embed "dist/artifacts/transport.js"),
     (name = "serialization/codec.js", esModule = embed "dist/serialization/codec.js"),
@@ -269,6 +312,9 @@ const doHostWorker :Workerd.Worker = (
     (name = "BINDING_BACKEND", service = "binding-backend"),
     (name = "OBSERVABILITY_BACKEND", service = "observability-backend"),
     (name = "CACHE_DIR", service = "cache-dir"),
+    (name = "SHARD", durableObjectNamespace = (className = "KVNamespace", serviceName = "builtin-kv")),
+    (name = "BLOBS", service = "kv-blobs"),
+    (name = "ASSETS_DISK", service = "assets-disk"),
     (name = "DO_ROUTER", service = "do-router"),
     (name = "DO_HOST", durableObjectNamespace = "DoHost"),
     (name = "NATIVE_DO_ID", wrapped = (moduleName = "cloudflare-internal:open-compute-do-id")),

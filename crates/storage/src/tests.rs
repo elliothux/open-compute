@@ -300,3 +300,5 @@ mod atomic_queue_cron_promotion;
 mod r8_3_atomic_publish_and_cleanup;
 
 mod r8_3_d1_compound_select_preflight;
+
+mod r8_3_kv_do_migration;

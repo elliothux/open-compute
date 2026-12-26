@@ -10,6 +10,7 @@ const shared = moduleUrl(`
   export function bindingError(code) { return Object.assign(new Error(code), { stableCode: code }); }
 `);
 const { tenantEnv, validationEnv } = await importRuntime("loader/bindings.ts", {
+  "../assets/host.js": moduleUrl("export function registerVersionAssets() {}"),
   "./shared.js": shared,
   "./policy.js": moduleUrl(await compileRuntime("loader/policy.ts")),
   "../bindings/native-construction.js": moduleUrl(
@@ -184,6 +185,8 @@ test("DO and Workflow env keep programmatic cache and declared built-ins", () =>
     assert.deepEqual(openComputeBindings.ASSETS.fetcher.props, {
       versionId: "version",
       descriptorSha256: snapshot.workerCodeSha256,
+      loaderKey: snapshot.loaderKey,
+      routeGeneration: snapshot.routeGeneration,
     });
     assert.equal(
       openComputeBindings.ASSETS.wrapperModule,
@@ -310,7 +313,12 @@ test("native binding construction preserves the descriptor and places DynamicSer
   };
   const ctx = {
     exports: {
-      KVNamespace() {
+      BuiltinKvEntrypoint({ props }) {
+        assert.ok(Object.isFrozen(props));
+        assert.deepEqual(props, {
+          namespace: "account:resource",
+          permissions: { read: true, write: false },
+        });
         return transport;
       },
       DynamicServiceDispatcher({ props }) {

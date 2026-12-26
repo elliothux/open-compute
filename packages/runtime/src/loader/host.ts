@@ -1,4 +1,5 @@
 import { handleCacheAdminPurge, handleCacheAdminStats } from "../cache/host.js";
+import { handleKvAdmin, KV_ADMIN_PATHS } from "../kv/admin.js";
 import { handleWorkflow } from "../workflows/host.js";
 import {
   handleDispatch,
@@ -10,7 +11,7 @@ import { revokeWorkerLoaders } from "./namespaces.js";
 import type { LoaderEnv } from "./protocol.js";
 import { preparePython } from "./python-prepare.js";
 
-export { KVNamespace } from "../kv/transport.js";
+export { BuiltinKvEntrypoint } from "../kv/host.js";
 
 export { modulesFor } from "./modules.js";
 export {
@@ -67,6 +68,9 @@ export default {
     }
     if (request.method === "POST" && path === "/internal/admin/cache/stats") {
       return handleCacheAdminStats(request, env);
+    }
+    if (request.method === "POST" && KV_ADMIN_PATHS.has(path)) {
+      return handleKvAdmin(request, env);
     }
     if (
       request.method === "POST" &&

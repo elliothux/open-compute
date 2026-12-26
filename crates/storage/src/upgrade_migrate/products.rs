@@ -127,6 +127,7 @@ pub(super) fn copy_and_verify_product_databases(
     staged_root: &Path,
     staged_control: &Connection,
     instance_id: InstanceId,
+    now_ms: i64,
     busy_timeout_ms: u64,
     totals: &mut ProductMigrationTotals,
 ) -> Result<(), PlatformError> {
@@ -149,8 +150,19 @@ pub(super) fn copy_and_verify_product_databases(
     for (kind, raw_id) in rows {
         let resource_id = ResourceId::from_str(&raw_id)
             .map_err(|_| migration_err("cataloged resource ID is invalid"))?;
+        if kind == "kv_namespace" {
+            migrate_or_copy_kv_namespace(
+                source_root,
+                staged_root,
+                instance_id,
+                resource_id,
+                now_ms,
+                busy_timeout_ms,
+                totals,
+            )?;
+            continue;
+        }
         let (product_dir, db_kind) = match kind.as_str() {
-            "kv_namespace" => ("kv", DatabaseKind::Kv),
             "d1_database" => ("d1", DatabaseKind::D1),
             "vectorize_index" => ("vectorize", DatabaseKind::Vectorize),
             "ai_search_instance" => ("ai-search", DatabaseKind::AiSearch),
@@ -195,11 +207,6 @@ pub(super) fn copy_and_verify_product_databases(
         )
         .map_err(|_| migration_err("failed to open source product database for parity check"))?;
         match db_kind {
-            DatabaseKind::Kv => {
-                let keys = verify_kv_parity(&src_conn, &dst_conn)?;
-                totals.kv_namespaces += 1;
-                totals.kv_keys += keys;
-            }
             DatabaseKind::D1 => {
                 let (tables, row_count) = verify_d1_parity(&src_conn, &dst_conn)?;
                 totals.d1_databases += 1;
@@ -218,61 +225,64 @@ pub(super) fn copy_and_verify_product_databases(
     Ok(())
 }
 
-fn verify_kv_parity(source: &Connection, target: &Connection) -> Result<u64, PlatformError> {
-    let (src_count, src_hash) = hash_kv_entries(source)?;
-    let (dst_count, dst_hash) = hash_kv_entries(target)?;
-    if src_count != dst_count || src_hash != dst_hash {
+fn migrate_or_copy_kv_namespace(
+    source_root: &Path,
+    staged_root: &Path,
+    instance_id: InstanceId,
+    resource_id: ResourceId,
+    now_ms: i64,
+    busy_timeout_ms: u64,
+    totals: &mut ProductMigrationTotals,
+) -> Result<(), PlatformError> {
+    let namespace_name = crate::kv::workerd_kv_namespace_name(instance_id, resource_id);
+    let actor_hex = crate::kv::workerd_actor_id_hex(crate::kv::KV_DO_UNIQUE_KEY, &namespace_name);
+    let src_do_root = crate::kv::workerd_kv_do_storage_root(source_root);
+    let src_do_db = crate::kv::workerd_kv_actor_sqlite_path(&src_do_root, &actor_hex);
+    let src_legacy = source_root
+        .join("kv")
+        .join(instance_id.to_string())
+        .join(resource_id.to_string())
+        .join("data.sqlite");
+    crate::fs::validate_contained(source_root, &src_do_db)?;
+    crate::fs::validate_contained(source_root, &src_legacy)?;
+
+    let dst_do_root = crate::kv::workerd_kv_do_storage_root(staged_root);
+    let dst_blobs_root = crate::kv::workerd_kv_blobs_root(staged_root);
+
+    if std::fs::symlink_metadata(&src_do_db).is_ok() {
+        let keys = crate::kv::copy_workerd_kv_namespace_to_staging(
+            source_root,
+            staged_root,
+            instance_id,
+            resource_id,
+            busy_timeout_ms,
+        )?;
+        totals.kv_namespaces += 1;
+        totals.kv_keys += keys;
+    } else if std::fs::symlink_metadata(&src_legacy).is_ok() {
+        let outcome = crate::kv::migrate_legacy_kv_namespace_to_workerd_do(
+            &crate::kv::KvDoNamespaceMigrationRequest {
+                legacy_db_path: &src_legacy,
+                kv_do_storage_root: &dst_do_root,
+                kv_blobs_root: &dst_blobs_root,
+                instance_id,
+                resource_id,
+                now_ms,
+                busy_timeout_ms,
+            },
+        )?;
+        totals.kv_namespaces += 1;
+        totals.kv_keys += outcome.migrated_keys;
+    } else if src_do_root.is_dir() {
+        ensure_dir_tree_secure(&dst_do_root)?;
+        ensure_dir_tree_secure(&dst_blobs_root)?;
+        totals.kv_namespaces += 1;
+    } else {
         return Err(migration_err(
-            "migrated KV namespace data parity check failed",
+            "cataloged ready product database is missing from source root",
         ));
     }
-    Ok(dst_count)
-}
-
-fn hash_kv_entries(conn: &Connection) -> Result<(u64, [u8; 32]), PlatformError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT key, value, expires_at_ms, metadata_json
-             FROM kv_entries ORDER BY key",
-        )
-        .map_err(|_| migration_err("failed to inspect KV entries for parity check"))?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<Vec<u8>>>(3)?,
-            ))
-        })
-        .map_err(|_| migration_err("failed to read KV entries for parity check"))?;
-    let mut count = 0_u64;
-    let mut hasher = Sha256::new();
-    for row in rows {
-        let (key, value, expires_at_ms, metadata_json) =
-            row.map_err(|_| migration_err("failed to decode KV entry during parity check"))?;
-        count += 1;
-        hasher.update((key.len() as u64).to_le_bytes());
-        hasher.update(&key);
-        hasher.update((value.len() as u64).to_le_bytes());
-        hasher.update(&value);
-        match expires_at_ms {
-            Some(exp) => {
-                hasher.update([1]);
-                hasher.update(exp.to_le_bytes());
-            }
-            None => hasher.update([0]),
-        }
-        match metadata_json {
-            Some(meta) => {
-                hasher.update([1]);
-                hasher.update((meta.len() as u64).to_le_bytes());
-                hasher.update(&meta);
-            }
-            None => hasher.update([0]),
-        }
-    }
-    Ok((count, hasher.finalize().into()))
+    Ok(())
 }
 
 fn verify_d1_parity(source: &Connection, target: &Connection) -> Result<(u64, u64), PlatformError> {

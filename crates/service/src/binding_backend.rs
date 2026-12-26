@@ -1,7 +1,6 @@
 //! Unix socket private backend for typed resource-binding adapters.
 
 use crate::d1_backend::D1BindingService;
-use crate::kv_backend::{KvCommand, KvCommandResult, KvStreamPart};
 use crate::metrics::{AlarmMutation, DoOperation, MetricsRegistry, ServiceMetricOperation};
 use crate::queue_backend::QueueBindingService;
 use crate::r2_backend::R2BindingService;
@@ -16,7 +15,7 @@ use open_compute_core::{
     PlatformError, QueuesConfig, ResourceId, VersionId,
 };
 use open_compute_storage::PlatformStorage;
-use open_compute_storage::bindings::{AuthorizedBinding, BindingRepository};
+use open_compute_storage::bindings::BindingRepository;
 use open_compute_storage::durable_objects::DurableObjectRepository;
 use open_compute_storage::scheduler::{AlarmProjection, SchedulerStore};
 use open_compute_workers::ResourcePins;
@@ -27,12 +26,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-mod kv;
 mod private_http;
 mod search_composition;
-use kv::{
-    FRAME_CONTENT_TYPE, StreamBudget, declared_too_large, dispatch, parse_path, permission_allows,
-};
 #[cfg(any(test, feature = "test-support"))]
 pub use search_composition::serve_binding_backend_with_ai_search;
 pub(crate) use search_composition::serve_binding_backend_with_ai_search_and_snapshot_pins;
@@ -42,77 +37,18 @@ const VERSION_HEADER: &str = "x-open-compute-version-id";
 const DESCRIPTOR_HEADER: &str = "x-open-compute-descriptor-sha256";
 const REQUEST_HEADER: &str = "x-open-compute-request-id";
 const ERROR_HEADER: &str = "x-open-compute-error-code";
-const BACKEND_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Static, platform-owned executor for the P0 KV adapter protocol.
-pub trait KvBindingExecutor: Send + Sync + 'static {
-    /// Maximum foreground duration before the private transport stops waiting.
-    fn operation_timeout(&self) -> Duration {
-        BACKEND_TIMEOUT
-    }
-
-    /// Global and per-namespace active body-stream limits.
-    fn stream_limits(&self) -> (u32, u32) {
-        (16, 4)
-    }
-
-    /// Execute one structured command against an already-authorized resource.
-    fn execute(
-        &self,
-        binding: &AuthorizedBinding,
-        command: KvCommand,
-    ) -> Result<KvCommandResult, PlatformError>;
-
-    /// Stream one value in bounded chunks without materializing the entire value.
-    fn stream_get(
-        &self,
-        binding: &AuthorizedBinding,
-        key: &str,
-        cache_ttl: Option<u64>,
-        sink: &mut dyn FnMut(KvStreamPart) -> Result<(), PlatformError>,
-    ) -> Result<(), PlatformError>;
-}
-
-/// Fail-closed executor used when no KV backend has been composed.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct UnavailableKvBindingExecutor;
-
-#[cfg(any(test, feature = "test-support"))]
-impl KvBindingExecutor for UnavailableKvBindingExecutor {
-    fn execute(
-        &self,
-        _binding: &AuthorizedBinding,
-        _command: KvCommand,
-    ) -> Result<KvCommandResult, PlatformError> {
-        Err(unavailable())
-    }
-
-    fn stream_get(
-        &self,
-        _binding: &AuthorizedBinding,
-        _key: &str,
-        _cache_ttl: Option<u64>,
-        _sink: &mut dyn FnMut(KvStreamPart) -> Result<(), PlatformError>,
-    ) -> Result<(), PlatformError> {
-        Err(unavailable())
-    }
-}
 
 #[derive(Clone)]
 struct BackendState {
     storage: Arc<PlatformStorage>,
     pins: ResourcePins,
-    executor: Arc<dyn KvBindingExecutor>,
     metrics: Option<Arc<MetricsRegistry>>,
-    stream_budget: StreamBudget,
     r2: Option<Arc<R2BindingService>>,
     d1: Option<Arc<D1BindingService>>,
     do_config: DurableObjectsConfig,
     scheduler: Option<Arc<SchedulerStore>>,
     queue: Option<Arc<QueueBindingService>>,
     workflow: Option<Arc<crate::workflow_backend::WorkflowBindingService>>,
-    assets: Option<Arc<crate::asset_backend::AssetBindingService>>,
     services: Option<Arc<crate::service_invocations::ServiceInvocationRegistry>>,
     images: Option<Arc<crate::images_backend::ImageBindingService>>,
     document_parser: Option<Arc<crate::document_parser_backend::DocumentParserBindingService>>,
@@ -259,14 +195,6 @@ fn backend_error(code: ErrorCode, status: StatusCode) -> Response {
             .insert(HeaderName::from_static(ERROR_HEADER), value);
     }
     response
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn unavailable() -> PlatformError {
-    PlatformError::new(
-        ErrorCode::ResourceUnavailable,
-        "resource backend is unavailable",
-    )
 }
 
 fn protocol_error() -> PlatformError {

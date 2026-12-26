@@ -1,7 +1,7 @@
 //! Worker v4 management API state and public route ingress.
 
-use crate::asset_backend::pin_response;
 use crate::http::HttpState;
+use crate::runtime_bridge::pin_response;
 use crate::runtime_bridge::{DispatchTarget, WorkerdTransport};
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};

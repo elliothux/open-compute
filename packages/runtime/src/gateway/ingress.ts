@@ -22,6 +22,17 @@ const INTERNAL_PATHS = new Set([
   "/internal/worker-loaders/revoke",
   "/internal/admin/cache/purge",
   "/internal/admin/cache/stats",
+  "/internal/admin/kv/keys",
+  "/internal/admin/kv/values/get",
+  "/internal/admin/kv/metadata/get",
+  "/internal/admin/kv/values/put",
+  "/internal/admin/kv/values/delete",
+  "/internal/admin/kv/bulk/put",
+  "/internal/admin/kv/bulk/get",
+  "/internal/admin/kv/bulk/delete",
+  "/internal/admin/kv/namespace/delete",
+  "/internal/admin/kv/export",
+  "/internal/admin/kv/import",
 ]);
 const DO_ADMIN_PATH = "/internal/do-delete";
 const DO_CONTROL_PATHS = new Set([

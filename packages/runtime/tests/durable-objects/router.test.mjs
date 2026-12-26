@@ -9,7 +9,7 @@ import {
 // Unrelated entrypoints are not invoked by cancellation; only module loading is stubbed.
 const unused = moduleUrl(`
 export const DoHost=class {}, FacetManager=class {}, AiSearchTransport=class {}, AiTransport=class {}, ScopedCacheTransport=class {},
-ImageTransport=class {}, KVNamespace=class {}, ExtensionCacheTransport=class {},
+ImageTransport=class {}, BuiltinKvEntrypoint=class {}, ExtensionCacheTransport=class {},
 PrivateHttpTransport=class {}, ServiceBackgroundSignal=class {}, ServiceFetchCompletion=class {}, DynamicServiceDispatcher=class {}, VectorizeTransport=class {},
 WorkflowBindingTransport=class {}, AlarmIndex=class {}, ArtifactsTransport=class {}, AssetTransport=class {},
 D1Transport=class {}, DoTransport=class {}, QueueTransport=class {}, R2Transport=class {}, BrowserTransport=class {};
@@ -42,7 +42,7 @@ for (const path of [
   "../browser/host.js",
   "../cache/host.js",
   "../images/host.js",
-  "../kv/transport.js",
+  "../kv/host.js",
   "../services/transport.js",
   "../vectorize/host.js",
   "../workflows/binding.js",

@@ -1,3 +1,4 @@
+import { registerVersionAssets } from "../assets/host.js";
 import { routeDefaultHttp } from "../assets/router.js";
 import { observedEntrypoint } from "../observability/collector.js";
 import { queueMetrics } from "../queues/metrics.js";
@@ -203,11 +204,20 @@ export async function handleDispatch(
       tenant &&
       routeDefaultHttp(snapshot, tenant) === "asset"
     ) {
+      if (snapshot.assets) {
+        registerVersionAssets(
+          versionId,
+          snapshot.workerCodeSha256,
+          snapshot.assets,
+        );
+      }
       const response = await ctx.exports
         .AssetTransport({
           props: Object.freeze({
             versionId,
             descriptorSha256: snapshot.workerCodeSha256,
+            loaderKey: snapshot.loaderKey,
+            routeGeneration: snapshot.routeGeneration,
           }),
         })
         .fetch(tenant);

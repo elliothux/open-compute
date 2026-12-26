@@ -169,6 +169,29 @@ async fn create_from_prepared_upload(
     }
     let workflow_reservations = std::mem::take(&mut input.workflow_reservations);
     controller = controller.with_workflow_reservations(workflow_reservations.clone());
+    let manifest_assets = match &content {
+        VersionContent::AssetsOnly { assets } => Some(&assets.manifest),
+        VersionContent::Worker {
+            assets: Some(assets),
+            ..
+        } => Some(&assets.manifest),
+        VersionContent::Worker { assets: None, .. } => None,
+    };
+    if let Some(manifest) = manifest_assets
+        && let Err(error) = crate::workerd_assets::materialize_manifest_assets(
+            api.storage.data_dir().root(),
+            &api.artifacts,
+            None,
+            manifest,
+        )
+        .await
+    {
+        if let Some(session) = asset_session {
+            let _ = super::assets::release_assets(api, &session, now_ms);
+        }
+        let _ = release_workflow_reservations(api, instance_id, &workflow_reservations, now_ms);
+        return Err(error);
+    }
     let outcome = controller
         .create_version(CreateVersionRequest {
             instance_id,

@@ -22,13 +22,12 @@ use open_compute_runtime::{
     DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
     WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
 };
-use open_compute_service::asset_backend::AssetBindingService;
 use open_compute_service::images_backend::ImageBindingService;
 use open_compute_service::runtime_bridge::{
     DispatchTarget, WorkerdTransport, serve_runtime_source,
 };
+use open_compute_service::serve_binding_backend_with_services;
 use open_compute_service::service_invocations::ServiceInvocationRegistry;
-use open_compute_service::{SqliteKvBindingExecutor, serve_binding_backend_with_assets};
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::runtime_features::{BuiltinBindingKind, version_runtime_features};
 use open_compute_storage::services::ServiceTarget;

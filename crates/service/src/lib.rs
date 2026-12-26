@@ -7,7 +7,6 @@ pub mod ai_search_coordinator;
 mod ai_tokenizer;
 pub(crate) mod artifact_api;
 mod artifact_git_http;
-pub mod asset_backend;
 pub mod auth;
 mod backup_attestation;
 pub mod backup_cli;
@@ -58,7 +57,6 @@ pub mod instance_ops;
 mod instance_purge;
 pub mod instance_registry;
 pub mod kv_api;
-pub mod kv_backend;
 mod local_extensions;
 pub mod metrics;
 mod object_storage;
@@ -101,7 +99,9 @@ pub mod upgrade_api;
 pub mod vectorize_backend;
 pub mod vectorize_coordinator;
 mod worker_cli;
+pub mod workerd_assets;
 pub mod workerd_cache;
+pub mod workerd_kv;
 pub mod workers_http;
 pub mod workflow_backend;
 pub mod workflow_http;
@@ -129,15 +129,13 @@ pub fn cloudflare_v4_for_test(
     )
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub use binding_backend::UnavailableKvBindingExecutor;
 #[cfg(unix)]
 pub use binding_backend::bind_binding_backend;
 #[cfg(any(test, feature = "test-support"))]
 pub use binding_backend::serve_binding_backend_with_ai_search;
 pub use binding_backend::{
-    KvBindingExecutor, serve_binding_backend, serve_binding_backend_with_assets,
-    serve_binding_backend_with_document_parser,
+    serve_binding_backend, serve_binding_backend_with_document_parser,
+    serve_binding_backend_with_services,
 };
 pub use cli::{Cli, Command, execute};
 pub use d1_api::D1ApiState;
@@ -149,7 +147,6 @@ pub use health::{HealthCoordinator, map_supervisor};
 #[cfg(feature = "test-support")]
 pub use host_extension_broker::LocalExtensionRuntimeForTest;
 pub use kv_api::KvApiState;
-pub use kv_backend::{KvCommand, KvCommandResult, KvStreamPart, SqliteKvBindingExecutor};
 pub use metrics::MetricsRegistry;
 pub use queue_api::QueueApiState;
 pub use r2_api::R2ApiState;

@@ -6,16 +6,14 @@ mod values;
 use super::extract::{ApiError, ProductWrite, Read, V4Account, V4AccountNoQuery, json_body};
 use super::storage::now_ms;
 use super::{V4Error, V4ResourceKind, paginated_response, success_response};
-use crate::binding_backend::KvBindingExecutor;
 use crate::http::{HttpState, REQUEST_ID_HEADER};
-use crate::kv_backend::{KvCommand, KvCommandResult};
-use crate::resource_binding::management_binding;
+use crate::runtime_bridge::{KvAdminListKeysRequest, kv_admin_namespace_name};
 use axum::extract::{Path, Request, State};
 use axum::http::HeaderValue;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use open_compute_core::{BindingKind, InstanceId, RequestId};
+use open_compute_core::{BindingKind, InstanceId, RequestId, ResourceAvailability, ResourceState};
 use open_compute_storage::kv::{KV_MAX_LIST_LIMIT, KvNamespaceRecord, KvNamespaceRepository};
 use open_compute_workers::{KvResourceDriver, ResourceController};
 use serde::{Deserialize, Serialize};
@@ -71,7 +69,7 @@ struct NamespaceBody {
     title: String,
 }
 
-/// Create body; `mode` admits only `instant`, which single-node SQLite KV already provides.
+/// Create body; `mode` admits only `instant`, which single-node workerd KV DO provides.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateNamespaceBody {
@@ -267,23 +265,31 @@ async fn delete_namespace(
 ) -> Result<Response, ApiError> {
     let record = resolve_namespace(&state, req.account_id(), &namespace_id, req.request_id())?;
     let api = state.kv_api().clone();
+    let account_id = req.account_id();
     let request_id = req.request_id();
     let driver = KvResourceDriver::new(api.storage(), api.config().namespace_quota_bytes);
     let controller = ResourceController::new(api.storage(), api.pins().clone(), driver);
     let now = now_ms();
-    // Close any cached SQLite pool handles before quarantine/rename on Windows.
-    api.executor().evict_handle(record.resource.id);
-    let result = controller
+    controller
         .delete(
-            req.account_id(),
+            account_id,
             record.resource.id,
             request_id,
             now,
             api.delete_drain_timeout(),
         )
-        .await;
-    api.executor().evict_handle(record.resource.id);
-    result.map_err(|error| req.platform_err(&error))?;
+        .await
+        .map_err(|error| req.platform_err(&error))?;
+    if api.transport().is_runtime_attached() {
+        let namespace = kv_admin_namespace_name(account_id, record.resource.id);
+        if let Err(error) = api.transport().kv_delete_namespace(&namespace).await {
+            tracing::warn!(
+                code = error.code().as_str(),
+                resource_id = %record.resource.id,
+                "Failed to wipe deleted KV namespace in workerd DO"
+            );
+        }
+    }
     Ok(success_response(req.context(), ()))
 }
 
@@ -315,47 +321,33 @@ async fn list_keys(
     if limit == 0 || limit > KV_MAX_LIST_LIMIT {
         return Err(ApiError::new(V4Error::InvalidRequest, request_id));
     }
-    let record = resolve_namespace(&state, account_id, &namespace_id, request_id)?;
-    let api = state.kv_api();
-    let binding = management_binding(
-        api.storage(),
-        account_id,
-        record.resource.id,
-        BindingKind::KvNamespace,
-    )
-    .map_err(|error| ApiError::new(V4Error::from(&error), request_id))?;
-    let result = api
-        .executor()
-        .execute(
-            &binding,
-            KvCommand::List {
-                prefix: query.prefix.unwrap_or_default(),
-                limit,
-                cursor: query.cursor,
-            },
-        )
-        .map_err(|error| ApiError::new(V4Error::from(&error), request_id))?;
-    let KvCommandResult::List { rows, cursor, .. } = result else {
-        return Err(ApiError::new(V4Error::Internal, request_id));
-    };
-    let keys = rows
-        .into_iter()
-        .map(|row| {
-            Ok(KeyInfo {
-                name: String::from_utf8(row.key).map_err(|_| V4Error::Internal)?,
-                expiration: row
-                    .expires_at_ms
-                    .map(|value| u64::try_from(value / 1000).map_err(|_| V4Error::Internal))
-                    .transpose()?,
-                metadata: row
-                    .metadata_json
-                    .as_deref()
-                    .map(|value| serde_json::from_slice(value).map_err(|_| V4Error::Internal))
-                    .transpose()?,
-            })
+    let record = resolve_ready_namespace(&state, account_id, &namespace_id, request_id)?;
+    let namespace = kv_admin_namespace_name(account_id, record.resource.id);
+    let listed = state
+        .kv_api()
+        .transport()
+        .kv_list_keys(&KvAdminListKeysRequest {
+            namespace,
+            prefix: query.prefix,
+            limit: Some(limit),
+            cursor: query.cursor,
         })
-        .collect::<Result<Vec<_>, V4Error>>()
-        .map_err(|error| ApiError::new(error, request_id))?;
+        .await
+        .map_err(|error| ApiError::new(V4Error::from(&error), request_id))?;
+    let keys = listed
+        .keys
+        .into_iter()
+        .map(|row| KeyInfo {
+            name: row.name,
+            expiration: row.expiration,
+            metadata: row.metadata,
+        })
+        .collect();
+    let cursor = if listed.list_complete {
+        None
+    } else {
+        listed.cursor
+    };
     Ok(cursor_response(request_id, keys, cursor))
 }
 
@@ -368,6 +360,21 @@ pub(super) fn resolve_namespace(
     KvNamespaceRepository::new(state.kv_api().storage().db())
         .get_by_public_id(account_id, namespace_id)
         .map_err(|error| ApiError::new(V4Error::from(&error), request_id))
+}
+
+pub(super) fn resolve_ready_namespace(
+    state: &HttpState,
+    account_id: InstanceId,
+    namespace_id: &str,
+    request_id: RequestId,
+) -> Result<KvNamespaceRecord, ApiError> {
+    let record = resolve_namespace(state, account_id, namespace_id, request_id)?;
+    if record.resource.state != ResourceState::Ready
+        || record.resource.availability != ResourceAvailability::Healthy
+    {
+        return Err(ApiError::new(V4Error::Unavailable, request_id));
+    }
+    Ok(record)
 }
 
 #[derive(Serialize)]

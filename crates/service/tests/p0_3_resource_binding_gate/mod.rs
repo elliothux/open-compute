@@ -8,7 +8,7 @@
 mod common;
 
 use axum::body::{Body, to_bytes};
-use axum::http::{Request, StatusCode, header};
+use axum::http::{Request, header};
 use open_compute_artifacts::{
     ArtifactStore, MapEnv, MockS3, ObjectBackend, resolve_s3_credentials_with,
 };
@@ -25,11 +25,8 @@ use open_compute_runtime::{
 use open_compute_service::runtime_bridge::{
     DispatchTarget, LoaderOutcome, WorkerdTransport, serve_runtime_source,
 };
-use open_compute_service::{
-    KvBindingExecutor, KvCommand, KvCommandResult, KvStreamPart, serve_binding_backend,
-};
+use open_compute_service::serve_binding_backend;
 use open_compute_storage::PlatformStorage;
-use open_compute_storage::bindings::{AuthorizedBinding, BindingRepository};
 use open_compute_storage::resources::{ResourceRecord, ResourceRepository};
 use open_compute_storage::worker_repository::{VersionRecord, WorkerRepository};
 use open_compute_workers::{
@@ -38,14 +35,14 @@ use open_compute_workers::{
     ResourceController, ResourceDriver, ResourceHealth, ResourcePins, RuntimeSource,
     RuntimeValidator, VersionBindingInput, VersionController,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
 struct FakeState {
-    values: Mutex<HashMap<ResourceId, HashMap<String, Vec<u8>>>>,
+    created: Mutex<HashSet<ResourceId>>,
     unavailable: Mutex<HashSet<ResourceId>>,
     deleted: Mutex<HashSet<ResourceId>>,
 }
@@ -59,19 +56,14 @@ impl ResourceDriver for FakeDriver {
     }
 
     fn create(&self, resource: &ResourceRecord) -> Result<(), PlatformError> {
-        self.0
-            .values
-            .lock()
-            .unwrap()
-            .entry(resource.id)
-            .or_default();
+        self.0.created.lock().unwrap().insert(resource.id);
         Ok(())
     }
 
     fn reconcile(&self, resource: &ResourceRecord) -> Result<ReconcileOutcome, PlatformError> {
         if self.0.deleted.lock().unwrap().contains(&resource.id) {
             Ok(ReconcileOutcome::Deleted)
-        } else if self.0.values.lock().unwrap().contains_key(&resource.id) {
+        } else if self.0.created.lock().unwrap().contains(&resource.id) {
             Ok(ReconcileOutcome::Ready)
         } else {
             Ok(ReconcileOutcome::Absent)
@@ -79,7 +71,7 @@ impl ResourceDriver for FakeDriver {
     }
 
     fn begin_delete(&self, resource: &ResourceRecord) -> Result<(), PlatformError> {
-        self.0.values.lock().unwrap().remove(&resource.id);
+        self.0.created.lock().unwrap().remove(&resource.id);
         self.0.deleted.lock().unwrap().insert(resource.id);
         Ok(())
     }
@@ -104,95 +96,6 @@ impl ResourceDriver for FakeDriver {
         } else {
             Ok(ResourceHealth::healthy())
         }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct FakeExecutor(Arc<FakeState>);
-
-impl KvBindingExecutor for FakeExecutor {
-    fn execute(
-        &self,
-        binding: &AuthorizedBinding,
-        command: KvCommand,
-    ) -> Result<KvCommandResult, PlatformError> {
-        self.ensure_available(binding.resource.id)?;
-        let mut resources = self.0.values.lock().unwrap();
-        let values = resources
-            .get_mut(&binding.resource.id)
-            .ok_or_else(missing)?;
-        match command {
-            KvCommand::Get { keys, .. } => Ok(KvCommandResult::Entries(
-                keys.iter()
-                    .map(|key| {
-                        values
-                            .get(key)
-                            .map(|value| open_compute_storage::kv::KvEntry {
-                                value: value.clone(),
-                                metadata_json: None,
-                                expires_at_ms: None,
-                            })
-                    })
-                    .collect(),
-            )),
-            KvCommand::Put { key, value, .. } => {
-                values.insert(key, value);
-                Ok(KvCommandResult::Mutation)
-            }
-            KvCommand::PutStaged { key, mut value, .. } => {
-                values.insert(key, value.read_all_for_test()?);
-                Ok(KvCommandResult::Mutation)
-            }
-            KvCommand::Delete { key } => {
-                values.remove(&key);
-                Ok(KvCommandResult::Mutation)
-            }
-            KvCommand::List { .. } => {
-                unreachable!("resource binding fixture does not list KV keys")
-            }
-        }
-    }
-
-    fn stream_get(
-        &self,
-        binding: &AuthorizedBinding,
-        key: &str,
-        _: Option<u64>,
-        sink: &mut dyn FnMut(KvStreamPart) -> Result<(), PlatformError>,
-    ) -> Result<(), PlatformError> {
-        self.ensure_available(binding.resource.id)?;
-        let value = self
-            .0
-            .values
-            .lock()
-            .unwrap()
-            .get(&binding.resource.id)
-            .and_then(|values| values.get(key).cloned());
-        sink(KvStreamPart::Entry(value.as_ref().map(|value| {
-            open_compute_storage::kv::KvEntryInfo {
-                value_length: value.len(),
-                metadata_json: None,
-                expires_at_ms: None,
-            }
-        })))?;
-        if let Some(value) = value {
-            for chunk in value.chunks(64 * 1024) {
-                sink(KvStreamPart::Bytes(chunk.to_vec()))?;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl FakeExecutor {
-    fn ensure_available(&self, resource_id: ResourceId) -> Result<(), PlatformError> {
-        if self.0.unavailable.lock().unwrap().contains(&resource_id) {
-            return Err(PlatformError::new(
-                ErrorCode::ResourceUnavailable,
-                "fake resource is unavailable",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -378,101 +281,6 @@ async fn dispatch(
     }
 }
 
-enum BackendEndpoint {
-    #[cfg(unix)]
-    Unix(PathBuf),
-    #[cfg(windows)]
-    Mtls {
-        addr: std::net::SocketAddr,
-        client_config: Arc<rustls::ClientConfig>,
-    },
-}
-
-#[cfg(windows)]
-fn callback_client_config(
-    mtls: &open_compute_runtime::mtls::GenerationMtls,
-) -> Arc<rustls::ClientConfig> {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(mtls.callback_server_ca_pem().as_bytes()) {
-        roots.add(cert.unwrap()).unwrap();
-    }
-    let keypair = mtls.callback_client_keypair();
-    let chain: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(keypair.certificate_chain_pem().as_bytes())
-            .collect::<Result<_, _>>()
-            .unwrap();
-    let key = PrivateKeyDer::from_pem_slice(keypair.private_key_pem().as_bytes()).unwrap();
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    Arc::new(
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_client_auth_cert(chain, key)
-            .unwrap(),
-    )
-}
-
-async fn backend_call(
-    address: &BackendEndpoint,
-    binding_id: open_compute_core::BindingId,
-    version_id: open_compute_core::VersionId,
-    descriptor_sha256: &str,
-    operation: &str,
-    body: &[u8],
-    content_length: Option<usize>,
-) -> hyper::Response<hyper::body::Incoming> {
-    let mut request = Request::builder()
-        .method("POST")
-        .uri(format!(
-            "http://runtime/internal/bindings/v1/kv/{binding_id}/{operation}"
-        ))
-        .header("content-type", "application/vnd.open-compute.kv.v1+frame")
-        .header("x-open-compute-version-id", version_id.to_string())
-        .header("x-open-compute-descriptor-sha256", descriptor_sha256)
-        .header(
-            "x-open-compute-request-id",
-            RequestId::generate().to_string(),
-        );
-    if let Some(length) = content_length {
-        request = request.header(header::CONTENT_LENGTH, length);
-    }
-    #[cfg(unix)]
-    let (mut sender, connection) = {
-        let BackendEndpoint::Unix(path) = address;
-        let stream = tokio::net::UnixStream::connect(path).await.unwrap();
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-            .await
-            .unwrap()
-    };
-    #[cfg(windows)]
-    let (mut sender, connection) = {
-        let BackendEndpoint::Mtls {
-            addr,
-            client_config,
-        } = address;
-        let tcp = tokio::net::TcpStream::connect(*addr).await.unwrap();
-        let connector = tokio_rustls::TlsConnector::from(client_config.clone());
-        let server_name = rustls::pki_types::ServerName::try_from(
-            open_compute_runtime::mtls::BINDING_BACKEND_DNS_SAN,
-        )
-        .unwrap()
-        .to_owned();
-        let tls = connector.connect(server_name, tcp).await.unwrap();
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
-            .await
-            .unwrap()
-    };
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    sender
-        .send_request(request.body(Body::from(body.to_vec())).unwrap())
-        .await
-        .unwrap()
-}
-
 fn delete_version(
     repository: WorkerRepository<'_>,
     account_id: InstanceId,
@@ -591,11 +399,4 @@ fn repo_root() -> PathBuf {
         .parent()
         .unwrap()
         .to_owned()
-}
-
-fn missing() -> PlatformError {
-    PlatformError::new(
-        ErrorCode::ResourceInvariantViolation,
-        "fake physical resource is missing",
-    )
 }

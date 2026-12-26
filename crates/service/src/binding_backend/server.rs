@@ -13,7 +13,6 @@ pub async fn serve_binding_backend(
     listener: crate::http::InternalListener,
     storage: Arc<PlatformStorage>,
     pins: ResourcePins,
-    executor: Arc<dyn KvBindingExecutor>,
     metrics: Option<Arc<MetricsRegistry>>,
     r2: Option<Arc<R2BindingService>>,
     d1: Option<Arc<D1BindingService>>,
@@ -27,7 +26,6 @@ pub async fn serve_binding_backend(
         listener,
         storage,
         pins,
-        executor,
         metrics,
         r2,
         d1,
@@ -35,7 +33,6 @@ pub async fn serve_binding_backend(
         queue_config,
         workflow_config,
         scheduler,
-        None,
         None,
         None,
         None,
@@ -48,12 +45,11 @@ pub async fn serve_binding_backend(
     .await
 }
 
-/// Serve every product plane plus the version-scoped static-assets binding backend.
-pub async fn serve_binding_backend_with_assets(
+/// Serve every product plane plus cross-Worker Service invocations and Images.
+pub async fn serve_binding_backend_with_services(
     listener: crate::http::InternalListener,
     storage: Arc<PlatformStorage>,
     pins: ResourcePins,
-    executor: Arc<dyn KvBindingExecutor>,
     metrics: Option<Arc<MetricsRegistry>>,
     r2: Option<Arc<R2BindingService>>,
     d1: Option<Arc<D1BindingService>>,
@@ -61,7 +57,6 @@ pub async fn serve_binding_backend_with_assets(
     queue_config: QueuesConfig,
     workflow_config: open_compute_core::WorkflowsConfig,
     scheduler: Option<Arc<SchedulerStore>>,
-    assets: Arc<crate::asset_backend::AssetBindingService>,
     services: Arc<crate::service_invocations::ServiceInvocationRegistry>,
     images: Option<Arc<crate::images_backend::ImageBindingService>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -70,7 +65,6 @@ pub async fn serve_binding_backend_with_assets(
         listener,
         storage,
         pins,
-        executor,
         metrics,
         r2,
         d1,
@@ -78,7 +72,6 @@ pub async fn serve_binding_backend_with_assets(
         queue_config,
         workflow_config,
         scheduler,
-        Some(assets),
         Some(services),
         images,
         None,
@@ -91,11 +84,11 @@ pub async fn serve_binding_backend_with_assets(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_binding_backend_inner(
     #[cfg_attr(windows, allow(unused_mut))] mut listener: crate::http::InternalListener,
     storage: Arc<PlatformStorage>,
     pins: ResourcePins,
-    executor: Arc<dyn KvBindingExecutor>,
     metrics: Option<Arc<MetricsRegistry>>,
     r2: Option<Arc<R2BindingService>>,
     d1: Option<Arc<D1BindingService>>,
@@ -103,7 +96,6 @@ pub(super) async fn serve_binding_backend_inner(
     queue_config: QueuesConfig,
     workflow_config: open_compute_core::WorkflowsConfig,
     scheduler: Option<Arc<SchedulerStore>>,
-    assets: Option<Arc<crate::asset_backend::AssetBindingService>>,
     services: Option<Arc<crate::service_invocations::ServiceInvocationRegistry>>,
     images: Option<Arc<crate::images_backend::ImageBindingService>>,
     document_parser: Option<Arc<crate::document_parser_backend::DocumentParserBindingService>>,
@@ -113,7 +105,6 @@ pub(super) async fn serve_binding_backend_inner(
     browser: Option<Arc<crate::browser::BrowserService>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), PlatformError> {
-    let (global_streams, resource_streams) = executor.stream_limits();
     let queue = scheduler.as_ref().map(|scheduler| {
         let service = QueueBindingService::new(storage.clone(), scheduler.clone())
             .with_concurrency_limits(
@@ -156,16 +147,13 @@ pub(super) async fn serve_binding_backend_inner(
     let state = BackendState {
         storage,
         pins,
-        executor,
         metrics,
-        stream_budget: StreamBudget::new(global_streams, resource_streams),
         r2,
         d1,
         do_config,
         scheduler,
         queue,
         workflow,
-        assets,
         services,
         images,
         document_parser,

@@ -332,13 +332,28 @@ async fn persist_asset(
         return Ok(session.clone());
     }
     let _reservation = api.artifacts.reserve_version_artifact().await;
+    let digest_hex = hex::encode(digest);
+    let payload = Bytes::from(bytes);
+    let upload_payload = payload.clone();
     api.artifacts
         .put_verified(
-            stream::once(async move { Ok::<Bytes, std::io::Error>(Bytes::from(bytes)) }),
-            &hex::encode(digest),
+            stream::once(async move { Ok::<Bytes, std::io::Error>(upload_payload) }),
+            &digest_hex,
             size,
         )
         .await?;
+    let assets_dir =
+        crate::workerd_assets::prepare_workerd_assets_dir(api.storage.data_dir().root())?;
+    tokio::task::spawn_blocking(move || {
+        crate::workerd_assets::materialize_asset_bytes(&assets_dir, &digest_hex, &payload)
+    })
+    .await
+    .map_err(|_| {
+        PlatformError::new(
+            ErrorCode::AssetStorageUnavailable,
+            "static asset materialization task failed",
+        )
+    })??;
     AssetUploadRepository::new(api.storage.db()).mark_uploaded(
         &session.id,
         account,

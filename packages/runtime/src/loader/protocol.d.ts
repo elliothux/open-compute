@@ -1,3 +1,4 @@
+import type { KvShardNamespace } from "../builtin/kv.js";
 import type { DoPolicyEnv, DoRouterRpc } from "../durable-objects/protocol.js";
 import type { QueueTransportEnv } from "../queues/protocol.js";
 
@@ -8,6 +9,9 @@ export interface LoaderEnv extends QueueTransportEnv, DoPolicyEnv {
   HOST_EXTENSION_FACTORY: NativeHostExtensionFactory;
   RUNTIME_SOURCE: Fetcher;
   CACHE_DIR: Fetcher;
+  SHARD: KvShardNamespace;
+  BLOBS: Fetcher;
+  ASSETS_DISK: Fetcher;
   DO_ROUTER: DoRouterRpc;
   OUTBOUND_NETWORK: Fetcher;
   SYSTEM_COMPATIBILITY_DATE: string;
@@ -242,6 +246,14 @@ export interface RuntimeAssetManifest {
   schemaVersion: 1;
   entries: RuntimeAssetEntry[];
 }
+export interface RuntimeAssetHeaderOperation {
+  name: string;
+  value?: string | null;
+}
+export interface RuntimeAssetHeaderRule {
+  pattern: string;
+  operations: RuntimeAssetHeaderOperation[];
+}
 export interface RuntimeAssetRouting {
   schemaVersion: 1;
   binding?: string;
@@ -252,7 +264,7 @@ export interface RuntimeAssetRouting {
     | "drop-trailing-slash"
     | "none";
   notFoundHandling: "none" | "404-page" | "single-page-application";
-  headers: unknown[];
+  headers: RuntimeAssetHeaderRule[];
   redirects: Array<{ from: string; to: string; status: number }>;
 }
 export interface RuntimeAssets {

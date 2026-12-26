@@ -124,6 +124,8 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         observability,
         cache,
         workerd_cache_dir,
+        workerd_kv_dirs,
+        workerd_assets_dir,
         pending_cache_purges,
         images,
         browser,
@@ -159,7 +161,6 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         r2_backend,
         d1_backend,
         maintenance_do_lifecycle,
-        binding_executor,
         binding_ai_search,
         generation_startup_id,
         dashboard_auth,
@@ -260,7 +261,6 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
     let maintenance_cache = cache.clone();
     let maintenance_transport = transport.clone();
     let maintenance_config = loaded.config.workers.clone();
-    let maintenance_kv_config = loaded.config.kv.clone();
     let maintenance_r2_config = loaded.config.r2.clone();
     let maintenance_do_config = loaded.config.durable_objects.clone();
     let maintenance_snapshot_stale_after_ms = loaded.config.hardening.snapshot_stale_after_ms;
@@ -292,12 +292,6 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
                             &maintenance_pins,
                             &maintenance_config,
                             &maintenance_snapshot_pins,
-                            &maintenance_metrics,
-                        ).await;
-                        run_kv_maintenance(
-                            &maintenance_storage,
-                            &maintenance_resource_pins,
-                            &maintenance_kv_config,
                             &maintenance_metrics,
                         ).await;
                         r2_maintenance.run(
@@ -357,6 +351,8 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         observability,
         cache,
         workerd_cache_dir,
+        workerd_kv_dirs,
+        workerd_assets_dir,
         pending_cache_purges,
         images,
         browser,
@@ -385,7 +381,6 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         resource_pins,
         r2_backend,
         d1_backend,
-        binding_executor,
         binding_ai_search,
         state,
         instance_id,

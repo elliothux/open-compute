@@ -1,4 +1,5 @@
 // Assemble only capabilities resolved and verified by RuntimeSource.
+import { registerVersionAssets } from "../assets/host.js";
 import {
   nativeBinding,
   type NativeBinding,
@@ -64,7 +65,12 @@ function makeBinding(
   });
   switch (descriptor.kind) {
     case "kv_namespace":
-      return ctx.exports.KVNamespace({ props });
+      return ctx.exports.BuiltinKvEntrypoint({
+        props: Object.freeze({
+          namespace: `${instanceId}:${descriptor.resourceId}`,
+          permissions: props.permissions,
+        }),
+      });
     case "r2_bucket":
       return ctx.exports.R2Transport({ props });
     case "d1_database":
@@ -207,10 +213,19 @@ export function tenantEnv(
     const name = snapshot.assetBinding.name;
     if (Object.prototype.hasOwnProperty.call(env, name))
       throw bindingError("VERSION_INVARIANT_VIOLATION");
+    if (snapshot.assets) {
+      registerVersionAssets(
+        versionId,
+        snapshot.workerCodeSha256,
+        snapshot.assets,
+      );
+    }
     env[name] = ctx.exports.AssetTransport({
       props: Object.freeze({
         versionId,
         descriptorSha256: snapshot.workerCodeSha256,
+        loaderKey: snapshot.loaderKey,
+        routeGeneration: snapshot.routeGeneration,
       }),
     });
     const native = nativeBinding("assets", env[name]);

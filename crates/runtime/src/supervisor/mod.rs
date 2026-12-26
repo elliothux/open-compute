@@ -89,6 +89,15 @@ enum ExternalServiceEndpoint {
 /// Cap'n Proto service name of workerd's in-process `CacheDirectory` service.
 pub const CACHE_DIR_SERVICE_NAME: &str = "cache-dir";
 
+/// Cap'n Proto service name of workerd's persistent KV Durable Object storage directory.
+pub const KV_DO_STORAGE_SERVICE_NAME: &str = "kv-do-storage";
+
+/// Cap'n Proto service name of workerd's external KV large-value blob directory.
+pub const KV_BLOBS_SERVICE_NAME: &str = "kv-blobs";
+
+/// Cap'n Proto service name of workerd's read-only materialized static-asset blob directory.
+pub const ASSETS_DISK_SERVICE_NAME: &str = "assets-disk";
+
 /// Absolute local directory mapped to one named workerd disk or cache service.
 #[derive(Clone, Eq, PartialEq)]
 pub struct DirectoryServicePath {
@@ -113,6 +122,21 @@ impl DirectoryServicePath {
     /// Validate the per-instance local directory backing workerd's `CacheDirectory` service.
     pub fn cache_dir(path: &Path) -> Result<Self, PlatformError> {
         Self::validated(CACHE_DIR_SERVICE_NAME, path, cache_directory_invalid)
+    }
+
+    /// Validate the per-instance local directory backing workerd's built-in KV DO SQLite storage.
+    pub fn kv_do_storage(path: &Path) -> Result<Self, PlatformError> {
+        Self::validated(KV_DO_STORAGE_SERVICE_NAME, path, kv_directory_invalid)
+    }
+
+    /// Validate the per-instance local directory backing workerd's built-in KV large-value blobs.
+    pub fn kv_blobs(path: &Path) -> Result<Self, PlatformError> {
+        Self::validated(KV_BLOBS_SERVICE_NAME, path, kv_directory_invalid)
+    }
+
+    /// Validate the per-instance read-only local directory backing materialized static assets.
+    pub fn assets_disk(path: &Path) -> Result<Self, PlatformError> {
+        Self::validated(ASSETS_DISK_SERVICE_NAME, path, assets_directory_invalid)
     }
 
     /// Service name in the workerd configuration.
@@ -243,6 +267,20 @@ fn cache_directory_invalid() -> PlatformError {
     PlatformError::new(
         ErrorCode::CacheUnavailable,
         "workerd CacheDirectory mapping is invalid",
+    )
+}
+
+fn kv_directory_invalid() -> PlatformError {
+    PlatformError::new(
+        ErrorCode::KvUnavailable,
+        "workerd KV directory mapping is invalid",
+    )
+}
+
+fn assets_directory_invalid() -> PlatformError {
+    PlatformError::new(
+        ErrorCode::AssetStorageUnavailable,
+        "workerd static-asset directory mapping is invalid",
     )
 }
 

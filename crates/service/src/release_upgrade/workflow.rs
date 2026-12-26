@@ -218,6 +218,12 @@ pub async fn run_upgrade_prepare(
                 }
             };
 
+        materialize_staged_assets(&loaded.config, &staged_data_dir)
+            .await
+            .inspect_err(|_| {
+                let _ = fs::remove_dir_all(&staging_root);
+            })?;
+
         // Isolated readback and restart test on the staged target root (never touching live root).
         verify_staged_isolated_restart(
             &loaded.config.data,
@@ -858,6 +864,7 @@ async fn quiesced_reverify_or_recopy(
                         "quiesced final copy migration task failed",
                     )
                 })??;
+        materialize_staged_assets(&loaded.config, &refreshed_staging).await?;
         verify_staged_isolated_restart(
             &loaded.config.data,
             &loaded.config.data.path,
@@ -869,6 +876,84 @@ async fn quiesced_reverify_or_recopy(
         inst.source_manifest_fingerprint = verification.source_manifest_fingerprint.clone();
         inst.target_manifest_fingerprint = verification.target_manifest_fingerprint.clone();
         inst.verification = verification;
+    }
+    Ok(())
+}
+
+async fn materialize_staged_assets(
+    config: &open_compute_core::PlatformConfig,
+    staged_root: &Path,
+) -> Result<(), PlatformError> {
+    let assets_dir = crate::workerd_assets::prepare_workerd_assets_dir(staged_root)?;
+    let mut data_cfg = config.data.clone();
+    data_cfg.path = staged_root.to_path_buf();
+    if let Ok(rel) = config.data.master_key_file.strip_prefix(&config.data.path) {
+        data_cfg.master_key_file = staged_root.join(rel);
+    }
+    let blobs = tokio::task::spawn_blocking(move || {
+        let storage = PlatformStorage::bootstrap(&data_cfg, &SystemClock)?;
+        let instance_id = storage.identity().instance_id;
+        let workers = open_compute_storage::worker_repository::WorkerRepository::new(storage.db());
+        let assets_repo = open_compute_storage::assets::VersionAssetsRepository::new(storage.db());
+        let mut unique = std::collections::BTreeMap::<String, u64>::new();
+        for worker in workers.list_workers(instance_id)? {
+            for version in workers.list_versions(instance_id, worker.id)? {
+                if version.state
+                    == open_compute_storage::worker_repository::VersionState::Tombstoned
+                {
+                    continue;
+                }
+                for (digest, size) in assets_repo.list_asset_blobs(version.id)? {
+                    unique.insert(hex::encode(digest), size);
+                }
+            }
+        }
+        Ok::<_, PlatformError>(unique)
+    })
+    .await
+    .map_err(|_| {
+        PlatformError::new(
+            ErrorCode::MigrationFailed,
+            "staged static asset inventory task failed",
+        )
+    })??;
+    if blobs.is_empty() {
+        return Ok(());
+    }
+    let backend = match &config.object_storage {
+        open_compute_core::ObjectStorageConfig::Local(local) => {
+            let mut local_cfg = local.clone();
+            if let Ok(rel) = local.path.strip_prefix(&config.data.path) {
+                let staged_objects = staged_root.join(rel);
+                if staged_objects.is_dir() {
+                    local_cfg.path = staged_objects;
+                }
+            }
+            open_compute_artifacts::ObjectBackend::open_local_existing(
+                &local_cfg,
+                open_compute_artifacts::R2_MAX_MULTIPART_OBJECT_BYTES,
+            )?
+            .0
+        }
+        open_compute_core::ObjectStorageConfig::S3(s3) => {
+            let creds = open_compute_artifacts::resolve_s3_credentials(s3)?;
+            open_compute_artifacts::ObjectBackend::connect_s3(
+                s3,
+                &creds,
+                open_compute_artifacts::R2_MAX_MULTIPART_OBJECT_BYTES,
+            )?
+        }
+    };
+    let artifacts = open_compute_artifacts::ArtifactStore::new(backend);
+    for (sha256, size) in blobs {
+        crate::workerd_assets::materialize_asset_from_store(
+            &assets_dir,
+            &artifacts,
+            None,
+            &sha256,
+            size,
+        )
+        .await?;
     }
     Ok(())
 }

@@ -7,6 +7,7 @@ import {
 } from "../compiled-runtime.mjs";
 
 const imports = {
+  "../assets/host.js": moduleUrl("export function registerVersionAssets() {}"),
   "../assets/router.js": moduleUrl(
     "export function routeDefaultHttp() { throw Error('unused'); }",
   ),

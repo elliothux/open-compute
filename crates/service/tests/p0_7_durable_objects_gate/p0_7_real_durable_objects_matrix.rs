@@ -45,8 +45,6 @@ pub(super) async fn run() {
     });
     let binding_task = tokio::spawn({
         let backend_storage = storage.clone();
-        let executor_storage = storage.clone();
-
         let pins = resource_pins.clone();
         let scheduler = scheduler.clone();
         async move {
@@ -54,10 +52,6 @@ pub(super) async fn run() {
                 binding_listener,
                 backend_storage,
                 pins,
-                Arc::new(SqliteKvBindingExecutor::new(
-                    executor_storage,
-                    Arc::new(SystemClock),
-                )),
                 None,
                 None,
                 None,
@@ -97,9 +91,18 @@ pub(super) async fn run() {
     let cache_dir =
         open_compute_service::workerd_cache::prepare_workerd_cache_dir(storage.data_dir().root())
             .unwrap();
+    let kv_dirs =
+        open_compute_service::workerd_kv::prepare_workerd_kv_dirs(storage.data_dir().root())
+            .unwrap();
+    let assets_dir =
+        open_compute_service::workerd_assets::prepare_workerd_assets_dir(storage.data_dir().root())
+            .unwrap();
     let directory_services = vec![
         DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
         DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+        DirectoryServicePath::kv_do_storage(&kv_dirs.do_storage).unwrap(),
+        DirectoryServicePath::kv_blobs(&kv_dirs.blobs).unwrap(),
+        DirectoryServicePath::assets_disk(&assets_dir).unwrap(),
     ];
     #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(

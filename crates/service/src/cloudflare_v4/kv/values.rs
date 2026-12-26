@@ -1,17 +1,16 @@
-//! Official KV raw-value and metadata operations.
+//! Official KV raw-value and metadata operations routed via `WorkerdTransport`.
 
-use super::{MAX_VALUE_BODY, resolve_namespace};
-use crate::binding_backend::KvBindingExecutor;
+use super::{MAX_VALUE_BODY, resolve_ready_namespace};
 use crate::cloudflare_v4::extract::{ApiError, ProductWrite, Read, V4Account, V4AccountNoQuery};
+use crate::cloudflare_v4::storage::now_ms;
 use crate::cloudflare_v4::{V4Error, success_response};
 use crate::http::{HttpState, REQUEST_ID_HEADER};
-use crate::kv_backend::{KvCommand, KvCommandResult};
-use crate::resource_binding::management_binding;
+use crate::runtime_bridge::{KvAdminPutValueRequest, kv_admin_namespace_name};
 use axum::body::to_bytes;
 use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use open_compute_core::{BindingKind, InstanceId, RequestId, ResourceId};
+use open_compute_core::RequestId;
 use open_compute_storage::kv::KV_MAX_METADATA_BYTES;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -21,22 +20,25 @@ pub(super) async fn get(
     req: V4AccountNoQuery<Read>,
     Path((_, namespace_id, key_name)): Path<(String, String, String)>,
 ) -> Result<Response, ApiError> {
-    let entry = entry(
-        &state,
-        req.account_id(),
-        &namespace_id,
-        &key_name,
-        req.request_id(),
-    )?
-    .ok_or_else(|| req.err(V4Error::NotFound))?;
+    if open_compute_storage::kv::validate_key(&key_name).is_err() {
+        return Err(req.err(V4Error::InvalidRequest));
+    }
+    let record =
+        resolve_ready_namespace(&state, req.account_id(), &namespace_id, req.request_id())?;
+    let namespace = kv_admin_namespace_name(req.account_id(), record.resource.id);
+    let entry = state
+        .kv_api()
+        .transport()
+        .kv_get_value(&namespace, &key_name)
+        .await
+        .map_err(|error| req.err(V4Error::from(&error)))?
+        .ok_or_else(|| req.err(V4Error::NotFound))?;
     let mut response = (StatusCode::OK, entry.value).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    if let Some(expiration) = entry.expires_at_ms {
-        let expiration =
-            u64::try_from(expiration / 1000).map_err(|_| req.err(V4Error::Internal))?;
+    if let Some(expiration) = entry.expiration {
         let value = HeaderValue::from_str(&expiration.to_string())
             .map_err(|_| req.err(V4Error::Internal))?;
         response.headers_mut().insert("expiration", value);
@@ -50,20 +52,19 @@ pub(super) async fn metadata(
     req: V4AccountNoQuery<Read>,
     Path((_, namespace_id, key_name)): Path<(String, String, String)>,
 ) -> Result<Response, ApiError> {
-    let entry = entry(
-        &state,
-        req.account_id(),
-        &namespace_id,
-        &key_name,
-        req.request_id(),
-    )?
-    .ok_or_else(|| req.err(V4Error::NotFound))?;
-    let metadata = match entry.metadata_json.as_deref() {
-        Some(value) => {
-            serde_json::from_slice::<Value>(value).map_err(|_| req.err(V4Error::Internal))?
-        }
-        None => Value::Null,
-    };
+    if open_compute_storage::kv::validate_key(&key_name).is_err() {
+        return Err(req.err(V4Error::InvalidRequest));
+    }
+    let record =
+        resolve_ready_namespace(&state, req.account_id(), &namespace_id, req.request_id())?;
+    let namespace = kv_admin_namespace_name(req.account_id(), record.resource.id);
+    let metadata = state
+        .kv_api()
+        .transport()
+        .kv_get_metadata(&namespace, &key_name)
+        .await
+        .map_err(|error| req.err(V4Error::from(&error)))?
+        .ok_or_else(|| req.err(V4Error::NotFound))?;
     Ok(success_response(req.context(), metadata))
 }
 
@@ -84,7 +85,22 @@ pub(super) async fn put(
     let request_id = req.request_id();
     let query =
         expiration_query(req.into_query()).map_err(|error| ApiError::new(error, request_id))?;
-    let record = resolve_namespace(&state, account_id, &namespace_id, request_id)?;
+    if open_compute_storage::kv::validate_key(&key_name).is_err() {
+        return Err(ApiError::new(V4Error::InvalidRequest, request_id));
+    }
+    if query.expiration_ttl.is_none()
+        && let Some(expiration) = query.expiration
+    {
+        let now_seconds = u64::try_from(now_ms() / 1000)
+            .map_err(|_| ApiError::new(V4Error::Internal, request_id))?;
+        let minimum_expiration = now_seconds
+            .checked_add(60)
+            .ok_or_else(|| ApiError::new(V4Error::Internal, request_id))?;
+        if expiration < minimum_expiration {
+            return Err(ApiError::new(V4Error::InvalidRequest, request_id));
+        }
+    }
+    let record = resolve_ready_namespace(&state, account_id, &namespace_id, request_id)?;
     let mut content_types = request.headers().get_all(header::CONTENT_TYPE).iter();
     let content_type = match content_types.next() {
         Some(value) => Some(
@@ -105,7 +121,7 @@ pub(super) async fn put(
         }
         _ => false,
     };
-    let (value, metadata, metadata_present) = if multipart {
+    let (value, metadata, _metadata_present) = if multipart {
         read_multipart(request)
             .await
             .map_err(|error| ApiError::new(error, request_id))?
@@ -115,15 +131,28 @@ pub(super) async fn put(
             .map_err(|_| ApiError::new(V4Error::InvalidRequest, request_id))?;
         (bytes.to_vec(), None, false)
     };
-    let command = KvCommand::Put {
-        key: key_name,
-        value,
-        expiration: query.expiration,
-        expiration_ttl: query.expiration_ttl,
-        metadata,
-        metadata_present,
+    let metadata_json = match metadata.as_ref() {
+        Some(value) if !value.is_null() => Some(
+            open_compute_storage::kv::canonical_metadata(value)
+                .map_err(|_| ApiError::new(V4Error::InvalidRequest, request_id))?,
+        ),
+        _ => None,
     };
-    mutate(&state, context, account_id, record.resource.id, command)
+    let namespace = kv_admin_namespace_name(account_id, record.resource.id);
+    state
+        .kv_api()
+        .transport()
+        .kv_put_value(KvAdminPutValueRequest {
+            namespace,
+            key: &key_name,
+            value,
+            expiration: query.expiration,
+            expiration_ttl: query.expiration_ttl,
+            metadata_json,
+        })
+        .await
+        .map_err(|error| ApiError::new(V4Error::from(&error), request_id))?;
+    Ok(success_response(context, ()))
 }
 
 pub(super) async fn delete(
@@ -131,71 +160,19 @@ pub(super) async fn delete(
     req: V4AccountNoQuery<ProductWrite>,
     Path((_, namespace_id, key_name)): Path<(String, String, String)>,
 ) -> Result<Response, ApiError> {
-    let record = resolve_namespace(&state, req.account_id(), &namespace_id, req.request_id())?;
-    mutate(
-        &state,
-        req.context(),
-        req.account_id(),
-        record.resource.id,
-        KvCommand::Delete { key: key_name },
-    )
-}
-
-fn entry(
-    state: &HttpState,
-    account_id: InstanceId,
-    namespace_id: &str,
-    key: &str,
-    request_id: RequestId,
-) -> Result<Option<open_compute_storage::kv::KvEntry>, ApiError> {
-    let record = resolve_namespace(state, account_id, namespace_id, request_id)?;
-    let result = execute(
-        state,
-        account_id,
-        record.resource.id,
-        KvCommand::Get {
-            keys: vec![key.to_owned()],
-            cache_ttl: None,
-        },
-    )
-    .map_err(|error| ApiError::new(error, request_id))?;
-    match result {
-        KvCommandResult::Entries(mut entries) if entries.len() == 1 => Ok(entries.pop().flatten()),
-        _ => Err(ApiError::new(V4Error::Internal, request_id)),
+    if open_compute_storage::kv::validate_key(&key_name).is_err() {
+        return Err(req.err(V4Error::InvalidRequest));
     }
-}
-
-pub(super) fn execute(
-    state: &HttpState,
-    account_id: InstanceId,
-    resource_id: ResourceId,
-    command: KvCommand,
-) -> Result<KvCommandResult, V4Error> {
-    let api = state.kv_api();
-    let binding = management_binding(
-        api.storage(),
-        account_id,
-        resource_id,
-        BindingKind::KvNamespace,
-    )
-    .map_err(|error| V4Error::from(&error))?;
-    api.executor()
-        .execute(&binding, command)
-        .map_err(|error| V4Error::from(&error))
-}
-
-fn mutate(
-    state: &HttpState,
-    context: crate::cloudflare_v4::V4RequestContext,
-    account_id: InstanceId,
-    resource_id: ResourceId,
-    command: KvCommand,
-) -> Result<Response, ApiError> {
-    match execute(state, account_id, resource_id, command) {
-        Ok(KvCommandResult::Mutation) => Ok(success_response(context, ())),
-        Ok(_) => Err(ApiError::new(V4Error::Internal, context.request_id())),
-        Err(error) => Err(ApiError::new(error, context.request_id())),
-    }
+    let record =
+        resolve_ready_namespace(&state, req.account_id(), &namespace_id, req.request_id())?;
+    let namespace = kv_admin_namespace_name(req.account_id(), record.resource.id);
+    state
+        .kv_api()
+        .transport()
+        .kv_delete_value(&namespace, &key_name)
+        .await
+        .map_err(|error| req.err(V4Error::from(&error)))?;
+    Ok(success_response(req.context(), ()))
 }
 
 async fn read_multipart(request: Request) -> Result<(Vec<u8>, Option<Value>, bool), V4Error> {

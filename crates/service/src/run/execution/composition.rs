@@ -11,6 +11,8 @@ pub(super) struct ComposedPlatform {
     pub(super) observability: Arc<ObservabilityService>,
     pub(super) cache: Arc<ArtifactCache>,
     pub(super) workerd_cache_dir: std::path::PathBuf,
+    pub(super) workerd_kv_dirs: crate::workerd_kv::WorkerdKvDirs,
+    pub(super) workerd_assets_dir: std::path::PathBuf,
     pub(super) pending_cache_purges: Vec<(InstanceId, open_compute_core::WorkerId)>,
     pub(super) images: Arc<ImageBindingService>,
     pub(super) browser: Option<Arc<crate::browser::BrowserService>>,
@@ -64,7 +66,6 @@ pub(super) struct ComposedPlatform {
     pub(super) r2_backend: Arc<R2BindingService>,
     pub(super) d1_backend: Arc<D1BindingService>,
     pub(super) maintenance_do_lifecycle: DurableObjectLifecycleService,
-    pub(super) binding_executor: Arc<SqliteKvBindingExecutor>,
     pub(super) binding_ai_search: Arc<AiSearchBindingService>,
     pub(super) generation_startup_id: StartupId,
     pub(super) dashboard_auth: Arc<crate::dashboard_auth::DashboardAuth>,
@@ -194,17 +195,6 @@ async fn compose_queues(
     Ok(api)
 }
 
-fn compose_kv(
-    storage: &Arc<PlatformStorage>,
-    config: &open_compute_core::PlatformConfig,
-    metrics: &Arc<MetricsRegistry>,
-) -> Arc<SqliteKvBindingExecutor> {
-    Arc::new(
-        SqliteKvBindingExecutor::with_config(storage.clone(), Arc::new(SystemClock), &config.kv)
-            .with_metrics(metrics.clone()),
-    )
-}
-
 async fn compose_r2(
     storage: &Arc<PlatformStorage>,
     pins: &ResourcePins,
@@ -284,6 +274,8 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         base,
         cache,
         workerd_cache_dir,
+        workerd_kv_dirs,
+        workerd_assets_dir,
         images,
         document_parser,
         runtime_source_listener,
@@ -399,7 +391,6 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         loaded.config.workflows.clone(),
     );
     let maintenance_do_lifecycle = do_lifecycle.clone();
-    let binding_executor = compose_kv(&storage, &loaded.config, &metrics);
     let binding_ai_search = Arc::new(
         AiSearchBindingService::new(
             storage.clone(),
@@ -460,7 +451,7 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
                 storage.clone(),
                 store.clone(),
                 resource_pins.clone(),
-                binding_executor.clone(),
+                transport.clone(),
                 loaded.config.kv.clone(),
                 loaded.config.hardening.max_resources_per_kind,
                 Duration::from_millis(loaded.config.workers.delete_drain_timeout_ms),
@@ -522,6 +513,8 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         observability,
         cache,
         workerd_cache_dir,
+        workerd_kv_dirs,
+        workerd_assets_dir,
         pending_cache_purges,
         images,
         document_parser,
@@ -556,7 +549,6 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         r2_backend,
         d1_backend,
         maintenance_do_lifecycle,
-        binding_executor,
         binding_ai_search,
         generation_startup_id,
         dashboard_auth,

@@ -188,7 +188,7 @@ impl WorkerdTransport {
         }
         let response = Response::from_parts(parts, Body::new(body));
         let response = match execution_pin {
-            Some(pin) => crate::asset_backend::pin_response(response, pin),
+            Some(pin) => pin_response(response, pin),
             None => response,
         };
         Ok(match work_guard {
@@ -245,6 +245,51 @@ fn guard_response(
         Body::new(GuardedBody {
             inner: body,
             work_guard: Some(work_guard),
+        }),
+    )
+}
+
+struct PinnedBody {
+    inner: Body,
+    pin: Option<open_compute_workers::VersionPin>,
+}
+
+impl hyper::body::Body for PinnedBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let frame = Pin::new(&mut self.inner).poll_frame(cx);
+        let finished = match &frame {
+            std::task::Poll::Ready(None | Some(Err(_))) => true,
+            std::task::Poll::Ready(Some(Ok(_))) => self.inner.is_end_stream(),
+            std::task::Poll::Pending => false,
+        };
+        if finished {
+            self.pin.take();
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+pub(crate) fn pin_response(response: Response, pin: open_compute_workers::VersionPin) -> Response {
+    let (parts, body) = response.into_parts();
+    Response::from_parts(
+        parts,
+        Body::new(PinnedBody {
+            inner: body,
+            pin: Some(pin),
         }),
     )
 }

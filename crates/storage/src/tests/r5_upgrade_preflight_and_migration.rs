@@ -590,17 +590,30 @@ fn v18_loader_v2_with_active_inactive_workers_kv_d1_converts_and_preserves_histo
         .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 2);
-    let kv_conn =
-        Connection::open(staged_root.join(format!("kv/{instance_id}/{kv_id}/data.sqlite")))
-            .unwrap();
+    let kv_namespace_name = crate::kv::workerd_kv_namespace_name(instance_id, kv_id);
+    let kv_actor_hex =
+        crate::kv::workerd_actor_id_hex(crate::kv::KV_DO_UNIQUE_KEY, &kv_namespace_name);
+    let kv_do_path = crate::kv::workerd_kv_actor_sqlite_path(
+        &crate::kv::workerd_kv_do_storage_root(&staged_root),
+        &kv_actor_hex,
+    );
+    let kv_conn = Connection::open(&kv_do_path).unwrap();
     let kv_val: Vec<u8> = kv_conn
         .query_row(
-            "SELECT value FROM kv_entries WHERE key=?1",
-            [b"session:1".as_slice()],
+            "SELECT value FROM entries WHERE key=?1",
+            ["session:1"],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(kv_val, b"ok");
+    let kv_meta: String = kv_conn
+        .query_row(
+            "SELECT metadata FROM entries WHERE key=?1",
+            ["session:1"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kv_meta, "{}");
 }
 
 #[test]

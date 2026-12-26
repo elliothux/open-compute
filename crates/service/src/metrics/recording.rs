@@ -422,6 +422,7 @@ impl MetricsRegistry {
         guard.service_retentions = u64::try_from(retentions).unwrap_or(u64::MAX);
     }
 
+    #[cfg(test)]
     pub(crate) fn observe_kv_operation(
         &self,
         operation: KvOperation,
@@ -452,6 +453,7 @@ impl MetricsRegistry {
         values[index] = values[index].saturating_add(1);
     }
 
+    #[cfg(test)]
     pub(crate) fn inc_kv_maintenance(&self, maintenance: KvMaintenance, success: bool) {
         let index = usize::from(success);
         let mut guard = self.lock();

@@ -22,15 +22,8 @@ pub(super) async fn run() {
     let source_listener = listeners.source_listener;
     let binding_listener = listeners.binding_listener;
     let external_services = listeners.external_services;
-    #[cfg(unix)]
-    let binding_addr = BackendEndpoint::Unix(binding_listener.path().to_owned());
     #[cfg(windows)]
     let mtls = listeners.mtls;
-    #[cfg(windows)]
-    let binding_addr = BackendEndpoint::Mtls {
-        addr: binding_listener.local_addr(),
-        client_config: callback_client_config(&mtls),
-    };
     let pins = ResourcePins::new();
     let fake = Arc::new(FakeState::default());
     let (shutdown_tx, mut source_shutdown) = tokio::sync::watch::channel(false);
@@ -53,15 +46,12 @@ pub(super) async fn run() {
     });
     let binding_task = tokio::spawn({
         let storage = storage.clone();
-
         let pins = pins.clone();
-        let executor = Arc::new(FakeExecutor(fake.clone()));
         async move {
             serve_binding_backend(
                 binding_listener,
                 storage,
                 pins,
-                executor,
                 None,
                 None,
                 None,
@@ -101,9 +91,18 @@ pub(super) async fn run() {
     let cache_dir =
         open_compute_service::workerd_cache::prepare_workerd_cache_dir(storage.data_dir().root())
             .unwrap();
+    let kv_dirs =
+        open_compute_service::workerd_kv::prepare_workerd_kv_dirs(storage.data_dir().root())
+            .unwrap();
+    let assets_dir =
+        open_compute_service::workerd_assets::prepare_workerd_assets_dir(storage.data_dir().root())
+            .unwrap();
     let directory_services = vec![
         DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
         DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+        DirectoryServicePath::kv_do_storage(&kv_dirs.do_storage).unwrap(),
+        DirectoryServicePath::kv_blobs(&kv_dirs.blobs).unwrap(),
+        DirectoryServicePath::assets_disk(&assets_dir).unwrap(),
     ];
     #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
@@ -294,40 +293,6 @@ pub(super) async fn run() {
     );
     assert_eq!(pins.count(resource), 0);
 
-    let binding = BindingRepository::new(storage.db())
-        .version_bindings(bound.id)
-        .unwrap()
-        .pop()
-        .unwrap();
-    let forged_hash = backend_call(
-        &binding_addr,
-        binding.id,
-        bound.id,
-        &"00".repeat(32),
-        "get",
-        br#"{"keys":["k"]}"#,
-        None,
-    )
-    .await;
-    assert_eq!(
-        forged_hash
-            .headers()
-            .get("x-open-compute-error-code")
-            .unwrap(),
-        ErrorCode::BindingTypeMismatch.as_str()
-    );
-    let oversized = backend_call(
-        &binding_addr,
-        binding.id,
-        bound.id,
-        &hex::encode(binding.descriptor_sha256),
-        "put",
-        b"",
-        Some(open_compute_storage::kv::KV_MAX_VALUE_BYTES + 64 * 1024 + 1),
-    )
-    .await;
-    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
-
     let read_only = deploy(
         &versions,
         version_request(
@@ -373,64 +338,21 @@ pub(super) async fn run() {
     let uncaught: serde_json::Value = serde_json::from_str(&uncaught.body).unwrap();
     assert_eq!(uncaught["error"]["code"], "RUNTIME_INTERNAL");
     assert_eq!(uncaught["error"]["message"], "worker request failed");
+    let unchanged = dispatch(
+        &transport,
+        &repository,
+        account,
+        worker.id,
+        &read_only,
+        "/get",
+        "",
+    )
+    .await;
     assert_eq!(
-        fake.values.lock().unwrap()[&resource]["gate"],
-        b"alpha",
+        (unchanged.status, unchanged.body.as_str()),
+        (200, "alpha"),
         "denied native PUT must not reach storage"
     );
-
-    fake.values
-        .lock()
-        .unwrap()
-        .get_mut(&resource)
-        .unwrap()
-        .insert(
-            "gate".to_owned(),
-            vec![b'x'; open_compute_storage::kv::KV_MAX_VALUE_BYTES + 1],
-        );
-    let result_limit = dispatch(
-        &transport,
-        &repository,
-        account,
-        worker.id,
-        &read_only,
-        "/get",
-        "",
-    )
-    .await;
-    assert_eq!(result_limit.status, 500);
-    assert_eq!(result_limit.body, "KV GET failed: 500 KV_VALUE_TOO_LARGE");
-    fake.values
-        .lock()
-        .unwrap()
-        .get_mut(&resource)
-        .unwrap()
-        .insert("gate".to_owned(), b"alpha".to_vec());
-
-    ResourceRepository::new(storage.db())
-        .set_availability(
-            account,
-            resource,
-            ResourceAvailability::Unavailable,
-            Some("FAKE_UNAVAILABLE"),
-            41,
-        )
-        .unwrap();
-    let isolated = dispatch(
-        &transport,
-        &repository,
-        account,
-        worker.id,
-        &read_only,
-        "/get",
-        "",
-    )
-    .await;
-    assert_eq!(isolated.status, 500);
-    assert_eq!(isolated.body, "KV GET failed: 500 RESOURCE_UNAVAILABLE");
-    ResourceRepository::new(storage.db())
-        .set_availability(account, resource, ResourceAvailability::Healthy, None, 42)
-        .unwrap();
 
     let delete_referenced = controller
         .delete(

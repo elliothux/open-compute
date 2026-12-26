@@ -28,7 +28,7 @@ export { AiSearchTransport } from "../ai-search/host.js";
 export { AiTransport } from "../ai/host.js";
 export { ScopedCacheTransport } from "../cache/host.js";
 export { ImageTransport } from "../images/host.js";
-export { KVNamespace } from "../kv/transport.js";
+export { BuiltinKvEntrypoint } from "../kv/host.js";
 export {
   DynamicServiceDispatcher,
   ExtensionCacheTransport,

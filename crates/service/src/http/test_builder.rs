@@ -4,7 +4,6 @@ use super::state::{HttpProducts, ProductState};
 use super::*;
 use crate::d1_backend::D1BindingService;
 use crate::images_backend::ImageBindingService;
-use crate::kv_backend::SqliteKvBindingExecutor;
 use crate::runtime_bridge::WorkerdTransport;
 use crate::snapshot_pins::SnapshotPins;
 use open_compute_artifacts::{
@@ -99,10 +98,7 @@ pub(super) fn products_for_storage(
         storage.clone(),
         store.clone(),
         pins.clone(),
-        Arc::new(SqliteKvBindingExecutor::new(
-            storage.clone(),
-            Arc::new(SystemClock),
-        )),
+        transport.clone(),
         KvConfig::default(),
         100,
         Duration::from_secs(5),

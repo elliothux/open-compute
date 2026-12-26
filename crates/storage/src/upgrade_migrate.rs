@@ -459,6 +459,7 @@ fn migrate_control_and_products(
             &request.staged_target_dir,
             conn,
             instance_id,
+            request.now_ms,
             request.busy_timeout_ms,
             &mut totals,
         )?;
@@ -517,6 +518,7 @@ fn migrate_control_and_products(
             migration_err("staged target root failed post-migration preflight")
         }));
     }
+    crate::kv::cleanup_staged_workerd_kv_wal_sidecars(&request.staged_target_dir)?;
 
     Ok(CopyMigrationVerification {
         instance_id: instance_id.to_string(),
