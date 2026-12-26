@@ -50,10 +50,13 @@ test("BuiltinKvEntrypoint forwards to /workerd/kv.js with props.namespace and st
       },
     });
   const ep = makeEntrypoint({
-    namespace: "019c0000-0000-7000-8000-000000000001:019c0000-0000-7000-8000-000000000002",
+    namespace:
+      "019c0000-0000-7000-8000-000000000001:019c0000-0000-7000-8000-000000000002",
     permissions: { read: true, write: true },
   });
-  const res = await ep.fetch(new Request("https://fake-host/key?urlencoded=true"));
+  const res = await ep.fetch(
+    new Request("https://fake-host/key?urlencoded=true"),
+  );
   assert.equal(res.status, 200);
   assert.equal(await res.text(), "value-bytes");
   assert.equal(res.headers.get("cf-kv-metadata"), '{"k":"v"}');
@@ -115,7 +118,9 @@ test("BuiltinKvEntrypoint enforces read/write permissions and drains rejected PU
 
 test("BuiltinKvEntrypoint rejects missing or empty namespace", async () => {
   const ep = makeEntrypoint({ namespace: "" });
-  const res = await ep.fetch(new Request("https://fake-host/k?urlencoded=true"));
+  const res = await ep.fetch(
+    new Request("https://fake-host/k?urlencoded=true"),
+  );
   assert.equal(res.status, 400);
   assert.equal(res.statusText, "KV_NAMESPACE_INVALID");
 });

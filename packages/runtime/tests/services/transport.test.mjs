@@ -109,7 +109,9 @@ const transportUrl = moduleUrl(
   await compileRuntime("services/transport.ts", {
     "../loader/policy.js": moduleUrl(await compileRuntime("loader/policy.ts")),
     "cloudflare:workers": cloudflare,
-    "../assets/host.js": moduleUrl("export function registerVersionAssets() {}"),
+    "../assets/host.js": moduleUrl(
+      "export function registerVersionAssets() {}",
+    ),
     "../assets/router.js": inert,
     "../loader/bindings.js": inert,
     "../loader/modules.js": inert,

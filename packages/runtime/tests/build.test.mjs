@@ -31,9 +31,9 @@ function workerModules(config, worker) {
     ),
   );
   const bundled = new Set(
-    [...section.matchAll(/name = "([^"]+)", bundled = "\/workerd\/[^"]+"/g)].map(
-      (match) => match[1],
-    ),
+    [
+      ...section.matchAll(/name = "([^"]+)", bundled = "\/workerd\/[^"]+"/g),
+    ].map((match) => match[1]),
   );
   return { embedded, bundled };
 }

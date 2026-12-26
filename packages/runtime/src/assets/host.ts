@@ -83,7 +83,9 @@ function trailing(path: string): string {
 
 function splitPath(value: string): [string, string | undefined] {
   const index = value.indexOf("?");
-  return index < 0 ? [value, undefined] : [value.slice(0, index), value.slice(index + 1)];
+  return index < 0
+    ? [value, undefined]
+    : [value.slice(0, index), value.slice(index + 1)];
 }
 
 function redirectLocation(
@@ -98,11 +100,7 @@ function ifNoneMatch(headerValue: string | null, etag: string): boolean {
   if (headerValue === null) return false;
   for (const raw of headerValue.split(",")) {
     const candidate = raw.trim();
-    if (
-      candidate === "*" ||
-      candidate === etag ||
-      candidate === `W/${etag}`
-    ) {
+    if (candidate === "*" || candidate === etag || candidate === `W/${etag}`) {
       return true;
     }
   }
@@ -134,10 +132,7 @@ function matchText(
   }
   if (ch === ":") {
     let nameEnd = patternAt + 1;
-    while (
-      nameEnd < pattern.length &&
-      /[A-Za-z0-9_]/.test(pattern[nameEnd]!)
-    ) {
+    while (nameEnd < pattern.length && /[A-Za-z0-9_]/.test(pattern[nameEnd]!)) {
       nameEnd += 1;
     }
     const name = pattern.slice(patternAt + 1, nameEnd);

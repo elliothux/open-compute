@@ -8,9 +8,7 @@ const TRANSACTION_CONTROL_PATTERN =
 
 function isWordStart(code: number): boolean {
   return (
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 95
+    (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95
   );
 }
 
@@ -33,7 +31,13 @@ export function splitSqlStatements(sql: string): string[] {
 
   for (let i = 0; i < sql.length; i++) {
     const ch = sql[i]!;
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\f") {
+    if (
+      ch === " " ||
+      ch === "\t" ||
+      ch === "\r" ||
+      ch === "\n" ||
+      ch === "\f"
+    ) {
       continue;
     }
     if (ch === "-" && sql[i + 1] === "-") {
@@ -133,7 +137,13 @@ function stripLeadingComments(sql: string): string {
   let i = 0;
   while (i < sql.length) {
     const ch = sql[i]!;
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\f") {
+    if (
+      ch === " " ||
+      ch === "\t" ||
+      ch === "\r" ||
+      ch === "\n" ||
+      ch === "\f"
+    ) {
       i++;
       continue;
     }

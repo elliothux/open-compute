@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compileRuntime, importRuntime, moduleUrl } from "../compiled-runtime.mjs";
+import {
+  compileRuntime,
+  importRuntime,
+  moduleUrl,
+} from "../compiled-runtime.mjs";
 
 const recorded = [];
 let nextBookmark = "00019b5a0001-00000001";
 
 const { BuiltinD1Entrypoint } = await importRuntime("d1/host.ts", {
-  "../bindings/json-body.js": moduleUrl(await compileRuntime("bindings/json-body.ts")),
+  "../bindings/json-body.js": moduleUrl(
+    await compileRuntime("bindings/json-body.ts"),
+  ),
   "./sql.js": moduleUrl(await compileRuntime("d1/sql.ts")),
   "../builtin/d1.js": moduleUrl(`
     export default class FakeBuiltinD1Worker {
@@ -70,7 +76,9 @@ function makeEntrypoint(props) {
         meta: sampleMeta(),
       }));
       return Response.json(payload, {
-        headers: bookmark ? { "x-cf-d1-session-commit-token": nextBookmark } : {},
+        headers: bookmark
+          ? { "x-cf-d1-session-commit-token": nextBookmark }
+          : {},
       });
     },
   };
@@ -141,7 +149,9 @@ test("BuiltinD1Entrypoint HTTP path matches Cloudflare dump, malformed input, an
     permissions: { read: true, write: true },
   });
 
-  const dump = await ep.fetch(new Request("http://d1/dump", { method: "POST" }));
+  const dump = await ep.fetch(
+    new Request("http://d1/dump", { method: "POST" }),
+  );
   assert.equal(dump.status, 400);
 
   const malformed = await ep.fetch(

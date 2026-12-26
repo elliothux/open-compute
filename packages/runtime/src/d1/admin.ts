@@ -144,7 +144,11 @@ async function readBoundedText(
   if (declared !== null) {
     const parsed = Number(declared);
     if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > maxBytes) {
-      throw new AdminError(413, tooLargeCode, "D1 admin request body too large");
+      throw new AdminError(
+        413,
+        tooLargeCode,
+        "D1 admin request body too large",
+      );
     }
   }
   const text = await request.text();
@@ -300,10 +304,7 @@ async function handleExport(
   const database = assertDatabase(body.database);
   const noSchema = body.no_schema === true;
   const noData = body.no_data === true;
-  if (
-    body.no_schema !== undefined &&
-    typeof body.no_schema !== "boolean"
-  ) {
+  if (body.no_schema !== undefined && typeof body.no_schema !== "boolean") {
     throw new AdminError(400, "D1_SQL_INVALID", "no_schema must be a boolean");
   }
   if (body.no_data !== undefined && typeof body.no_data !== "boolean") {

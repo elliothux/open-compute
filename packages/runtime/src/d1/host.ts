@@ -12,7 +12,8 @@ const BOOKMARK_HEADER = "x-cf-d1-session-commit-token";
 const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 const MAX_QUERIES = 0xffff;
 const MAX_TAG_CACHE = 4096;
-const SCOPED_BOOKMARK_PATTERN = /^v1-([0-9a-f]{16})-([0-9a-f]{12}-[0-9a-f]{8})$/;
+const SCOPED_BOOKMARK_PATTERN =
+  /^v1-([0-9a-f]{16})-([0-9a-f]{12}-[0-9a-f]{8})$/;
 
 const encoder = new TextEncoder();
 const databaseTagCache = new Map<string, string>();

@@ -2,13 +2,13 @@
 
 **待实施。** 先用 [#216](https://github.com/elliothux/open-compute/issues/216) 打通终端从固定提交首次部署，再用 [#215](https://github.com/elliothux/open-compute/issues/215) 支持后续 push 和隔离构建。仪表盘、徽章与 [#217](https://github.com/elliothux/open-compute/issues/217) 模板共用同一份部署计划和发布逻辑。下文命令、页面与服务均为拟议入口。
 
-| 顺序  | 首个可交付结果                                       | 依赖                                                                                  |
-| ----- | ---------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| P29.1 | `ocd deploy <git-repo>` 预检、确认、配置资源并部署   | [I202 官方构建链](implemented/i202-cf-python-and-docs.md)、现有 Worker 上传与资源 API |
-| P29.2 | 推送一个可直接部署的提交，生成一个可追溯的不可变版本 | [Artifacts](implemented/p14-cloudflare-artifacts.md)、P29.1                           |
-| P29.3 | 隔离执行自定义构建，支持外部 Git 事件与预览          | P29.2、[Container Broker](references/containers.md)                                   |
-| P29.4 | `/operator/deploy` 与部署按钮                        | [R7 新 Dashboard](r7-dashboard-replacement.md)、P29.1 和 P29.2。服务端脚本需 P29.3    |
-| P29.5 | `ocd templates` 与 `/operator/templates`             | P29.1 可先验证精选模板，界面接 P29.4                                                  |
+| 顺序  | 首个可交付结果                                       | 依赖                                                                                           |
+| ----- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| P29.1 | `ocd deploy <git-repo>` 预检、确认、配置资源并部署   | [I202 官方构建链](implemented/i202-cf-python-and-docs.md)、现有 Worker 上传与资源 API          |
+| P29.2 | 推送一个可直接部署的提交，生成一个可追溯的不可变版本 | [Artifacts](implemented/p14-cloudflare-artifacts.md)、P29.1                                    |
+| P29.3 | 隔离执行自定义构建，支持外部 Git 事件与预览          | P29.2、[Container Broker](references/containers.md)                                            |
+| P29.4 | `/operator/deploy` 与部署按钮                        | [R7 新 Dashboard](implemented/r7-dashboard-replacement.md)、P29.1 和 P29.2。服务端脚本需 P29.3 |
+| P29.5 | `ocd templates` 与 `/operator/templates`             | P29.1 可先验证精选模板，界面接 P29.4                                                           |
 
 ## P29.1 先完成一次可重试的部署
 

@@ -369,7 +369,7 @@ async function retainReturnedCapabilities(
     }
     if (Array.isArray(current)) {
       if (seen.has(current)) return seen.get(current);
-      const out: unknown[] = new Array(current.length);
+      const out: unknown[] = Array.from({ length: current.length });
       seen.set(current, out);
       for (let i = 0; i < current.length; i += 1) {
         out[i] = await visit(current[i], seen);

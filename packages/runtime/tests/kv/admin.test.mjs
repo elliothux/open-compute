@@ -48,7 +48,8 @@ function createFakeKvEnv() {
               rows: keys.map((key) => {
                 const row = ns.entries.get(key);
                 if (!row) return null;
-                if (row.expiration !== null && row.expiration <= now) return null;
+                if (row.expiration !== null && row.expiration <= now)
+                  return null;
                 return {
                   value: row.value ? new Uint8Array(row.value) : null,
                   blob: row.blob,

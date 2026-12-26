@@ -1,8 +1,4 @@
-import type {
-  KvBuiltinEnv,
-  KvShardRow,
-  KvShardStub,
-} from "../builtin/kv.js";
+import type { KvBuiltinEnv, KvShardRow, KvShardStub } from "../builtin/kv.js";
 
 const INLINE_BYTES = 64 * 1024;
 const MAX_KEY_BYTES = 512;
@@ -216,10 +212,7 @@ function parseJsonBody(request: Request): Promise<Record<string, unknown>> {
   );
 }
 
-function parseOptionalInt(
-  value: unknown,
-  field: string,
-): number | undefined {
+function parseOptionalInt(value: unknown, field: string): number | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "number" || !Number.isSafeInteger(value)) {
     throw new AdminError(
@@ -334,7 +327,11 @@ async function loadRowValue(
       };
     }
     if (attempt >= BLOB_READ_RETRIES) {
-      throw new AdminError(503, "KV_UNAVAILABLE", "KV blob missing after retry");
+      throw new AdminError(
+        503,
+        "KV_UNAVAILABLE",
+        "KV blob missing after retry",
+      );
     }
     const reread = await space.shard.read([key]);
     row = reread.rows[0] ?? null;
@@ -559,11 +556,7 @@ async function handleBulkPut(
     try {
       const key = assertKey(itemKey);
       if (typeof rawItem.value_base64 !== "string") {
-        throw new AdminError(
-          400,
-          "KV_INVALID_OPTIONS",
-          "missing value_base64",
-        );
+        throw new AdminError(400, "KV_INVALID_OPTIONS", "missing value_base64");
       }
       const value = decodeBase64(rawItem.value_base64);
       const expiration = parseOptionalInt(rawItem.expiration, "expiration");
@@ -803,7 +796,10 @@ async function handleImport(
       continue;
     }
     let metadataJson: string | null = null;
-    if (rawEntry.metadata_json !== undefined && rawEntry.metadata_json !== null) {
+    if (
+      rawEntry.metadata_json !== undefined &&
+      rawEntry.metadata_json !== null
+    ) {
       if (typeof rawEntry.metadata_json !== "string") {
         throw new AdminError(
           400,

@@ -50,9 +50,10 @@ function normalizeKvErrorStatusText(
       return "Key name  is not legal";
     }
     if (status === 400) {
-      const illegal = /^Illegal key name "(\.|\.\.)"\. Please use a different name\.$/.exec(
-        statusText,
-      );
+      const illegal =
+        /^Illegal key name "(\.|\.\.)"\. Please use a different name\.$/.exec(
+          statusText,
+        );
       if (illegal) return `Key name ${illegal[1]} is not legal`;
     }
     if (status === 414) {

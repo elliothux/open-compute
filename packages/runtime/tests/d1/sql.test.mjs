@@ -33,17 +33,29 @@ test("splitSqlStatements handles strings, comments, triggers, and CASE expressio
 
 test("splitSqlStatements drops empty and comment-only input", () => {
   assert.deepEqual(splitSqlStatements(""), []);
-  assert.deepEqual(splitSqlStatements("  \n; ; -- only comment\n/* block */"), []);
+  assert.deepEqual(
+    splitSqlStatements("  \n; ; -- only comment\n/* block */"),
+    [],
+  );
 });
 
 test("isReadOnlySql classifies read vs write SQL conservatively", () => {
   assert.equal(isReadOnlySql("SELECT 1"), true);
-  assert.equal(isReadOnlySql("/* c */ WITH cte AS (SELECT 1) SELECT * FROM cte"), true);
-  assert.equal(isReadOnlySql("EXPLAIN QUERY PLAN INSERT INTO t VALUES (1)"), true);
+  assert.equal(
+    isReadOnlySql("/* c */ WITH cte AS (SELECT 1) SELECT * FROM cte"),
+    true,
+  );
+  assert.equal(
+    isReadOnlySql("EXPLAIN QUERY PLAN INSERT INTO t VALUES (1)"),
+    true,
+  );
   assert.equal(isReadOnlySql("PRAGMA table_info(items)"), true);
   assert.equal(isReadOnlySql("PRAGMA data_version"), true);
   assert.equal(isReadOnlySql("INSERT INTO items VALUES (1)"), false);
-  assert.equal(isReadOnlySql("WITH cte AS (SELECT 1) INSERT INTO items SELECT * FROM cte"), false);
+  assert.equal(
+    isReadOnlySql("WITH cte AS (SELECT 1) INSERT INTO items SELECT * FROM cte"),
+    false,
+  );
   assert.equal(isReadOnlySql("PRAGMA foreign_keys = ON"), false);
   assert.equal(isReadOnlySql("PRAGMA optimize"), false);
   assert.equal(isReadOnlySql("SELECT 1; DELETE FROM items"), false);
@@ -51,10 +63,19 @@ test("isReadOnlySql classifies read vs write SQL conservatively", () => {
 
 test("isTransactionControlStatement detects standalone BEGIN/COMMIT/END wrappers", () => {
   assert.equal(isTransactionControlStatement("BEGIN"), true);
-  assert.equal(isTransactionControlStatement("BEGIN IMMEDIATE TRANSACTION"), true);
-  assert.equal(isTransactionControlStatement("-- dump\nCOMMIT;".slice(0, -1)), true);
+  assert.equal(
+    isTransactionControlStatement("BEGIN IMMEDIATE TRANSACTION"),
+    true,
+  );
+  assert.equal(
+    isTransactionControlStatement("-- dump\nCOMMIT;".slice(0, -1)),
+    true,
+  );
   assert.equal(isTransactionControlStatement("END TRANSACTION"), true);
-  assert.equal(isTransactionControlStatement("CREATE TRIGGER t BEGIN SELECT 1; END"), false);
+  assert.equal(
+    isTransactionControlStatement("CREATE TRIGGER t BEGIN SELECT 1; END"),
+    false,
+  );
 });
 
 test("escapeIdentifier doubles embedded double quotes", () => {

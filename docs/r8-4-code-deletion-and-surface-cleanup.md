@@ -22,7 +22,7 @@ Phase 7 同步收尾三项独立清理（见下方第 5 节实测统计）：
 
 ## 2. 内嵌 Dashboard（R7）衔接边界
 
-切换至 `workerd` 内置存储服务不会自动提供 Dashboard 所需的实例资源发现、同源登录码交换、CSRF 防护、服务端注销、Live Tail 订阅控制与特有产品操作接口。内嵌前端继续按 [R7](r7-dashboard-replacement.md) 第 2 节冻结的功能清单逐项接通并完成浏览器测试后，在单个可合并变更中整体替换并移除 `apps/dashboard` 旧代码。
+切换至 `workerd` 内置存储服务不会自动提供 Dashboard 所需的实例资源发现、同源登录码交换、CSRF 防护、服务端注销、Live Tail 订阅控制与特有产品操作接口。内嵌前端已随 Phase 8（`2749b34`）按 [R7](implemented/r7-dashboard-replacement.md) 冻结功能清单在单个变更中整体替换并移除 `apps/dashboard` 旧代码。
 
 ## 3. 测试、兼容清单、夹具与构建结构收敛
 

@@ -27,10 +27,22 @@ function sha256(content) {
 
 function makeFixture() {
   const files = {
-    "/index.html": { body: "<h1>home</h1>", contentType: "text/html; charset=utf-8" },
-    "/about.html": { body: "<h1>about</h1>", contentType: "text/html; charset=utf-8" },
-    "/docs/index.html": { body: "<h1>docs</h1>", contentType: "text/html; charset=utf-8" },
-    "/docs/404.html": { body: "docs-404", contentType: "text/html; charset=utf-8" },
+    "/index.html": {
+      body: "<h1>home</h1>",
+      contentType: "text/html; charset=utf-8",
+    },
+    "/about.html": {
+      body: "<h1>about</h1>",
+      contentType: "text/html; charset=utf-8",
+    },
+    "/docs/index.html": {
+      body: "<h1>docs</h1>",
+      contentType: "text/html; charset=utf-8",
+    },
+    "/docs/404.html": {
+      body: "docs-404",
+      contentType: "text/html; charset=utf-8",
+    },
     "/404.html": { body: "root-404", contentType: "text/html; charset=utf-8" },
     "/app.txt": { body: "hello", contentType: "text/plain; charset=utf-8" },
   };
@@ -77,10 +89,13 @@ function makeFixture() {
       const key = new URL(url).pathname.slice(1);
       const bytes = disk.get(key);
       if (!bytes) return new Response(null, { status: 404 });
-      return new Response(init.method === "HEAD" ? null : new Uint8Array(bytes), {
-        status: 200,
-        headers: { "content-length": String(bytes.byteLength) },
-      });
+      return new Response(
+        init.method === "HEAD" ? null : new Uint8Array(bytes),
+        {
+          status: 200,
+          headers: { "content-length": String(bytes.byteLength) },
+        },
+      );
     },
   };
   return { assets, disk, fetchedUrls, ASSETS_DISK };
@@ -102,7 +117,10 @@ test("AssetTransport serves immutable content-addressed blobs directly from ASSE
   assert.equal(await home.text(), "<h1>home</h1>");
   assert.equal(home.headers.get("content-type"), "text/html; charset=utf-8");
   assert.equal(home.headers.get("x-site"), "blog");
-  assert.equal(home.headers.get("cache-control"), "public, max-age=0, must-revalidate");
+  assert.equal(
+    home.headers.get("cache-control"),
+    "public, max-age=0, must-revalidate",
+  );
   const etag = home.headers.get("etag");
   assert.match(etag, /^"oc-[0-9a-f]{64}"$/);
 
@@ -120,7 +138,10 @@ test("AssetTransport serves immutable content-addressed blobs directly from ASSE
   );
   assert.equal(head.status, 200);
   assert.equal(head.headers.get("content-length"), "13");
-  assert.equal(head.headers.get("x-open-compute-asset-representation-length"), "13");
+  assert.equal(
+    head.headers.get("x-open-compute-asset-representation-length"),
+    "13",
+  );
   assert.equal(await head.text(), "");
 
   // 2. Redirects (301 with placeholder + query, 200 internal rewrite, 307 canonical HTML)

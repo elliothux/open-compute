@@ -64,7 +64,7 @@
 
 - **[R5 升级可靠性](r5-upgrade-reliability.md)**：Phase 6（R8.3）已复用 R5 只读预检、副本准备、停写同步、切换与故障恢复流程，实测验证存量 KV/D1/Assets Worker 无需重建即可读写原资源、崩溃恢复并回滚。
 - **[R6 简化哈希](implemented/r6-hash-simplification.md)**：已随 Phase 1（`81a0f7c`）与 Phase 2（`101c6f3`）全部完成并归档，解除版本摘要对根目录 `bun.lock` 等构建输入的依赖，并消除 R2、静态清单与 Worker 上传的重复哈希。
-- **[R7 替换 Dashboard](r7-dashboard-replacement.md)**：内置存储服务不能自动提供资源发现、会话鉴权和操作路由；R7 继续按自身功能清单验收后一次性切换。
+- **[R7 替换 Dashboard](implemented/r7-dashboard-replacement.md)**：已随 Phase 8（`2749b34`）完成并归档；继续通过 OCD 同源会话与 `/client/v4` 管理面提供资源发现、鉴权与操作路由。
 - **[W4 workerd fork 收薄](workerd/w4-thin-fork.md)**：Phase 4 与 Phase 7 核验已证实 W1/W2/`openComputeBindings`/`openComputeCache`/Python 快照接线需保留，主仓已无 Service-only 策略调用方（精确待删清单与 `DoHost` 共享符号见 [W4 §9](workerd/w4-thin-fork.md#9-phase-7r84w42-调用方核验与下一版正式-fork-pin-待删清单)）；正式 `workerd.lock.json` pin 变更按 `AGENTS.md` 等待显式授权。
 - **[I202](implemented/i202-cf-python-and-docs.md) 与 [I203](implemented/i203-worker-languages.md)**：应用构建与官方 `cf` 单一入口保持不变，不与数据面替换捆绑；Phase 4 与 Phase 5（`952c3cf`，I202/I203 已归档）一致证实 Dynamic Python 在 1 s 启动限制下必须走专用快照 prepare/restore。
 

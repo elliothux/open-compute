@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compileRuntime, importRuntime, moduleUrl } from "../compiled-runtime.mjs";
+import {
+  compileRuntime,
+  importRuntime,
+  moduleUrl,
+} from "../compiled-runtime.mjs";
 
 const { D1_ADMIN_PATHS, handleD1Admin } = await importRuntime("d1/admin.ts", {
   "./sql.js": moduleUrl(await compileRuntime("d1/sql.ts")),
@@ -9,11 +13,27 @@ const { D1_ADMIN_PATHS, handleD1Admin } = await importRuntime("d1/admin.ts", {
 function createFakeD1Env() {
   const calls = [];
   const schemaRows = [
-    ["table", "items", "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)"],
-    ["table", "child", "CREATE TABLE child (id INTEGER PRIMARY KEY, p INTEGER REFERENCES items(id))"],
-    ["index", "idx_items_label", "CREATE INDEX idx_items_label ON items(label)"],
+    [
+      "table",
+      "items",
+      "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)",
+    ],
+    [
+      "table",
+      "child",
+      "CREATE TABLE child (id INTEGER PRIMARY KEY, p INTEGER REFERENCES items(id))",
+    ],
+    [
+      "index",
+      "idx_items_label",
+      "CREATE INDEX idx_items_label ON items(label)",
+    ],
     ["index", "sqlite_autoindex_x_1", null],
-    ["trigger", "trg_child", "CREATE TRIGGER trg_child AFTER INSERT ON child BEGIN SELECT 1; END"],
+    [
+      "trigger",
+      "trg_child",
+      "CREATE TRIGGER trg_child AFTER INSERT ON child BEGIN SELECT 1; END",
+    ],
     ["view", "v_items", "CREATE VIEW v_items AS SELECT * FROM items"],
     ["table", "sqlite_sequence", "CREATE TABLE sqlite_sequence(name,seq)"],
   ];
@@ -181,7 +201,10 @@ test("D1 admin export returns application/sql with size_after and statement head
     env,
   );
   assert.equal(res.status, 200);
-  assert.equal(res.headers.get("content-type"), "application/sql; charset=utf-8");
+  assert.equal(
+    res.headers.get("content-type"),
+    "application/sql; charset=utf-8",
+  );
   assert.equal(res.headers.get("x-open-compute-d1-size-after"), "8192");
   assert.equal(res.headers.get("x-open-compute-d1-num-statements"), "3");
   assert.match(await res.text(), /^PRAGMA defer_foreign_keys=TRUE;\n/);
@@ -293,7 +316,10 @@ test("D1 admin maps authorizer, limit, and SQLite syntax errors cleanly", async 
     env,
   );
   assert.equal(auth.status, 403);
-  assert.equal(auth.headers.get("x-open-compute-error-code"), "D1_AUTHORIZER_DENIED");
+  assert.equal(
+    auth.headers.get("x-open-compute-error-code"),
+    "D1_AUTHORIZER_DENIED",
+  );
 
   env.setFailOnSql(() => new Error("too many terms in compound SELECT"));
   const limit = await handleD1Admin(
@@ -308,9 +334,12 @@ test("D1 admin maps authorizer, limit, and SQLite syntax errors cleanly", async 
     env,
   );
   assert.equal(limit.status, 400);
-  assert.equal(limit.headers.get("x-open-compute-error-code"), "D1_LIMIT_ERROR");
+  assert.equal(
+    limit.headers.get("x-open-compute-error-code"),
+    "D1_LIMIT_ERROR",
+  );
 
-  env.setFailOnSql(() => new Error("near \"PUT\": syntax error"));
+  env.setFailOnSql(() => new Error('near "PUT": syntax error'));
   const syntax = await handleD1Admin(
     new Request("http://loader-host/internal/admin/d1/query", {
       method: "POST",
@@ -323,5 +352,8 @@ test("D1 admin maps authorizer, limit, and SQLite syntax errors cleanly", async 
     env,
   );
   assert.equal(syntax.status, 400);
-  assert.equal(syntax.headers.get("x-open-compute-error-code"), "D1_SQL_INVALID");
+  assert.equal(
+    syntax.headers.get("x-open-compute-error-code"),
+    "D1_SQL_INVALID",
+  );
 });
