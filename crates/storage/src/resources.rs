@@ -7,7 +7,79 @@ use open_compute_core::{
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 use std::str::FromStr;
+
+/// Derive the stable, domain-separated 32-hex Cloudflare v4 public resource ID for kinds that expose one.
+#[must_use]
+pub fn public_resource_id(
+    instance_id: InstanceId,
+    kind: BindingKind,
+    resource_id: ResourceId,
+) -> Option<String> {
+    let scope = match kind {
+        BindingKind::KvNamespace => "kv-namespace",
+        BindingKind::D1Database => "d1-database",
+        BindingKind::DoNamespace => "durable-object-namespace",
+        _ => return None,
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"open-compute/cloudflare-v4/v1\0");
+    hasher.update(scope.as_bytes());
+    hasher.update([0]);
+    hasher.update(instance_id.as_uuid().as_bytes());
+    hasher.update([0]);
+    hasher.update(resource_id.to_string().as_bytes());
+    Some(hex::encode(hasher.finalize())[..32].to_owned())
+}
+
+pub(crate) fn is_valid_public_resource_id(public_id: &str) -> bool {
+    public_id.len() == 32
+        && public_id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn backfill_public_ids(tx: &Transaction<'_>) -> Result<(), PlatformError> {
+    let instance_id: Option<InstanceId> = tx
+        .query_row(
+            "SELECT instance_id FROM instance_identity LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| db_error())?;
+    let Some(instance_id) = instance_id else {
+        return Ok(());
+    };
+    let rows = {
+        let mut statement = tx
+            .prepare(
+                "SELECT id, kind FROM resources
+                 WHERE public_id IS NULL
+                   AND kind IN ('kv_namespace', 'd1_database', 'do_namespace')",
+            )
+            .map_err(|_| db_error())?;
+        let mapped = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, ResourceId>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|_| db_error())?;
+        collect_rows(mapped)?
+    };
+    for (resource_id, kind_raw) in rows {
+        let kind = BindingKind::from_str(&kind_raw).map_err(|_| resource_invariant())?;
+        let Some(public_id) = public_resource_id(instance_id, kind, resource_id) else {
+            return Err(resource_invariant());
+        };
+        tx.execute(
+            "UPDATE resources SET public_id = ?1 WHERE id = ?2 AND public_id IS NULL",
+            params![public_id, resource_id],
+        )
+        .map_err(|_| db_error())?;
+    }
+    Ok(())
+}
 
 /// Persisted resource authority row.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

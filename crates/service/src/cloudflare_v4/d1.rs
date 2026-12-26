@@ -1,28 +1,22 @@
 //! Official Cloudflare v4 D1 catalog and SQL adapter.
 
-use super::storage::{
-    account, context, iso_timestamp, json, now_ms, require_no_query, resolve_resource_id,
-    strict_query,
-};
-use super::{
-    HttpError, V4Error, V4Permission, V4ResourceKind, error_response, paginated_response,
-    success_response,
-};
+use super::extract::{ApiError, ProductWrite, Read, V4Account, V4AccountNoQuery, json_body};
+use super::storage::{iso_timestamp, now_ms};
+use super::{V4Error, V4ResourceKind, paginated_response, success_response};
 use crate::http::HttpState;
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
-use open_compute_core::BindingKind;
+use open_compute_core::{BindingKind, InstanceId, RequestId};
 use open_compute_storage::d1::{
     D1_DATABASE_SCHEMA_VERSION, D1DatabaseRecord, D1DatabaseRepository, D1Statement,
     D1StatementResult, D1Value,
 };
-use open_compute_workers::{
-    CreateResourceOutcome, CreateResourceRequest, D1ResourceDriver, ResourceController,
-};
+use open_compute_workers::{D1ResourceDriver, ResourceController};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 const KIND: V4ResourceKind = V4ResourceKind::D1Database;
 
@@ -97,53 +91,33 @@ impl Database {
 
 async fn create_database(
     State(state): State<HttpState>,
-    Path(account_id): Path<String>,
+    req: V4AccountNoQuery<ProductWrite>,
     request: Request,
-) -> Response {
-    let context = match context(&request, V4Permission::ProductWrite) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    if let Err(error) = require_no_query(&request) {
-        return error_response(error, context.request_id());
-    }
-    let account_id = match account(&state, &account_id) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
-    let body = match json::<CreateDatabase>(request, context.request_id()).await {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
+) -> Result<Response, ApiError> {
+    let body = json_body::<CreateDatabase>(request, req.request_id()).await?;
     if !valid_database_name(&body.name) {
-        return error_response(V4Error::InvalidField("/name"), context.request_id());
+        return Err(req.err(V4Error::InvalidField("/name")));
     }
     if body
         .jurisdiction
         .as_deref()
         .is_some_and(|value| !matches!(value, "eu" | "fedramp" | "us"))
     {
-        return error_response(V4Error::InvalidField("/jurisdiction"), context.request_id());
+        return Err(req.err(V4Error::InvalidField("/jurisdiction")));
     }
     if body
         .primary_location_hint
         .as_deref()
         .is_some_and(|value| !matches!(value, "wnam" | "enam" | "weur" | "eeur" | "apac" | "oc"))
     {
-        return error_response(
-            V4Error::InvalidField("/primary_location_hint"),
-            context.request_id(),
-        );
+        return Err(req.err(V4Error::InvalidField("/primary_location_hint")));
     }
     if body
         .read_replication
         .as_ref()
         .is_some_and(|replication| !matches!(replication.mode.as_str(), "auto" | "disabled"))
     {
-        return error_response(
-            V4Error::InvalidField("/read_replication/mode"),
-            context.request_id(),
-        );
+        return Err(req.err(V4Error::InvalidField("/read_replication/mode")));
     }
     if body.jurisdiction.is_some()
         || body.primary_location_hint.is_some()
@@ -152,45 +126,33 @@ async fn create_database(
             .as_ref()
             .is_some_and(|replication| replication.mode == "auto")
     {
-        return error_response(V4Error::Unsupported, context.request_id());
+        return Err(req.err(V4Error::Unsupported));
     }
-    let Some(api) = state.d1_api().cloned() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let request_id = context.request_id();
-    let result = tokio::task::spawn_blocking(move || {
+    let api = state.d1_api().clone();
+    let account_id = req.account_id();
+    let request_id = req.request_id();
+    let record = tokio::task::spawn_blocking(move || {
         let driver = D1ResourceDriver::new(api.storage(), api.config().database_quota_bytes);
-        let outcome = ResourceController::new(api.storage(), api.pins().clone(), driver)
-            .create(&CreateResourceRequest {
-                instance_id: account_id,
-                kind: BindingKind::D1Database,
-                name: body.name,
-                idempotency_key: request_id.to_string(),
-                driver_schema_version: D1_DATABASE_SCHEMA_VERSION,
+        let created = ResourceController::new(api.storage(), api.pins().clone(), driver)
+            .create_direct(
+                account_id,
+                BindingKind::D1Database,
+                &body.name,
+                D1_DATABASE_SCHEMA_VERSION,
                 request_id,
-                now_ms: now_ms(),
-            })
+                now_ms(),
+            )
             .map_err(|error| V4Error::from(&error))?;
-        let resource_id = match outcome {
-            CreateResourceOutcome::Applied(value) => value.resource_id,
-            CreateResourceOutcome::Replay(_) => return Err(V4Error::Conflict),
-        };
         D1DatabaseRepository::new(api.storage().db())
-            .get(account_id, resource_id)
+            .get(account_id, created.resource_id)
             .map_err(|error| V4Error::from(&error))
     })
-    .await;
-    match result {
-        Ok(Ok(record)) => match state.v4_instance_context() {
-            Some(authority) => match Database::from_record(authority, &record) {
-                Ok(database) => success_response(context, database),
-                Err(error) => error_response(error, request_id),
-            },
-            None => error_response(V4Error::Unavailable, request_id),
-        },
-        Ok(Err(error)) => error_response(error, request_id),
-        Err(_) => error_response(V4Error::Internal, request_id),
-    }
+    .await
+    .map_err(|_| req.err(V4Error::Internal))?
+    .map_err(|error| req.err(error))?;
+    let database = Database::from_record(state.v4_instance_context(), &record)
+        .map_err(|error| req.err(error))?;
+    Ok(success_response(req.context(), database))
 }
 
 struct ListQuery {
@@ -209,31 +171,18 @@ const fn twenty() -> usize {
 
 async fn list_databases(
     State(state): State<HttpState>,
-    Path(account_id): Path<String>,
-    request: Request,
-) -> Response {
-    let context = match context(&request, V4Permission::Read) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    let query = match list_query(&request) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
+    req: V4Account<Read>,
+) -> Result<Response, ApiError> {
+    let context = req.context();
+    let account_id = req.account_id();
+    let request_id = req.request_id();
+    let query = list_query(req.into_query()).map_err(|error| ApiError::new(error, request_id))?;
     if query.page == 0 || query.per_page == 0 || query.per_page > 1000 {
-        return error_response(V4Error::InvalidRequest, context.request_id());
+        return Err(ApiError::new(V4Error::InvalidRequest, request_id));
     }
-    let account_id = match account(&state, &account_id) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
-    let Some(api) = state.d1_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let records = match D1DatabaseRepository::new(api.storage().db()).list(account_id) {
-        Ok(value) => value,
-        Err(error) => return error_response(V4Error::from(&error), context.request_id()),
-    };
+    let records = D1DatabaseRepository::new(state.d1_api().storage().db())
+        .list(account_id)
+        .map_err(|error| ApiError::new(V4Error::from(&error), request_id))?;
     let filtered: Vec<_> = records
         .iter()
         .filter(|record| {
@@ -245,21 +194,16 @@ async fn list_databases(
         .collect();
     let total = filtered.len();
     let start = query.page.saturating_sub(1).saturating_mul(query.per_page);
-    let Some(authority) = state.v4_instance_context() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let databases: Result<Vec<_>, _> = filtered
+    let authority = state.v4_instance_context();
+    let databases = filtered
         .into_iter()
         .skip(start)
         .take(query.per_page)
         .map(|record| Database::from_record(authority, record))
-        .collect();
-    let databases = match databases {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| ApiError::new(error, request_id))?;
     let count = databases.len();
-    paginated_response(
+    Ok(paginated_response(
         context,
         databases,
         super::V4ResultInfo {
@@ -269,36 +213,24 @@ async fn list_databases(
             total_count: total,
             total_pages: total.div_ceil(query.per_page),
         },
-    )
+    ))
 }
 
 async fn get_database(
     State(state): State<HttpState>,
-    Path((account_id, database_id)): Path<(String, String)>,
-    request: Request,
-) -> Response {
-    let context = match context(&request, V4Permission::Read) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    let fields = match database_fields(&request) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
-    let (_, record) = match database_with_context(&state, context, &account_id, &database_id) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    let Some(authority) = state.v4_instance_context() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    match Database::from_record(authority, &record) {
-        Ok(database) => match filtered_database(database, fields.as_deref()) {
-            Ok(database) => success_response(context, database),
-            Err(error) => error_response(error, context.request_id()),
-        },
-        Err(error) => error_response(error, context.request_id()),
-    }
+    req: V4Account<Read>,
+    Path((_, database_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let context = req.context();
+    let account_id = req.account_id();
+    let request_id = req.request_id();
+    let fields =
+        database_fields(req.into_query()).map_err(|error| ApiError::new(error, request_id))?;
+    let record = resolve_database(&state, account_id, &database_id, request_id)?;
+    let database = Database::from_record(state.v4_instance_context(), &record)
+        .and_then(|database| filtered_database(database, fields.as_deref()))
+        .map_err(|error| ApiError::new(error, request_id))?;
+    Ok(success_response(context, database))
 }
 
 #[derive(Deserialize)]
@@ -309,85 +241,54 @@ struct UpdateDatabase {
 
 async fn update_database(
     State(state): State<HttpState>,
-    Path((account_id, database_id)): Path<(String, String)>,
+    req: V4AccountNoQuery<ProductWrite>,
+    Path((_, database_id)): Path<(String, String)>,
     request: Request,
-) -> Response {
+) -> Result<Response, ApiError> {
     let require_replication = request.method() == axum::http::Method::PUT;
-    let (context, _, record) = match database(&state, &request, &account_id, &database_id, true) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    if let Err(error) = require_no_query(&request) {
-        return error_response(error, context.request_id());
-    }
-    let body = match json::<UpdateDatabase>(request, context.request_id()).await {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
+    let record = resolve_database(&state, req.account_id(), &database_id, req.request_id())?;
+    let body = json_body::<UpdateDatabase>(request, req.request_id()).await?;
     if require_replication && body.read_replication.is_none() {
-        return error_response(
-            V4Error::InvalidField("/read_replication"),
-            context.request_id(),
-        );
+        return Err(req.err(V4Error::InvalidField("/read_replication")));
     }
     if body
         .read_replication
         .as_ref()
         .is_some_and(|replication| !matches!(replication.mode.as_str(), "auto" | "disabled"))
     {
-        return error_response(
-            V4Error::InvalidField("/read_replication/mode"),
-            context.request_id(),
-        );
+        return Err(req.err(V4Error::InvalidField("/read_replication/mode")));
     }
     if body
         .read_replication
         .as_ref()
         .is_some_and(|replication| replication.mode == "auto")
     {
-        return error_response(V4Error::Unsupported, context.request_id());
+        return Err(req.err(V4Error::Unsupported));
     }
-    let Some(authority) = state.v4_instance_context() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    match Database::from_record(authority, &record) {
-        Ok(database) => success_response(context, database),
-        Err(error) => error_response(error, context.request_id()),
-    }
+    let database = Database::from_record(state.v4_instance_context(), &record)
+        .map_err(|error| req.err(error))?;
+    Ok(success_response(req.context(), database))
 }
 
 async fn delete_database(
     State(state): State<HttpState>,
-    Path((account_id, database_id)): Path<(String, String)>,
-    request: Request,
-) -> Response {
-    let (context, account_id, record) =
-        match database(&state, &request, &account_id, &database_id, true) {
-            Ok(value) => value,
-            Err(response) => return response.into_response(),
-        };
-    if let Err(error) = require_no_query(&request) {
-        return error_response(error, context.request_id());
-    }
-    let Some(api) = state.d1_api().cloned() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let request_id = context.request_id();
-    let now = now_ms();
+    req: V4AccountNoQuery<ProductWrite>,
+    Path((_, database_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let record = resolve_database(&state, req.account_id(), &database_id, req.request_id())?;
+    let api = state.d1_api().clone();
     let driver = D1ResourceDriver::new(api.storage(), api.config().database_quota_bytes);
-    match ResourceController::new(api.storage(), api.pins().clone(), driver)
+    ResourceController::new(api.storage(), api.pins().clone(), driver)
         .delete(
-            account_id,
+            req.account_id(),
             record.resource.id,
-            request_id,
-            now,
+            req.request_id(),
+            now_ms(),
             api.delete_drain_timeout(),
         )
         .await
-    {
-        Ok(()) => success_response(context, ()),
-        Err(error) => error_response(V4Error::from(&error), request_id),
-    }
+        .map_err(|error| req.platform_err(&error))?;
+    Ok(success_response(req.context(), ()))
 }
 
 #[derive(Deserialize)]
@@ -429,68 +330,51 @@ impl QueryBody {
 
 async fn query_database(
     State(state): State<HttpState>,
-    Path((account_id, database_id)): Path<(String, String)>,
+    req: V4AccountNoQuery<ProductWrite>,
+    Path((_, database_id)): Path<(String, String)>,
     request: Request,
-) -> Response {
-    run_query(state, account_id, database_id, request, false).await
+) -> Result<Response, ApiError> {
+    run_query(state, req, database_id, request, false).await
 }
 
 async fn raw_database(
     State(state): State<HttpState>,
-    Path((account_id, database_id)): Path<(String, String)>,
+    req: V4AccountNoQuery<ProductWrite>,
+    Path((_, database_id)): Path<(String, String)>,
     request: Request,
-) -> Response {
-    run_query(state, account_id, database_id, request, true).await
+) -> Result<Response, ApiError> {
+    run_query(state, req, database_id, request, true).await
 }
 
 async fn run_query(
     state: HttpState,
-    account_id: String,
+    req: V4AccountNoQuery<ProductWrite>,
     database_id: String,
     request: Request,
     raw: bool,
-) -> Response {
-    let (context, account_id, record) =
-        match database(&state, &request, &account_id, &database_id, true) {
-            Ok(value) => value,
-            Err(response) => return response.into_response(),
-        };
-    if let Err(error) = require_no_query(&request) {
-        return error_response(error, context.request_id());
-    }
-    let body = match json::<QueryBody>(request, context.request_id()).await {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    let Some(api) = state.d1_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let results = match api
+) -> Result<Response, ApiError> {
+    let record = resolve_database(&state, req.account_id(), &database_id, req.request_id())?;
+    let body = json_body::<QueryBody>(request, req.request_id()).await?;
+    let results = state
+        .d1_api()
         .backend()
-        .cloudflare_v4_query(account_id, record.resource.id, body.statements())
+        .cloudflare_v4_query(req.account_id(), record.resource.id, body.statements())
         .await
-    {
-        Ok(value) => value,
-        Err(error) => return error_response(V4Error::from(&error), context.request_id()),
-    };
+        .map_err(|error| req.platform_err(&error))?;
     if raw {
-        match results
+        let results = results
             .into_iter()
             .map(raw_result)
             .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(results) => success_response(context, results),
-            Err(error) => error_response(error, context.request_id()),
-        }
+            .map_err(|error| req.err(error))?;
+        Ok(success_response(req.context(), results))
     } else {
-        match results
+        let results = results
             .into_iter()
             .map(object_result)
             .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(results) => success_response(context, results),
-            Err(error) => error_response(error, context.request_id()),
-        }
+            .map_err(|error| req.err(error))?;
+        Ok(success_response(req.context(), results))
     }
 }
 
@@ -569,8 +453,7 @@ fn valid_database_name(name: &str) -> bool {
         })
 }
 
-fn database_fields(request: &Request) -> Result<Option<Vec<String>>, V4Error> {
-    let mut values = strict_query(request)?;
+fn database_fields(mut values: BTreeMap<String, String>) -> Result<Option<Vec<String>>, V4Error> {
     let fields = values.remove("fields").map(|value| {
         value
             .split(',')
@@ -613,8 +496,7 @@ fn filtered_database(database: Database, fields: Option<&[String]>) -> Result<Va
     Ok(value)
 }
 
-fn list_query(request: &Request) -> Result<ListQuery, V4Error> {
-    let mut values = strict_query(request)?;
+fn list_query(mut values: BTreeMap<String, String>) -> Result<ListQuery, V4Error> {
     let parse = |value: Option<String>, default| {
         value
             .map(|value| value.parse().map_err(|_| V4Error::InvalidRequest))
@@ -634,62 +516,15 @@ fn list_query(request: &Request) -> Result<ListQuery, V4Error> {
     })
 }
 
-pub(super) fn database(
+fn resolve_database(
     state: &HttpState,
-    request: &Request,
-    account_id: &str,
+    account_id: InstanceId,
     database_id: &str,
-    write: bool,
-) -> Result<
-    (
-        super::V4RequestContext,
-        open_compute_core::InstanceId,
-        D1DatabaseRecord,
-    ),
-    HttpError,
-> {
-    let context = context(
-        request,
-        if write {
-            V4Permission::ProductWrite
-        } else {
-            V4Permission::Read
-        },
-    )?;
-    let (account_id, record) = database_with_context(state, context, account_id, database_id)?;
-    Ok((context, account_id, record))
-}
-
-fn database_with_context(
-    state: &HttpState,
-    context: super::V4RequestContext,
-    account_id: &str,
-    database_id: &str,
-) -> Result<(open_compute_core::InstanceId, D1DatabaseRecord), HttpError> {
-    let account_id =
-        account(state, account_id).map_err(|error| error_response(error, context.request_id()))?;
-    let api = state
-        .d1_api()
-        .ok_or_else(|| error_response(V4Error::Unavailable, context.request_id()))?;
-    let records = D1DatabaseRepository::new(api.storage().db())
-        .list(account_id)
-        .map_err(|error| error_response(V4Error::from(&error), context.request_id()))?;
-    let authority = state
-        .v4_instance_context()
-        .ok_or_else(|| error_response(V4Error::Unavailable, context.request_id()))?;
-    let resource_id = resolve_resource_id(
-        authority,
-        KIND,
-        database_id,
-        &records,
-        |record: &D1DatabaseRecord| record.resource.id,
-    )
-    .map_err(|error| error_response(error, context.request_id()))?;
-    let record = records
-        .into_iter()
-        .find(|record| record.resource.id == resource_id)
-        .ok_or_else(|| error_response(V4Error::NotFound, context.request_id()))?;
-    Ok((account_id, record))
+    request_id: RequestId,
+) -> Result<D1DatabaseRecord, ApiError> {
+    D1DatabaseRepository::new(state.d1_api().storage().db())
+        .get_by_public_id(account_id, database_id)
+        .map_err(|error| ApiError::new(V4Error::from(&error), request_id))
 }
 
 #[cfg(test)]

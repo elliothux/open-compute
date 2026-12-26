@@ -181,7 +181,7 @@ async fn capabilities(State(state): State<HttpState>, request: Request) -> Respo
             configuration: ProductConfiguration {
                 ai_search: state
                     .search_api()
-                    .and_then(|api| api.ai_search())
+                    .ai_search()
                     .is_some_and(|service| service.is_configured()),
             },
         },
@@ -220,31 +220,29 @@ async fn system_status(State(state): State<HttpState>, request: Request) -> Resp
                 .map(open_compute_core::ReadinessReason::as_str),
         })
         .collect();
-    let observability = state
-        .worker_api()
-        .and_then(|api| api.observability().ok())
-        .map(|service| {
-            let dropped = service.tail_drop_counts();
-            ObservabilityStatus {
-                state: if service.store().is_some() {
-                    "healthy"
-                } else {
-                    "degraded"
-                },
-                retention_ms: service.config().retention_ms,
-                max_database_bytes: service.config().max_database_bytes,
-                query_max_timeframe_ms: service.config().query_max_timeframe_ms,
-                oldest_event_ms: service
-                    .store()
-                    .and_then(|store| store.oldest_event_ms().ok().flatten()),
-                tail_sessions: service.session_count(),
-                closed_client_drops: dropped[0],
-                overload_drops: dropped[1],
-            }
-        });
+    let observability = state.worker_api().observability().ok().map(|service| {
+        let dropped = service.tail_drop_counts();
+        ObservabilityStatus {
+            state: if service.store().is_some() {
+                "healthy"
+            } else {
+                "degraded"
+            },
+            retention_ms: service.config().retention_ms,
+            max_database_bytes: service.config().max_database_bytes,
+            query_max_timeframe_ms: service.config().query_max_timeframe_ms,
+            oldest_event_ms: service
+                .store()
+                .and_then(|store| store.oldest_event_ms().ok().flatten()),
+            tail_sessions: service.session_count(),
+            closed_client_drops: dropped[0],
+            overload_drops: dropped[1],
+        }
+    });
     let deployment_runtime = state
         .worker_api()
-        .and_then(|api| api.deployment_runtime_assessments().ok())
+        .deployment_runtime_assessments()
+        .ok()
         .map(|mut summary| {
             summary.active_runtime_dispatchable &= runtime_healthy;
             summary
@@ -275,10 +273,7 @@ async fn scheduler_pause(State(state): State<HttpState>, request: Request) -> Re
         Ok(value) => value,
         Err(response) => return response.into_response(),
     };
-    let Some(scheduler) = state.scheduler() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    scheduler.pause();
+    state.scheduler().pause();
     scheduler_response(&state, context)
 }
 
@@ -287,10 +282,7 @@ async fn scheduler_resume(State(state): State<HttpState>, request: Request) -> R
         Ok(value) => value,
         Err(response) => return response.into_response(),
     };
-    let Some(scheduler) = state.scheduler() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    scheduler.resume();
+    state.scheduler().resume();
     scheduler_response(&state, context)
 }
 
@@ -299,20 +291,14 @@ async fn scheduler_repair(State(state): State<HttpState>, request: Request) -> R
         Ok(value) => value,
         Err(response) => return response.into_response(),
     };
-    let Some(scheduler) = state.scheduler() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    if let Err(error) = scheduler.repair_and_probe().await {
+    if let Err(error) = state.scheduler().repair_and_probe().await {
         return platform_error(&error, context);
     }
     scheduler_response(&state, context)
 }
 
 fn scheduler_response(state: &HttpState, context: V4RequestContext) -> Response {
-    let Some(scheduler) = state.scheduler() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    match scheduler.inspect() {
+    match state.scheduler().inspect() {
         Ok(value) => success_response(
             context,
             SchedulerStatus {
@@ -342,20 +328,14 @@ async fn cache_garbage_collection(State(state): State<HttpState>, request: Reque
         Ok(value) => value,
         Err(response) => return response.into_response(),
     };
-    let Some(api) = state.cache_images_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    if let Err(error) = api.garbage_collect().await {
+    if let Err(error) = state.cache_images_api().garbage_collect().await {
         return platform_error(&error, context);
     }
     cache_response(&state, context)
 }
 
 fn cache_response(state: &HttpState, context: V4RequestContext) -> Response {
-    let Some(api) = state.cache_images_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    match api.cache_stats() {
+    match state.cache_images_api().cache_stats() {
         Ok(stats) => success_response(
             context,
             CacheStatus {
@@ -372,10 +352,7 @@ async fn image_capacity(State(state): State<HttpState>, request: Request) -> Res
         Ok(value) => value,
         Err(response) => return response.into_response(),
     };
-    let Some(api) = state.cache_images_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    match api.image_capacity() {
+    match state.cache_images_api().image_capacity() {
         Ok(value) => success_response(
             context,
             ImageCapacity {
@@ -456,12 +433,8 @@ async fn durable_object_namespaces(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(storage) = state.platform_storage() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let Some(authority) = state.v4_instance_context() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let storage = state.platform_storage();
+    let authority = state.v4_instance_context();
     let workers = WorkerRepository::new(storage.db());
     match DurableObjectRepository::new(storage).list_namespaces_page(
         account,
@@ -534,15 +507,12 @@ async fn durable_object_records(
         &state,
         &account,
         &namespace_public,
-        V4ResourceKind::DurableObjectNamespace,
         BindingKind::DoNamespace,
     ) {
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(storage) = state.platform_storage() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let storage = state.platform_storage();
     match DurableObjectRepository::new(storage).list_objects_page(
         account,
         namespace,
@@ -584,29 +554,21 @@ async fn durable_object_records(
 }
 
 fn resolve_account(state: &HttpState, public: &str) -> Result<InstanceId, V4Error> {
-    state
-        .v4_instance_context()
-        .ok_or(V4Error::Unavailable)?
-        .resolve(public)
+    state.v4_instance_context().resolve(public)
 }
 
 pub(super) fn resolve_resource(
     state: &HttpState,
     public_account: &str,
     public_resource: &str,
-    kind: V4ResourceKind,
     binding_kind: BindingKind,
 ) -> Result<(InstanceId, ResourceId), V4Error> {
     let account = resolve_account(state, public_account)?;
-    let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
-    let storage = state.platform_storage().ok_or(V4Error::Unavailable)?;
+    let storage = state.platform_storage();
     let resource = ResourceRepository::new(storage.db())
-        .list(account, Some(binding_kind))
+        .get_by_public_id(account, binding_kind, public_resource)
         .map_err(|error| V4Error::from(&error))?
-        .into_iter()
-        .find(|resource| authority.matches_public_resource_id(kind, resource.id, public_resource))
-        .map(|resource| resource.id)
-        .ok_or(V4Error::NotFound)?;
+        .id;
     Ok((account, resource))
 }
 

@@ -32,7 +32,8 @@ pub use assets::{
     AssetEntryV1, AssetHeaderOperation, AssetHeaderRule, AssetManifestV1, AssetRedirectRule,
     AssetRequest, AssetResponsePlan, AssetRoutingConfigV1, HtmlHandling, MAX_ASSET_FILE_BYTES,
     MAX_ASSET_FILES, MAX_ASSET_MANIFEST_BYTES, MAX_ASSET_ROUTING_RULES, MAX_ASSET_TOTAL_BYTES,
-    NotFoundHandling, RunWorkerFirst, VersionAssets, plan_asset_response, validate_asset_path,
+    NotFoundHandling, RunWorkerFirst, ValidatedAssetManifest, ValidatedAssetRoutingConfig,
+    VersionAssets, plan_asset_response, plan_asset_response_validated, validate_asset_path,
 };
 
 pub use bundle::{

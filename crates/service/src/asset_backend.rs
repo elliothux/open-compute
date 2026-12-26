@@ -12,8 +12,8 @@ use open_compute_storage::PlatformStorage;
 use open_compute_storage::assets::VersionAssetsRepository;
 use open_compute_storage::worker_repository::{VersionRecord, WorkerRepository};
 use open_compute_workers::{
-    AssetManifestV1, AssetRequest, AssetResponsePlan, AssetRoutingConfigV1, VersionPin,
-    VersionPins, plan_asset_response,
+    AssetRequest, AssetResponsePlan, ValidatedAssetManifest, ValidatedAssetRoutingConfig,
+    VersionPin, VersionPins, plan_asset_response_validated,
 };
 use std::pin::Pin;
 use std::str::FromStr;
@@ -109,22 +109,19 @@ impl AssetBindingService {
         let (instance_id, worker_id, assets) = VersionAssetsRepository::new(self.storage.db())
             .authorize_ready(version_id, &descriptor)
             .map_err(|_| invariant())?;
-        let manifest = serde_json::from_slice::<AssetManifestV1>(&assets.manifest_json)
+        let manifest = ValidatedAssetManifest::parse_and_verify(
+            &assets.manifest_json,
+            &assets.manifest_sha256,
+        )
+        .map_err(|_| invariant())?;
+        let routing = ValidatedAssetRoutingConfig::parse_and_verify(&assets.routing_config_json)
             .map_err(|_| invariant())?;
-        let routing = serde_json::from_slice::<AssetRoutingConfigV1>(&assets.routing_config_json)
-            .map_err(|_| invariant())?;
-        if manifest.sha256()? != assets.manifest_sha256
-            || manifest.canonical_bytes()? != assets.manifest_json
-            || routing.canonical_bytes()? != assets.routing_config_json
-        {
-            return Err(invariant());
-        }
         let version = WorkerRepository::new(self.storage.db()).get_worker_version(
             instance_id,
             worker_id,
             version_id,
         )?;
-        let plan = plan_asset_response(
+        let plan = plan_asset_response_validated(
             &manifest,
             &routing,
             AssetRequest {
@@ -137,7 +134,7 @@ impl AssetBindingService {
                 has_authorization,
                 has_range,
             },
-        )?;
+        );
         let mut response = serve_asset_plan(
             &self.storage,
             &self.artifacts,

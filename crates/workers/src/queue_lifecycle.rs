@@ -184,7 +184,7 @@ impl<'a> QueueController<'a> {
             QueueCreateReservation::Reserved(queue) => queue,
         };
         let workers = WorkerRepository::new(self.storage.db());
-        let result = self.create_reserved(request, &queue);
+        let result = self.create_reserved(request.instance_id, request.now_ms, &queue);
         match result {
             Ok(result) => {
                 let response = serde_json::to_vec(&result).map_err(|_| invariant())?;
@@ -202,19 +202,37 @@ impl<'a> QueueController<'a> {
         }
     }
 
+    /// Create, project, and expose one Queue without writing a one-shot control idempotency row.
+    pub fn create_direct(
+        &self,
+        instance_id: InstanceId,
+        name: &str,
+        config: QueueConfig,
+        now_ms: i64,
+    ) -> Result<CreateQueueResult, PlatformError> {
+        config.validate()?;
+        let queue = QueueRepository::new(self.storage.db()).reserve_create_direct(
+            instance_id,
+            QueueId::generate(),
+            name,
+            config,
+            now_ms,
+            self.storage.hardening().max_resources_per_kind,
+        )?;
+        self.create_reserved(instance_id, now_ms, &queue)
+    }
+
     fn create_reserved(
         &self,
-        request: &CreateQueueRequest,
+        instance_id: InstanceId,
+        now_ms: i64,
         queue: &QueueRecord,
     ) -> Result<CreateQueueResult, PlatformError> {
         let projection = projection(queue);
         self.scheduler.create_queue_projection(&projection)?;
         self.scheduler.verify_queue_projection(&projection)?;
-        let queue = QueueRepository::new(self.storage.db()).mark_ready(
-            request.instance_id,
-            queue.id,
-            request.now_ms,
-        )?;
+        let queue =
+            QueueRepository::new(self.storage.db()).mark_ready(instance_id, queue.id, now_ms)?;
         Ok(CreateQueueResult { queue })
     }
 

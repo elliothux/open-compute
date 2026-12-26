@@ -68,7 +68,7 @@ pub(super) async fn get_version(
     let result = (|| {
         let account = domain::resolve_instance(&state, &account)?;
         let api = worker_api(&state)?;
-        let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
+        let authority = state.v4_instance_context();
         let worker =
             domain::worker_by_name(api, account, &script).map_err(|error| V4Error::from(&error))?;
         let version = VersionId::from_str(&version).map_err(|_| V4Error::InvalidRequest)?;
@@ -158,9 +158,7 @@ pub(super) async fn create_deployment(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(api) = state.worker_api().cloned() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.worker_api().clone();
     let worker = match domain::worker_by_name(&api, account, &script) {
         Ok(value) => value,
         Err(error) => return platform_error(context.request_id(), &error),

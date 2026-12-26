@@ -107,7 +107,13 @@ pub fn platform_capabilities(
 pub fn platform_release_metadata(
     loaded: &LoadedConfig,
 ) -> Result<PlatformReleaseMetadataV1, PlatformError> {
-    let release = platform_capabilities(&loaded.config)?.release;
+    platform_release_metadata_from_release(platform_capabilities(&loaded.config)?.release)
+}
+
+/// Build the current release metadata from an already-computed release identity.
+pub fn platform_release_metadata_from_release(
+    release: PlatformReleaseIdentityV1,
+) -> Result<PlatformReleaseMetadataV1, PlatformError> {
     let metadata = PlatformReleaseMetadataV1 {
         schema_version: 1,
         release,

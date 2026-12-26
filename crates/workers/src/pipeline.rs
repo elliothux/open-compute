@@ -404,11 +404,13 @@ pub struct CreateVersionRequest {
     pub now_ms: i64,
 }
 
-/// Canonical version artifact supplied in memory or as a verified staging file.
+/// Canonical version artifact supplied in memory, already validated, or as a verified staging file.
 #[derive(Clone, Debug)]
 pub enum VersionBundle {
-    /// Bounded convenience input used by library callers and small tests.
+    /// Bounded convenience input used by library callers and small tests; parsed and verified.
     Bytes(Vec<u8>),
+    /// Already-constructed canonical bundle handed directly from the upload parser.
+    Canonical(CanonicalBundle),
     /// Incrementally verified private staging file used by the HTTP upload path.
     Staged(StagedBundle),
 }
@@ -436,6 +438,12 @@ impl From<Vec<u8>> for VersionBundle {
     }
 }
 
+impl From<CanonicalBundle> for VersionBundle {
+    fn from(value: CanonicalBundle) -> Self {
+        Self::Canonical(value)
+    }
+}
+
 #[derive(Clone, Debug)]
 enum PreparedBundle {
     Memory(CanonicalBundle),
@@ -443,25 +451,44 @@ enum PreparedBundle {
 }
 
 #[derive(Clone, Debug)]
+pub(super) struct PreparedAssets {
+    pub(super) manifest: crate::assets::ValidatedAssetManifest,
+    pub(super) routing: crate::assets::ValidatedAssetRoutingConfig,
+}
+
+impl PreparedAssets {
+    fn prepare(assets: VersionAssets) -> Result<Self, PlatformError> {
+        let manifest = assets.manifest.into_validated()?;
+        let routing = assets.routing.into_validated()?;
+        Ok(Self { manifest, routing })
+    }
+}
+
+#[derive(Clone, Debug)]
 enum PreparedContent {
     Worker {
         bundle: PreparedBundle,
-        assets: Option<VersionAssets>,
+        assets: Option<PreparedAssets>,
     },
     AssetsOnly {
-        assets: VersionAssets,
+        assets: PreparedAssets,
     },
 }
 
 impl PreparedContent {
+    #[cfg(test)]
     fn prepare(input: &VersionContent, limits: BundleLimits) -> Result<Self, PlatformError> {
+        Self::prepare_owned(input.clone(), limits)
+    }
+
+    fn prepare_owned(input: VersionContent, limits: BundleLimits) -> Result<Self, PlatformError> {
         match input {
             VersionContent::Worker { bundle, assets } => Ok(Self::Worker {
-                bundle: PreparedBundle::prepare(bundle, limits)?,
-                assets: assets.clone(),
+                bundle: PreparedBundle::prepare_owned(bundle, limits)?,
+                assets: assets.map(PreparedAssets::prepare).transpose()?,
             }),
             VersionContent::AssetsOnly { assets } => Ok(Self::AssetsOnly {
-                assets: assets.clone(),
+                assets: PreparedAssets::prepare(assets)?,
             }),
         }
     }
@@ -480,19 +507,24 @@ impl PreparedContent {
         }
     }
 
-    const fn assets(&self) -> Option<&VersionAssets> {
+    const fn assets(&self) -> Option<&PreparedAssets> {
         match self {
             Self::Worker { assets, .. } => assets.as_ref(),
             Self::AssetsOnly { assets } => Some(assets),
         }
     }
 
+    fn take_assets(&mut self) -> Option<PreparedAssets> {
+        match self {
+            Self::Worker { assets, .. } => assets.take(),
+            Self::AssetsOnly { assets } => Some(assets.clone()),
+        }
+    }
+
     fn admission_bytes(&self) -> Result<u64, PlatformError> {
         let manifest_size = self
             .assets()
-            .map(|assets| assets.manifest.canonical_bytes())
-            .transpose()?
-            .map_or(0, |bytes| bytes.len() as u64);
+            .map_or(0, |assets| assets.manifest.canonical_bytes().len() as u64);
         self.bundle()
             .map(PreparedBundle::admission_bytes)
             .transpose()?
@@ -503,12 +535,19 @@ impl PreparedContent {
 }
 
 impl PreparedBundle {
+    #[cfg(test)]
     fn prepare(input: &VersionBundle, limits: BundleLimits) -> Result<Self, PlatformError> {
+        Self::prepare_owned(input.clone(), limits)
+    }
+
+    fn prepare_owned(input: VersionBundle, limits: BundleLimits) -> Result<Self, PlatformError> {
         match input {
-            VersionBundle::Bytes(bytes) => {
-                CanonicalBundle::parse(bytes.clone(), limits).map(Self::Memory)
+            VersionBundle::Bytes(bytes) => CanonicalBundle::parse(bytes, limits).map(Self::Memory),
+            VersionBundle::Canonical(bundle) => {
+                bundle.validate_limits(limits)?;
+                Ok(Self::Memory(bundle))
             }
-            VersionBundle::Staged(bundle) => Ok(Self::Staged(bundle.clone())),
+            VersionBundle::Staged(bundle) => Ok(Self::Staged(bundle)),
         }
     }
 
@@ -550,7 +589,7 @@ impl PreparedBundle {
         let size = self.size()?;
         match self {
             Self::Memory(bundle) => {
-                let body = Bytes::copy_from_slice(bundle.bytes());
+                let body = bundle.bytes_shared();
                 artifacts
                     .put_verified(
                         stream::once(async move { Ok::<Bytes, std::io::Error>(body) }),

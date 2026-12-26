@@ -228,7 +228,7 @@ pub async fn verify_and_plan_snapshot_conversion(
     let builtins = resolution::resolve_builtin_bindings(snapshot, bundle.as_ref(), identity)
         .map_err(LegacyConversionError::MetadataCorrupt)?;
 
-    let descriptor = WorkerCodeDescriptor::new(
+    let descriptor = WorkerCodeDescriptor::new_with_validated_assets(
         snapshot.instance_id,
         snapshot.worker.id,
         snapshot.version.id,

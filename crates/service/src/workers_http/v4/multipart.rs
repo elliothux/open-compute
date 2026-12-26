@@ -37,8 +37,8 @@ pub(super) struct RawPart {
 pub(crate) struct ParsedWorkerUpload {
     /// Closed metadata emitted by the Cloudflare multipart generator.
     pub metadata: WorkerUploadMetadata,
-    /// Canonical Worker bundle bytes, absent only for an assets-only Version.
-    pub bundle: Option<Vec<u8>>,
+    /// Canonical Worker bundle, absent only for an assets-only Version.
+    pub bundle: Option<CanonicalBundle>,
 }
 
 /// Incrementally read and bound a Worker multipart request.
@@ -230,7 +230,7 @@ fn parse_parts(
             bytes: part.bytes,
         });
     }
-    let bundle = CanonicalBundle::build(main_module, modules, limits)?.into_bytes();
+    let bundle = CanonicalBundle::build(main_module, modules, limits)?;
     Ok(ParsedWorkerUpload {
         metadata,
         bundle: Some(bundle),

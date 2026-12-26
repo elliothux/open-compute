@@ -212,6 +212,41 @@ impl<'a> KvNamespaceRepository<'a> {
             .with_read(|conn| read_namespace_conn(conn, instance_id, resource_id))
     }
 
+    /// Read one live namespace by its indexed 32-hex Cloudflare v4 public ID.
+    pub fn get_by_public_id(
+        &self,
+        instance_id: InstanceId,
+        public_id: &str,
+    ) -> Result<KvNamespaceRecord, PlatformError> {
+        if !crate::resources::is_valid_public_resource_id(public_id) {
+            return Err(PlatformError::new(
+                ErrorCode::ResourceNotFound,
+                "KV namespace was not found",
+            ));
+        }
+        self.db.with_read(|conn| {
+            conn.query_row(
+                "SELECT r.id, (SELECT instance_id FROM instance_identity), r.kind, r.name, r.state, r.availability,
+                        r.availability_code, r.spec_generation, r.driver_schema_version,
+                        r.created_at_ms, r.updated_at_ms, r.deleted_at_ms,
+                        k.storage_key, k.schema_version, k.quota_bytes,
+                        k.last_opened_at_ms, k.last_quick_check_ms, k.last_backup_at_ms,
+                        k.restore_backup_id
+                 FROM resources r JOIN kv_namespaces k ON k.resource_id = r.id
+                 WHERE r.kind = 'kv_namespace' AND r.public_id = ?1 AND r.public_id IS NOT NULL
+                   AND r.state != 'tombstoned'
+                   AND (SELECT instance_id FROM instance_identity) = ?2",
+                params![public_id, instance_id],
+                map_namespace,
+            )
+            .optional()
+            .map_err(|_| invariant())?
+            .ok_or_else(|| {
+                PlatformError::new(ErrorCode::ResourceNotFound, "KV namespace was not found")
+            })
+        })
+    }
+
     /// List live product rows in stable display-name order.
     pub fn list(&self, instance_id: InstanceId) -> Result<Vec<KvNamespaceRecord>, PlatformError> {
         self.db.with_read(|conn| {

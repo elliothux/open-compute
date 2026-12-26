@@ -6,10 +6,7 @@ use axum::extract::{Path, State};
 use open_compute_core::{BindingKind, ResourceState};
 use open_compute_storage::ai_search::{AI_SEARCH_NAMESPACE_SCHEMA_VERSION, AiSearchCatalog};
 use open_compute_storage::resources::ResourceRepository;
-use open_compute_workers::{
-    AiSearchNamespaceResourceDriver, CreateResourceOutcome, CreateResourceRequest,
-    ResourceController,
-};
+use open_compute_workers::{AiSearchNamespaceResourceDriver, ResourceController};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -63,23 +60,19 @@ pub(super) async fn create(
     let result = tokio::task::spawn_blocking(move || {
         let driver =
             AiSearchNamespaceResourceDriver::new(api.storage()).with_description(body.description);
-        match ResourceController::new(api.storage(), api.pins().clone(), driver).create(
-            &CreateResourceRequest {
-                instance_id: account_id,
-                kind: BindingKind::AiSearchNamespace,
-                name: body.name,
-                idempotency_key: request_id.to_string(),
-                driver_schema_version: AI_SEARCH_NAMESPACE_SCHEMA_VERSION,
+        let created = ResourceController::new(api.storage(), api.pins().clone(), driver)
+            .create_direct(
+                account_id,
+                BindingKind::AiSearchNamespace,
+                &body.name,
+                AI_SEARCH_NAMESPACE_SCHEMA_VERSION,
                 request_id,
-                now_ms: now_ms(),
-            },
-        ) {
-            Ok(CreateResourceOutcome::Applied(result)) => AiSearchCatalog::new(api.storage().db())
-                .get_namespace(account_id, result.resource_id)
-                .map_err(|error| V4Error::from(&error)),
-            Ok(CreateResourceOutcome::Replay(_)) => Err(V4Error::Conflict),
-            Err(error) => Err(V4Error::from(&error)),
-        }
+                now_ms(),
+            )
+            .map_err(|error| V4Error::from(&error))?;
+        AiSearchCatalog::new(api.storage().db())
+            .get_namespace(account_id, created.resource_id)
+            .map_err(|error| V4Error::from(&error))
     })
     .await;
     match result {

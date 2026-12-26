@@ -502,14 +502,10 @@ async fn container_management_preserves_immutable_targets_and_cursor_contracts()
         "registry.example.test/{account}/invoice@sha256:{}",
         hex::encode(sha)
     );
-    let public_namespace = fixture
-        .state
-        .v4_instance_context()
-        .unwrap()
-        .public_resource_id(
-            crate::cloudflare_v4::V4ResourceKind::DurableObjectNamespace,
-            namespace,
-        );
+    let public_namespace = fixture.state.v4_instance_context().public_resource_id(
+        crate::cloudflare_v4::V4ResourceKind::DurableObjectNamespace,
+        namespace,
+    );
     let input = json!({"name":"invoice","scheduling_policy":"default","instances":0,"max_instances":4,"configuration":{"image":image,"instance_type":"lite"},"durable_objects":{"namespace_id":public_namespace},"constraints":{"tiers":[1,2]},"observability":{"logs":{"enabled":true}},"rollout_active_grace_period":0});
     let application = app(&fixture);
     let base = format!("/accounts/{account}/containers/applications");
@@ -781,14 +777,10 @@ async fn container_management_resolves_registry_tags_once_and_rejects_missing_ta
     let repository = format!("{instance}/tagged");
     repo.publish_registry_tag(instance, &repository, "release", &original, 10)
         .unwrap();
-    let public_namespace = fixture
-        .state
-        .v4_instance_context()
-        .unwrap()
-        .public_resource_id(
-            crate::cloudflare_v4::V4ResourceKind::DurableObjectNamespace,
-            authority.object.namespace_resource_id,
-        );
+    let public_namespace = fixture.state.v4_instance_context().public_resource_id(
+        crate::cloudflare_v4::V4ResourceKind::DurableObjectNamespace,
+        authority.object.namespace_resource_id,
+    );
     let image = format!("registry.example.test/{repository}:release");
     let missing = format!("registry.example.test/{repository}:missing");
     let normalized = format!(

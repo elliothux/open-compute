@@ -95,12 +95,11 @@ fn initialize(loaded: LoadedConfig, opts: RunInner) -> Result<InitialPlatform, P
     #[cfg(any(test, feature = "test-support"))]
     fail_after(&opts, FailAfter::Config, &metrics, StartStage::Config)?;
     metrics.inc_start(StartResult::Success, StartStage::Config);
-    if let (Ok(capabilities), Ok(release_metadata)) = (
-        platform_capabilities(&loaded.config),
-        platform_release_metadata(&loaded),
-    ) {
+    if let Ok(capabilities) = platform_capabilities(&loaded.config)
+        && let Ok(release_metadata) = platform_release_metadata_from_release(capabilities.release)
+    {
         metrics.set_release_identity(
-            &capabilities.release.workerd_lock_sha256,
+            &release_metadata.release.workerd_lock_sha256,
             &release_metadata.conformance_result,
         )?;
     }

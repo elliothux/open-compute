@@ -718,7 +718,7 @@ impl UploadInput {
         api: &WorkerApiState,
         instance_id: InstanceId,
         script_name: &str,
-        bundle: Option<Vec<u8>>,
+        bundle: Option<open_compute_workers::CanonicalBundle>,
         reservation_id: Option<&str>,
         now_ms: i64,
     ) -> Result<
@@ -761,7 +761,7 @@ impl UploadInput {
         match bundle {
             Some(bundle) => Ok((
                 VersionContent::Worker {
-                    bundle: VersionBundle::Bytes(bundle),
+                    bundle: VersionBundle::Canonical(bundle),
                     assets,
                 },
                 session,

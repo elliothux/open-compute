@@ -207,7 +207,6 @@ fn settings_and_secret_validation_cover_supported_and_rejected_shapes() {
         v4_platform_error(V4Error::Conflict).code(),
         ErrorCode::ConfigInvalid
     );
-    assert_eq!(unavailable().code(), ErrorCode::PlatformUnavailable);
 
     let limits_patch: VersionSettingsPatch = serde_json::from_value(serde_json::json!({
         "limits":{"cpu_ms":1234,"subrequests":5678}
@@ -293,7 +292,7 @@ async fn active_script_management_routes_project_and_mutate_day1_state() {
 
     let mut transport = crate::runtime_bridge::WorkerdTransport::for_test_endpoint(&port);
     transport.test_generation = Some(open_compute_core::StartupId::generate());
-    let mut api = state.worker_api().unwrap().as_ref().clone();
+    let mut api = state.worker_api().as_ref().clone();
     api.transport = transport;
     let state = state.with_worker_api(api);
 

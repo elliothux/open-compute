@@ -6,7 +6,7 @@ use axum::http::Request;
 async fn private_ingest_rejects_size_and_payload_failures() {
     let (_temporary, _mock, state, _account, _storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let service = state.worker_api().unwrap().observability().unwrap().clone();
+    let service = state.worker_api().observability().unwrap().clone();
 
     let state = BackendState { service };
 

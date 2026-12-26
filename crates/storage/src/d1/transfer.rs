@@ -143,57 +143,58 @@ impl D1Engine {
         if sql.trim().is_empty() || sql.len() > super::D1_MAX_TRANSFER_SQL_BYTES {
             return Err(sql_error());
         }
-        let connection = self.open()?;
-        let started = Instant::now();
-        let changes_before = connection.total_changes();
-        connection
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|_| transfer_error())?;
-        if connection
-            .execute_batch("PRAGMA defer_foreign_keys = ON")
-            .is_err()
-        {
-            let _ = connection.execute_batch("ROLLBACK");
-            return Err(transfer_error());
-        }
-        let control = install_guard(&connection, limits, SqlAuthority::Migration);
-        let execution =
-            execute_tail_batch(&connection, sql, super::D1_MAX_EXEC_STATEMENTS, &control);
-        remove_guard(&connection);
-        let (count, rows_read) = match execution {
-            Ok((count, _, rows_read)) if count != 0 => (count, rows_read),
-            Ok(_) => {
+        self.with_connection(|connection| {
+            let started = Instant::now();
+            let changes_before = connection.total_changes();
+            connection
+                .execute_batch("BEGIN IMMEDIATE")
+                .map_err(|_| transfer_error())?;
+            if connection
+                .execute_batch("PRAGMA defer_foreign_keys = ON")
+                .is_err()
+            {
                 let _ = connection.execute_batch("ROLLBACK");
-                return Err(sql_error());
+                return Err(transfer_error());
             }
-            Err(error) => {
+            let control = install_guard(connection, limits, SqlAuthority::Migration);
+            let execution =
+                execute_tail_batch(connection, sql, super::D1_MAX_EXEC_STATEMENTS, &control);
+            remove_guard(connection);
+            let (count, rows_read) = match execution {
+                Ok((count, _, rows_read)) if count != 0 => (count, rows_read),
+                Ok(_) => {
+                    let _ = connection.execute_batch("ROLLBACK");
+                    return Err(sql_error());
+                }
+                Err(error) => {
+                    let _ = connection.execute_batch("ROLLBACK");
+                    return Err(error);
+                }
+            };
+            let result = D1ImportResult {
+                num_queries: u64::try_from(count).map_err(|_| limit_error())?,
+                duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                rows_read,
+                rows_written: connection.total_changes().saturating_sub(changes_before),
+                size_after: super::execution::logical_size(connection)?,
+            };
+            if let Err(error) = before_commit(result) {
                 let _ = connection.execute_batch("ROLLBACK");
                 return Err(error);
             }
-        };
-        let result = D1ImportResult {
-            num_queries: u64::try_from(count).map_err(|_| limit_error())?,
-            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-            rows_read,
-            rows_written: connection.total_changes().saturating_sub(changes_before),
-            size_after: super::execution::logical_size(&connection)?,
-        };
-        if let Err(error) = before_commit(result) {
-            let _ = connection.execute_batch("ROLLBACK");
-            return Err(error);
-        }
-        if let Err(error) = bump_session_version(&connection) {
-            let _ = connection.execute_batch("ROLLBACK");
-            return Err(error);
-        }
-        if connection.execute_batch("COMMIT").is_err() {
-            let _ = connection.execute_batch("ROLLBACK");
-            return Err(PlatformError::new(
-                ErrorCode::D1ResultUnknown,
-                "D1 import commit result is unknown",
-            ));
-        }
-        Ok(result)
+            if let Err(error) = bump_session_version(connection) {
+                let _ = connection.execute_batch("ROLLBACK");
+                return Err(error);
+            }
+            if connection.execute_batch("COMMIT").is_err() {
+                let _ = connection.execute_batch("ROLLBACK");
+                return Err(PlatformError::new(
+                    ErrorCode::D1ResultUnknown,
+                    "D1 import commit result is unknown",
+                ));
+            }
+            Ok(result)
+        })
     }
 }
 

@@ -42,9 +42,7 @@ pub(super) async fn worker_public_origin(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(storage) = state.platform_storage() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let storage = state.platform_storage();
     let workers = WorkerRepository::new(storage.db());
     let worker_id = match tenant_worker_id(workers, account, &script_name) {
         Ok(value) => value,
@@ -112,9 +110,7 @@ pub(super) async fn worker_endpoints(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(storage) = state.platform_storage() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let storage = state.platform_storage();
     let workers = WorkerRepository::new(storage.db());
     let worker_id = match tenant_worker_id(workers, account, &script_name) {
         Ok(value) => value,
@@ -166,9 +162,7 @@ pub(super) async fn set_worker_public_origin(
             }
         }
     };
-    let Some(storage) = state.platform_storage() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let storage = state.platform_storage();
     let workers = WorkerRepository::new(storage.db());
     let worker_id = match tenant_worker_id(workers, account, &script_name) {
         Ok(value) => value,
@@ -209,9 +203,7 @@ pub(super) async fn delete_worker_public_origin(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(storage) = state.platform_storage() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let storage = state.platform_storage();
     let workers = WorkerRepository::new(storage.db());
     let worker_id = match tenant_worker_id(workers, account, &script_name) {
         Ok(value) => value,

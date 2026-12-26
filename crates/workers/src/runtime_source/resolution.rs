@@ -2,7 +2,9 @@ use super::*;
 use open_compute_core::{InstanceId, VersionId, WorkerId};
 use open_compute_storage::worker_repository::VersionSnapshot;
 
-pub(crate) type ResolvedAssets = Option<(AssetManifestV1, AssetRoutingConfigV1)>;
+use crate::assets::{ValidatedAssetManifest, ValidatedAssetRoutingConfig};
+
+pub(crate) type ResolvedAssets = Option<(ValidatedAssetManifest, ValidatedAssetRoutingConfig)>;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ResolutionIdentity {
@@ -101,16 +103,15 @@ pub(crate) fn resolve_assets(snapshot: &VersionSnapshot) -> Result<ResolvedAsset
         .assets
         .as_ref()
         .map(|stored| {
-            let manifest = serde_json::from_slice::<AssetManifestV1>(&stored.manifest_json)
-                .map_err(|_| invariant())?;
+            let manifest = ValidatedAssetManifest::parse_and_verify(
+                &stored.manifest_json,
+                &stored.manifest_sha256,
+            )
+            .map_err(|_| invariant())?;
             let routing =
-                serde_json::from_slice::<AssetRoutingConfigV1>(&stored.routing_config_json)
+                ValidatedAssetRoutingConfig::parse_and_verify(&stored.routing_config_json)
                     .map_err(|_| invariant())?;
-            if manifest.sha256()? != stored.manifest_sha256
-                || manifest.canonical_bytes()? != stored.manifest_json
-                || routing.canonical_bytes()? != stored.routing_config_json
-                || routing.binding != stored.binding_name
-            {
+            if routing.routing().binding != stored.binding_name {
                 return Err(invariant());
             }
             Ok((manifest, routing))

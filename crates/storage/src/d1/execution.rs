@@ -34,21 +34,22 @@ impl D1Engine {
         for statement in statements {
             validate_statement(statement)?;
         }
-        let connection = self.open()?;
-        let control = install_guard(&connection, limits, SqlAuthority::Tenant);
-        let result = (|| {
-            let mut readonly = true;
-            for statement in statements {
-                let prepared = control.prepare(|| connection.prepare(&statement.sql))?;
-                if prepared.parameter_count() != statement.params.len() {
-                    return Err(parameter_mismatch());
+        self.with_connection(|connection| {
+            let control = install_guard(connection, limits, SqlAuthority::Tenant);
+            let result = (|| {
+                let mut readonly = true;
+                for statement in statements {
+                    let prepared = control.prepare(|| connection.prepare(&statement.sql))?;
+                    if prepared.parameter_count() != statement.params.len() {
+                        return Err(parameter_mismatch());
+                    }
+                    readonly &= prepared.readonly();
                 }
-                readonly &= prepared.readonly();
-            }
-            Ok(readonly)
-        })();
-        remove_guard(&connection);
-        result
+                Ok(readonly)
+            })();
+            remove_guard(connection);
+            result
+        })
     }
 
     /// Execute one prepared statement through the tenant authorizer.
@@ -58,43 +59,44 @@ impl D1Engine {
         limits: D1QueryLimits,
     ) -> Result<D1StatementResult, PlatformError> {
         validate_statement(statement)?;
-        let connection = self.open()?;
-        let preflight = install_guard(&connection, limits, SqlAuthority::Tenant);
-        let readonly = (|| {
-            let prepared = preflight.prepare(|| connection.prepare(&statement.sql))?;
-            if prepared.parameter_count() != statement.params.len() {
-                return Err(parameter_mismatch());
-            }
-            Ok(prepared.readonly())
-        })();
-        remove_guard(&connection);
-        let readonly = readonly?;
-        if !readonly {
-            connection
-                .execute_batch("BEGIN IMMEDIATE")
-                .map_err(|error| map_sqlite_error(&error, &preflight))?;
-        }
-        let control = install_guard(&connection, limits, SqlAuthority::Tenant);
-        let result = materialize(&connection, statement, limits, &control);
-        remove_guard(&connection);
-        let mut result = match result {
-            Ok(result) => result,
-            Err(error) => {
-                if !readonly {
-                    let _ = connection.execute_batch("ROLLBACK");
+        self.with_connection(|connection| {
+            let preflight = install_guard(connection, limits, SqlAuthority::Tenant);
+            let readonly = (|| {
+                let prepared = preflight.prepare(|| connection.prepare(&statement.sql))?;
+                if prepared.parameter_count() != statement.params.len() {
+                    return Err(parameter_mismatch());
                 }
-                return Err(error);
+                Ok(prepared.readonly())
+            })();
+            remove_guard(connection);
+            let readonly = readonly?;
+            if !readonly {
+                connection
+                    .execute_batch("BEGIN IMMEDIATE")
+                    .map_err(|error| map_sqlite_error(&error, &preflight))?;
             }
-        };
-        if !readonly {
-            if let Err(error) = bump_session_version(&connection) {
-                let _ = connection.execute_batch("ROLLBACK");
-                return Err(error);
+            let control = install_guard(connection, limits, SqlAuthority::Tenant);
+            let result = materialize(connection, statement, limits, &control);
+            remove_guard(connection);
+            let mut result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    if !readonly {
+                        let _ = connection.execute_batch("ROLLBACK");
+                    }
+                    return Err(error);
+                }
+            };
+            if !readonly {
+                if let Err(error) = bump_session_version(connection) {
+                    let _ = connection.execute_batch("ROLLBACK");
+                    return Err(error);
+                }
+                commit(connection, "D1 statement commit result is unknown")?;
             }
-            commit(&connection, "D1 statement commit result is unknown")?;
-        }
-        result.meta.size_after = logical_size(&connection)?;
-        Ok(result)
+            result.meta.size_after = logical_size(connection)?;
+            Ok(result)
+        })
     }
 
     /// Execute a non-empty wire-bounded statement list in one SQLite transaction.
@@ -109,72 +111,74 @@ impl D1Engine {
         for statement in statements {
             validate_statement(statement).map_err(|_| invalid_batch())?;
         }
-        let connection = self.open()?;
-        let preflight = install_guard(&connection, limits, SqlAuthority::Tenant);
-        let mut any_write = false;
-        let mut preflight_error = None;
-        for statement in statements {
-            match preflight.prepare(|| connection.prepare(&statement.sql)) {
-                Ok(prepared) => {
-                    if prepared.parameter_count() != statement.params.len() {
-                        preflight_error = Some(parameter_mismatch());
+        self.with_connection(|connection| {
+            let preflight = install_guard(connection, limits, SqlAuthority::Tenant);
+            let mut any_write = false;
+            let mut preflight_error = None;
+            for statement in statements {
+                match preflight.prepare(|| connection.prepare(&statement.sql)) {
+                    Ok(prepared) => {
+                        if prepared.parameter_count() != statement.params.len() {
+                            preflight_error = Some(parameter_mismatch());
+                            break;
+                        }
+                        any_write |= !prepared.readonly();
+                    }
+                    Err(error) => {
+                        preflight_error = Some(error);
                         break;
                     }
-                    any_write |= !prepared.readonly();
-                }
-                Err(error) => {
-                    preflight_error = Some(error);
-                    break;
                 }
             }
-        }
-        remove_guard(&connection);
-        if let Some(error) = preflight_error {
-            return Err(error);
-        }
+            remove_guard(connection);
+            if let Some(error) = preflight_error {
+                return Err(error);
+            }
 
-        connection
-            .execute_batch(if any_write {
-                "BEGIN IMMEDIATE"
-            } else {
-                "BEGIN"
-            })
-            .map_err(|error| map_sqlite_error(&error, &preflight))?;
-        let control = install_guard(&connection, limits, SqlAuthority::Tenant);
-        let mut results = Vec::with_capacity(statements.len());
-        let mut total_rows = 0_usize;
-        let mut total_bytes = 0_usize;
-        let execution = (|| {
-            for statement in statements {
-                let result = materialize(&connection, statement, limits, &control)?;
-                total_rows = total_rows
-                    .checked_add(result.rows.len())
-                    .ok_or_else(limit_error)?;
-                total_bytes = total_bytes
-                    .checked_add(result_size(&result))
-                    .ok_or_else(limit_error)?;
-                if total_rows > limits.max_result_rows || total_bytes > limits.max_result_bytes {
-                    return Err(limit_error());
+            connection
+                .execute_batch(if any_write {
+                    "BEGIN IMMEDIATE"
+                } else {
+                    "BEGIN"
+                })
+                .map_err(|error| map_sqlite_error(&error, &preflight))?;
+            let control = install_guard(connection, limits, SqlAuthority::Tenant);
+            let mut results = Vec::with_capacity(statements.len());
+            let mut total_rows = 0_usize;
+            let mut total_bytes = 0_usize;
+            let execution = (|| {
+                for statement in statements {
+                    let result = materialize(connection, statement, limits, &control)?;
+                    total_rows = total_rows
+                        .checked_add(result.rows.len())
+                        .ok_or_else(limit_error)?;
+                    total_bytes = total_bytes
+                        .checked_add(result_size(&result))
+                        .ok_or_else(limit_error)?;
+                    if total_rows > limits.max_result_rows || total_bytes > limits.max_result_bytes
+                    {
+                        return Err(limit_error());
+                    }
+                    results.push(result);
                 }
-                results.push(result);
+                Ok(())
+            })();
+            remove_guard(connection);
+            if let Err(error) = execution {
+                let _ = connection.execute_batch("ROLLBACK");
+                return Err(error);
             }
-            Ok(())
-        })();
-        remove_guard(&connection);
-        if let Err(error) = execution {
-            let _ = connection.execute_batch("ROLLBACK");
-            return Err(error);
-        }
-        if any_write && let Err(error) = bump_session_version(&connection) {
-            let _ = connection.execute_batch("ROLLBACK");
-            return Err(error);
-        }
-        commit(&connection, "D1 batch commit result is unknown")?;
-        let size = logical_size(&connection)?;
-        for result in &mut results {
-            result.meta.size_after = size;
-        }
-        Ok(results)
+            if any_write && let Err(error) = bump_session_version(connection) {
+                let _ = connection.execute_batch("ROLLBACK");
+                return Err(error);
+            }
+            commit(connection, "D1 batch commit result is unknown")?;
+            let size = logical_size(connection)?;
+            for result in &mut results {
+                result.meta.size_after = size;
+            }
+            Ok(results)
+        })
     }
 
     /// Execute query objects, including semicolon-delimited SQL, in one transaction.
@@ -189,122 +193,126 @@ impl D1Engine {
         for query in queries {
             validate_statement(query)?;
         }
-        let connection = self.open()?;
-        let transaction_control = install_guard(&connection, limits, SqlAuthority::Tenant);
-        remove_guard(&connection);
-        connection
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|error| map_sqlite_error(&error, &transaction_control))?;
-        let control = install_guard(&connection, limits, SqlAuthority::Tenant);
-        let mut results = Vec::with_capacity(queries.len());
-        let mut statement_count = 0_usize;
-        let mut any_write = false;
-        let mut total_rows = 0_usize;
-        let mut total_bytes = 0_usize;
-        let execution = (|| {
-            for query in queries {
-                let mut params_used = 0_usize;
-                let mut batch = Batch::new(&connection, &query.sql);
-                while let Some(statement) = control.prepare(|| batch.next())? {
-                    statement_count = statement_count.checked_add(1).ok_or_else(limit_error)?;
-                    if statement_count > D1_MAX_BATCH_STATEMENTS {
-                        return Err(limit_error());
+        self.with_connection(|connection| {
+            let transaction_control = install_guard(connection, limits, SqlAuthority::Tenant);
+            remove_guard(connection);
+            connection
+                .execute_batch("BEGIN IMMEDIATE")
+                .map_err(|error| map_sqlite_error(&error, &transaction_control))?;
+            let control = install_guard(connection, limits, SqlAuthority::Tenant);
+            let mut results = Vec::with_capacity(queries.len());
+            let mut statement_count = 0_usize;
+            let mut any_write = false;
+            let mut total_rows = 0_usize;
+            let mut total_bytes = 0_usize;
+            let execution = (|| {
+                for query in queries {
+                    let mut params_used = 0_usize;
+                    let mut batch = Batch::new(connection, &query.sql);
+                    while let Some(statement) = control.prepare(|| batch.next())? {
+                        statement_count = statement_count.checked_add(1).ok_or_else(limit_error)?;
+                        if statement_count > D1_MAX_BATCH_STATEMENTS {
+                            return Err(limit_error());
+                        }
+                        let next = params_used
+                            .checked_add(statement.parameter_count())
+                            .ok_or_else(limit_error)?;
+                        if next > query.params.len() {
+                            return Err(parameter_mismatch());
+                        }
+                        any_write |= !statement.readonly();
+                        let result = materialize_prepared(
+                            connection,
+                            statement,
+                            &query.params[params_used..next],
+                            limits,
+                            &control,
+                        )?;
+                        params_used = next;
+                        total_rows = total_rows
+                            .checked_add(result.rows.len())
+                            .ok_or_else(limit_error)?;
+                        total_bytes = total_bytes
+                            .checked_add(result_size(&result))
+                            .ok_or_else(limit_error)?;
+                        if total_rows > limits.max_result_rows
+                            || total_bytes > limits.max_result_bytes
+                        {
+                            return Err(limit_error());
+                        }
+                        results.push(result);
                     }
-                    let next = params_used
-                        .checked_add(statement.parameter_count())
-                        .ok_or_else(limit_error)?;
-                    if next > query.params.len() {
+                    if params_used != query.params.len() {
                         return Err(parameter_mismatch());
                     }
-                    any_write |= !statement.readonly();
-                    let result = materialize_prepared(
-                        &connection,
-                        statement,
-                        &query.params[params_used..next],
-                        limits,
-                        &control,
-                    )?;
-                    params_used = next;
-                    total_rows = total_rows
-                        .checked_add(result.rows.len())
-                        .ok_or_else(limit_error)?;
-                    total_bytes = total_bytes
-                        .checked_add(result_size(&result))
-                        .ok_or_else(limit_error)?;
-                    if total_rows > limits.max_result_rows || total_bytes > limits.max_result_bytes
-                    {
-                        return Err(limit_error());
-                    }
-                    results.push(result);
                 }
-                if params_used != query.params.len() {
-                    return Err(parameter_mismatch());
+                if statement_count == 0 {
+                    return Err(sql_invalid());
                 }
+                Ok(())
+            })();
+            remove_guard(connection);
+            if let Err(error) = execution {
+                let _ = connection.execute_batch("ROLLBACK");
+                return Err(error);
             }
-            if statement_count == 0 {
-                return Err(sql_invalid());
+            if any_write && let Err(error) = bump_session_version(connection) {
+                let _ = connection.execute_batch("ROLLBACK");
+                return Err(error);
             }
-            Ok(())
-        })();
-        remove_guard(&connection);
-        if let Err(error) = execution {
-            let _ = connection.execute_batch("ROLLBACK");
-            return Err(error);
-        }
-        if any_write && let Err(error) = bump_session_version(&connection) {
-            let _ = connection.execute_batch("ROLLBACK");
-            return Err(error);
-        }
-        commit(&connection, "D1 query batch commit result is unknown")?;
-        let size = logical_size(&connection)?;
-        for result in &mut results {
-            result.meta.size_after = size;
-        }
-        Ok(results)
+            commit(connection, "D1 query batch commit result is unknown")?;
+            let size = logical_size(connection)?;
+            for result in &mut results {
+                result.meta.size_after = size;
+            }
+            Ok(results)
+        })
     }
 
     /// Execute all statements in one bounded SQL input using SQLite's parser tail pointer.
     pub fn exec(&self, sql: &str, limits: D1QueryLimits) -> Result<D1ExecResult, PlatformError> {
         validate_sql(sql)?;
-        let connection = self.open()?;
-        let started = Instant::now();
-        let control = install_guard(&connection, limits, SqlAuthority::Tenant);
-        let result =
-            execute_tail_batch_versioned(&connection, sql, D1_MAX_EXEC_STATEMENTS, &control);
-        remove_guard(&connection);
-        let count = result?;
-        if count == 0 {
-            return Err(sql_invalid());
-        }
-        Ok(D1ExecResult {
-            count: u32::try_from(count).map_err(|_| limit_error())?,
-            duration: started.elapsed().as_secs_f64() * 1000.0,
+        self.with_connection(|connection| {
+            let started = Instant::now();
+            let control = install_guard(connection, limits, SqlAuthority::Tenant);
+            let result =
+                execute_tail_batch_versioned(connection, sql, D1_MAX_EXEC_STATEMENTS, &control);
+            remove_guard(connection);
+            let count = result?;
+            if count == 0 {
+                return Err(sql_invalid());
+            }
+            Ok(D1ExecResult {
+                count: u32::try_from(count).map_err(|_| limit_error())?,
+                duration: started.elapsed().as_secs_f64() * 1000.0,
+            })
         })
     }
 
     /// List the private migration ledger without exposing SQL text.
     pub fn migrations(&self) -> Result<Vec<D1MigrationRecord>, PlatformError> {
-        let connection = self.open()?;
-        let mut statement = connection
-            .prepare(
-                "SELECT id, name, sha256, applied_at_ms
-             FROM __open_compute_migrations ORDER BY id",
-            )
-            .map_err(|_| migration_internal())?;
-        let rows = statement
-            .query_map([], |row| {
-                let id: i64 = row.get(0)?;
-                let digest: Vec<u8> = row.get(2)?;
-                Ok(D1MigrationRecord {
-                    id: u32::try_from(id).map_err(|_| rusqlite::Error::InvalidQuery)?,
-                    name: row.get(1)?,
-                    sha256: hex::encode(digest),
-                    applied_at_ms: row.get(3)?,
+        self.with_connection(|connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT id, name, sha256, applied_at_ms
+                 FROM __open_compute_migrations ORDER BY id",
+                )
+                .map_err(|_| migration_internal())?;
+            let rows = statement
+                .query_map([], |row| {
+                    let id: i64 = row.get(0)?;
+                    let digest: Vec<u8> = row.get(2)?;
+                    Ok(D1MigrationRecord {
+                        id: u32::try_from(id).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        name: row.get(1)?,
+                        sha256: hex::encode(digest),
+                        applied_at_ms: row.get(3)?,
+                    })
                 })
-            })
-            .map_err(|_| migration_internal())?;
-        rows.map(|row| row.map_err(|_| migration_internal()))
-            .collect()
+                .map_err(|_| migration_internal())?;
+            rows.map(|row| row.map_err(|_| migration_internal()))
+                .collect()
+        })
     }
 
     /// Apply all pending ordered migrations in one transaction and history version.
@@ -330,104 +338,105 @@ impl D1Engine {
             validate_sql(&migration.sql)?;
         }
 
-        let connection = self.open()?;
-        let mut applied = read_migration_map(&connection)?;
-        if applied.len() > migrations.len()
-            || applied.iter().any(|(id, existing)| {
-                migrations
-                    .get(usize::try_from(id.saturating_sub(1)).unwrap_or(usize::MAX))
-                    .is_none_or(|migration| {
-                        migration.id != *id
-                            || migration.name != existing.name
-                            || hex::encode(migration.sha256) != existing.sha256
-                    })
-            })
-        {
-            return Err(migration_drift());
-        }
-        let mut pending = Vec::new();
-        for migration in migrations {
-            if let Some(existing) = applied.get(&migration.id) {
-                if existing.name == migration.name
-                    && existing.sha256 == hex::encode(migration.sha256)
-                {
-                    continue;
-                }
-                return Err(migration_drift());
-            }
-            if applied
-                .values()
-                .any(|existing| existing.name == migration.name)
+        self.with_connection(|connection| {
+            let mut applied = read_migration_map(connection)?;
+            if applied.len() > migrations.len()
+                || applied.iter().any(|(id, existing)| {
+                    migrations
+                        .get(usize::try_from(id.saturating_sub(1)).unwrap_or(usize::MAX))
+                        .is_none_or(|migration| {
+                            migration.id != *id
+                                || migration.name != existing.name
+                                || hex::encode(migration.sha256) != existing.sha256
+                        })
+                })
             {
                 return Err(migration_drift());
             }
-            let expected = applied
-                .keys()
-                .next_back()
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(1);
-            if migration.id != expected {
-                return Err(migration_drift());
-            }
-            pending.push(migration);
-            applied.insert(
-                migration.id,
-                D1MigrationRecord {
-                    id: migration.id,
-                    name: migration.name.clone(),
-                    sha256: hex::encode(migration.sha256),
-                    applied_at_ms: now_ms,
-                },
-            );
-        }
-        if pending.is_empty() {
-            return Ok(applied.into_values().collect());
-        }
-        connection
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|_| migration_internal())?;
-        for migration in pending {
-            let control = install_guard(&connection, limits, SqlAuthority::Migration);
-            let execution = execute_tail_batch(
-                &connection,
-                &migration.sql,
-                D1_MAX_EXEC_STATEMENTS,
-                &control,
-            );
-            remove_guard(&connection);
-            match execution {
-                Ok((0, _, _)) => {
-                    let _ = connection.execute_batch("ROLLBACK");
-                    return Err(sql_invalid());
+            let mut pending = Vec::new();
+            for migration in migrations {
+                if let Some(existing) = applied.get(&migration.id) {
+                    if existing.name == migration.name
+                        && existing.sha256 == hex::encode(migration.sha256)
+                    {
+                        continue;
+                    }
+                    return Err(migration_drift());
                 }
-                Ok(_) => {}
-                Err(error) => {
+                if applied
+                    .values()
+                    .any(|existing| existing.name == migration.name)
+                {
+                    return Err(migration_drift());
+                }
+                let expected = applied
+                    .keys()
+                    .next_back()
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                if migration.id != expected {
+                    return Err(migration_drift());
+                }
+                pending.push(migration);
+                applied.insert(
+                    migration.id,
+                    D1MigrationRecord {
+                        id: migration.id,
+                        name: migration.name.clone(),
+                        sha256: hex::encode(migration.sha256),
+                        applied_at_ms: now_ms,
+                    },
+                );
+            }
+            if pending.is_empty() {
+                return Ok(applied.into_values().collect());
+            }
+            connection
+                .execute_batch("BEGIN IMMEDIATE")
+                .map_err(|_| migration_internal())?;
+            for migration in pending {
+                let control = install_guard(connection, limits, SqlAuthority::Migration);
+                let execution = execute_tail_batch(
+                    connection,
+                    &migration.sql,
+                    D1_MAX_EXEC_STATEMENTS,
+                    &control,
+                );
+                remove_guard(connection);
+                match execution {
+                    Ok((0, _, _)) => {
+                        let _ = connection.execute_batch("ROLLBACK");
+                        return Err(sql_invalid());
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let _ = connection.execute_batch("ROLLBACK");
+                        return Err(error);
+                    }
+                }
+                let insert = connection.execute(
+                    "INSERT INTO __open_compute_migrations(id, name, sha256, applied_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        i64::from(migration.id),
+                        migration.name,
+                        migration.sha256.as_slice(),
+                        now_ms
+                    ],
+                );
+                if insert.is_err() {
                     let _ = connection.execute_batch("ROLLBACK");
-                    return Err(error);
+                    return Err(migration_internal());
                 }
             }
-            let insert = connection.execute(
-                "INSERT INTO __open_compute_migrations(id, name, sha256, applied_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    i64::from(migration.id),
-                    migration.name,
-                    migration.sha256.as_slice(),
-                    now_ms
-                ],
-            );
-            if insert.is_err() {
+            if let Err(error) = bump_session_version(connection) {
                 let _ = connection.execute_batch("ROLLBACK");
-                return Err(migration_internal());
+                return Err(error);
             }
-        }
-        if let Err(error) = bump_session_version(&connection) {
-            let _ = connection.execute_batch("ROLLBACK");
-            return Err(error);
-        }
-        commit(&connection, "D1 migration commit result is unknown")?;
-        Ok(applied.into_values().collect())
+            commit(connection, "D1 migration commit result is unknown")?;
+            Ok(applied.into_values().collect())
+        })
     }
 }
 

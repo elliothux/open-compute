@@ -9,26 +9,68 @@ use rusqlite::{OptionalExtension as _, Transaction};
 include!(concat!(env!("OUT_DIR"), "/migration_hashes.rs"));
 
 #[cfg(any(test, feature = "test-support"))]
-const LEGACY_MIGRATIONS: &[(&str, &[u8; 32])] = &[
-    ("001_init", &MIGRATION_001_SHA256),
-    ("002_workers_runtime", &MIGRATION_002_SHA256),
-    ("003_resource_bindings", &MIGRATION_003_SHA256),
-    ("004_kv", &MIGRATION_004_SHA256),
-    ("005_r2", &MIGRATION_005_SHA256),
-    ("006_d1", &MIGRATION_006_SHA256),
-    ("007_durable_objects", &MIGRATION_007_SHA256),
-    ("008_queues", &MIGRATION_008_SHA256),
-    ("009_queue_consumers", &MIGRATION_009_SHA256),
-    ("010_cron_triggers", &MIGRATION_010_SHA256),
-    ("011_workflows", &MIGRATION_011_SHA256),
-    ("012_static_assets", &MIGRATION_012_SHA256),
-    ("013_service_bindings", &MIGRATION_013_SHA256),
-    ("014_cache_images", &MIGRATION_014_SHA256),
-    ("015_vectorize", &MIGRATION_015_SHA256),
-    ("016_ai_search", &MIGRATION_016_SHA256),
-    ("017_system_owned_workers", &MIGRATION_017_SHA256),
-    ("018_cloudflare_artifacts", &MIGRATION_018_SHA256),
-    ("019_ai_search_r2_sources", &MIGRATION_019_SHA256),
+const LEGACY_MIGRATION_SQL: &[(&str, &[u8])] = &[
+    ("001_init", include_bytes!("../migrations/001_init.sql")),
+    (
+        "002_workers_runtime",
+        include_bytes!("../migrations/002_workers_runtime.sql"),
+    ),
+    (
+        "003_resource_bindings",
+        include_bytes!("../migrations/003_resource_bindings.sql"),
+    ),
+    ("004_kv", include_bytes!("../migrations/004_kv.sql")),
+    ("005_r2", include_bytes!("../migrations/005_r2.sql")),
+    ("006_d1", include_bytes!("../migrations/006_d1.sql")),
+    (
+        "007_durable_objects",
+        include_bytes!("../migrations/007_durable_objects.sql"),
+    ),
+    ("008_queues", include_bytes!("../migrations/008_queues.sql")),
+    (
+        "009_queue_consumers",
+        include_bytes!("../migrations/009_queue_consumers.sql"),
+    ),
+    (
+        "010_cron_triggers",
+        include_bytes!("../migrations/010_cron_triggers.sql"),
+    ),
+    (
+        "011_workflows",
+        include_bytes!("../migrations/011_workflows.sql"),
+    ),
+    (
+        "012_static_assets",
+        include_bytes!("../migrations/012_static_assets.sql"),
+    ),
+    (
+        "013_service_bindings",
+        include_bytes!("../migrations/013_service_bindings.sql"),
+    ),
+    (
+        "014_cache_images",
+        include_bytes!("../migrations/014_cache_images.sql"),
+    ),
+    (
+        "015_vectorize",
+        include_bytes!("../migrations/015_vectorize.sql"),
+    ),
+    (
+        "016_ai_search",
+        include_bytes!("../migrations/016_ai_search.sql"),
+    ),
+    (
+        "017_system_owned_workers",
+        include_bytes!("../migrations/017_system_owned_workers.sql"),
+    ),
+    (
+        "018_cloudflare_artifacts",
+        include_bytes!("../migrations/018_cloudflare_artifacts.sql"),
+    ),
+    (
+        "019_ai_search_r2_sources",
+        include_bytes!("../migrations/019_ai_search_r2_sources.sql"),
+    ),
 ];
 
 /// Test-only deterministic fault injection points.
@@ -68,7 +110,10 @@ fn apply_inner(
     db.with_connection_mut(|connection| {
         schema_migrations::migrate(connection, DatabaseKind::Control)
     })?;
-    db.with_exclusive(run_invariants)?;
+    db.with_exclusive(|tx| {
+        crate::resources::backfill_public_ids(tx)?;
+        run_invariants(tx)
+    })?;
     db.quick_check()?;
     #[cfg(any(test, feature = "test-support"))]
     if fault == Some(MigrationFault::AfterCommit) {
@@ -188,6 +233,7 @@ pub(crate) fn run_invariants(tx: &Transaction<'_>) -> Result<(), PlatformError> 
         ("hostname_claim_authority_instance", "UNIQUE"),
         ("active_worker_origin", "UNIQUE"),
         ("resources_live_name", "tombstoned"),
+        ("resources_public_id", "UNIQUE"),
         ("queues_live_name", "tombstoned"),
     ] {
         let sql: String = tx
@@ -200,6 +246,18 @@ pub(crate) fn run_invariants(tx: &Transaction<'_>) -> Result<(), PlatformError> 
         if !sql.contains(fragment) {
             return Err(migration_failed());
         }
+    }
+    let missing_public_ids: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM resources
+             WHERE kind IN ('kv_namespace', 'd1_database', 'do_namespace')
+               AND public_id IS NULL)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| migration_failed())?;
+    if missing_public_ids {
+        return Err(migration_failed());
     }
     let invalid_snapshot_sizes: bool = tx
         .query_row(
@@ -290,20 +348,24 @@ pub fn current_schema_version() -> i64 {
 #[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn legacy_migration_registry() -> Vec<(i64, &'static str, [u8; 32])> {
-    LEGACY_MIGRATIONS
+    use sha2::{Digest as _, Sha256};
+
+    LEGACY_MIGRATION_SQL
         .iter()
         .enumerate()
-        .map(|(index, (name, checksum))| ((index + 1) as i64, *name, **checksum))
+        .map(|(index, (name, sql))| ((index + 1) as i64, *name, Sha256::digest(sql).into()))
         .collect()
 }
 
 #[cfg(test)]
-pub(crate) fn expected_checksum(version: i64) -> Result<&'static [u8], PlatformError> {
+pub(crate) fn expected_checksum(version: i64) -> Result<[u8; 32], PlatformError> {
+    use sha2::{Digest as _, Sha256};
+
     usize::try_from(version)
         .ok()
         .and_then(|value| value.checked_sub(1))
-        .and_then(|index| LEGACY_MIGRATIONS.get(index))
-        .map(|(_, checksum)| checksum.as_slice())
+        .and_then(|index| LEGACY_MIGRATION_SQL.get(index))
+        .map(|(_, sql)| Sha256::digest(sql).into())
         .ok_or_else(migration_failed)
 }
 

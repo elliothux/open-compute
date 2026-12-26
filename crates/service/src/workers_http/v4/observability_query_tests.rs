@@ -90,12 +90,7 @@ async fn telemetry_keys_values_events_and_invocations_query_persisted_events() {
             SecretString::new("read-token"),
         )
         .with_v4_instance_context(authority);
-    let service = configured
-        .worker_api()
-        .unwrap()
-        .observability()
-        .unwrap()
-        .clone();
+    let service = configured.worker_api().observability().unwrap().clone();
     let now = now_ms();
     service
         .store()

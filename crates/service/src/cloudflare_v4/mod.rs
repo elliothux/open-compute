@@ -9,6 +9,7 @@ mod container_registry;
 mod containers;
 mod d1;
 mod d1_transfer;
+mod extract;
 mod kv;
 pub(crate) mod queues;
 mod r2;

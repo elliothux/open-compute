@@ -10,18 +10,35 @@ use std::path::Path;
 const MAGIC: &[u8; 4] = b"OCDP";
 const PRELUDE_BYTES: usize = 14;
 
-/// Encode one canonical OCDP v1 input frame.
+/// Encode one canonical OCDP v1 input frame, verifying the caller's digest against the body.
 pub fn encode_input_frame(request: &ParseRequest) -> Result<Vec<u8>, DocumentParserError> {
-    validate_input(&request.header, &request.body)?;
-    let header = serde_json::to_vec(&request.header)
-        .map_err(|_| error(DocumentErrorCode::InvalidRequest))?;
-    if header.len() > MAX_HEADER_BYTES {
+    validate_input(&request.header, &request.body, true)?;
+    encode_validated_input_frame(&request.header, &request.body)
+}
+
+/// Populate `content_sha256` from immutable `body` once and encode one canonical OCDP v1 input frame.
+pub fn encode_new_input_frame(
+    mut header: InputHeader,
+    body: &[u8],
+) -> Result<Vec<u8>, DocumentParserError> {
+    header.content_sha256 = sha256_hex(body);
+    validate_input(&header, body, false)?;
+    encode_validated_input_frame(&header, body)
+}
+
+fn encode_validated_input_frame(
+    header: &InputHeader,
+    body: &[u8],
+) -> Result<Vec<u8>, DocumentParserError> {
+    let header_bytes =
+        serde_json::to_vec(header).map_err(|_| error(DocumentErrorCode::InvalidRequest))?;
+    if header_bytes.len() > MAX_HEADER_BYTES {
         return Err(error(DocumentErrorCode::DocumentLimitExceeded));
     }
-    let mut output = Vec::with_capacity(PRELUDE_BYTES + header.len() + request.body.len());
-    encode_prelude(&mut output, header.len(), request.body.len())?;
-    output.extend_from_slice(&header);
-    output.extend_from_slice(&request.body);
+    let mut output = Vec::with_capacity(PRELUDE_BYTES + header_bytes.len() + body.len());
+    encode_prelude(&mut output, header_bytes.len(), body.len())?;
+    output.extend_from_slice(&header_bytes);
+    output.extend_from_slice(body);
     Ok(output)
 }
 
@@ -47,13 +64,25 @@ pub fn decode_input_frame(frame: &[u8]) -> Result<ParseRequest, DocumentParserEr
         return Err(error(DocumentErrorCode::InvalidFrame));
     }
     let body = frame[PRELUDE_BYTES + header_length..].to_vec();
-    validate_input(&header, &body)?;
+    validate_input(&header, &body, true)?;
     Ok(ParseRequest { header, body })
 }
 
 /// Encode one canonical OCDP v1 output frame with an empty binary body.
 pub fn encode_output_frame(output: &ParseOutput) -> Result<Vec<u8>, DocumentParserError> {
-    validate_output(output)?;
+    validate_output(output, true)?;
+    encode_validated_output_frame(output)
+}
+
+/// Encode one freshly generated immutable parser output without recomputing content digests.
+pub(crate) fn encode_generated_output_frame(
+    output: &ParseOutput,
+) -> Result<Vec<u8>, DocumentParserError> {
+    validate_output(output, false)?;
+    encode_validated_output_frame(output)
+}
+
+fn encode_validated_output_frame(output: &ParseOutput) -> Result<Vec<u8>, DocumentParserError> {
     let json = serde_json::to_vec(output).map_err(|_| error(DocumentErrorCode::InvalidFrame))?;
     if json.len() > MAX_OUTPUT_FRAME_BYTES - PRELUDE_BYTES {
         return Err(error(DocumentErrorCode::DocumentLimitExceeded));
@@ -82,7 +111,7 @@ pub fn decode_output_frame(frame: &[u8]) -> Result<ParseOutput, DocumentParserEr
     if serde_json::to_vec(&output).map_err(|_| error(DocumentErrorCode::InvalidFrame))? != json {
         return Err(error(DocumentErrorCode::InvalidFrame));
     }
-    validate_output(&output)?;
+    validate_output(&output, true)?;
     Ok(output)
 }
 
@@ -115,7 +144,11 @@ fn decode_prelude(frame: &[u8]) -> Result<(usize, usize), DocumentParserError> {
     Ok((header_length, body_length))
 }
 
-fn validate_input(header: &InputHeader, body: &[u8]) -> Result<(), DocumentParserError> {
+fn validate_input(
+    header: &InputHeader,
+    body: &[u8],
+    verify_digest: bool,
+) -> Result<(), DocumentParserError> {
     if header.request_id.is_empty()
         || header.request_id.len() > 128
         || !header.request_id.is_ascii()
@@ -158,7 +191,9 @@ fn validate_input(header: &InputHeader, body: &[u8]) -> Result<(), DocumentParse
     if header.vision_candidate_limit > 16 {
         return Err(error(DocumentErrorCode::InvalidRequest));
     }
-    if !is_lower_hex_sha256(&header.content_sha256) || sha256_hex(body) != header.content_sha256 {
+    if !is_lower_hex_sha256(&header.content_sha256)
+        || (verify_digest && sha256_hex(body) != header.content_sha256)
+    {
         return Err(error(DocumentErrorCode::ContentDigestMismatch));
     }
     if header.parser_contract_sha256 != PARSER_CONTRACT_SHA256 {
@@ -170,7 +205,7 @@ fn validate_input(header: &InputHeader, body: &[u8]) -> Result<(), DocumentParse
     Ok(())
 }
 
-fn validate_output(output: &ParseOutput) -> Result<(), DocumentParserError> {
+fn validate_output(output: &ParseOutput, verify_digests: bool) -> Result<(), DocumentParserError> {
     match output {
         ParseOutput::Success(success) => {
             if success.version != PROTOCOL_VERSION
@@ -184,7 +219,9 @@ fn validate_output(output: &ParseOutput) -> Result<(), DocumentParserError> {
             }
             if success.markdown.len() > MAX_MARKDOWN_BYTES
                 || has_disallowed_control(&success.markdown)
-                || sha256_hex(success.markdown.as_bytes()) != success.markdown_sha256
+                || !is_lower_hex_sha256(&success.markdown_sha256)
+                || (verify_digests
+                    && sha256_hex(success.markdown.as_bytes()) != success.markdown_sha256)
             {
                 return Err(error(DocumentErrorCode::InvalidFrame));
             }
@@ -213,17 +250,13 @@ fn validate_output(output: &ParseOutput) -> Result<(), DocumentParserError> {
                 return Err(error(DocumentErrorCode::InvalidFrame));
             }
             for candidate in &success.vision_candidates {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(&candidate.data_base64)
-                    .map_err(|_| error(DocumentErrorCode::InvalidFrame))?;
                 if candidate.mime_type != "image/jpeg"
                     || candidate.width == 0
                     || candidate.height == 0
                     || candidate.width > 1280
                     || candidate.height > 720
                     || u64::from(candidate.width) * u64::from(candidate.height) > 921_600
-                    || bytes.len() > 1024 * 1024
-                    || sha256_hex(&bytes) != candidate.sha256
+                    || !is_lower_hex_sha256(&candidate.sha256)
                     || candidate
                         .source_page
                         .is_some_and(|page| page == 0 || page > 1_000)
@@ -232,6 +265,14 @@ fn validate_output(output: &ParseOutput) -> Result<(), DocumentParserError> {
                         .is_some_and(|value| value > 100_000)
                 {
                     return Err(error(DocumentErrorCode::InvalidFrame));
+                }
+                if verify_digests {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(&candidate.data_base64)
+                        .map_err(|_| error(DocumentErrorCode::InvalidFrame))?;
+                    if bytes.len() > 1024 * 1024 || sha256_hex(&bytes) != candidate.sha256 {
+                        return Err(error(DocumentErrorCode::InvalidFrame));
+                    }
                 }
             }
             validate_metadata(&success.metadata)?;
@@ -255,4 +296,66 @@ fn is_lower_hex_sha256(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use crate::{DocumentFormat, DocumentMetadata, ParseSuccess, ParsedContentKind};
+
+    #[test]
+    fn sender_reuses_digest_while_receiver_verifies_independently() {
+        let body = b"hello parser frame";
+        let header = InputHeader {
+            request_id: "req-1".to_owned(),
+            filename: "notes.txt".to_owned(),
+            declared_content_type: "text/plain".to_owned(),
+            content_sha256: String::new(),
+            parser_contract_sha256: PARSER_CONTRACT_SHA256.to_owned(),
+            max_input_bytes: 1024,
+            tessdata_path: None,
+            vision_candidate_limit: 0,
+            html_options: None,
+        };
+        let mut frame = encode_new_input_frame(header, body).unwrap();
+        let decoded = decode_input_frame(&frame).unwrap();
+        assert_eq!(decoded.body, body);
+        assert_eq!(decoded.header.content_sha256, sha256_hex(body));
+
+        // Receiver independently catches a tampered body byte.
+        *frame.last_mut().unwrap() ^= 0xff;
+        assert_eq!(
+            decode_input_frame(&frame).unwrap_err().code,
+            DocumentErrorCode::ContentDigestMismatch
+        );
+
+        let markdown = "parsed output\n".to_owned();
+        let mut output = ParseOutput::Success(Box::new(ParseSuccess {
+            version: PROTOCOL_VERSION,
+            parser_contract_sha256: PARSER_CONTRACT_SHA256.to_owned(),
+            format: DocumentFormat::Text,
+            detected_content_type: "text/plain".to_owned(),
+            content_kind: ParsedContentKind::PlainText,
+            markdown_sha256: sha256_hex(markdown.as_bytes()),
+            markdown,
+            metadata: DocumentMetadata::default(),
+            warnings: Vec::new(),
+            page_count: None,
+            sheet_count: None,
+            sheet_names: None,
+            vision_candidates: Vec::new(),
+        }));
+        let encoded = encode_generated_output_frame(&output).unwrap();
+        assert_eq!(decode_output_frame(&encoded).unwrap(), output);
+
+        // Receiver independently rejects a tampered markdown digest even if encoded with trusted helper.
+        if let ParseOutput::Success(success) = &mut output {
+            success.markdown_sha256 = "0".repeat(64);
+        }
+        let tampered = encode_generated_output_frame(&output).unwrap();
+        assert_eq!(
+            decode_output_frame(&tampered).unwrap_err().code,
+            DocumentErrorCode::InvalidFrame
+        );
+    }
 }

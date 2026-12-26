@@ -263,7 +263,7 @@ async fn beta_version_reads_use_current_shapes_and_verified_immutable_modules() 
     use std::sync::Arc;
     let (_temp, _mock, state, account, storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let api = state.worker_api().unwrap();
+    let api = state.worker_api();
     let repository = WorkerRepository::new(storage.db());
     let worker = repository
         .create_worker(account, "current-versions", RequestId::generate(), 1, 100)

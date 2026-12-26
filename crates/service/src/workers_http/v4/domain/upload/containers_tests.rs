@@ -144,8 +144,7 @@ async fn container_upload_rejects_provider_loss_before_any_durable_object_migrat
         }],
         BundleLimits::default(),
     )
-    .unwrap()
-    .into_bytes();
+    .unwrap();
     fixture.broker.abort();
     assert!((&mut fixture.broker).await.unwrap_err().is_cancelled());
     std::fs::remove_file(fixture._socket.path().join("broker.sock")).unwrap();
@@ -218,7 +217,7 @@ async fn container_cf_declarative_multipart_prepares_sqlite_without_legacy_migra
             instance,
             worker,
             &ambiguous.metadata,
-            ambiguous.bundle.as_deref(),
+            ambiguous.bundle.as_ref(),
             10
         )
         .err()
@@ -234,7 +233,7 @@ async fn container_cf_declarative_multipart_prepares_sqlite_without_legacy_migra
         instance,
         worker,
         &upload.metadata,
-        upload.bundle.as_deref(),
+        upload.bundle.as_ref(),
         11,
     )
     .unwrap()

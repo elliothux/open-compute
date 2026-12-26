@@ -14,7 +14,7 @@ use tower::ServiceExt as _;
 async fn script_upload_and_version_upload_project_distinct_authoritative_ids_and_replay() {
     let (_temp, _mock, state, account, storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let api = state.worker_api().unwrap();
+    let api = state.worker_api();
     let repository = WorkerRepository::new(storage.db());
     let worker = repository
         .create_worker(account, "upload-identity", RequestId::generate(), 1, 100)

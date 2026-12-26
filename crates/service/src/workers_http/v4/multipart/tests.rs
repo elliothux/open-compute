@@ -53,7 +53,7 @@ fn python_multipart_preserves_source_package_data_and_rejects_mismatched_main() 
         parsed.metadata.compatibility_flags,
         ["python_workers", "enable_python_external_sdk"]
     );
-    let bundle = CanonicalBundle::parse(parsed.bundle.unwrap(), BundleLimits::default()).unwrap();
+    let bundle = parsed.bundle.unwrap();
     assert_eq!(bundle.manifest().main_module, "src/entry.py");
     let main = bundle
         .manifest()
@@ -127,7 +127,7 @@ fn parses_exact_pinned_compatibility_metadata_and_modules() {
         )
         .unwrap();
     assert_eq!(parsed.metadata.main_module.as_deref(), Some("src/index.js"));
-    let bundle = CanonicalBundle::parse(parsed.bundle.unwrap(), BundleLimits::default()).unwrap();
+    let bundle = parsed.bundle.unwrap();
     assert_eq!(bundle.manifest().modules.len(), 2);
 }
 
@@ -196,7 +196,7 @@ fn commonjs_accepts_only_referenced_blobs_and_source_maps() {
             BundleLimits::default(),
         )
         .unwrap();
-    let bundle = CanonicalBundle::parse(parsed.bundle.unwrap(), BundleLimits::default()).unwrap();
+    let bundle = parsed.bundle.unwrap();
     assert_eq!(bundle.manifest().modules.len(), 5);
 
     let error = parse_parts(
@@ -581,7 +581,7 @@ fn cf_split_modules_are_canonicalized_and_ambiguous_paths_are_rejected() {
     .unwrap();
     assert_eq!(parsed.metadata.main_module.as_deref(), Some("index.js"));
     assert_eq!(parsed.metadata.bindings[0].part().unwrap().0, "copy.txt");
-    let bundle = CanonicalBundle::parse(parsed.bundle.unwrap(), BundleLimits::DEFAULT).unwrap();
+    let bundle = parsed.bundle.unwrap();
     assert_eq!(
         bundle
             .manifest()

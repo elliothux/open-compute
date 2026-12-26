@@ -42,7 +42,7 @@ async fn completed_request_releases_its_version_and_script_delete_drains_promptl
             .await
             .unwrap();
     });
-    let mut api = state.worker_api().unwrap().as_ref().clone();
+    let mut api = state.worker_api().as_ref().clone();
     let pins = api.pins.clone();
     api.transport = crate::runtime_bridge::WorkerdTransport::for_test_endpoint(&socket)
         .with_version_pins(pins.clone());

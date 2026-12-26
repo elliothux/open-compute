@@ -592,9 +592,7 @@ pub(super) fn prepare<'a>(
     }
     let account = account(state, public_account)
         .map_err(|error| error_response(error, context.request_id()))?;
-    let api = state
-        .artifact_api()
-        .ok_or_else(|| error_response(V4Error::Unavailable, context.request_id()))?;
+    let api = state.artifact_api();
     Ok((context, account, api))
 }
 

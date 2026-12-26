@@ -1,6 +1,9 @@
 //! Pure static-asset routing and response planning shared by public and binding fetches.
 
-use super::{AssetEntryV1, AssetManifestV1, AssetRoutingConfigV1, HtmlHandling, NotFoundHandling};
+use super::{
+    AssetEntryV1, AssetManifestV1, AssetRoutingConfigV1, HtmlHandling, NotFoundHandling,
+    ValidatedAssetManifest, ValidatedAssetRoutingConfig,
+};
 use open_compute_core::PlatformError;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,8 +49,26 @@ pub fn plan_asset_response(
 ) -> Result<AssetResponsePlan, PlatformError> {
     manifest.validate()?;
     routing.validate()?;
+    Ok(plan_asset_response_inner(manifest, routing, request))
+}
+
+/// Plan a response from an already-validated manifest and routing config without re-serializing.
+#[must_use]
+pub fn plan_asset_response_validated(
+    manifest: &ValidatedAssetManifest,
+    routing: &ValidatedAssetRoutingConfig,
+    request: AssetRequest<'_>,
+) -> AssetResponsePlan {
+    plan_asset_response_inner(manifest.manifest(), routing.routing(), request)
+}
+
+fn plan_asset_response_inner(
+    manifest: &AssetManifestV1,
+    routing: &AssetRoutingConfigV1,
+    request: AssetRequest<'_>,
+) -> AssetResponsePlan {
     if !matches!(request.method, "GET" | "HEAD") {
-        return Ok(empty_plan(405, request.method == "HEAD"));
+        return empty_plan(405, request.method == "HEAD");
     }
     let mut path = request.path.to_owned();
     for redirect in &routing.redirects {
@@ -62,7 +83,7 @@ pub fn plan_asset_response(
         let location = redirect_location(&destination, request.query);
         let mut plan = empty_plan(redirect.status, request.method == "HEAD");
         plan.headers.insert("location".to_owned(), location);
-        return Ok(plan);
+        return plan;
     }
     let selection = select_asset(manifest, routing.html_handling, &path);
     let (status, entry) = match selection {
@@ -73,7 +94,7 @@ pub fn plan_asset_response(
                 "location".to_owned(),
                 redirect_location(&location, request.query),
             );
-            return Ok(plan);
+            return plan;
         }
         Selection::Missing => {
             let (status, entry) = missing_entry(manifest, routing.not_found_handling, &path);
@@ -81,7 +102,7 @@ pub fn plan_asset_response(
         }
     };
     let Some(entry) = entry else {
-        return Ok(empty_plan(status, request.method == "HEAD"));
+        return empty_plan(status, request.method == "HEAD");
     };
     let etag = format!("\"oc-{}\"", entry.sha256);
     let not_modified = if_none_match(request.if_none_match, &etag);
@@ -99,12 +120,12 @@ pub fn plan_asset_response(
         headers.insert("content-length".to_owned(), entry.size.to_string());
     }
     apply_headers(&mut headers, routing, request.host, &path);
-    Ok(AssetResponsePlan {
+    AssetResponsePlan {
         status: if not_modified { 304 } else { status },
         entry: if not_modified { None } else { Some(entry) },
         headers,
         head: request.method == "HEAD",
-    })
+    }
 }
 
 enum Selection<'a> {

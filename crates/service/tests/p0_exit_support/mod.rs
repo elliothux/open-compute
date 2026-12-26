@@ -41,8 +41,6 @@ use open_compute_workers::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinHandle;
@@ -407,7 +405,7 @@ pub(super) fn admin_router(
         Duration::from_secs(2),
     ))
     .with_platform_storage(storage)
-    .with_scheduler(Some(stack.scheduler.clone()));
+    .with_scheduler(stack.scheduler.clone());
     http::admin_router(state)
 }
 

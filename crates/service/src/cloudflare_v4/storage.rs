@@ -1,11 +1,10 @@
 //! Shared account scope, public resource identifiers, and request parsing for storage adapters.
 
-use super::accounts::{V4InstanceContext, V4ResourceKind};
 use super::{HttpError, V4Error, V4Permission, V4RequestContext, error_response, request_context};
 use crate::http::HttpState;
 use axum::body::to_bytes;
 use axum::extract::Request;
-use open_compute_core::{InstanceId, RequestId, ResourceId};
+use open_compute_core::{InstanceId, RequestId};
 use serde::de::{DeserializeOwned, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,27 +24,7 @@ pub(super) fn context(
 }
 
 pub(super) fn account(state: &HttpState, public_id: &str) -> Result<InstanceId, V4Error> {
-    state
-        .v4_instance_context()
-        .ok_or(V4Error::Unavailable)?
-        .resolve(public_id)
-}
-
-pub(super) fn resolve_resource_id<'a, T: 'a>(
-    authority: &V4InstanceContext,
-    kind: V4ResourceKind,
-    public_id: &str,
-    records: impl IntoIterator<Item = &'a T>,
-    resource: impl Fn(&T) -> ResourceId,
-) -> Result<ResourceId, V4Error> {
-    if public_id.len() != 32 || !public_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(V4Error::NotFound);
-    }
-    records
-        .into_iter()
-        .map(resource)
-        .find(|id| authority.matches_public_resource_id(kind, *id, public_id))
-        .ok_or(V4Error::NotFound)
+    state.v4_instance_context().resolve(public_id)
 }
 
 pub(super) async fn json<T: DeserializeOwned>(
@@ -60,6 +39,15 @@ pub(super) async fn json_with_limit<T: DeserializeOwned>(
     request_id: RequestId,
     limit: usize,
 ) -> Result<T, HttpError> {
+    parse_json_with_limit(request, limit)
+        .await
+        .map_err(|error| HttpError::from_response(error_response(error, request_id)))
+}
+
+pub(super) async fn parse_json_with_limit<T: DeserializeOwned>(
+    request: Request,
+    limit: usize,
+) -> Result<T, V4Error> {
     let mut content_types = request
         .headers()
         .get_all(axum::http::header::CONTENT_TYPE)
@@ -70,19 +58,13 @@ pub(super) async fn json_with_limit<T: DeserializeOwned>(
             .and_then(|value| value.to_str().ok())
             .is_some_and(json_content_type);
     if !valid_content_type {
-        return Err(HttpError::from_response(error_response(
-            V4Error::InvalidRequest,
-            request_id,
-        )));
+        return Err(V4Error::InvalidRequest);
     }
-    let bytes = to_bytes(request.into_body(), limit).await.map_err(|_| {
-        HttpError::from_response(error_response(V4Error::InvalidRequest, request_id))
-    })?;
-    serde_json::from_slice::<UniqueJson>(&bytes).map_err(|_| {
-        HttpError::from_response(error_response(V4Error::InvalidRequest, request_id))
-    })?;
-    serde_json::from_slice(&bytes)
-        .map_err(|_| HttpError::from_response(error_response(V4Error::InvalidRequest, request_id)))
+    let bytes = to_bytes(request.into_body(), limit)
+        .await
+        .map_err(|_| V4Error::InvalidRequest)?;
+    serde_json::from_slice::<UniqueJson>(&bytes).map_err(|_| V4Error::InvalidRequest)?;
+    serde_json::from_slice(&bytes).map_err(|_| V4Error::InvalidRequest)
 }
 
 struct UniqueJson;
@@ -175,8 +157,12 @@ pub(crate) fn iso_timestamp(timestamp_ms: i64) -> Result<String, V4Error> {
 }
 
 pub(crate) fn strict_query(request: &Request) -> Result<BTreeMap<String, String>, V4Error> {
+    strict_query_str(request.uri().query())
+}
+
+pub(super) fn strict_query_str(query: Option<&str>) -> Result<BTreeMap<String, String>, V4Error> {
     let mut result = BTreeMap::new();
-    let Some(query) = request.uri().query() else {
+    let Some(query) = query else {
         return Ok(result);
     };
     for field in query.split('&') {
@@ -201,13 +187,21 @@ pub(super) fn require_no_query(request: &Request) -> Result<(), V4Error> {
     }
 }
 
+pub(super) fn decode_path_segment(value: &str) -> Result<String, V4Error> {
+    decode_percent(value, false)
+}
+
 fn decode_query_component(value: &str) -> Result<String, V4Error> {
+    decode_percent(value, true)
+}
+
+fn decode_percent(value: &str, plus_as_space: bool) -> Result<String, V4Error> {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
-            b'+' => decoded.push(b' '),
+            b'+' if plus_as_space => decoded.push(b' '),
             b'%' => {
                 if index + 2 >= bytes.len() {
                     return Err(V4Error::InvalidRequest);

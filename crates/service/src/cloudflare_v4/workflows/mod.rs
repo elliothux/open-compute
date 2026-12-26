@@ -116,10 +116,7 @@ fn authenticated(
     let context = context(request, permission)?;
     let account = account(state, public_account)
         .map_err(|error| error_response(error, context.request_id()))?;
-    let api = state
-        .workflow_api()
-        .cloned()
-        .ok_or_else(|| error_response(V4Error::Unavailable, context.request_id()))?;
+    let api = state.workflow_api().clone();
     Ok((context, account, api))
 }
 

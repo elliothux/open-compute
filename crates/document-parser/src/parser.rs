@@ -1,9 +1,10 @@
+use crate::frame::encode_generated_output_frame;
 use crate::{
     DocumentErrorCode, DocumentFormat, DocumentMetadata, DocumentParserError, MAX_DOCUMENT_BYTES,
     MAX_HEADER_BYTES, MAX_MARKDOWN_BYTES, PARSER_CONTRACT_SHA256, PROTOCOL_VERSION, ParseFailure,
     ParseOutput, ParseRequest, ParseSuccess, ParsedContentKind, ProcessingClass, VisionCandidate,
-    admit_document, decode_gzip_text, decode_input_frame, encode_output_frame, error,
-    parse_base_url, sha256_hex, validate_metadata,
+    admit_document, decode_gzip_text, decode_input_frame, error, parse_base_url, sha256_hex,
+    validate_metadata,
 };
 use base64::Engine as _;
 use image::{DynamicImage, GenericImageView as _, ImageDecoder as _, ImageReader};
@@ -591,7 +592,7 @@ pub async fn run_child_async<R: Read, W: Write>(reader: R, mut writer: W) -> std
             Err(parser_error) => ParseOutput::Error(ParseFailure::from(parser_error)),
         }
     };
-    let encoded = encode_output_frame(&output).map_err(std::io::Error::other)?;
+    let encoded = encode_generated_output_frame(&output).map_err(std::io::Error::other)?;
     writer.write_all(&encoded)?;
     writer.flush()
 }

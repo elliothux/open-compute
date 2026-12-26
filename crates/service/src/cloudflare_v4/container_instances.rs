@@ -78,7 +78,7 @@ fn value(
         ContainerLeaseState::Stopped => "stopped",
         ContainerLeaseState::Lost => "unknown",
     };
-    let result = serde_json::json!({"id":lease.identity.object_id.to_string(),"application_id":if app.scheduling_policy == open_compute_storage::containers::ContainerSchedulingPolicy::DurableObject { state.v4_instance_context().ok_or(V4Error::Unavailable)?.public_resource_id(super::V4ResourceKind::DurableObjectNamespace, app.namespace_resource_id) } else { app.id.to_string() },
+    let result = serde_json::json!({"id":lease.identity.object_id.to_string(),"application_id":if app.scheduling_policy == open_compute_storage::containers::ContainerSchedulingPolicy::DurableObject { state.v4_instance_context().public_resource_id(super::V4ResourceKind::DurableObjectNamespace, app.namespace_resource_id) } else { app.id.to_string() },
         "image":image,"status":{"state":lease_state,"updated_at":super::iso_timestamp(lease.updated_at_ms)?},
         "configuration":{"vcpu":lease.effective_resources.cpu_nanos as f64/1e9,"memory":lease.effective_resources.memory_bytes/(1<<20),"disk":lease.effective_resources.disk_bytes as f64/1e6}});
 

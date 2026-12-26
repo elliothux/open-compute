@@ -127,7 +127,7 @@ fn set_runtime_limits(connection: &Connection) -> Result<(), PlatformError> {
         (Limit::SQLITE_LIMIT_SQL_LENGTH, D1_MAX_SQL_BYTES),
         (Limit::SQLITE_LIMIT_COLUMN, D1_MAX_COLUMNS),
         (Limit::SQLITE_LIMIT_VARIABLE_NUMBER, D1_MAX_BOUND_PARAMS),
-        (Limit::SQLITE_LIMIT_FUNCTION_ARG, 32),
+        (Limit::SQLITE_LIMIT_FUNCTION_ARG, 127),
         (Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 50),
         (Limit::SQLITE_LIMIT_ATTACHED, 0),
         (Limit::SQLITE_LIMIT_COMPOUND_SELECT, 100),

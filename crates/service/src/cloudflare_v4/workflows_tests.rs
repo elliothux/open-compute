@@ -120,12 +120,12 @@ fn fixture() -> Fixture {
         SecretString::new("read-token"),
     )
     .with_v4_instance_context(authority)
-    .with_workflow_api(Some(WorkflowApiState::new(
+    .with_workflow_api(WorkflowApiState::new(
         storage.clone(),
         scheduler.clone(),
         WorkerdTransport::new(Arc::new(Mutex::new(None))),
         Default::default(),
-    )));
+    ));
     let app = crate::cloudflare_v4::router(state.clone(), router()).with_state(state);
     Fixture {
         _temp: temp,

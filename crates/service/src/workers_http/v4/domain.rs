@@ -53,7 +53,7 @@ pub(super) async fn create_from_upload(
         instance_id,
         worker.id,
         &upload.metadata,
-        upload.bundle.as_deref(),
+        upload.bundle.as_ref(),
         now_ms,
     )?;
     let result = create_from_prepared_upload(

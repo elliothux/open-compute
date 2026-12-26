@@ -1,8 +1,8 @@
 //! Minimal fixed-installation Cloudflare account discovery surface.
 
 use super::{
-    HttpError, V4Error, V4Permission, V4RequestContext, V4ResultInfo, V4Role, error_response,
-    paginated_response, request_context, success_response,
+    V4Error, V4RequestContext, V4ResultInfo, V4Role, error_response, paginated_response,
+    success_response,
 };
 use crate::http::HttpState;
 use crate::run::daemon_control::InstanceView;
@@ -37,11 +37,11 @@ pub(crate) enum V4ResourceKind {
 }
 
 impl V4ResourceKind {
-    const fn scope(self) -> &'static str {
+    const fn binding_kind(self) -> open_compute_core::BindingKind {
         match self {
-            Self::KvNamespace => "kv-namespace",
-            Self::D1Database => "d1-database",
-            Self::DurableObjectNamespace => "durable-object-namespace",
+            Self::KvNamespace => open_compute_core::BindingKind::KvNamespace,
+            Self::D1Database => open_compute_core::BindingKind::D1Database,
+            Self::DurableObjectNamespace => open_compute_core::BindingKind::DoNamespace,
         }
     }
 }
@@ -81,7 +81,12 @@ impl V4InstanceContext {
 
     /// Map an internal resource identity to a stable, domain-separated public 32-hex ID.
     pub(crate) fn public_resource_id(&self, kind: V4ResourceKind, id: ResourceId) -> String {
-        stable_id(kind.scope(), self.instance_id, Some(&id.to_string()))
+        open_compute_storage::resources::public_resource_id(
+            self.instance_id,
+            kind.binding_kind(),
+            id,
+        )
+        .unwrap_or_default()
     }
 
     /// Derive the stable non-secret service tag exposed by Cloudflare's legacy
@@ -233,16 +238,13 @@ pub(super) fn router() -> Router<HttpState> {
         .route("/memberships", get(list_memberships))
 }
 
-async fn user(State(state): State<HttpState>, request: Request) -> Response {
-    let context = match read_context(&request, V4Permission::Read) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    let Some(account) = state.v4_instance_context() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+async fn user(
+    State(state): State<HttpState>,
+    auth: super::extract::V4Auth<super::extract::Read>,
+) -> Response {
+    let account = state.v4_instance_context();
     success_response(
-        context,
+        auth.context(),
         User {
             id: stable_id("user", account.instance_id, None),
             email: USER_EMAIL,
@@ -250,46 +252,38 @@ async fn user(State(state): State<HttpState>, request: Request) -> Response {
     )
 }
 
-async fn verify_token(State(state): State<HttpState>, request: Request) -> Response {
-    let context = match read_context(&request, V4Permission::Read) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    let Some(account) = state.v4_instance_context() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+async fn verify_token(
+    State(state): State<HttpState>,
+    auth: super::extract::V4Auth<super::extract::Read>,
+) -> Response {
+    let account = state.v4_instance_context();
     success_response(
-        context,
+        auth.context(),
         TokenVerification {
-            id: account.token_id(context.role()),
+            id: account.token_id(auth.context().role()),
             status: "active",
         },
     )
 }
 
-async fn list_accounts(State(state): State<HttpState>, request: Request) -> Response {
-    let context = match read_context(&request, V4Permission::Read) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    let query = match CollectionQuery::parse(request.uri().query(), CollectionKind::Accounts) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
-    let Some(authority) = state.v4_instance_context() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let account = match authority.account() {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
+async fn list_accounts(
+    State(state): State<HttpState>,
+    auth: super::extract::V4Auth<super::extract::Read>,
+    request: Request,
+) -> Result<Response, super::extract::ApiError> {
+    let query = CollectionQuery::parse(request.uri().query(), CollectionKind::Accounts)
+        .map_err(|error| auth.err(error))?;
+    let account = state
+        .v4_instance_context()
+        .account()
+        .map_err(|error| auth.err(error))?;
     let matches = query
         .name
         .as_deref()
         .is_none_or(|name| name == account.name);
     let visible = usize::from(matches && query.page == 1);
-    success_collection(
-        context,
+    Ok(success_collection(
+        auth.context(),
         matches
             .then_some(account)
             .filter(|_| query.page == 1)
@@ -298,46 +292,31 @@ async fn list_accounts(State(state): State<HttpState>, request: Request) -> Resp
         &query,
         visible,
         usize::from(matches),
-    )
+    ))
 }
 
 async fn get_account(
     State(state): State<HttpState>,
+    auth: super::extract::V4Auth<super::extract::Read>,
     Path(account_id): Path<String>,
-    request: Request,
-) -> Response {
-    let context = match read_context(&request, V4Permission::Read) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    let Some(authority) = state.v4_instance_context() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    if let Err(error) = authority.resolve(&account_id) {
-        return error_response(error, context.request_id());
-    }
-    match authority.account() {
-        Ok(account) => success_response(context, account),
-        Err(error) => error_response(error, context.request_id()),
-    }
+) -> Result<Response, super::extract::ApiError> {
+    let authority = state.v4_instance_context();
+    authority
+        .resolve(&account_id)
+        .map_err(|error| auth.err(error))?;
+    let account = authority.account().map_err(|error| auth.err(error))?;
+    Ok(success_response(auth.context(), account))
 }
 
-async fn list_memberships(State(state): State<HttpState>, request: Request) -> Response {
-    let context = match read_context(&request, V4Permission::Read) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    let query = match CollectionQuery::parse(request.uri().query(), CollectionKind::Memberships) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
-    let Some(authority) = state.v4_instance_context() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let account = match authority.account() {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
+async fn list_memberships(
+    State(state): State<HttpState>,
+    auth: super::extract::V4Auth<super::extract::Read>,
+    request: Request,
+) -> Result<Response, super::extract::ApiError> {
+    let query = CollectionQuery::parse(request.uri().query(), CollectionKind::Memberships)
+        .map_err(|error| auth.err(error))?;
+    let authority = state.v4_instance_context();
+    let account = authority.account().map_err(|error| auth.err(error))?;
     let matches = query
         .name
         .as_deref()
@@ -346,12 +325,12 @@ async fn list_memberships(State(state): State<HttpState>, request: Request) -> R
         id: stable_id("membership", authority.instance_id, None),
         account,
         api_access_enabled: true,
-        roles: vec![role_name(context.role())],
+        roles: vec![role_name(auth.context().role())],
         status: "accepted",
     };
     let visible = usize::from(matches && query.page == 1);
-    success_collection(
-        context,
+    Ok(success_collection(
+        auth.context(),
         matches
             .then_some(membership)
             .filter(|_| query.page == 1)
@@ -360,18 +339,7 @@ async fn list_memberships(State(state): State<HttpState>, request: Request) -> R
         &query,
         visible,
         usize::from(matches),
-    )
-}
-
-fn read_context(
-    request: &Request,
-    permission: V4Permission,
-) -> Result<V4RequestContext, HttpError> {
-    let context = request_context(request)?;
-    context
-        .require(permission)
-        .map_err(|error| HttpError::from_response(error_response(error, context.request_id())))?;
-    Ok(context)
+    ))
 }
 
 fn success_collection<T: Serialize>(

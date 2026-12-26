@@ -105,6 +105,35 @@ impl<'a> DurableObjectRepository<'a> {
         Ok(namespace_record(resource, product))
     }
 
+    /// Read one active namespace by its indexed 32-hex Cloudflare v4 public ID.
+    pub fn get_namespace_by_public_id(
+        &self,
+        instance_id: InstanceId,
+        public_id: &str,
+    ) -> Result<DurableObjectNamespaceRecord, PlatformError> {
+        if !crate::resources::is_valid_public_resource_id(public_id) {
+            return Err(namespace_not_found());
+        }
+        self.storage.db().with_read(|conn| {
+            conn.query_row(
+                "SELECT r.id, (SELECT instance_id FROM instance_identity), r.kind, r.name, r.state, r.availability,
+                        r.availability_code, r.spec_generation, r.driver_schema_version,
+                        r.created_at_ms, r.updated_at_ms, r.deleted_at_ms,
+                        n.owner_worker_id, n.class_name, n.do_storage_id,
+                        n.namespace_storage_key, n.schema_version, n.created_at_ms
+                 FROM resources r JOIN do_namespaces n ON n.resource_id = r.id
+                 WHERE r.kind = 'do_namespace' AND r.public_id = ?1 AND r.public_id IS NOT NULL
+                   AND r.state != 'tombstoned' AND n.lifecycle_state = 'active'
+                   AND (SELECT instance_id FROM instance_identity) = ?2",
+                params![public_id, instance_id],
+                map_namespace_list_row,
+            )
+            .optional()
+            .map_err(|_| db_error())?
+            .ok_or_else(namespace_not_found)
+        })
+    }
+
     /// Read one namespace by trusted resource identity for bounded reconciliation.
     pub fn get_namespace_by_resource(
         &self,
@@ -278,86 +307,74 @@ impl<'a> DurableObjectRepository<'a> {
                 "Durable Object identity belongs to another namespace",
             ));
         }
-        self.storage.db().with_immediate(|tx| {
-            let authority: Option<DispatchAuthorityRow> = tx
-                .query_row(
-                    "SELECT d.worker_id, active.version_id, w.route_generation,
-                            w.do_storage_id, d.worker_code_sha256, n.class_name,
-                            n.do_storage_id, n.namespace_storage_key
-                     FROM version_bindings b
-                     JOIN worker_versions d ON d.id = b.version_id
-                     JOIN workers w ON w.id = d.worker_id
-                     LEFT JOIN worker_deployments active ON active.id = w.active_deployment_id
-                     JOIN do_namespaces n ON n.resource_id = b.resource_id
-                     WHERE b.id = ?1 AND b.version_id = ?2 AND b.resource_id = ?3
-                       AND b.descriptor_sha256 = ?4 AND d.state = 'ready'
-                       AND w.deleted_at_ms IS NULL",
-                    params![
-                        binding_id,
-                        version_id,
-                        namespace_id,
-                        descriptor_sha256.as_slice(),
-                    ],
-                    |row| {
-                        Ok(DispatchAuthorityRow {
-                            worker_id: row.get(0)?,
-                            active_version_id: row.get(1)?,
-                            route_generation: row.get(2)?,
-                            worker_storage_id: row.get(3)?,
-                            worker_code_sha256: row.get(4)?,
-                            class_name: row.get(5)?,
-                            namespace_storage_id: row.get(6)?,
-                            namespace_storage_key: row.get(7)?,
-                        })
-                    },
-                )
-                .optional()
-                .map_err(|_| db_error())?;
-            let Some(DispatchAuthorityRow {
-                worker_id,
-                active_version_id,
-                route_generation,
-                worker_storage_id,
-                worker_code_sha256,
-                class_name,
-                namespace_storage_id,
-                namespace_storage_key,
-            }) = authority
-            else {
-                return Err(namespace_not_found());
-            };
-            let route_generation = u64::try_from(route_generation).map_err(|_| invariant())?;
-            // A binding belongs to immutable Version code. Resolve the current route epoch
-            // here, so reactivating that Version does not require rebuilding its isolate.
-            // The issued authority still carries this epoch through host admission.
-            if active_version_id != version_id {
-                return Err(PlatformError::new(
-                    ErrorCode::DoVersionStale,
-                    "Durable Object dispatch generation is stale",
-                ));
-            }
-            if worker_storage_id != namespace_storage_id {
-                return Err(invariant());
-            }
-            let object = register_object_tx(tx, namespace_id, object_id, now_ms, allow_create)?;
-            let host_key = self.storage.crypto().durable_object_host_key(
-                &namespace_storage_key,
-                &object_id.to_string(),
-                object.generation,
-            );
-            Ok(AuthorizedDurableObjectDispatch {
-                instance_id: binding.instance_id,
-                namespace_resource_id: namespace_id,
-                worker_id,
+        // Fast path: ready objects at the current active version need no control DB write lock.
+        if let Some((authority, object)) = self.storage.db().with_read(|conn| {
+            let authority = read_dispatch_authority(
+                conn,
+                binding_id,
                 version_id,
-                worker_code_sha256: hex::encode(array32(&worker_code_sha256)?),
-                route_generation,
-                class_name,
+                namespace_id,
+                descriptor_sha256,
+            )?;
+            let ready = read_live_object(conn, namespace_id, object_id)?
+                .filter(|current| current.state == DurableObjectState::Ready);
+            Ok(ready.map(|object| (authority, object)))
+        })? {
+            return Ok(self.build_authorized_dispatch(
+                binding.instance_id,
+                namespace_id,
+                version_id,
                 object_id,
-                object_generation: object.generation,
-                host_key,
-            })
+                authority,
+                object.generation,
+            ));
+        }
+        self.storage.db().with_immediate(|tx| {
+            let authority = read_dispatch_authority(
+                tx,
+                binding_id,
+                version_id,
+                namespace_id,
+                descriptor_sha256,
+            )?;
+            let object = register_object_tx(tx, namespace_id, object_id, now_ms, allow_create)?;
+            Ok(self.build_authorized_dispatch(
+                binding.instance_id,
+                namespace_id,
+                version_id,
+                object_id,
+                authority,
+                object.generation,
+            ))
         })
+    }
+
+    fn build_authorized_dispatch(
+        self,
+        instance_id: InstanceId,
+        namespace_id: ResourceId,
+        version_id: VersionId,
+        object_id: DurableObjectId,
+        authority: VerifiedDispatchAuthority,
+        object_generation: u64,
+    ) -> AuthorizedDurableObjectDispatch {
+        let host_key = self.storage.crypto().durable_object_host_key(
+            &authority.namespace_storage_key,
+            &object_id.to_string(),
+            object_generation,
+        );
+        AuthorizedDurableObjectDispatch {
+            instance_id,
+            namespace_resource_id: namespace_id,
+            worker_id: authority.worker_id,
+            version_id,
+            worker_code_sha256: authority.worker_code_sha256,
+            route_generation: authority.route_generation,
+            class_name: authority.class_name,
+            object_id,
+            object_generation,
+            host_key,
+        }
     }
 
     /// Reauthorize a scheduler alarm against current namespace, object, and version authority.
@@ -455,4 +472,88 @@ impl<'a> DurableObjectRepository<'a> {
             })
         })
     }
+}
+
+struct VerifiedDispatchAuthority {
+    worker_id: WorkerId,
+    route_generation: u64,
+    worker_code_sha256: String,
+    class_name: String,
+    namespace_storage_key: String,
+}
+
+fn read_dispatch_authority(
+    conn: &rusqlite::Connection,
+    binding_id: BindingId,
+    version_id: VersionId,
+    namespace_id: ResourceId,
+    descriptor_sha256: &[u8; 32],
+) -> Result<VerifiedDispatchAuthority, PlatformError> {
+    let authority: Option<DispatchAuthorityRow> = conn
+        .query_row(
+            "SELECT d.worker_id, active.version_id, w.route_generation,
+                    w.do_storage_id, d.worker_code_sha256, n.class_name,
+                    n.do_storage_id, n.namespace_storage_key
+             FROM version_bindings b
+             JOIN worker_versions d ON d.id = b.version_id
+             JOIN workers w ON w.id = d.worker_id
+             LEFT JOIN worker_deployments active ON active.id = w.active_deployment_id
+             JOIN do_namespaces n ON n.resource_id = b.resource_id
+             WHERE b.id = ?1 AND b.version_id = ?2 AND b.resource_id = ?3
+               AND b.descriptor_sha256 = ?4 AND d.state = 'ready'
+               AND w.deleted_at_ms IS NULL",
+            params![
+                binding_id,
+                version_id,
+                namespace_id,
+                descriptor_sha256.as_slice(),
+            ],
+            |row| {
+                Ok(DispatchAuthorityRow {
+                    worker_id: row.get(0)?,
+                    active_version_id: row.get(1)?,
+                    route_generation: row.get(2)?,
+                    worker_storage_id: row.get(3)?,
+                    worker_code_sha256: row.get(4)?,
+                    class_name: row.get(5)?,
+                    namespace_storage_id: row.get(6)?,
+                    namespace_storage_key: row.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| db_error())?;
+    let Some(DispatchAuthorityRow {
+        worker_id,
+        active_version_id,
+        route_generation,
+        worker_storage_id,
+        worker_code_sha256,
+        class_name,
+        namespace_storage_id,
+        namespace_storage_key,
+    }) = authority
+    else {
+        return Err(namespace_not_found());
+    };
+    let route_generation = u64::try_from(route_generation).map_err(|_| invariant())?;
+    // A binding belongs to immutable Version code. Resolve the current route epoch
+    // here, so reactivating that Version does not require rebuilding its isolate.
+    // The issued authority still carries this epoch through host admission.
+    if active_version_id != version_id {
+        return Err(PlatformError::new(
+            ErrorCode::DoVersionStale,
+            "Durable Object dispatch generation is stale",
+        ));
+    }
+    if worker_storage_id != namespace_storage_id {
+        return Err(invariant());
+    }
+    Ok(VerifiedDispatchAuthority {
+        worker_id,
+        route_generation,
+        worker_code_sha256: hex::encode(array32(&worker_code_sha256)?),
+        class_name,
+        namespace_storage_key,
+    })
 }

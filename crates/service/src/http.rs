@@ -52,8 +52,11 @@ pub(crate) struct ProductErrorCode(pub ErrorCode);
 mod shared;
 /// Shared HTTP state.
 mod state;
+#[cfg(any(test, feature = "test-support"))]
+mod test_builder;
 
 pub(crate) use shared::{RouteLease, SharedRoutes};
+pub(crate) use state::HttpProducts;
 pub use state::HttpState;
 
 /// Public routes only.
@@ -435,10 +438,7 @@ async fn bounds_middleware(
             .and_then(|service| usize::try_from(service.registry_request_bytes()).ok())
             .unwrap_or(MAX_BODY)
     } else if request.uri().path().starts_with("/git/") {
-        state
-            .artifact_api()
-            .and_then(|api| usize::try_from(api.max_request_bytes()).ok())
-            .unwrap_or(MAX_V4_BODY)
+        usize::try_from(state.artifact_api().max_request_bytes()).unwrap_or(MAX_V4_BODY)
     } else if request.uri().path().starts_with("/client/v4/") {
         MAX_V4_BODY
     } else {

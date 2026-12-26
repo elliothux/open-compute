@@ -79,11 +79,18 @@ impl<'a> VersionController<'a> {
 
     async fn create_version_with_id(
         &self,
-        request: CreateVersionRequest,
+        mut request: CreateVersionRequest,
         version_id: Option<VersionId>,
     ) -> Result<CreateVersionOutcome, PlatformError> {
         validate_idempotency_key(&request.idempotency_key)?;
-        let content = PreparedContent::prepare(&request.content, self.bundle_limits)?;
+        let raw_content = std::mem::replace(
+            &mut request.content,
+            VersionContent::Worker {
+                bundle: VersionBundle::Bytes(Vec::new()),
+                assets: None,
+            },
+        );
+        let content = PreparedContent::prepare_owned(raw_content, self.bundle_limits)?;
         let (canonical_vars, stored_vars) = canonicalize_vars(request.vars.clone())?;
         validate_secret_set(&request.secrets, &canonical_vars)?;
         validate_binding_set(&request.bindings, &canonical_vars, &request.secrets)?;
@@ -207,7 +214,7 @@ impl<'a> VersionController<'a> {
     async fn create_reserved(
         &self,
         request: &CreateVersionRequest,
-        content: PreparedContent,
+        mut content: PreparedContent,
         canonical_vars: BTreeMap<String, serde_json::Value>,
         stored_vars: BTreeMap<String, Vec<u8>>,
         version_id: VersionId,
@@ -246,7 +253,7 @@ impl<'a> VersionController<'a> {
                 || request.services.contains_key(&descriptor.name)
                 || content
                     .assets()
-                    .and_then(|assets| assets.routing.binding.as_deref())
+                    .and_then(|assets| assets.routing.routing().binding.as_deref())
                     == Some(descriptor.name.as_str())
             {
                 return Err(PlatformError::new(
@@ -275,7 +282,7 @@ impl<'a> VersionController<'a> {
             }
         }
         let resource_limits = request.runtime_features.limits;
-        let descriptor = WorkerCodeDescriptor::new(
+        let descriptor = WorkerCodeDescriptor::new_with_validated_assets(
             request.instance_id,
             request.worker_id,
             version_id,
@@ -317,7 +324,7 @@ impl<'a> VersionController<'a> {
         } else {
             None
         };
-        let prepared_assets = self.prepare_assets(content.assets()).await?;
+        let prepared_assets = self.prepare_assets(content.take_assets()).await?;
         let version = repo.insert_staging_version(
             &NewVersion {
                 id: version_id,
@@ -690,15 +697,14 @@ impl<'a> VersionController<'a> {
 
     async fn prepare_assets(
         &self,
-        assets: Option<&VersionAssets>,
+        assets: Option<PreparedAssets>,
     ) -> Result<Option<(NewVersionAssets, Vec<NewVersionObjectRef>)>, PlatformError> {
         let Some(assets) = assets else {
             return Ok(None);
         };
-        assets.manifest.validate()?;
-        assets.routing.validate()?;
-        let manifest_bytes = assets.manifest.canonical_bytes()?;
-        let manifest_digest: [u8; 32] = Sha256::digest(&manifest_bytes).into();
+        let (manifest, manifest_bytes, manifest_digest, logical_total_bytes) =
+            assets.manifest.into_parts();
+        let (routing, routing_config_json) = assets.routing.into_parts();
         let manifest_ref = self
             .artifacts
             .put_verified(
@@ -722,7 +728,7 @@ impl<'a> VersionController<'a> {
             size: manifest_bytes.len() as u64,
         }];
         let mut seen = BTreeMap::<[u8; 32], u64>::new();
-        for entry in &assets.manifest.entries {
+        for entry in &manifest.entries {
             let object = entry.artifact_ref()?;
             if let Some(size) = seen.insert(*object.sha256_bytes(), object.size()) {
                 if size != object.size() {
@@ -747,11 +753,11 @@ impl<'a> VersionController<'a> {
             NewVersionAssets {
                 manifest_sha256: manifest_digest,
                 manifest_json: manifest_bytes,
-                routing_config_json: assets.routing.canonical_bytes()?,
-                binding_name: assets.routing.binding.clone(),
-                logical_file_count: u32::try_from(assets.manifest.entries.len())
+                routing_config_json,
+                binding_name: routing.binding,
+                logical_file_count: u32::try_from(manifest.entries.len())
                     .map_err(|_| invariant())?,
-                logical_total_bytes: assets.manifest.total_bytes()?,
+                logical_total_bytes,
             },
             refs,
         )))

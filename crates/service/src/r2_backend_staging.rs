@@ -9,6 +9,7 @@ impl R2BindingService {
         request_id: &str,
         key: &str,
         max_object_bytes: u64,
+        checksum_kind: Option<open_compute_artifacts::R2ChecksumKind>,
         body: Body,
     ) -> Result<StagedPut, PlatformError> {
         use futures::TryStreamExt as _;
@@ -40,6 +41,7 @@ impl R2BindingService {
                 options: PutWireOptions::default(),
             },
             length,
+            checksum_kind,
             guard,
             reservation,
         )
@@ -107,10 +109,11 @@ impl R2BindingService {
             }
         }
         let header = header.ok_or_else(protocol_error)?;
+        let checksum_kind = header.options.checksum_kind()?;
         let (guard, file) = staged.ok_or_else(protocol_error)?;
         file.sync_all().await.map_err(|_| overloaded())?;
         drop(file);
-        self.hash_staged_put(header, length, guard, reservation)
+        self.hash_staged_put(header, length, checksum_kind, guard, reservation)
             .await
     }
 
@@ -118,6 +121,7 @@ impl R2BindingService {
         &self,
         header: PutHeader,
         length: u64,
+        checksum_kind: Option<open_compute_artifacts::R2ChecksumKind>,
         guard: StagingFile,
         reservation: StagingReservation,
     ) -> Result<StagedPut, PlatformError> {
@@ -131,7 +135,7 @@ impl R2BindingService {
         // reservation and its CPU permit until hashing (and cleanup) really ends.
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let checksums = hash_file(&guard.path, length)?;
+            let checksums = hash_file(&guard.path, length, checksum_kind)?;
             Ok(StagedPut {
                 header,
                 length,

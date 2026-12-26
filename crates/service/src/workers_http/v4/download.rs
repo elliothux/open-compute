@@ -22,9 +22,7 @@ pub(super) async fn download_script(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(api) = state.worker_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.worker_api();
     let worker = match domain::worker_by_name(api, account, &script) {
         Ok(value) => value,
         Err(error) => return platform_error(context.request_id(), &error),
@@ -392,7 +390,7 @@ mod tests {
     async fn reconstructs_javascript_python_modules_etag_and_assets_only_downloads() {
         let (_dir, _mock, state, account, _storage) =
             crate::tests::initialized_worker_http_fixture().await;
-        let api = state.worker_api().unwrap().clone();
+        let api = state.worker_api().clone();
         seed_worker(
             &api,
             account,

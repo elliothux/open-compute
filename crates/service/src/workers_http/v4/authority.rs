@@ -11,10 +11,7 @@ pub(super) fn resolve_instance(
     state: &HttpState,
     public_id: &str,
 ) -> Result<InstanceId, crate::cloudflare_v4::V4Error> {
-    state
-        .v4_instance_context()
-        .ok_or(crate::cloudflare_v4::V4Error::Unavailable)?
-        .resolve(public_id)
+    state.v4_instance_context().resolve(public_id)
 }
 
 pub(super) fn worker_by_name(

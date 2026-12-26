@@ -117,9 +117,7 @@ async fn create_session(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(api) = state.worker_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.worker_api();
     let mut entries = match body
         .manifest
         .into_iter()
@@ -196,9 +194,7 @@ async fn upload_bulk(
     if !valid_multipart_content_type(&request) {
         return error_response(V4Error::InvalidRequest, context.request_id());
     }
-    let Some(api) = state.worker_api().cloned() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.worker_api().clone();
     let instance_id = match domain::resolve_instance(&state, &account) {
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
@@ -289,13 +285,34 @@ async fn persist_asset(
         ));
     }
     let size = u64::try_from(bytes.len()).map_err(|_| invalid())?;
-    if entries.iter().any(|entry| {
-        entry.size != size || wrangler_hash(&bytes, &entry.path).as_str() != entry.wrangler_hash
-    }) {
-        return Err(PlatformError::new(
-            ErrorCode::AssetUploadConflict,
-            "asset content does not match the manifest hash and size",
-        ));
+    // Check every matching path's declared size first, then compute the protocol
+    // Base64+BLAKE3 hash at most once per distinct extension for this content.
+    let mut base_hasher: Option<blake3::Hasher> = None;
+    let mut verified_extensions = BTreeSet::new();
+    for entry in &entries {
+        if entry.size != size {
+            return Err(PlatformError::new(
+                ErrorCode::AssetUploadConflict,
+                "asset content does not match the manifest hash and size",
+            ));
+        }
+        let extension = asset_extension(&entry.path);
+        if verified_extensions.insert(extension) {
+            let prefix = base_hasher.get_or_insert_with(|| {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(encoded.as_bytes());
+                hasher
+            });
+            let mut hasher = prefix.clone();
+            hasher.update(extension.as_bytes());
+            if hasher.finalize().to_hex()[..32] != *entry.wrangler_hash {
+                return Err(PlatformError::new(
+                    ErrorCode::AssetUploadConflict,
+                    "asset content does not match the manifest hash and size",
+                ));
+            }
+        }
     }
     let digest: [u8; 32] = Sha256::digest(&bytes).into();
     let normalized_content_type = normalize_content_type(content_type);
@@ -334,12 +351,17 @@ async fn persist_asset(
     )
 }
 
-fn wrangler_hash(bytes: &[u8], path: &str) -> String {
+fn asset_extension(path: &str) -> &str {
     let file_name = path.rsplit('/').next().map_or("", |value| value);
-    let extension = file_name
+    file_name
         .rfind('.')
         .filter(|offset| *offset > 0)
-        .map_or("", |offset| &file_name[offset + 1..]);
+        .map_or("", |offset| &file_name[offset + 1..])
+}
+
+#[cfg(test)]
+fn wrangler_hash(bytes: &[u8], path: &str) -> String {
+    let extension = asset_extension(path);
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     let mut hasher = blake3::Hasher::new();
     hasher.update(encoded.as_bytes());
@@ -526,9 +548,7 @@ pub(crate) fn authenticate_upload_token(
         | ["accounts", account, "workers", "assets", "upload"] => *account,
         _ => return false,
     };
-    let Some(api) = state.worker_api() else {
-        return false;
-    };
+    let api = state.worker_api();
     let Ok(account) = domain::resolve_instance(state, account) else {
         return false;
     };
@@ -661,3 +681,96 @@ fn bucket_hashes(session: &AssetUploadSession, missing: &BTreeSet<String>) -> Ve
 #[cfg(test)]
 #[path = "assets_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod dedupe_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn persist_asset_dedupes_extension_checks_and_keeps_per_path_size_and_sha256_addressing()
+    {
+        let (_temp, _mock, state, account, _storage) =
+            crate::tests::initialized_worker_http_fixture().await;
+        let api = state.worker_api();
+        let content = b"shared static bytes";
+        let txt_hash = wrangler_hash(content, "/a/one.txt");
+        let html_hash = wrangler_hash(content, "/page.html");
+        assert_ne!(txt_hash, html_hash);
+
+        let repo = AssetUploadRepository::new(api.storage.db());
+        let now = now_ms();
+        let expires = now + SESSION_TTL_MS;
+        let session = repo
+            .create(
+                &uuid::Uuid::now_v7().to_string(),
+                account,
+                "dedupe-site",
+                &[
+                    NewAssetUploadEntry {
+                        path: "/a/one.txt".to_owned(),
+                        wrangler_hash: txt_hash.clone(),
+                        size: content.len() as u64,
+                    },
+                    NewAssetUploadEntry {
+                        path: "/b/two.txt".to_owned(),
+                        wrangler_hash: txt_hash.clone(),
+                        size: content.len() as u64,
+                    },
+                    NewAssetUploadEntry {
+                        path: "/page.html".to_owned(),
+                        wrangler_hash: html_hash.clone(),
+                        size: content.len() as u64,
+                    },
+                ],
+                now,
+                expires,
+                MAX_OPEN_SESSIONS,
+            )
+            .unwrap();
+
+        let after_txt = persist_asset(
+            api,
+            &session,
+            account,
+            "dedupe-site",
+            &txt_hash,
+            Some("text/plain"),
+            content.to_vec(),
+        )
+        .await
+        .unwrap();
+        let after_html = persist_asset(
+            api,
+            &after_txt,
+            account,
+            "dedupe-site",
+            &html_hash,
+            Some("text/html"),
+            content.to_vec(),
+        )
+        .await
+        .unwrap();
+        assert!(after_html.complete);
+        let expected_sha256: [u8; 32] = Sha256::digest(content).into();
+        for entry in &after_html.entries {
+            assert_eq!(entry.artifact_sha256, Some(expected_sha256));
+        }
+
+        // Per-path size mismatch on a second identical-extension entry must still fail closed
+        // even after the first entry's extension hash passed.
+        let mut mismatched_session = session.clone();
+        mismatched_session.entries[1].size = (content.len() + 1) as u64;
+        let err = persist_asset(
+            api,
+            &mismatched_session,
+            account,
+            "dedupe-site",
+            &txt_hash,
+            Some("text/plain"),
+            content.to_vec(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AssetUploadConflict);
+    }
+}

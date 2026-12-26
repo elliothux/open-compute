@@ -459,6 +459,54 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         ))
     });
     let capability_limits = platform_capabilities(&loaded.config)?.limits;
+    let products = http::HttpProducts {
+        v4_instance_context: Arc::new(crate::cloudflare_v4::accounts::V4InstanceContext::new(
+            storage.identity().instance_id,
+            storage.identity().created_at_ms,
+        )),
+        platform_storage: storage.clone(),
+        worker_api: Arc::new(worker_api),
+        kv_api: Arc::new(
+            KvApiState::new(
+                storage.clone(),
+                store.clone(),
+                resource_pins.clone(),
+                binding_executor.clone(),
+                loaded.config.kv.clone(),
+                loaded.config.hardening.max_resources_per_kind,
+                Duration::from_millis(loaded.config.workers.delete_drain_timeout_ms),
+            )
+            .with_snapshot_pins(snapshot_pins.clone()),
+        ),
+        r2_api: Arc::new(r2_api),
+        d1_api: Arc::new(d1_api),
+        artifact_api: Arc::new(crate::artifact_api::ArtifactApiState::new(
+            storage.clone(),
+            loaded.config.artifacts.clone(),
+            opts.artifact_requests()?,
+        )?),
+        queue_api: Arc::new(queue_api),
+        workflow_api: Arc::new(workflow_api),
+        scheduler: scheduler_service.clone(),
+        cache_images_api: Arc::new(CacheImagesApiState::new(
+            storage.clone(),
+            response_cache_manager.clone(),
+            images.clone(),
+            store.clone(),
+            loaded.config.workers.clone(),
+            snapshot_pins.clone(),
+            metrics.clone(),
+        )),
+        search_api: Arc::new(
+            SearchApiState::new(
+                storage.clone(),
+                resource_pins.clone(),
+                loaded.config.data.sqlite_busy_timeout_ms,
+                Duration::from_millis(loaded.config.workers.delete_drain_timeout_ms),
+            )
+            .with_ai_search(binding_ai_search.clone()),
+        ),
+    };
     let state = HttpState::new(
         health.clone(),
         metrics.clone(),
@@ -466,53 +514,12 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         loaded.config.dashboard.enabled,
         &opts.daemon_server,
         &loaded.config.auth,
+        products,
     )?
     .with_capability_limits(capability_limits)
-    .with_platform_storage(storage.clone())
-    .with_artifact_api(crate::artifact_api::ArtifactApiState::new(
-        storage.clone(),
-        loaded.config.artifacts.clone(),
-        opts.artifact_requests()?,
-    )?)
     .with_dashboard_auth(dashboard_auth.clone())
     .with_browser(browser.clone())
-    .with_containers(containers)
-    .with_worker_api(worker_api)
-    .with_kv_api(
-        KvApiState::new(
-            storage.clone(),
-            store.clone(),
-            resource_pins.clone(),
-            binding_executor.clone(),
-            loaded.config.kv.clone(),
-            loaded.config.hardening.max_resources_per_kind,
-            Duration::from_millis(loaded.config.workers.delete_drain_timeout_ms),
-        )
-        .with_snapshot_pins(snapshot_pins.clone()),
-    )
-    .with_r2_api(r2_api)
-    .with_d1_api(d1_api)
-    .with_queue_api(Some(queue_api))
-    .with_workflow_api(Some(workflow_api))
-    .with_scheduler(Some(scheduler_service.clone()))
-    .with_cache_images_api(CacheImagesApiState::new(
-        storage.clone(),
-        response_cache_manager.clone(),
-        images.clone(),
-        store.clone(),
-        loaded.config.workers.clone(),
-        snapshot_pins.clone(),
-        metrics.clone(),
-    ))
-    .with_search_api(
-        SearchApiState::new(
-            storage.clone(),
-            resource_pins.clone(),
-            loaded.config.data.sqlite_busy_timeout_ms,
-            Duration::from_millis(loaded.config.workers.delete_drain_timeout_ms),
-        )
-        .with_ai_search(binding_ai_search.clone()),
-    );
+    .with_containers(containers);
     state.validate_composed()?;
 
     Ok(ComposedPlatform {

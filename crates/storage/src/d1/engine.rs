@@ -220,17 +220,61 @@ pub struct D1MigrationRecord {
     pub applied_at_ms: i64,
 }
 
-/// Authority for one tenant SQLite file. Connections are opened per operation;
-/// the service-level lane provides strict per-database serialization.
-#[derive(Clone, Debug)]
+/// Authority for one tenant SQLite file.
+///
+/// Engines created via [`D1Engine::from_record`] open and harden one SQLite connection
+/// upfront and reuse it across all calls for the lifetime of that operation; the
+/// service-level lane provides strict per-database serialization.
 pub struct D1Engine {
     pub(crate) path: PathBuf,
     pub(crate) instance_id: InstanceId,
     pub(crate) resource_id: ResourceId,
     pub(crate) quota_bytes: u64,
+    reuse_connection: bool,
+    connection: std::sync::Mutex<Option<Connection>>,
+}
+
+impl std::fmt::Debug for D1Engine {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("D1Engine")
+            .field("path", &self.path)
+            .field("instance_id", &self.instance_id)
+            .field("resource_id", &self.resource_id)
+            .field("quota_bytes", &self.quota_bytes)
+            .field("reuse_connection", &self.reuse_connection)
+            .finish()
+    }
+}
+
+impl Clone for D1Engine {
+    fn clone(&self) -> Self {
+        Self::new_uncached(
+            self.path.clone(),
+            self.instance_id,
+            self.resource_id,
+            self.quota_bytes,
+        )
+    }
 }
 
 impl D1Engine {
+    pub(crate) fn new_uncached(
+        path: PathBuf,
+        instance_id: InstanceId,
+        resource_id: ResourceId,
+        quota_bytes: u64,
+    ) -> Self {
+        Self {
+            path,
+            instance_id,
+            resource_id,
+            quota_bytes,
+            reuse_connection: false,
+            connection: std::sync::Mutex::new(None),
+        }
+    }
+
     /// Create a new hardened D1 database at an unpublished staging path.
     pub fn create(
         path: &Path,
@@ -283,19 +327,21 @@ impl D1Engine {
         })?;
         drop(file);
         fs::fsync_dir(path.parent().ok_or_else(identity_error)?)?;
-        let engine = Self {
-            path: path.to_path_buf(),
-            instance_id,
-            resource_id,
-            quota_bytes,
-        };
-        engine.migrate()?;
-        engine.verify_identity()?;
-        engine.quick_check()?;
+        let engine = Self::new_uncached(path.to_path_buf(), instance_id, resource_id, quota_bytes);
+        let mut verified = engine.open()?;
+        crate::schema_migrations::migrate(
+            &mut verified,
+            crate::schema_migrations::DatabaseKind::D1,
+        )
+        .map_err(|_| corrupt_error())?;
+        verify_identity_metadata(&verified, instance_id, resource_id)?;
+        run_quick_check(&verified)?;
+        drop(verified);
         Ok(engine)
     }
 
-    /// Open an existing database only after catalog and embedded identity agree.
+    /// Open an existing database once after catalog and embedded identity agree,
+    /// retaining the hardened connection for reuse throughout the operation.
     pub fn from_record(path: PathBuf, record: &D1DatabaseRecord) -> Result<Self, PlatformError> {
         if record.schema_version != D1_DATABASE_SCHEMA_VERSION
             || record.resource.driver_schema_version != D1_DATABASE_SCHEMA_VERSION
@@ -303,83 +349,74 @@ impl D1Engine {
         {
             return Err(identity_error());
         }
-        let engine = Self {
+        let mut engine = Self {
             path,
             instance_id: record.resource.instance_id,
             resource_id: record.resource.id,
             quota_bytes: record.quota_bytes,
+            reuse_connection: true,
+            connection: std::sync::Mutex::new(None),
         };
-        engine.migrate()?;
-        engine.verify_identity()?;
+        let mut connection = engine.open()?;
+        crate::schema_migrations::migrate(
+            &mut connection,
+            crate::schema_migrations::DatabaseKind::D1,
+        )
+        .map_err(|_| corrupt_error())?;
+        verify_identity_metadata(&connection, engine.instance_id, engine.resource_id)?;
+        *engine
+            .connection
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = Some(connection);
         Ok(engine)
     }
 
     /// Verify embedded identity and format without exposing the path.
     pub fn verify_identity(&self) -> Result<(), PlatformError> {
-        let mut connection = self.open()?;
-        crate::schema_migrations::inspect(
-            &mut connection,
-            crate::schema_migrations::DatabaseKind::D1,
-        )
-        .map_err(|_| corrupt_error())?;
-        let expected = [
-            ("format", "open-compute-d1".to_owned()),
-            ("resource_id", self.resource_id.to_string()),
-            ("instance_id", self.instance_id.to_string()),
-        ];
-        for (key, value) in expected {
-            let actual: Vec<u8> = connection
-                .query_row(
-                    "SELECT value FROM __open_compute_meta WHERE key = ?1",
-                    [key],
-                    |row| row.get(0),
-                )
-                .map_err(|_| identity_error())?;
-            if actual != value.as_bytes() {
-                return Err(identity_error());
-            }
-        }
-        let _ = read_session_version(&connection)?;
-        Ok(())
+        let instance_id = self.instance_id;
+        let resource_id = self.resource_id;
+        self.with_connection(|connection| {
+            crate::schema_migrations::inspect(
+                connection,
+                crate::schema_migrations::DatabaseKind::D1,
+            )
+            .map_err(|_| corrupt_error())?;
+            verify_identity_metadata(connection, instance_id, resource_id)
+        })
     }
 
     /// Read the durable monotonic D1 session state version.
     pub fn session_version(&self) -> Result<u64, PlatformError> {
-        read_session_version(&self.open()?)
+        self.with_connection(|connection| read_session_version(connection))
     }
 
     /// Run a bounded fast integrity check.
     pub fn quick_check(&self) -> Result<(), PlatformError> {
-        let connection = self.open()?;
-        let result: String = connection
-            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
-            .map_err(|error| map_open_error(&error))?;
-        if result != "ok" {
-            return Err(corrupt_error());
-        }
-        Ok(())
+        self.with_connection(|connection| run_quick_check(connection))
     }
 
     /// Read tenant `PRAGMA user_version` through the trusted control path.
     pub fn user_version(&self) -> Result<u32, PlatformError> {
-        let connection = self.open()?;
-        let value: i64 = connection
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(|error| map_open_error(&error))?;
-        u32::try_from(value).map_err(|_| corrupt_error())
+        self.with_connection(|connection| {
+            let value: i64 = connection
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .map_err(|error| map_open_error(&error))?;
+            u32::try_from(value).map_err(|_| corrupt_error())
+        })
     }
 
     /// Force a WAL checkpoint before delete or backup lifecycle transitions.
     pub fn checkpoint(&self, truncate: bool) -> Result<(), PlatformError> {
-        let connection = self.open()?;
         let sql = if truncate {
             "PRAGMA wal_checkpoint(TRUNCATE)"
         } else {
             "PRAGMA wal_checkpoint(PASSIVE)"
         };
-        connection
-            .execute_batch(sql)
-            .map_err(|error| map_open_error(&error))
+        self.with_connection(|connection| {
+            connection
+                .execute_batch(sql)
+                .map_err(|error| map_open_error(&error))
+        })
     }
 
     /// Return the current WAL byte length after validating the sidecar shape.
@@ -397,6 +434,56 @@ impl D1Engine {
         }
     }
 
+    /// Close any retained operation connection so subsequent calls reopen the path fresh.
+    pub fn close_cached_connection(&self) {
+        let mut guard = self
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+
+    pub(crate) fn with_connection<T>(
+        &self,
+        operation: impl FnOnce(&mut Connection) -> Result<T, PlatformError>,
+    ) -> Result<T, PlatformError> {
+        let mut guard = self
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(self.open()?);
+        }
+        let result = {
+            let Some(connection) = guard.as_mut() else {
+                return Err(identity_error());
+            };
+            operation(connection)
+        };
+        if let Some(connection) = guard.as_ref() {
+            super::hardening::remove_guard(connection);
+            if !connection.is_autocommit() && connection.execute_batch("ROLLBACK").is_err() {
+                *guard = None;
+            }
+        }
+        if !self.reuse_connection
+            || matches!(
+                &result,
+                Err(error)
+                    if matches!(
+                        error.code(),
+                        ErrorCode::D1DatabaseCorrupt
+                            | ErrorCode::D1IdentityMismatch
+                            | ErrorCode::D1ResultUnknown
+                            | ErrorCode::ResourceUnavailable
+                    )
+            )
+        {
+            *guard = None;
+        }
+        result
+    }
+
     pub(crate) fn open(&self) -> Result<Connection, PlatformError> {
         fs::validate_owned_file(&self.path).map_err(|_| identity_error())?;
         let connection = Connection::open_with_flags(
@@ -407,15 +494,42 @@ impl D1Engine {
         super::hardening::configure_connection(&connection, self.quota_bytes)?;
         Ok(connection)
     }
+}
 
-    fn migrate(&self) -> Result<(), PlatformError> {
-        let mut connection = self.open()?;
-        crate::schema_migrations::migrate(
-            &mut connection,
-            crate::schema_migrations::DatabaseKind::D1,
-        )
-        .map_err(|_| corrupt_error())
+pub(crate) fn verify_identity_metadata(
+    connection: &Connection,
+    instance_id: InstanceId,
+    resource_id: ResourceId,
+) -> Result<(), PlatformError> {
+    let expected = [
+        ("format", "open-compute-d1".to_owned()),
+        ("resource_id", resource_id.to_string()),
+        ("instance_id", instance_id.to_string()),
+    ];
+    for (key, value) in expected {
+        let actual: Vec<u8> = connection
+            .query_row(
+                "SELECT value FROM __open_compute_meta WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .map_err(|_| identity_error())?;
+        if actual != value.as_bytes() {
+            return Err(identity_error());
+        }
     }
+    let _ = read_session_version(connection)?;
+    Ok(())
+}
+
+pub(crate) fn run_quick_check(connection: &Connection) -> Result<(), PlatformError> {
+    let result: String = connection
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+        .map_err(|error| map_open_error(&error))?;
+    if result != "ok" {
+        return Err(corrupt_error());
+    }
+    Ok(())
 }
 
 pub(crate) fn map_open_error(error: &rusqlite::Error) -> PlatformError {

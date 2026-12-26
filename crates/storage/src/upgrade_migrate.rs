@@ -641,6 +641,7 @@ fn copy_control_tables_verified(
                     migrations::current_schema_version(),
                 )
                 .map_err(schema_migrations::SchemaCheckFailure::into_platform_error)?;
+                crate::resources::backfill_public_ids(&tx)?;
                 migrations::run_invariants(&tx)?;
                 tx.commit()
                     .map_err(|_| migration_err("failed to commit migrated control database"))?;

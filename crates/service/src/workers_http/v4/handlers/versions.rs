@@ -24,7 +24,7 @@ pub(super) async fn list_beta_versions(
         let query = query::version_list(request.uri().query(), false)?;
         let account = domain::resolve_instance(&state, &account)?;
         let api = worker_api(&state)?;
-        let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
+        let authority = state.v4_instance_context();
         let repository = WorkerRepository::new(api.storage.db());
         let worker = worker_by_identifier(repository, authority, account, &identifier)
             .map_err(|error| V4Error::from(&error))?;
@@ -82,7 +82,7 @@ pub(super) async fn get_beta_version(
         };
         let account = domain::resolve_instance(&state, &account)?;
         let api = worker_api(&state)?;
-        let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
+        let authority = state.v4_instance_context();
         let repository = WorkerRepository::new(api.storage.db());
         let worker = worker_by_identifier(repository, authority, account, &identifier)
             .map_err(|error| V4Error::from(&error))?;
@@ -180,7 +180,7 @@ pub(super) async fn delete_beta_worker(
     let resolved = (|| {
         let instance = domain::resolve_instance(&state, &account)?;
         let api = worker_api(&state)?;
-        let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
+        let authority = state.v4_instance_context();
         worker_by_identifier(
             WorkerRepository::new(api.storage.db()),
             authority,
@@ -222,9 +222,7 @@ pub(super) async fn get_beta_worker(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(authority) = state.v4_instance_context() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let authority = state.v4_instance_context();
     let worker = match worker_by_identifier(
         WorkerRepository::new(api.storage.db()),
         authority,
@@ -293,9 +291,7 @@ pub(super) async fn delete_beta_version(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(authority) = state.v4_instance_context() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let authority = state.v4_instance_context();
     let repository = WorkerRepository::new(api.storage.db());
     let worker = match worker_by_identifier(repository, authority, account, &worker) {
         Ok(value) => value,

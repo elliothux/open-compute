@@ -211,6 +211,41 @@ impl<'a> D1DatabaseRepository<'a> {
             .with_read(|conn| read_database_conn(conn, instance_id, resource_id))
     }
 
+    /// Read one live database by its indexed 32-hex Cloudflare v4 public ID.
+    pub fn get_by_public_id(
+        &self,
+        instance_id: InstanceId,
+        public_id: &str,
+    ) -> Result<D1DatabaseRecord, PlatformError> {
+        if !crate::resources::is_valid_public_resource_id(public_id) {
+            return Err(PlatformError::new(
+                ErrorCode::ResourceNotFound,
+                "D1 database was not found",
+            ));
+        }
+        self.db.with_read(|conn| {
+            conn.query_row(
+                "SELECT r.id, (SELECT instance_id FROM instance_identity), r.kind, r.name, r.state, r.availability,
+                        r.availability_code, r.spec_generation, r.driver_schema_version,
+                        r.created_at_ms, r.updated_at_ms, r.deleted_at_ms,
+                        d.storage_key, d.schema_version, d.quota_bytes,
+                        d.last_opened_at_ms, d.last_quick_check_ms, d.last_backup_at_ms,
+                        d.restore_backup_id
+                 FROM resources r JOIN d1_databases d ON d.resource_id = r.id
+                 WHERE r.kind = 'd1_database' AND r.public_id = ?1 AND r.public_id IS NOT NULL
+                   AND r.state != 'tombstoned'
+                   AND (SELECT instance_id FROM instance_identity) = ?2",
+                params![public_id, instance_id],
+                map_database,
+            )
+            .optional()
+            .map_err(|_| invariant())?
+            .ok_or_else(|| {
+                PlatformError::new(ErrorCode::ResourceNotFound, "D1 database was not found")
+            })
+        })
+    }
+
     /// List live databases in stable display-name order.
     pub fn list(&self, instance_id: InstanceId) -> Result<Vec<D1DatabaseRecord>, PlatformError> {
         self.db.with_read(|conn| {

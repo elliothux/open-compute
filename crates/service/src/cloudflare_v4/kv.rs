@@ -3,13 +3,9 @@
 mod bulk;
 mod values;
 
-use super::storage::{
-    account, context, now_ms, require_no_query, resolve_resource_id, strict_query,
-};
-use super::{
-    HttpError, V4Error, V4Permission, V4ResourceKind, error_response, paginated_response,
-    success_response,
-};
+use super::extract::{ApiError, ProductWrite, Read, V4Account, V4AccountNoQuery, json_body};
+use super::storage::now_ms;
+use super::{V4Error, V4ResourceKind, paginated_response, success_response};
 use crate::binding_backend::KvBindingExecutor;
 use crate::http::{HttpState, REQUEST_ID_HEADER};
 use crate::kv_backend::{KvCommand, KvCommandResult};
@@ -19,11 +15,9 @@ use axum::http::HeaderValue;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use open_compute_core::{BindingKind, RequestId};
+use open_compute_core::{BindingKind, InstanceId, RequestId};
 use open_compute_storage::kv::{KV_MAX_LIST_LIMIT, KvNamespaceRecord, KvNamespaceRepository};
-use open_compute_workers::{
-    CreateResourceOutcome, CreateResourceRequest, KvResourceDriver, ResourceController,
-};
+use open_compute_workers::{KvResourceDriver, ResourceController};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -121,79 +115,50 @@ struct NamespaceListQuery {
 
 async fn create_namespace(
     State(state): State<HttpState>,
-    Path(account_id): Path<String>,
+    req: V4AccountNoQuery<ProductWrite>,
     request: Request,
-) -> Response {
-    let context = match context(&request, V4Permission::ProductWrite) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    if let Err(error) = require_no_query(&request) {
-        return error_response(error, context.request_id());
+) -> Result<Response, ApiError> {
+    let body = json_body::<CreateNamespaceBody>(request, req.request_id()).await?;
+    if !valid_title(&body.title) {
+        return Err(req.err(V4Error::InvalidField("/title")));
     }
-    let account_id = match account(&state, &account_id) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
-    let body =
-        match super::storage::json::<CreateNamespaceBody>(request, context.request_id()).await {
-            Ok(value) if valid_title(&value.title) => value,
-            Ok(_) => {
-                return error_response(V4Error::InvalidField("/title"), context.request_id());
-            }
-            Err(response) => return response.into_response(),
-        };
-    let Some(api) = state.kv_api().cloned() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let request_id = context.request_id();
-    let created = tokio::task::spawn_blocking(move || {
+    let api = state.kv_api().clone();
+    let account_id = req.account_id();
+    let request_id = req.request_id();
+    let record = tokio::task::spawn_blocking(move || {
         let driver = KvResourceDriver::new(api.storage(), api.config().namespace_quota_bytes);
-        let outcome = ResourceController::new(api.storage(), api.pins().clone(), driver)
-            .create(&CreateResourceRequest {
-                instance_id: account_id,
-                kind: BindingKind::KvNamespace,
-                name: body.title,
-                idempotency_key: request_id.to_string(),
-                driver_schema_version: open_compute_storage::kv::KV_SCHEMA_VERSION,
+        let created = ResourceController::new(api.storage(), api.pins().clone(), driver)
+            .create_direct(
+                account_id,
+                BindingKind::KvNamespace,
+                &body.title,
+                open_compute_storage::kv::KV_SCHEMA_VERSION,
                 request_id,
-                now_ms: now_ms(),
-            })
+                now_ms(),
+            )
             .map_err(|error| V4Error::from(&error))?;
-        let resource_id = match outcome {
-            CreateResourceOutcome::Applied(result) => result.resource_id,
-            CreateResourceOutcome::Replay(_) => return Err(V4Error::Conflict),
-        };
         KvNamespaceRepository::new(api.storage().db())
-            .get(account_id, resource_id)
+            .get(account_id, created.resource_id)
             .map_err(|error| V4Error::from(&error))
     })
-    .await;
-    match created {
-        Ok(Ok(record)) => match state.v4_instance_context() {
-            Some(authority) => {
-                success_response(context, Namespace::from_record(authority, &record))
-            }
-            None => error_response(V4Error::Unavailable, request_id),
-        },
-        Ok(Err(error)) => error_response(error, request_id),
-        Err(_) => error_response(V4Error::Internal, request_id),
-    }
+    .await
+    .map_err(|_| req.err(V4Error::Internal))?
+    .map_err(|error| req.err(error))?;
+    Ok(success_response(
+        req.context(),
+        Namespace::from_record(state.v4_instance_context(), &record),
+    ))
 }
 
 async fn list_namespaces(
     State(state): State<HttpState>,
-    Path(account_id): Path<String>,
-    request: Request,
-) -> Response {
-    let context = match context(&request, V4Permission::Read) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    let query = match namespace_list_query(&request) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
+    req: V4Account<Read>,
+) -> Result<Response, ApiError> {
+    let context = req.context();
+    let account_id = req.account_id();
+    let request_id = req.request_id();
+    let query =
+        namespace_list_query(req.into_query()).map_err(|error| ApiError::new(error, request_id))?;
     if query.page == 0
         || query.per_page == 0
         || query.per_page > 1000
@@ -206,23 +171,13 @@ async fn list_namespaces(
             .as_deref()
             .is_some_and(|value| !matches!(value, "asc" | "desc"))
     {
-        return error_response(V4Error::InvalidRequest, context.request_id());
+        return Err(ApiError::new(V4Error::InvalidRequest, request_id));
     }
-    let account_id = match account(&state, &account_id) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
-    let Some(api) = state.kv_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let records = match KvNamespaceRepository::new(api.storage().db()).list(account_id) {
-        Ok(value) => value,
-        Err(error) => return error_response(V4Error::from(&error), context.request_id()),
-    };
+    let records = KvNamespaceRepository::new(state.kv_api().storage().db())
+        .list(account_id)
+        .map_err(|error| ApiError::new(V4Error::from(&error), request_id))?;
     let total = records.len();
-    let Some(authority) = state.v4_instance_context() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let authority = state.v4_instance_context();
     let mut values: Vec<_> = records
         .iter()
         .map(|record| Namespace::from_record(authority, record))
@@ -242,7 +197,7 @@ async fn list_namespaces(
         .take(query.per_page)
         .collect();
     let count = values.len();
-    paginated_response(
+    Ok(paginated_response(
         context,
         values,
         super::V4ResultInfo {
@@ -252,53 +207,36 @@ async fn list_namespaces(
             total_count: total,
             total_pages: total.div_ceil(query.per_page),
         },
-    )
+    ))
 }
 
 async fn get_namespace(
     State(state): State<HttpState>,
-    Path((account_id, namespace_id)): Path<(String, String)>,
-    request: Request,
-) -> Response {
-    let (context, _, record) = match namespace(&state, &request, &account_id, &namespace_id, false)
-    {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    if let Err(error) = require_no_query(&request) {
-        return error_response(error, context.request_id());
-    }
-    let Some(authority) = state.v4_instance_context() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    success_response(context, Namespace::from_record(authority, &record))
+    req: V4AccountNoQuery<Read>,
+    Path((_, namespace_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let record = resolve_namespace(&state, req.account_id(), &namespace_id, req.request_id())?;
+    Ok(success_response(
+        req.context(),
+        Namespace::from_record(state.v4_instance_context(), &record),
+    ))
 }
 
 async fn rename_namespace(
     State(state): State<HttpState>,
-    Path((account_id, namespace_id)): Path<(String, String)>,
+    req: V4AccountNoQuery<ProductWrite>,
+    Path((_, namespace_id)): Path<(String, String)>,
     request: Request,
-) -> Response {
-    let (context, account_id, record) =
-        match namespace(&state, &request, &account_id, &namespace_id, true) {
-            Ok(value) => value,
-            Err(response) => return response.into_response(),
-        };
-    if let Err(error) = require_no_query(&request) {
-        return error_response(error, context.request_id());
+) -> Result<Response, ApiError> {
+    let record = resolve_namespace(&state, req.account_id(), &namespace_id, req.request_id())?;
+    let body = json_body::<NamespaceBody>(request, req.request_id()).await?;
+    if !valid_title(&body.title) {
+        return Err(req.err(V4Error::InvalidField("/title")));
     }
-    let body = match super::storage::json::<NamespaceBody>(request, context.request_id()).await {
-        Ok(value) if valid_title(&value.title) => value,
-        Ok(_) => {
-            return error_response(V4Error::InvalidField("/title"), context.request_id());
-        }
-        Err(response) => return response.into_response(),
-    };
-    let Some(api) = state.kv_api().cloned() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let request_id = context.request_id();
-    let result = tokio::task::spawn_blocking(move || {
+    let api = state.kv_api().clone();
+    let account_id = req.account_id();
+    let request_id = req.request_id();
+    let record = tokio::task::spawn_blocking(move || {
         let driver = KvResourceDriver::new(api.storage(), api.config().namespace_quota_bytes);
         ResourceController::new(api.storage(), api.pins().clone(), driver)
             .rename(
@@ -313,36 +251,23 @@ async fn rename_namespace(
             .get(account_id, record.resource.id)
             .map_err(|error| V4Error::from(&error))
     })
-    .await;
-    match result {
-        Ok(Ok(record)) => match state.v4_instance_context() {
-            Some(authority) => {
-                success_response(context, Namespace::from_record(authority, &record))
-            }
-            None => error_response(V4Error::Unavailable, request_id),
-        },
-        Ok(Err(error)) => error_response(error, request_id),
-        Err(_) => error_response(V4Error::Internal, request_id),
-    }
+    .await
+    .map_err(|_| req.err(V4Error::Internal))?
+    .map_err(|error| req.err(error))?;
+    Ok(success_response(
+        req.context(),
+        Namespace::from_record(state.v4_instance_context(), &record),
+    ))
 }
 
 async fn delete_namespace(
     State(state): State<HttpState>,
-    Path((account_id, namespace_id)): Path<(String, String)>,
-    request: Request,
-) -> Response {
-    let (context, account_id, record) =
-        match namespace(&state, &request, &account_id, &namespace_id, true) {
-            Ok(value) => value,
-            Err(response) => return response.into_response(),
-        };
-    if let Err(error) = require_no_query(&request) {
-        return error_response(error, context.request_id());
-    }
-    let Some(api) = state.kv_api().cloned() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let request_id = context.request_id();
+    req: V4AccountNoQuery<ProductWrite>,
+    Path((_, namespace_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let record = resolve_namespace(&state, req.account_id(), &namespace_id, req.request_id())?;
+    let api = state.kv_api().clone();
+    let request_id = req.request_id();
     let driver = KvResourceDriver::new(api.storage(), api.config().namespace_quota_bytes);
     let controller = ResourceController::new(api.storage(), api.pins().clone(), driver);
     let now = now_ms();
@@ -350,7 +275,7 @@ async fn delete_namespace(
     api.executor().evict_handle(record.resource.id);
     let result = controller
         .delete(
-            account_id,
+            req.account_id(),
             record.resource.id,
             request_id,
             now,
@@ -358,10 +283,8 @@ async fn delete_namespace(
         )
         .await;
     api.executor().evict_handle(record.resource.id);
-    match result {
-        Ok(()) => success_response(context, ()),
-        Err(error) => error_response(V4Error::from(&error), request_id),
-    }
+    result.map_err(|error| req.platform_err(&error))?;
+    Ok(success_response(req.context(), ()))
 }
 
 struct KeyListQuery {
@@ -381,115 +304,70 @@ struct KeyInfo {
 
 async fn list_keys(
     State(state): State<HttpState>,
-    Path((account_id, namespace_id)): Path<(String, String)>,
-    request: Request,
-) -> Response {
-    let (context, account_id, record) =
-        match namespace(&state, &request, &account_id, &namespace_id, false) {
-            Ok(value) => value,
-            Err(response) => return response.into_response(),
-        };
-    let query = match key_list_query(&request) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
+    req: V4Account<Read>,
+    Path((_, namespace_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let account_id = req.account_id();
+    let request_id = req.request_id();
+    let query =
+        key_list_query(req.into_query()).map_err(|error| ApiError::new(error, request_id))?;
     let limit = query.limit.unwrap_or(1000);
     if limit == 0 || limit > KV_MAX_LIST_LIMIT {
-        return error_response(V4Error::InvalidRequest, context.request_id());
+        return Err(ApiError::new(V4Error::InvalidRequest, request_id));
     }
-    let Some(api) = state.kv_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let binding = match management_binding(
+    let record = resolve_namespace(&state, account_id, &namespace_id, request_id)?;
+    let api = state.kv_api();
+    let binding = management_binding(
         api.storage(),
         account_id,
         record.resource.id,
         BindingKind::KvNamespace,
-    ) {
-        Ok(value) => value,
-        Err(error) => return error_response(V4Error::from(&error), context.request_id()),
+    )
+    .map_err(|error| ApiError::new(V4Error::from(&error), request_id))?;
+    let result = api
+        .executor()
+        .execute(
+            &binding,
+            KvCommand::List {
+                prefix: query.prefix.unwrap_or_default(),
+                limit,
+                cursor: query.cursor,
+            },
+        )
+        .map_err(|error| ApiError::new(V4Error::from(&error), request_id))?;
+    let KvCommandResult::List { rows, cursor, .. } = result else {
+        return Err(ApiError::new(V4Error::Internal, request_id));
     };
-    let result = api.executor().execute(
-        &binding,
-        KvCommand::List {
-            prefix: query.prefix.unwrap_or_default(),
-            limit,
-            cursor: query.cursor,
-        },
-    );
-    match result {
-        Ok(KvCommandResult::List { rows, cursor, .. }) => {
-            let keys: Result<Vec<_>, V4Error> = rows
-                .into_iter()
-                .map(|row| {
-                    Ok(KeyInfo {
-                        name: String::from_utf8(row.key).map_err(|_| V4Error::Internal)?,
-                        expiration: row
-                            .expires_at_ms
-                            .map(|value| u64::try_from(value / 1000).map_err(|_| V4Error::Internal))
-                            .transpose()?,
-                        metadata: row
-                            .metadata_json
-                            .as_deref()
-                            .map(|value| {
-                                serde_json::from_slice(value).map_err(|_| V4Error::Internal)
-                            })
-                            .transpose()?,
-                    })
-                })
-                .collect();
-            match keys {
-                Ok(keys) => cursor_response(context.request_id(), keys, cursor),
-                Err(error) => error_response(error, context.request_id()),
-            }
-        }
-        Ok(_) => error_response(V4Error::Internal, context.request_id()),
-        Err(error) => error_response(V4Error::from(&error), context.request_id()),
-    }
+    let keys = rows
+        .into_iter()
+        .map(|row| {
+            Ok(KeyInfo {
+                name: String::from_utf8(row.key).map_err(|_| V4Error::Internal)?,
+                expiration: row
+                    .expires_at_ms
+                    .map(|value| u64::try_from(value / 1000).map_err(|_| V4Error::Internal))
+                    .transpose()?,
+                metadata: row
+                    .metadata_json
+                    .as_deref()
+                    .map(|value| serde_json::from_slice(value).map_err(|_| V4Error::Internal))
+                    .transpose()?,
+            })
+        })
+        .collect::<Result<Vec<_>, V4Error>>()
+        .map_err(|error| ApiError::new(error, request_id))?;
+    Ok(cursor_response(request_id, keys, cursor))
 }
 
-fn namespace(
+pub(super) fn resolve_namespace(
     state: &HttpState,
-    request: &Request,
-    account_id: &str,
+    account_id: InstanceId,
     namespace_id: &str,
-    write: bool,
-) -> Result<
-    (
-        super::V4RequestContext,
-        open_compute_core::InstanceId,
-        KvNamespaceRecord,
-    ),
-    HttpError,
-> {
-    let context = context(
-        request,
-        if write {
-            V4Permission::ProductWrite
-        } else {
-            V4Permission::Read
-        },
-    )?;
-    let account_id =
-        account(state, account_id).map_err(|error| error_response(error, context.request_id()))?;
-    let api = state
-        .kv_api()
-        .ok_or_else(|| error_response(V4Error::Unavailable, context.request_id()))?;
-    let records = KvNamespaceRepository::new(api.storage().db())
-        .list(account_id)
-        .map_err(|error| error_response(V4Error::from(&error), context.request_id()))?;
-    let authority = state
-        .v4_instance_context()
-        .ok_or_else(|| error_response(V4Error::Unavailable, context.request_id()))?;
-    let resource_id = resolve_resource_id(authority, KIND, namespace_id, &records, |record| {
-        record.resource.id
-    })
-    .map_err(|error| error_response(error, context.request_id()))?;
-    let record = records
-        .into_iter()
-        .find(|record| record.resource.id == resource_id)
-        .ok_or_else(|| error_response(V4Error::NotFound, context.request_id()))?;
-    Ok((context, account_id, record))
+    request_id: RequestId,
+) -> Result<KvNamespaceRecord, ApiError> {
+    KvNamespaceRepository::new(state.kv_api().storage().db())
+        .get_by_public_id(account_id, namespace_id)
+        .map_err(|error| ApiError::new(V4Error::from(&error), request_id))
 }
 
 #[derive(Serialize)]
@@ -538,8 +416,9 @@ fn valid_title(title: &str) -> bool {
     !title.is_empty() && title.len() <= 512
 }
 
-fn namespace_list_query(request: &Request) -> Result<NamespaceListQuery, V4Error> {
-    let mut values = strict_query(request)?;
+fn namespace_list_query(
+    mut values: BTreeMap<String, String>,
+) -> Result<NamespaceListQuery, V4Error> {
     let page = take_usize(&mut values, "page")?.unwrap_or(1);
     let per_page = take_usize(&mut values, "per_page")?.unwrap_or(20);
     let direction = values.remove("direction");
@@ -555,8 +434,7 @@ fn namespace_list_query(request: &Request) -> Result<NamespaceListQuery, V4Error
     })
 }
 
-fn key_list_query(request: &Request) -> Result<KeyListQuery, V4Error> {
-    let mut values = strict_query(request)?;
+fn key_list_query(mut values: BTreeMap<String, String>) -> Result<KeyListQuery, V4Error> {
     let prefix = values.remove("prefix");
     let cursor = values.remove("cursor");
     let limit = values

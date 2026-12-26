@@ -57,9 +57,7 @@ async fn create(
         Ok(value) => value,
         Err(response) => return response.into_response(),
     };
-    let Some(api) = state.r2_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.r2_api();
     let binding = match api.binding() {
         Ok(value) => value,
         Err(error) => return error_response(V4Error::from(&error), context.request_id()),
@@ -105,9 +103,7 @@ async fn upload_part(
     if let Err(error) = require_no_query(&request) {
         return error_response(error, context.request_id());
     }
-    let Some(api) = state.r2_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.r2_api();
     let binding = match api.binding() {
         Ok(value) => value,
         Err(error) => return error_response(V4Error::from(&error), context.request_id()),
@@ -149,9 +145,7 @@ async fn complete(
         Ok(value) => value,
         Err(response) => return response.into_response(),
     };
-    let Some(api) = state.r2_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.r2_api();
     let binding = match api.binding() {
         Ok(value) => value,
         Err(error) => return error_response(V4Error::from(&error), context.request_id()),
@@ -189,9 +183,7 @@ async fn abort(
         Ok(bytes) if bytes.is_empty() => {}
         _ => return error_response(V4Error::InvalidRequest, context.request_id()),
     }
-    let Some(api) = state.r2_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.r2_api();
     let binding = match api.binding() {
         Ok(value) => value,
         Err(error) => return error_response(V4Error::from(&error), context.request_id()),

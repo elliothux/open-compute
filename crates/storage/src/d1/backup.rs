@@ -76,20 +76,28 @@ impl D1Engine {
         if destination.exists() || std::fs::symlink_metadata(destination).is_ok() {
             return Err(backup_error());
         }
-        let source = self.open()?;
-        source
-            .backup(MAIN_DB, destination, None)
-            .map_err(|error| map_open_error(&error))?;
+        self.with_connection(|source| {
+            source
+                .backup(MAIN_DB, destination, None)
+                .map_err(|error| map_open_error(&error))
+        })?;
         fs::chmod(destination, 0o600)?;
         sync_database(destination)?;
-        let snapshot = Self {
-            path: destination.to_path_buf(),
-            instance_id: self.instance_id,
-            resource_id: self.resource_id,
-            quota_bytes: self.quota_bytes,
-        };
-        snapshot.verify_identity()?;
-        snapshot.quick_check()?;
+        let snapshot = Self::new_uncached(
+            destination.to_path_buf(),
+            self.instance_id,
+            self.resource_id,
+            self.quota_bytes,
+        );
+        let mut verified = snapshot.open()?;
+        crate::schema_migrations::inspect(
+            &mut verified,
+            crate::schema_migrations::DatabaseKind::D1,
+        )
+        .map_err(|_| super::engine::corrupt_error())?;
+        super::engine::verify_identity_metadata(&verified, self.instance_id, self.resource_id)?;
+        super::engine::run_quick_check(&verified)?;
+        drop(verified);
         remove_sidecars(destination)?;
         sync_database(destination)
     }
@@ -163,14 +171,21 @@ impl D1Engine {
             .map_err(|error| map_open_error(&error))?;
         drop(connection);
         sync_database(destination)?;
-        let engine = Self {
-            path: destination.to_path_buf(),
+        let engine = Self::new_uncached(
+            destination.to_path_buf(),
             instance_id,
             resource_id,
             quota_bytes,
-        };
-        engine.verify_identity()?;
-        engine.quick_check()?;
+        );
+        let mut verified = engine.open()?;
+        crate::schema_migrations::inspect(
+            &mut verified,
+            crate::schema_migrations::DatabaseKind::D1,
+        )
+        .map_err(|_| super::engine::corrupt_error())?;
+        super::engine::verify_identity_metadata(&verified, instance_id, resource_id)?;
+        super::engine::run_quick_check(&verified)?;
+        drop(verified);
         Ok(engine)
     }
 
@@ -190,6 +205,8 @@ impl D1Engine {
             return Err(identity_error());
         }
         self.checkpoint(true)?;
+        // Drop the retained connection before removing sidecars or renaming a new file over self.path.
+        self.close_cached_connection();
         let parent = self.path.parent().ok_or_else(identity_error)?;
         let staging = parent.join(format!(
             ".restore.{}.sqlite",
@@ -225,17 +242,24 @@ impl D1Engine {
             drop(connection);
             remove_sidecars(&staging)?;
             sync_database(&staging)?;
-            let staged = Self {
-                path: staging.clone(),
-                instance_id: self.instance_id,
-                resource_id: self.resource_id,
-                quota_bytes: self.quota_bytes,
-            };
-            staged.verify_identity()?;
-            staged.quick_check()?;
-            if staged.session_version()? != result_session_version {
+            let staged = Self::new_uncached(
+                staging.clone(),
+                self.instance_id,
+                self.resource_id,
+                self.quota_bytes,
+            );
+            let mut verified = staged.open()?;
+            crate::schema_migrations::inspect(
+                &mut verified,
+                crate::schema_migrations::DatabaseKind::D1,
+            )
+            .map_err(|_| super::engine::corrupt_error())?;
+            super::engine::verify_identity_metadata(&verified, self.instance_id, self.resource_id)?;
+            super::engine::run_quick_check(&verified)?;
+            if read_session_version(&verified)? != result_session_version {
                 return Err(identity_error());
             }
+            drop(verified);
             remove_sidecars(&self.path)?;
             std::fs::rename(&staging, &self.path).map_err(|_| backup_error())?;
             fs::fsync_dir(parent)?;

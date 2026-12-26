@@ -66,7 +66,7 @@ async fn script_and_live_tail_routes_create_list_heartbeat_and_revoke_sessions()
         .create_worker(account, "tail-worker", RequestId::generate(), 1, 100)
         .unwrap()
         .0;
-    let observability = state.worker_api().unwrap().observability().unwrap().clone();
+    let observability = state.worker_api().observability().unwrap().clone();
     let authority = crate::cloudflare_v4::accounts::V4InstanceContext::new(account, 1);
     let public_account = authority.public_id().to_owned();
     let app = crate::http::admin_router(
@@ -298,7 +298,7 @@ async fn script_and_live_tail_routes_create_list_heartbeat_and_revoke_sessions()
 async fn cursor_and_ingest_envelopes_are_cryptographically_bound_and_bounded() {
     let (_temp, _mock, state, account, _storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let observability = state.worker_api().unwrap().observability().unwrap();
+    let observability = state.worker_api().observability().unwrap();
     let cursor = open_compute_storage::observability::ObservabilityEventCursor {
         timestamp_ms: 123,
         event_id: "event".to_owned(),
@@ -407,7 +407,7 @@ async fn authorized_ingest_fans_out_persists_and_enforces_the_session_limit() {
     let settings = repository
         .get_observability_settings(account, worker.id)
         .unwrap();
-    let observability = state.worker_api().unwrap().observability().unwrap().clone();
+    let observability = state.worker_api().observability().unwrap().clone();
 
     let tail = observability
         .create_tail(account, &worker, Vec::new(), RequestId::generate())

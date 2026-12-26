@@ -52,9 +52,10 @@ pub(super) fn seal_reader(
     let mut total = 0_u64;
     let mut stored = 0_u64;
     let mut buffer = vec![0_u8; CHUNK_BYTES];
+    let key_sha256 = hex::encode(Sha256::digest(key.as_str().as_bytes()));
     let encryption = customer_key
         .as_ref()
-        .map(|key_value| encryption_header(key, key_value))
+        .map(|key_value| encryption_header_from_digest(&key_sha256, key_value))
         .transpose()?;
     let cipher = customer_key
         .as_ref()
@@ -84,7 +85,7 @@ pub(super) fn seal_reader(
                     Payload {
                         msg: &buffer[..read],
                         aad: &chunk_aad_from_digest(
-                            &hex::encode(Sha256::digest(key.as_str().as_bytes())),
+                            &key_sha256,
                             &encryption.object_version,
                             expected_size,
                             chunk_index,
@@ -116,7 +117,7 @@ pub(super) fn seal_reader(
     metadata.ssec_key_md5 = encryption.as_ref().map(|value| value.ssec_key_md5.clone());
     let header = EnvelopeHeader {
         schema_version: FORMAT_SCHEMA,
-        key_sha256: hex::encode(Sha256::digest(key.as_str().as_bytes())),
+        key_sha256,
         size: total,
         stored_size: stored,
         etag: metadata.etag.clone(),
@@ -253,6 +254,14 @@ pub(super) fn encryption_header(
     key: &ObjectKey,
     customer_key: &CustomerKey,
 ) -> Result<EncryptionHeader, BackendError> {
+    let key_sha256 = hex::encode(Sha256::digest(key.as_str().as_bytes()));
+    encryption_header_from_digest(&key_sha256, customer_key)
+}
+
+fn encryption_header_from_digest(
+    key_sha256: &str,
+    customer_key: &CustomerKey,
+) -> Result<EncryptionHeader, BackendError> {
     let mut nonce = [0_u8; 24];
     rand::rng().fill_bytes(&mut nonce);
     let object_version = uuid::Uuid::now_v7().hyphenated().to_string();
@@ -263,7 +272,7 @@ pub(super) fn encryption_header(
             XNonce::from_slice(&verifier_nonce),
             Payload {
                 msg: &[],
-                aad: &verifier_aad(key, &object_version),
+                aad: &verifier_aad_from_digest(key_sha256, &object_version),
             },
         )
         .map_err(|_| BackendError::Corrupt)?;

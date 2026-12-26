@@ -219,7 +219,25 @@ impl CompiledConfig {
 
     /// Open the compiled config and check its content digest.
     pub fn open(&self) -> Result<File, PlatformError> {
-        let (file, _bytes, content) = open_and_hash_compiled(&self.path)?;
+        use std::io::Seek;
+        let (mut file, _bytes) = self.open_verified()?;
+        file.rewind().map_err(|_| {
+            PlatformError::new(
+                ErrorCode::CacheEntryCorrupt,
+                "failed to rewind compiled config",
+            )
+        })?;
+        Ok(file)
+    }
+
+    /// Read the verified compiled bytes for stdin delivery without rewinding or rereading.
+    pub fn read_bytes(&self) -> Result<Vec<u8>, PlatformError> {
+        let (_file, bytes) = self.open_verified()?;
+        Ok(bytes)
+    }
+
+    fn open_verified(&self) -> Result<(File, Vec<u8>), PlatformError> {
+        let (file, bytes, content) = open_and_hash_compiled(&self.path)?;
         if content != self.content_sha256 {
             return Err(PlatformError::new(
                 ErrorCode::CacheEntryCorrupt,
@@ -227,20 +245,7 @@ impl CompiledConfig {
             ));
         }
         validate_sidecar_for(&self.path, &self.digest, &content)?;
-        Ok(file)
-    }
-
-    /// Read the verified compiled bytes for stdin delivery.
-    pub fn read_bytes(&self) -> Result<Vec<u8>, PlatformError> {
-        let mut file = self.open()?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(|_| {
-            PlatformError::new(
-                ErrorCode::CacheEntryCorrupt,
-                "failed to read compiled config",
-            )
-        })?;
-        Ok(bytes)
+        Ok((file, bytes))
     }
 
     /// Build a preparation-profile config from explicit fixture bytes.
@@ -265,8 +270,8 @@ impl CompiledConfig {
         create_dir_secure(dir)?;
         let path = dir.join(format!("config.{digest}.bin"));
         write_atomic_new(&path, bytes, FILE_MODE)?;
-        write_sidecar(&path, digest, bytes)?;
         let content_sha256 = hex_sha256(&Sha256::digest(bytes).into());
+        write_sidecar_hash(&path, digest, &content_sha256)?;
         Ok(Self {
             role: ConfigRole::Runtime,
             digest: digest.to_owned(),
@@ -443,7 +448,7 @@ async fn compile_into(
             chmod(dest, FILE_MODE)?;
             fsync_dir(request.runtime_data_dir)?;
             run_after_config_rename_hook(dest);
-            write_sidecar(dest, digest, &bytes)?;
+            write_sidecar_hash(dest, digest, &content_hash)?;
             Ok(CompiledConfig {
                 role: request.role,
                 digest: digest.to_owned(),
@@ -512,10 +517,15 @@ fn sidecar_path(dest: &Path) -> PathBuf {
     dest.with_extension("bin.digest")
 }
 
-fn write_sidecar(dest: &Path, digest: &str, bytes: &[u8]) -> Result<(), PlatformError> {
-    let content_hash = hex_sha256(&Sha256::digest(bytes).into());
+fn write_sidecar_hash(dest: &Path, digest: &str, content_hash: &str) -> Result<(), PlatformError> {
     let body = format!("{digest}\n{content_hash}\n");
     write_atomic_new(&sidecar_path(dest), body.as_bytes(), FILE_MODE)
+}
+
+#[cfg(test)]
+fn write_sidecar(dest: &Path, digest: &str, bytes: &[u8]) -> Result<(), PlatformError> {
+    let content_hash = hex_sha256(&Sha256::digest(bytes).into());
+    write_sidecar_hash(dest, digest, &content_hash)
 }
 
 fn validate_cache_entry(path: &Path, expected_digest: &str) -> Result<String, PlatformError> {
@@ -558,13 +568,6 @@ fn open_and_hash_compiled(path: &Path) -> Result<(File, Vec<u8>, String), Platfo
         ));
     }
     let content = hex_sha256(&Sha256::digest(&bytes).into());
-    use std::io::Seek;
-    file.rewind().map_err(|_| {
-        PlatformError::new(
-            ErrorCode::CacheEntryCorrupt,
-            "failed to rewind compiled config",
-        )
-    })?;
     Ok((file, bytes, content))
 }
 
@@ -687,6 +690,31 @@ fn run_after_config_rename_hook(dest: &Path) {
 #[cfg(all(test, unix))]
 #[path = "compile_tests.rs"]
 mod coverage_tests;
+
+#[cfg(test)]
+mod read_bytes_tests {
+    use super::*;
+
+    #[test]
+    fn read_bytes_returns_verified_bytes_and_rejects_tamper() {
+        let temp = tempfile::tempdir().unwrap();
+        let digest = "ab".repeat(32);
+        let payload = b"compiled-workerd-config-payload";
+        let compiled = CompiledConfig::from_bytes_for_test(temp.path(), &digest, payload).unwrap();
+        assert_eq!(compiled.read_bytes().unwrap(), payload);
+
+        let mut file = compiled.open().unwrap();
+        let mut from_open = Vec::new();
+        file.read_to_end(&mut from_open).unwrap();
+        assert_eq!(from_open, payload);
+
+        fs::write(compiled.path(), b"tampered-workerd-config-payload").unwrap();
+        assert_eq!(
+            compiled.read_bytes().unwrap_err().code(),
+            ErrorCode::CacheEntryCorrupt
+        );
+    }
+}
 
 #[cfg(all(test, windows))]
 mod windows_staging_tests {

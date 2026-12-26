@@ -195,7 +195,7 @@ impl PreparedPythonIdentity {
             worker_code_sha256: hex::encode(worker_code_sha256),
             runtime: PythonRuntimeIdentity::from_modules(pin, modules)?,
         };
-        identity.sha256()?;
+        identity.validate()?;
         Ok(identity)
     }
 
@@ -224,8 +224,8 @@ impl PreparedPythonIdentity {
         )
     }
 
-    /// Validate the current model and derive its domain-separated identity.
-    pub fn sha256(&self) -> Result<[u8; 32], PlatformError> {
+    /// Validate schema version, pin fields, and digest syntax without hashing.
+    pub fn validate(&self) -> Result<(), PlatformError> {
         self.runtime.pin.validate()?;
         if self.schema_version != 1 {
             return Err(invalid());
@@ -238,6 +238,12 @@ impl PreparedPythonIdentity {
                 return Err(invalid());
             }
         }
+        Ok(())
+    }
+
+    /// Validate the current model and derive its domain-separated identity.
+    pub fn sha256(&self) -> Result<[u8; 32], PlatformError> {
+        self.validate()?;
         let mut hash = Sha256::new();
         hash.update(b"open-compute/python-prepared-identity/v1\0");
         hash.update(serde_json::to_vec(self).map_err(|_| invalid())?);

@@ -500,6 +500,10 @@ impl R2BindingService {
                 &request_id.to_string(),
                 key.as_str(),
                 bucket.max_object_bytes,
+                options
+                    .checksum
+                    .as_ref()
+                    .map(open_compute_artifacts::R2ChecksumAlgorithm::kind),
                 body,
             ),
         )

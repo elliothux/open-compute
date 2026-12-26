@@ -671,7 +671,7 @@ fn ready_index(
         return Err(V4Error::NotFound);
     }
     let account = account(state, public_account)?;
-    let api = state.search_api().cloned().ok_or(V4Error::Unavailable)?;
+    let api = state.search_api().clone();
     let record = VectorizeIndexRepository::new(api.storage().db())
         .list(account)
         .map_err(|error| V4Error::from(&error))?

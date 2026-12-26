@@ -44,10 +44,13 @@ fn current_descriptor_and_retained_history_pin_without_consuming_active_quota() 
         )
         .unwrap();
     assert_eq!(binding.descriptor.capability_version, 1);
+    assert!(binding.descriptor.validate().is_ok());
     let mut changed = binding.descriptor.clone();
     changed.capability_version = 0;
+    assert!(changed.validate().is_err());
     assert!(changed.sha256().is_err());
     changed.capability_version = 3;
+    assert!(changed.validate().is_err());
     assert!(changed.sha256().is_err());
     let first = repo
         .reserve_instance(

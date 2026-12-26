@@ -357,9 +357,7 @@ async fn dispatch_ingress(
             crate::http::platform_error_response(error, request_id)
         }
     };
-    let Some(api) = state.worker_api() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let api = state.worker_api();
     let repo = WorkerRepository::new(api.storage.db());
     let snapshot = match repo.resolve_route(&hostname, request.uri().path(), transport) {
         Ok(snapshot) => snapshot,

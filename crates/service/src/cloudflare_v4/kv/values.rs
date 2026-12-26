@@ -1,9 +1,9 @@
 //! Official KV raw-value and metadata operations.
 
-use super::{MAX_VALUE_BODY, namespace};
+use super::{MAX_VALUE_BODY, resolve_namespace};
 use crate::binding_backend::KvBindingExecutor;
-use crate::cloudflare_v4::storage::{context, require_no_query, strict_query};
-use crate::cloudflare_v4::{HttpError, V4Error, V4Permission, error_response, success_response};
+use crate::cloudflare_v4::extract::{ApiError, ProductWrite, Read, V4Account, V4AccountNoQuery};
+use crate::cloudflare_v4::{V4Error, success_response};
 use crate::http::{HttpState, REQUEST_ID_HEADER};
 use crate::kv_backend::{KvCommand, KvCommandResult};
 use crate::resource_binding::management_binding;
@@ -11,74 +11,60 @@ use axum::body::to_bytes;
 use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use open_compute_core::{BindingKind, RequestId, ResourceId};
+use open_compute_core::{BindingKind, InstanceId, RequestId, ResourceId};
 use open_compute_storage::kv::KV_MAX_METADATA_BYTES;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 pub(super) async fn get(
     State(state): State<HttpState>,
-    Path((account_id, namespace_id, key_name)): Path<(String, String, String)>,
-    request: Request,
-) -> Response {
-    let boundary = match context(&request, V4Permission::Read) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    if let Err(error) = require_no_query(&request) {
-        return error_response(error, boundary.request_id());
-    }
-    let (context, entry) = match entry(&state, &request, &account_id, &namespace_id, &key_name) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    let Some(entry) = entry else {
-        return error_response(V4Error::NotFound, context.request_id());
-    };
+    req: V4AccountNoQuery<Read>,
+    Path((_, namespace_id, key_name)): Path<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    let entry = entry(
+        &state,
+        req.account_id(),
+        &namespace_id,
+        &key_name,
+        req.request_id(),
+    )?
+    .ok_or_else(|| req.err(V4Error::NotFound))?;
     let mut response = (StatusCode::OK, entry.value).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
     if let Some(expiration) = entry.expires_at_ms {
-        let Ok(expiration) = u64::try_from(expiration / 1000) else {
-            return error_response(V4Error::Internal, context.request_id());
-        };
-        let Ok(value) = HeaderValue::from_str(&expiration.to_string()) else {
-            return error_response(V4Error::Internal, context.request_id());
-        };
+        let expiration =
+            u64::try_from(expiration / 1000).map_err(|_| req.err(V4Error::Internal))?;
+        let value = HeaderValue::from_str(&expiration.to_string())
+            .map_err(|_| req.err(V4Error::Internal))?;
         response.headers_mut().insert("expiration", value);
     }
-    attach_request_id(&mut response, context.request_id());
-    response
+    attach_request_id(&mut response, req.request_id());
+    Ok(response)
 }
 
 pub(super) async fn metadata(
     State(state): State<HttpState>,
-    Path((account_id, namespace_id, key_name)): Path<(String, String, String)>,
-    request: Request,
-) -> Response {
-    let boundary = match context(&request, V4Permission::Read) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    if let Err(error) = require_no_query(&request) {
-        return error_response(error, boundary.request_id());
-    }
-    let (context, entry) = match entry(&state, &request, &account_id, &namespace_id, &key_name) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    let Some(entry) = entry else {
-        return error_response(V4Error::NotFound, context.request_id());
-    };
+    req: V4AccountNoQuery<Read>,
+    Path((_, namespace_id, key_name)): Path<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    let entry = entry(
+        &state,
+        req.account_id(),
+        &namespace_id,
+        &key_name,
+        req.request_id(),
+    )?
+    .ok_or_else(|| req.err(V4Error::NotFound))?;
     let metadata = match entry.metadata_json.as_deref() {
-        Some(value) => match serde_json::from_slice::<Value>(value) {
-            Ok(value) => value,
-            Err(_) => return error_response(V4Error::Internal, context.request_id()),
-        },
+        Some(value) => {
+            serde_json::from_slice::<Value>(value).map_err(|_| req.err(V4Error::Internal))?
+        }
         None => Value::Null,
     };
-    success_response(context, metadata)
+    Ok(success_response(req.context(), metadata))
 }
 
 #[derive(Default)]
@@ -89,46 +75,45 @@ struct ExpirationQuery {
 
 pub(super) async fn put(
     State(state): State<HttpState>,
-    Path((account_id, namespace_id, key_name)): Path<(String, String, String)>,
+    req: V4Account<ProductWrite>,
+    Path((_, namespace_id, key_name)): Path<(String, String, String)>,
     request: Request,
-) -> Response {
-    let (context, account_id, record) =
-        match namespace(&state, &request, &account_id, &namespace_id, true) {
-            Ok(value) => value,
-            Err(response) => return response.into_response(),
-        };
-    let query = match expiration_query(&request) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
+) -> Result<Response, ApiError> {
+    let context = req.context();
+    let account_id = req.account_id();
+    let request_id = req.request_id();
+    let query =
+        expiration_query(req.into_query()).map_err(|error| ApiError::new(error, request_id))?;
+    let record = resolve_namespace(&state, account_id, &namespace_id, request_id)?;
     let mut content_types = request.headers().get_all(header::CONTENT_TYPE).iter();
     let content_type = match content_types.next() {
-        Some(value) => match value.to_str() {
-            Ok(value) => Some(value.to_owned()),
-            Err(_) => return error_response(V4Error::InvalidRequest, context.request_id()),
-        },
+        Some(value) => Some(
+            value
+                .to_str()
+                .map_err(|_| ApiError::new(V4Error::InvalidRequest, request_id))?
+                .to_owned(),
+        ),
         None => None,
     };
     if content_types.next().is_some() {
-        return error_response(V4Error::InvalidRequest, context.request_id());
+        return Err(ApiError::new(V4Error::InvalidRequest, request_id));
     }
     let multipart = match content_type.as_deref() {
         Some(value) if value.starts_with("multipart/form-data;") => true,
         Some(value) if value.starts_with("multipart/form-data") => {
-            return error_response(V4Error::InvalidRequest, context.request_id());
+            return Err(ApiError::new(V4Error::InvalidRequest, request_id));
         }
         _ => false,
     };
     let (value, metadata, metadata_present) = if multipart {
-        match read_multipart(request).await {
-            Ok(value) => value,
-            Err(error) => return error_response(error, context.request_id()),
-        }
+        read_multipart(request)
+            .await
+            .map_err(|error| ApiError::new(error, request_id))?
     } else {
-        match to_bytes(request.into_body(), MAX_VALUE_BODY).await {
-            Ok(value) => (value.to_vec(), None, false),
-            Err(_) => return error_response(V4Error::InvalidRequest, context.request_id()),
-        }
+        let bytes = to_bytes(request.into_body(), MAX_VALUE_BODY)
+            .await
+            .map_err(|_| ApiError::new(V4Error::InvalidRequest, request_id))?;
+        (bytes.to_vec(), None, false)
     };
     let command = KvCommand::Put {
         key: key_name,
@@ -143,21 +128,14 @@ pub(super) async fn put(
 
 pub(super) async fn delete(
     State(state): State<HttpState>,
-    Path((account_id, namespace_id, key_name)): Path<(String, String, String)>,
-    request: Request,
-) -> Response {
-    let (context, account_id, record) =
-        match namespace(&state, &request, &account_id, &namespace_id, true) {
-            Ok(value) => value,
-            Err(response) => return response.into_response(),
-        };
-    if let Err(error) = require_no_query(&request) {
-        return error_response(error, context.request_id());
-    }
+    req: V4AccountNoQuery<ProductWrite>,
+    Path((_, namespace_id, key_name)): Path<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    let record = resolve_namespace(&state, req.account_id(), &namespace_id, req.request_id())?;
     mutate(
         &state,
-        context,
-        account_id,
+        req.context(),
+        req.account_id(),
         record.resource.id,
         KvCommand::Delete { key: key_name },
     )
@@ -165,18 +143,12 @@ pub(super) async fn delete(
 
 fn entry(
     state: &HttpState,
-    request: &Request,
-    account_id: &str,
+    account_id: InstanceId,
     namespace_id: &str,
     key: &str,
-) -> Result<
-    (
-        crate::cloudflare_v4::V4RequestContext,
-        Option<open_compute_storage::kv::KvEntry>,
-    ),
-    HttpError,
-> {
-    let (context, account_id, record) = namespace(state, request, account_id, namespace_id, false)?;
+    request_id: RequestId,
+) -> Result<Option<open_compute_storage::kv::KvEntry>, ApiError> {
+    let record = resolve_namespace(state, account_id, namespace_id, request_id)?;
     let result = execute(
         state,
         account_id,
@@ -186,25 +158,20 @@ fn entry(
             cache_ttl: None,
         },
     )
-    .map_err(|error| HttpError::from_response(error_response(error, context.request_id())))?;
+    .map_err(|error| ApiError::new(error, request_id))?;
     match result {
-        KvCommandResult::Entries(mut entries) if entries.len() == 1 => {
-            Ok((context, entries.pop().flatten()))
-        }
-        _ => Err(HttpError::from_response(error_response(
-            V4Error::Internal,
-            context.request_id(),
-        ))),
+        KvCommandResult::Entries(mut entries) if entries.len() == 1 => Ok(entries.pop().flatten()),
+        _ => Err(ApiError::new(V4Error::Internal, request_id)),
     }
 }
 
 pub(super) fn execute(
     state: &HttpState,
-    account_id: open_compute_core::InstanceId,
+    account_id: InstanceId,
     resource_id: ResourceId,
     command: KvCommand,
 ) -> Result<KvCommandResult, V4Error> {
-    let api = state.kv_api().ok_or(V4Error::Unavailable)?;
+    let api = state.kv_api();
     let binding = management_binding(
         api.storage(),
         account_id,
@@ -220,14 +187,14 @@ pub(super) fn execute(
 fn mutate(
     state: &HttpState,
     context: crate::cloudflare_v4::V4RequestContext,
-    account_id: open_compute_core::InstanceId,
+    account_id: InstanceId,
     resource_id: ResourceId,
     command: KvCommand,
-) -> Response {
+) -> Result<Response, ApiError> {
     match execute(state, account_id, resource_id, command) {
-        Ok(KvCommandResult::Mutation) => success_response(context, ()),
-        Ok(_) => error_response(V4Error::Internal, context.request_id()),
-        Err(error) => error_response(error, context.request_id()),
+        Ok(KvCommandResult::Mutation) => Ok(success_response(context, ())),
+        Ok(_) => Err(ApiError::new(V4Error::Internal, context.request_id())),
+        Err(error) => Err(ApiError::new(error, context.request_id())),
     }
 }
 
@@ -375,8 +342,7 @@ fn insert_metadata(target: &mut Value, path: &[String], value: Value) -> Result<
     insert_metadata(child, rest, value)
 }
 
-fn expiration_query(request: &Request) -> Result<ExpirationQuery, V4Error> {
-    let mut values = strict_query(request)?;
+fn expiration_query(mut values: BTreeMap<String, String>) -> Result<ExpirationQuery, V4Error> {
     let parse = |value: Option<String>| {
         value
             .map(|value| value.parse().map_err(|_| V4Error::InvalidRequest))

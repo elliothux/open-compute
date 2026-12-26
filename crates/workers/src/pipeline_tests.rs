@@ -163,14 +163,19 @@ async fn default_entrypoint_validation_and_internal_error_are_stable() {
 #[test]
 fn assets_only_content_rejects_execution_and_binding_collisions() {
     let assets = version_assets(Some("ASSETS"), RunWorkerFirst::All(false));
+    let prepared = PreparedAssets::prepare(assets.clone()).unwrap();
     let content = PreparedContent::AssetsOnly {
-        assets: assets.clone(),
+        assets: prepared.clone(),
     };
     let request = assets_only_request(&assets);
     assert!(validate_asset_content(&request, &content, &BTreeMap::new()).is_ok());
     assert_eq!(content.kind(), VersionContentKind::AssetsOnly);
     assert!(content.bundle().is_none());
-    assert_eq!(content.assets(), Some(&assets));
+    assert_eq!(
+        content.assets().unwrap().manifest.manifest(),
+        &assets.manifest
+    );
+    assert_eq!(content.assets().unwrap().routing.routing(), &assets.routing);
     assert!(content.admission_bytes().unwrap() > 64 * 1024);
 
     let mut vars = BTreeMap::new();
@@ -184,7 +189,7 @@ fn assets_only_content_rejects_execution_and_binding_collisions() {
 
     let mut request = assets_only_request(&version_assets(None, RunWorkerFirst::All(false)));
     let content = PreparedContent::AssetsOnly {
-        assets: version_assets(None, RunWorkerFirst::All(false)),
+        assets: PreparedAssets::prepare(version_assets(None, RunWorkerFirst::All(false))).unwrap(),
     };
     request
         .secrets
@@ -198,7 +203,7 @@ fn assets_only_content_rejects_execution_and_binding_collisions() {
 
     let request = assets_only_request(&version_assets(None, RunWorkerFirst::All(true)));
     let content = PreparedContent::AssetsOnly {
-        assets: version_assets(None, RunWorkerFirst::All(true)),
+        assets: PreparedAssets::prepare(version_assets(None, RunWorkerFirst::All(true))).unwrap(),
     };
     assert_eq!(
         validate_asset_content(&request, &content, &BTreeMap::new())

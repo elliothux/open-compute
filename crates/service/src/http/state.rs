@@ -1,6 +1,23 @@
 use super::*;
 use open_compute_core::DaemonServerConfig;
 
+/// Required product/runtime components composed into [`HttpState`].
+#[derive(Clone)]
+pub(crate) struct HttpProducts {
+    pub(crate) v4_instance_context: Arc<V4InstanceContext>,
+    pub(crate) platform_storage: Arc<PlatformStorage>,
+    pub(crate) worker_api: Arc<WorkerApiState>,
+    pub(crate) kv_api: Arc<KvApiState>,
+    pub(crate) r2_api: Arc<R2ApiState>,
+    pub(crate) d1_api: Arc<D1ApiState>,
+    pub(crate) artifact_api: Arc<ArtifactApiState>,
+    pub(crate) queue_api: Arc<QueueApiState>,
+    pub(crate) workflow_api: Arc<WorkflowApiState>,
+    pub(crate) scheduler: Arc<SchedulerService>,
+    pub(crate) cache_images_api: Arc<CacheImagesApiState>,
+    pub(crate) search_api: Arc<SearchApiState>,
+}
+
 /// Shared HTTP transport state composed by the service root.
 #[derive(Clone)]
 pub struct HttpState {
@@ -11,6 +28,10 @@ pub struct HttpState {
     pub(super) dashboard: DashboardState,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) test_runtime_restart: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    #[cfg(any(test, feature = "test-support"))]
+    explicit_v4_context: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    _test_root: Option<Arc<tempfile::TempDir>>,
 }
 
 #[derive(Clone)]
@@ -37,22 +58,43 @@ pub(super) struct AuthState {
     pub(super) read_only_secret: Option<Arc<SecretString>>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct ProductState {
-    pub(super) v4_instance_context: Option<Arc<V4InstanceContext>>,
-    pub(super) platform_storage: Option<Arc<PlatformStorage>>,
-    pub(super) worker_api: Option<Arc<WorkerApiState>>,
-    pub(super) kv_api: Option<Arc<KvApiState>>,
-    pub(super) r2_api: Option<Arc<R2ApiState>>,
-    pub(super) d1_api: Option<Arc<D1ApiState>>,
-    pub(super) artifact_api: Option<Arc<ArtifactApiState>>,
-    pub(super) queue_api: Option<Arc<QueueApiState>>,
-    pub(super) workflow_api: Option<Arc<WorkflowApiState>>,
-    pub(super) scheduler: Option<Arc<SchedulerService>>,
-    pub(super) cache_images_api: Option<Arc<CacheImagesApiState>>,
-    pub(super) search_api: Option<Arc<SearchApiState>>,
+    pub(super) v4_instance_context: Arc<V4InstanceContext>,
+    pub(super) platform_storage: Arc<PlatformStorage>,
+    pub(super) worker_api: Arc<WorkerApiState>,
+    pub(super) kv_api: Arc<KvApiState>,
+    pub(super) r2_api: Arc<R2ApiState>,
+    pub(super) d1_api: Arc<D1ApiState>,
+    pub(super) artifact_api: Arc<ArtifactApiState>,
+    pub(super) queue_api: Arc<QueueApiState>,
+    pub(super) workflow_api: Arc<WorkflowApiState>,
+    pub(super) scheduler: Arc<SchedulerService>,
+    pub(super) cache_images_api: Arc<CacheImagesApiState>,
+    pub(super) search_api: Arc<SearchApiState>,
     pub(super) browser: Option<Arc<crate::browser::BrowserService>>,
     pub(super) containers: Option<Arc<crate::containers::ContainerService>>,
+}
+
+impl ProductState {
+    pub(super) fn from_required(products: HttpProducts) -> Self {
+        Self {
+            v4_instance_context: products.v4_instance_context,
+            platform_storage: products.platform_storage,
+            worker_api: products.worker_api,
+            kv_api: products.kv_api,
+            r2_api: products.r2_api,
+            d1_api: products.d1_api,
+            artifact_api: products.artifact_api,
+            queue_api: products.queue_api,
+            workflow_api: products.workflow_api,
+            scheduler: products.scheduler,
+            cache_images_api: products.cache_images_api,
+            search_api: products.search_api,
+            browser: None,
+            containers: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -73,32 +115,13 @@ impl std::fmt::Debug for HttpState {
             .field("admin_auth", &self.auth.admin_secret.is_some())
             .field("deployer_auth", &self.auth.deployer_secret.is_some())
             .field("read_only_auth", &self.auth.read_only_secret.is_some())
-            .field(
-                "v4_instance_context",
-                &self.products.v4_instance_context.is_some(),
-            )
-            .field(
-                "platform_storage",
-                &self.products.platform_storage.is_some(),
-            )
             .field("capability_limits", &self.platform.capability_limits.len())
             .field(
                 "test_runtime_restart",
                 &cfg!(any(test, feature = "test-support")),
             )
-            .field("worker_api", &self.products.worker_api.is_some())
-            .field("kv_api", &self.products.kv_api.is_some())
-            .field("r2_api", &self.products.r2_api.is_some())
-            .field("d1_api", &self.products.d1_api.is_some())
-            .field("artifact_api", &self.products.artifact_api.is_some())
-            .field("queue_api", &self.products.queue_api.is_some())
-            .field("workflow_api", &self.products.workflow_api.is_some())
-            .field("scheduler", &self.products.scheduler.is_some())
-            .field(
-                "cache_images_api",
-                &self.products.cache_images_api.is_some(),
-            )
-            .field("search_api", &self.products.search_api.is_some())
+            .field("browser", &self.products.browser.is_some())
+            .field("containers", &self.products.containers.is_some())
             .field("dashboard_auth", &self.dashboard.auth.is_some())
             .finish_non_exhaustive()
     }
@@ -106,27 +129,10 @@ impl std::fmt::Debug for HttpState {
 
 impl HttpState {
     pub(crate) fn validate_composed(&self) -> Result<(), PlatformError> {
-        let products = &self.products;
-        let complete = [
-            products.v4_instance_context.is_some(),
-            products.platform_storage.is_some(),
-            products.worker_api.is_some(),
-            products.kv_api.is_some(),
-            products.r2_api.is_some(),
-            products.d1_api.is_some(),
-            products.artifact_api.is_some(),
-            products.queue_api.is_some(),
-            products.workflow_api.is_some(),
-            products.scheduler.is_some(),
-            products.cache_images_api.is_some(),
-            products.search_api.is_some(),
-            self.auth.admin_secret.is_some(),
-            self.auth.deployer_secret.is_some(),
-            self.auth.read_only_secret.is_some(),
-            !self.dashboard.enabled || self.dashboard.auth.is_some(),
-        ]
-        .into_iter()
-        .all(|present| present);
+        let complete = self.auth.admin_secret.is_some()
+            && self.auth.deployer_secret.is_some()
+            && self.auth.read_only_secret.is_some()
+            && (!self.dashboard.enabled || self.dashboard.auth.is_some());
         if complete {
             Ok(())
         } else {
@@ -137,27 +143,18 @@ impl HttpState {
         }
     }
 
-    /// Build state. Resolves admin auth when configured.
-    pub fn new(
+    /// Build fully composed production state. Resolves admin, deployer, and read-only auth.
+    pub(crate) fn new(
         health: HealthCoordinator,
         metrics: Arc<MetricsRegistry>,
         metrics_enabled: bool,
         dashboard_enabled: bool,
         server: &DaemonServerConfig,
         auth: &InstanceAuthConfig,
+        products: HttpProducts,
     ) -> Result<Self, PlatformError> {
-        let admin_secret = Arc::new(resolve_admin_auth(&server.admin_auth)?);
-        let deployer_secret = Arc::new(resolve_bearer_auth(&auth.deployer_auth)?);
-        let read_only_secret = Arc::new(resolve_bearer_auth(&auth.read_only_auth)?);
-        if admin_secret.expose() == deployer_secret.expose()
-            || admin_secret.expose() == read_only_secret.expose()
-            || deployer_secret.expose() == read_only_secret.expose()
-        {
-            return Err(PlatformError::new(
-                ErrorCode::SecretRefInvalid,
-                "instance Bearer tokens must be distinct",
-            ));
-        }
+        let (admin_secret, deployer_secret, read_only_secret) =
+            resolve_distinct_auth(server, auth)?;
         Ok(Self {
             platform: PlatformState {
                 health,
@@ -171,13 +168,17 @@ impl HttpState {
                 deployer_secret: Some(deployer_secret),
                 read_only_secret: Some(read_only_secret),
             },
-            products: ProductState::default(),
+            products: ProductState::from_required(products),
             dashboard: DashboardState {
                 enabled: dashboard_enabled,
                 auth: None,
             },
             #[cfg(any(test, feature = "test-support"))]
             test_runtime_restart: None,
+            #[cfg(any(test, feature = "test-support"))]
+            explicit_v4_context: true,
+            #[cfg(any(test, feature = "test-support"))]
+            _test_root: None,
         })
     }
 
@@ -194,7 +195,7 @@ impl HttpState {
         self.dashboard.auth.as_deref()
     }
 
-    /// Test helper with no admin auth.
+    /// Unified test helper composing all required product states backed by a temporary local root.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(
         health: HealthCoordinator,
@@ -202,6 +203,7 @@ impl HttpState {
         metrics_enabled: bool,
         admin_secret: Option<SecretString>,
     ) -> Self {
+        let (products, temp) = test_builder::default_test_products(&metrics);
         Self {
             platform: PlatformState {
                 health,
@@ -214,13 +216,52 @@ impl HttpState {
                 admin_secret: admin_secret.map(Arc::new),
                 ..AuthState::default()
             },
-            products: ProductState::default(),
+            products,
             dashboard: DashboardState {
                 enabled: false,
                 auth: None,
             },
             test_runtime_restart: None,
+            explicit_v4_context: false,
+            _test_root: Some(temp),
         }
+    }
+
+    /// Test helper resolving real auth config files alongside unified default product states.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test_with_auth(
+        health: HealthCoordinator,
+        metrics: Arc<MetricsRegistry>,
+        metrics_enabled: bool,
+        dashboard_enabled: bool,
+        server: &DaemonServerConfig,
+        auth: &InstanceAuthConfig,
+    ) -> Result<Self, PlatformError> {
+        let (admin_secret, deployer_secret, read_only_secret) =
+            resolve_distinct_auth(server, auth)?;
+        let (products, temp) = test_builder::default_test_products(&metrics);
+        Ok(Self {
+            platform: PlatformState {
+                health,
+                metrics,
+                metrics_enabled,
+                capability_limits: Arc::new(BTreeMap::new()),
+            },
+            listener: ListenerState::default(),
+            auth: AuthState {
+                admin_secret: Some(admin_secret),
+                deployer_secret: Some(deployer_secret),
+                read_only_secret: Some(read_only_secret),
+            },
+            products,
+            dashboard: DashboardState {
+                enabled: dashboard_enabled,
+                auth: None,
+            },
+            test_runtime_restart: None,
+            explicit_v4_context: false,
+            _test_root: Some(temp),
+        })
     }
 
     /// Enable dashboard surface responses in tests.
@@ -244,10 +285,11 @@ impl HttpState {
         &self.platform.capability_limits
     }
 
-    /// Attach the P0.2 control/data plane to this listener state.
+    /// Override the Worker control/data plane in tests.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_worker_api(mut self, worker_api: WorkerApiState) -> Self {
-        self.products.worker_api = Some(Arc::new(worker_api));
+        self.products.worker_api = Arc::new(worker_api);
         self
     }
 
@@ -344,112 +386,122 @@ impl HttpState {
         self
     }
 
-    /// Borrow the optional P0.2 API state.
+    /// Borrow the composed Worker API state.
     #[must_use]
-    pub(crate) fn worker_api(&self) -> Option<&Arc<WorkerApiState>> {
-        self.products.worker_api.as_ref()
+    pub(crate) const fn worker_api(&self) -> &Arc<WorkerApiState> {
+        &self.products.worker_api
     }
 
-    /// Attach the P0.4 KV control plane to this listener state.
+    /// Override the KV control plane in tests.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_kv_api(mut self, kv_api: KvApiState) -> Self {
-        self.products.kv_api = Some(Arc::new(kv_api));
+        self.products.kv_api = Arc::new(kv_api);
         self
     }
 
-    /// Borrow the optional P0.4 API state.
+    /// Borrow the composed KV API state.
     #[must_use]
-    pub(crate) fn kv_api(&self) -> Option<&Arc<KvApiState>> {
-        self.products.kv_api.as_ref()
+    pub(crate) const fn kv_api(&self) -> &Arc<KvApiState> {
+        &self.products.kv_api
     }
 
-    /// Attach the P0.5 R2 logical-bucket control plane.
+    /// Override the R2 logical-bucket control plane in tests.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_r2_api(mut self, r2_api: R2ApiState) -> Self {
-        self.products.r2_api = Some(Arc::new(r2_api));
+        self.products.r2_api = Arc::new(r2_api);
         self
     }
 
-    /// Borrow the optional P0.5 R2 control-plane state.
+    /// Borrow the composed R2 control-plane state.
     #[must_use]
-    pub(crate) fn r2_api(&self) -> Option<&Arc<R2ApiState>> {
-        self.products.r2_api.as_ref()
+    pub(crate) const fn r2_api(&self) -> &Arc<R2ApiState> {
+        &self.products.r2_api
     }
 
-    /// Attach the P0.6 D1 control plane.
+    /// Override the D1 control plane in tests.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_d1_api(mut self, d1_api: D1ApiState) -> Self {
-        self.products.d1_api = Some(Arc::new(d1_api));
+        self.products.d1_api = Arc::new(d1_api);
         self
     }
 
-    /// Borrow the optional P0.6 D1 control-plane state.
+    /// Borrow the composed D1 control-plane state.
     #[must_use]
-    pub(crate) fn d1_api(&self) -> Option<&Arc<D1ApiState>> {
-        self.products.d1_api.as_ref()
+    pub(crate) const fn d1_api(&self) -> &Arc<D1ApiState> {
+        &self.products.d1_api
     }
 
-    /// Attach the Cloudflare Artifacts authority.
+    /// Override the Cloudflare Artifacts authority in tests.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn with_artifact_api(mut self, api: ArtifactApiState) -> Self {
-        self.products.artifact_api = Some(Arc::new(api));
+        self.products.artifact_api = Arc::new(api);
         self
     }
 
-    /// Borrow the optional Cloudflare Artifacts authority.
+    /// Borrow the composed Cloudflare Artifacts authority.
     #[must_use]
-    pub(crate) fn artifact_api(&self) -> Option<&Arc<ArtifactApiState>> {
-        self.products.artifact_api.as_ref()
+    pub(crate) const fn artifact_api(&self) -> &Arc<ArtifactApiState> {
+        &self.products.artifact_api
     }
 
-    /// Attach the P2.2 Queue catalog control plane.
+    /// Override the Queue catalog control plane in tests.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub fn with_queue_api(mut self, queue_api: Option<QueueApiState>) -> Self {
-        self.products.queue_api = queue_api.map(Arc::new);
+    pub fn with_queue_api(mut self, queue_api: QueueApiState) -> Self {
+        self.products.queue_api = Arc::new(queue_api);
         self
     }
 
-    /// Borrow the optional P2.2 Queue control-plane state.
+    /// Borrow the composed Queue control-plane state.
     #[must_use]
-    pub(crate) fn queue_api(&self) -> Option<&Arc<QueueApiState>> {
-        self.products.queue_api.as_ref()
+    pub(crate) const fn queue_api(&self) -> &Arc<QueueApiState> {
+        &self.products.queue_api
     }
 
-    /// Attach the Workflow catalog and bounded operator history.
+    /// Override the Workflow catalog control plane in tests.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub fn with_workflow_api(mut self, workflow_api: Option<WorkflowApiState>) -> Self {
-        self.products.workflow_api = workflow_api.map(Arc::new);
+    pub fn with_workflow_api(mut self, workflow_api: WorkflowApiState) -> Self {
+        self.products.workflow_api = Arc::new(workflow_api);
         self
     }
 
-    pub(crate) fn workflow_api(&self) -> Option<&Arc<WorkflowApiState>> {
-        self.products.workflow_api.as_ref()
+    /// Borrow the composed Workflow control-plane state.
+    #[must_use]
+    pub(crate) const fn workflow_api(&self) -> &Arc<WorkflowApiState> {
+        &self.products.workflow_api
     }
 
-    /// Attach the P0.8 scheduler operator surface.
+    /// Override the scheduler service in tests.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub fn with_scheduler(mut self, scheduler: Option<Arc<SchedulerService>>) -> Self {
+    pub fn with_scheduler(mut self, scheduler: Arc<SchedulerService>) -> Self {
         self.products.scheduler = scheduler;
         self
     }
 
-    /// Borrow the optional P0.8 scheduler service.
+    /// Borrow the composed scheduler service.
     #[must_use]
-    pub(crate) fn scheduler(&self) -> Option<&Arc<SchedulerService>> {
-        self.products.scheduler.as_ref()
+    pub(crate) const fn scheduler(&self) -> &Arc<SchedulerService> {
+        &self.products.scheduler
     }
 
-    /// Attach the P3.3 cache and Images operator authority.
+    /// Override the cache and Images operator authority in tests.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn with_cache_images_api(mut self, api: CacheImagesApiState) -> Self {
-        self.products.cache_images_api = Some(Arc::new(api));
+        self.products.cache_images_api = Arc::new(api);
         self
     }
 
-    /// Borrow the optional P3.3 operator authority.
+    /// Borrow the composed cache and Images operator authority.
     #[must_use]
-    pub(crate) fn cache_images_api(&self) -> Option<&Arc<CacheImagesApiState>> {
-        self.products.cache_images_api.as_ref()
+    pub(crate) const fn cache_images_api(&self) -> &Arc<CacheImagesApiState> {
+        &self.products.cache_images_api
     }
 
     /// Borrow the fixed-series metrics registry from product control handlers.
@@ -458,11 +510,18 @@ impl HttpState {
         &self.platform.metrics
     }
 
-    /// Attach Vectorize and AI Search operator lifecycle authority.
+    /// Override Vectorize and AI Search operator lifecycle authority in tests.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_search_api(mut self, api: SearchApiState) -> Self {
-        self.products.search_api = Some(Arc::new(api));
+        self.products.search_api = Arc::new(api);
         self
+    }
+
+    /// Borrow the composed Vectorize and AI Search authority.
+    #[must_use]
+    pub(crate) const fn search_api(&self) -> &Arc<SearchApiState> {
+        &self.products.search_api
     }
 
     #[must_use]
@@ -488,10 +547,6 @@ impl HttpState {
 
     pub(crate) fn container_service(&self) -> Option<&Arc<crate::containers::ContainerService>> {
         self.products.containers.as_ref()
-    }
-
-    pub(crate) fn search_api(&self) -> Option<&Arc<SearchApiState>> {
-        self.products.search_api.as_ref()
     }
 
     /// Borrow the resolved admin capability without exposing its value.
@@ -529,32 +584,53 @@ impl HttpState {
     #[must_use]
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_v4_instance_context(mut self, authority: V4InstanceContext) -> Self {
-        self.products.v4_instance_context = Some(Arc::new(authority));
+        self.products.v4_instance_context = Arc::new(authority);
+        self.explicit_v4_context = true;
         self
     }
 
     /// Borrow the Cloudflare v4 view of this instance.
     #[must_use]
-    pub(crate) fn v4_instance_context(&self) -> Option<&V4InstanceContext> {
-        self.products.v4_instance_context.as_deref()
+    pub(crate) fn v4_instance_context(&self) -> &V4InstanceContext {
+        &self.products.v4_instance_context
     }
 
-    /// Attach one instance's storage and Cloudflare v4 view.
+    /// Override one instance's storage and Cloudflare v4 view in tests.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_platform_storage(mut self, storage: Arc<PlatformStorage>) -> Self {
-        if self.products.v4_instance_context.is_none() {
-            self.products.v4_instance_context = Some(Arc::new(V4InstanceContext::new(
+        if !self.explicit_v4_context {
+            self.products.v4_instance_context = Arc::new(V4InstanceContext::new(
                 storage.identity().instance_id,
                 storage.identity().created_at_ms,
-            )));
+            ));
         }
-        self.products.platform_storage = Some(storage);
+        self.products.platform_storage = storage;
         self
     }
 
     /// Borrow the one platform persistence authority.
     #[must_use]
-    pub(crate) fn platform_storage(&self) -> Option<&Arc<PlatformStorage>> {
-        self.products.platform_storage.as_ref()
+    pub(crate) const fn platform_storage(&self) -> &Arc<PlatformStorage> {
+        &self.products.platform_storage
     }
+}
+
+fn resolve_distinct_auth(
+    server: &DaemonServerConfig,
+    auth: &InstanceAuthConfig,
+) -> Result<(Arc<SecretString>, Arc<SecretString>, Arc<SecretString>), PlatformError> {
+    let admin_secret = Arc::new(resolve_admin_auth(&server.admin_auth)?);
+    let deployer_secret = Arc::new(resolve_bearer_auth(&auth.deployer_auth)?);
+    let read_only_secret = Arc::new(resolve_bearer_auth(&auth.read_only_auth)?);
+    if admin_secret.expose() == deployer_secret.expose()
+        || admin_secret.expose() == read_only_secret.expose()
+        || deployer_secret.expose() == read_only_secret.expose()
+    {
+        return Err(PlatformError::new(
+            ErrorCode::SecretRefInvalid,
+            "instance Bearer tokens must be distinct",
+        ));
+    }
+    Ok((admin_secret, deployer_secret, read_only_secret))
 }

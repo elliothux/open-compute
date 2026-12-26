@@ -332,19 +332,54 @@ pub(crate) fn validate_upload(
     if version.get_version_num() != 7 || version.hyphenated().to_string() != source.version {
         return Err(invariant());
     }
-    if options
-        .checksum
-        .as_ref()
-        .is_some_and(|expected| !source.checksums.matches(expected))
-    {
-        return Err(checksum_mismatch());
+    if let Some(expected) = options.checksum.as_ref() {
+        if !source.checksums.has_algorithm(expected.kind()) {
+            return Err(invariant());
+        }
+        if !source.checksums.matches(expected) {
+            return Err(checksum_mismatch());
+        }
     }
     canonical_custom_metadata(&options.custom_metadata)?;
     Ok(())
 }
 
-/// Compute every pinned checksum for an exact secure staging file.
-pub fn hash_file(path: &Path, expected_length: u64) -> Result<R2ComputedChecksums, PlatformError> {
+enum ExtraHasher {
+    None,
+    Sha1(Sha1),
+    Sha256(Sha256),
+    Sha384(Sha384),
+    Sha512(Sha512),
+}
+
+impl ExtraHasher {
+    fn new(requested: Option<crate::r2_model::R2ChecksumKind>) -> Self {
+        match requested {
+            None | Some(crate::r2_model::R2ChecksumKind::Md5) => Self::None,
+            Some(crate::r2_model::R2ChecksumKind::Sha1) => Self::Sha1(Sha1::new()),
+            Some(crate::r2_model::R2ChecksumKind::Sha256) => Self::Sha256(Sha256::new()),
+            Some(crate::r2_model::R2ChecksumKind::Sha384) => Self::Sha384(Sha384::new()),
+            Some(crate::r2_model::R2ChecksumKind::Sha512) => Self::Sha512(Sha512::new()),
+        }
+    }
+
+    fn update(&mut self, chunk: &[u8]) {
+        match self {
+            Self::None => {}
+            Self::Sha1(hasher) => hasher.update(chunk),
+            Self::Sha256(hasher) => hasher.update(chunk),
+            Self::Sha384(hasher) => hasher.update(chunk),
+            Self::Sha512(hasher) => hasher.update(chunk),
+        }
+    }
+}
+
+/// Compute MD5 and at most one caller-requested SHA checksum for an exact secure staging file.
+pub fn hash_file(
+    path: &Path,
+    expected_length: u64,
+    requested: Option<crate::r2_model::R2ChecksumKind>,
+) -> Result<R2ComputedChecksums, PlatformError> {
     use std::io::Read as _;
     let mut file = open_source(path, expected_length).map_err(|failure| {
         if failure == BackendError::Unavailable {
@@ -354,10 +389,7 @@ pub fn hash_file(path: &Path, expected_length: u64) -> Result<R2ComputedChecksum
         }
     })?;
     let mut md5 = Md5::new();
-    let mut sha1 = Sha1::new();
-    let mut sha256 = Sha256::new();
-    let mut sha384 = Sha384::new();
-    let mut sha512 = Sha512::new();
+    let mut extra = ExtraHasher::new(requested);
     let mut total = 0_u64;
     let mut buffer = Box::new([0_u8; 64 * 1024]);
     loop {
@@ -372,37 +404,41 @@ pub fn hash_file(path: &Path, expected_length: u64) -> Result<R2ComputedChecksum
             return Err(integrity_error());
         }
         md5.update(&buffer[..count]);
-        sha1.update(&buffer[..count]);
-        sha256.update(&buffer[..count]);
-        sha384.update(&buffer[..count]);
-        sha512.update(&buffer[..count]);
+        extra.update(&buffer[..count]);
     }
     if total != expected_length {
         return Err(integrity_error());
     }
+    let (sha1, sha256, sha384, sha512) = match extra {
+        ExtraHasher::None => (None, None, None, None),
+        ExtraHasher::Sha1(hasher) => (Some(hasher.finalize().into()), None, None, None),
+        ExtraHasher::Sha256(hasher) => (None, Some(hasher.finalize().into()), None, None),
+        ExtraHasher::Sha384(hasher) => (None, None, Some(hasher.finalize().into()), None),
+        ExtraHasher::Sha512(hasher) => (None, None, None, Some(hasher.finalize().into())),
+    };
     Ok(R2ComputedChecksums {
         md5: md5.finalize().into(),
-        sha1: sha1.finalize().into(),
-        sha256: sha256.finalize().into(),
-        sha384: sha384.finalize().into(),
-        sha512: sha512.finalize().into(),
+        sha1,
+        sha256,
+        sha384,
+        sha512,
     })
 }
 
 /// Compute MD5 for an exact secure staging file without loading it into memory.
 pub fn md5_file(path: &Path, expected_length: u64) -> Result<[u8; 16], PlatformError> {
-    hash_file(path, expected_length).map(|checksums| checksums.md5)
+    hash_file(path, expected_length, None).map(|checksums| checksums.md5)
 }
 
-/// Compute every pinned checksum for an in-memory buffer.
+/// Compute MD5 and all optional SHA checksums for an in-memory buffer.
 #[must_use]
 pub fn hash_bytes(bytes: &[u8]) -> R2ComputedChecksums {
     R2ComputedChecksums {
         md5: Md5::digest(bytes).into(),
-        sha1: Sha1::digest(bytes).into(),
-        sha256: Sha256::digest(bytes).into(),
-        sha384: Sha384::digest(bytes).into(),
-        sha512: Sha512::digest(bytes).into(),
+        sha1: Some(Sha1::digest(bytes).into()),
+        sha256: Some(Sha256::digest(bytes).into()),
+        sha384: Some(Sha384::digest(bytes).into()),
+        sha512: Some(Sha512::digest(bytes).into()),
     }
 }
 

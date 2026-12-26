@@ -54,36 +54,7 @@ impl<'a> ResourceRepository<'a> {
                 };
             }
 
-            let live_count: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM resources
-                     WHERE kind = ?1 AND state != 'tombstoned'",
-                    [input.kind.as_str()],
-                    |row| row.get(0),
-                )
-                .map_err(|_| db_error())?;
-            if live_count >= i64::from(max_live) {
-                return Err(PlatformError::new(
-                    ErrorCode::QuotaExceeded,
-                    "instance resource count quota was exceeded",
-                ));
-            }
-
-            let name_conflict: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM resources
-                     WHERE kind = ?1 AND name = ?2
-                       AND state != 'tombstoned')",
-                    params![input.kind.as_str(), input.name],
-                    |row| row.get(0),
-                )
-                .map_err(|_| db_error())?;
-            if name_conflict {
-                return Err(PlatformError::new(
-                    ErrorCode::ResourceNameConflict,
-                    "a live resource already owns this name",
-                ));
-            }
+            check_live_quota_and_name(tx, input.kind, input.name, max_live)?;
             tx.execute(
                 "INSERT INTO control_idempotency
                  (scope, idempotency_key, fingerprint_key_id,
@@ -101,33 +72,50 @@ impl<'a> ResourceRepository<'a> {
                 ],
             )
             .map_err(|_| db_error())?;
-            tx.execute(
-                "INSERT INTO resources
-                 (id, kind, name, state, availability,
-                  availability_code, spec_generation, driver_schema_version,
-                  created_at_ms, updated_at_ms, deleted_at_ms)
-                 VALUES (?1, ?2, ?3, 'creating', 'healthy', NULL,
-                         1, ?4, ?5, ?5, NULL)",
-                params![
-                    input.resource_id,
-                    input.kind.as_str(),
-                    input.name,
-                    i64::from(input.driver_schema_version),
-                    input.now_ms,
-                ],
-            )
-            .map_err(|_| db_error())?;
-            audit(
+            insert_creating_resource_tx(
                 tx,
-                "resource.create",
-                "resource",
-                &input.resource_id.to_string(),
+                input.instance_id,
+                input.kind,
+                input.name,
+                input.resource_id,
+                input.driver_schema_version,
                 input.request_id,
-                b"{\"state\":\"creating\"}",
                 input.now_ms,
-            )?;
-            read_resource_tx(tx, input.instance_id, input.resource_id)
-                .map(ResourceCreateReservation::Reserved)
+            )
+            .map(ResourceCreateReservation::Reserved)
+        })
+    }
+
+    /// Atomically validate quota and name uniqueness and insert one creating row without idempotency state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_create_direct(
+        &self,
+        instance_id: InstanceId,
+        kind: BindingKind,
+        name: &str,
+        resource_id: ResourceId,
+        driver_schema_version: u32,
+        request_id: RequestId,
+        now_ms: i64,
+        max_live: u32,
+    ) -> Result<ResourceRecord, PlatformError> {
+        validate_name(name)?;
+        if max_live == 0 || driver_schema_version == 0 {
+            return Err(resource_invariant());
+        }
+        self.db.with_immediate(|tx| {
+            require_instance(tx, instance_id)?;
+            check_live_quota_and_name(tx, kind, name, max_live)?;
+            insert_creating_resource_tx(
+                tx,
+                instance_id,
+                kind,
+                name,
+                resource_id,
+                driver_schema_version,
+                request_id,
+                now_ms,
+            )
         })
     }
 
@@ -176,25 +164,7 @@ impl<'a> ResourceRepository<'a> {
         let response = serde_json::to_vec(&serde_json::json!({ "code": code.as_str() }))
             .map_err(|_| resource_invariant())?;
         self.db.with_immediate(|tx| {
-            let resource = read_resource_tx(tx, instance_id, resource_id)?;
-            if resource.state != ResourceState::Creating || has_referrers(tx, resource_id)? {
-                return Err(resource_invariant());
-            }
-            let deleting_changed = tx
-                .execute(
-                    "UPDATE resources SET state = 'deleting', updated_at_ms = ?1
-                     WHERE id = ?2 AND (SELECT instance_id FROM instance_identity) = ?3 AND state = 'creating'",
-                    params![now_ms, resource_id, instance_id,],
-                )
-                .map_err(|_| db_error())?;
-            let resource_changed = tx
-                .execute(
-                    "UPDATE resources SET state = 'tombstoned', updated_at_ms = ?1,
-                            deleted_at_ms = ?1
-                     WHERE id = ?2 AND (SELECT instance_id FROM instance_identity) = ?3 AND state = 'deleting'",
-                    params![now_ms, resource_id, instance_id,],
-                )
-                .map_err(|_| db_error())?;
+            tombstone_failed_create_tx(tx, instance_id, resource_id, now_ms)?;
             let operation_changed = tx
                 .execute(
                     "DELETE FROM control_idempotency
@@ -204,9 +174,34 @@ impl<'a> ResourceRepository<'a> {
                     params![key, fingerprint.as_slice(), resource_id],
                 )
                 .map_err(|_| db_error())?;
-            if deleting_changed != 1 || resource_changed != 1 || operation_changed != 1 {
+            if operation_changed != 1 {
                 return Err(resource_invariant());
             }
+            audit(
+                tx,
+                "resource.create_failed",
+                "resource",
+                &resource_id.to_string(),
+                request_id,
+                &response,
+                now_ms,
+            )
+        })
+    }
+
+    /// Tombstone a direct create with no physical effect and no idempotency reservation.
+    pub fn fail_create_direct(
+        self,
+        instance_id: InstanceId,
+        resource_id: ResourceId,
+        code: ErrorCode,
+        request_id: RequestId,
+        now_ms: i64,
+    ) -> Result<(), PlatformError> {
+        let response = serde_json::to_vec(&serde_json::json!({ "code": code.as_str() }))
+            .map_err(|_| resource_invariant())?;
+        self.db.with_immediate(|tx| {
+            tombstone_failed_create_tx(tx, instance_id, resource_id, now_ms)?;
             audit(
                 tx,
                 "resource.create_failed",
@@ -317,6 +312,33 @@ impl<'a> ResourceRepository<'a> {
     ) -> Result<ResourceRecord, PlatformError> {
         self.db
             .with_read(|conn| read_resource_conn(conn, instance_id, resource_id))
+    }
+
+    /// Resolve one resource by its indexed 32-hex Cloudflare v4 public ID.
+    pub fn get_by_public_id(
+        &self,
+        instance_id: InstanceId,
+        kind: BindingKind,
+        public_id: &str,
+    ) -> Result<ResourceRecord, PlatformError> {
+        if !is_valid_public_resource_id(public_id) {
+            return Err(resource_not_found());
+        }
+        self.db.with_read(|conn| {
+            conn.query_row(
+                "SELECT id, (SELECT instance_id FROM instance_identity), kind, name, state, availability,
+                        availability_code, spec_generation, driver_schema_version,
+                        created_at_ms, updated_at_ms, deleted_at_ms
+                 FROM resources
+                 WHERE kind = ?1 AND public_id = ?2 AND public_id IS NOT NULL
+                   AND (SELECT instance_id FROM instance_identity) = ?3",
+                params![kind.as_str(), public_id, instance_id],
+                map_resource,
+            )
+            .optional()
+            .map_err(|_| db_error())?
+            .ok_or_else(resource_not_found)
+        })
     }
 
     /// List instance resources, optionally restricted to one kind.
@@ -583,4 +605,115 @@ impl<'a> ResourceRepository<'a> {
             Ok(())
         })
     }
+}
+
+fn check_live_quota_and_name(
+    tx: &Transaction<'_>,
+    kind: BindingKind,
+    name: &str,
+    max_live: u32,
+) -> Result<(), PlatformError> {
+    let live_count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM resources
+             WHERE kind = ?1 AND state != 'tombstoned'",
+            [kind.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|_| db_error())?;
+    if live_count >= i64::from(max_live) {
+        return Err(PlatformError::new(
+            ErrorCode::QuotaExceeded,
+            "instance resource count quota was exceeded",
+        ));
+    }
+
+    let name_conflict: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM resources
+             WHERE kind = ?1 AND name = ?2
+               AND state != 'tombstoned')",
+            params![kind.as_str(), name],
+            |row| row.get(0),
+        )
+        .map_err(|_| db_error())?;
+    if name_conflict {
+        return Err(PlatformError::new(
+            ErrorCode::ResourceNameConflict,
+            "a live resource already owns this name",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_creating_resource_tx(
+    tx: &Transaction<'_>,
+    instance_id: InstanceId,
+    kind: BindingKind,
+    name: &str,
+    resource_id: ResourceId,
+    driver_schema_version: u32,
+    request_id: RequestId,
+    now_ms: i64,
+) -> Result<ResourceRecord, PlatformError> {
+    let public_id = public_resource_id(instance_id, kind, resource_id);
+    tx.execute(
+        "INSERT INTO resources
+         (id, kind, name, state, availability,
+          availability_code, spec_generation, driver_schema_version,
+          created_at_ms, updated_at_ms, deleted_at_ms, public_id)
+         VALUES (?1, ?2, ?3, 'creating', 'healthy', NULL,
+                 1, ?4, ?5, ?5, NULL, ?6)",
+        params![
+            resource_id,
+            kind.as_str(),
+            name,
+            i64::from(driver_schema_version),
+            now_ms,
+            public_id,
+        ],
+    )
+    .map_err(|_| db_error())?;
+    audit(
+        tx,
+        "resource.create",
+        "resource",
+        &resource_id.to_string(),
+        request_id,
+        b"{\"state\":\"creating\"}",
+        now_ms,
+    )?;
+    read_resource_tx(tx, instance_id, resource_id)
+}
+
+fn tombstone_failed_create_tx(
+    tx: &Transaction<'_>,
+    instance_id: InstanceId,
+    resource_id: ResourceId,
+    now_ms: i64,
+) -> Result<(), PlatformError> {
+    let resource = read_resource_tx(tx, instance_id, resource_id)?;
+    if resource.state != ResourceState::Creating || has_referrers(tx, resource_id)? {
+        return Err(resource_invariant());
+    }
+    let deleting_changed = tx
+        .execute(
+            "UPDATE resources SET state = 'deleting', updated_at_ms = ?1
+             WHERE id = ?2 AND (SELECT instance_id FROM instance_identity) = ?3 AND state = 'creating'",
+            params![now_ms, resource_id, instance_id],
+        )
+        .map_err(|_| db_error())?;
+    let resource_changed = tx
+        .execute(
+            "UPDATE resources SET state = 'tombstoned', updated_at_ms = ?1,
+                    deleted_at_ms = ?1
+             WHERE id = ?2 AND (SELECT instance_id FROM instance_identity) = ?3 AND state = 'deleting'",
+            params![now_ms, resource_id, instance_id],
+        )
+        .map_err(|_| db_error())?;
+    if deleting_changed != 1 || resource_changed != 1 {
+        return Err(resource_invariant());
+    }
+    Ok(())
 }

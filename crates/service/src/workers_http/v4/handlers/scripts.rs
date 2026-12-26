@@ -77,12 +77,8 @@ pub(super) async fn upload(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(account_authority) = state.v4_instance_context().cloned() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let Some(api) = state.worker_api().cloned() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let account_authority = state.v4_instance_context().clone();
+    let api = state.worker_api().clone();
     let request = match super::super::sdk_multipart::normalize_request(request).await {
         Ok(value) => value,
         Err(error) => return platform_error(context.request_id(), &error),

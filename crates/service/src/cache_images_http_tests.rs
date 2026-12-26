@@ -133,7 +133,7 @@ request_timeout_ms = 1000
         )
         .with_platform_storage(storage)
         .with_cache_images_api(api);
-    let public_account = state.v4_instance_context().unwrap().public_id().to_owned();
+    let public_account = state.v4_instance_context().public_id().to_owned();
     let worker_endpoints =
         format!("/client/v4/accounts/{public_account}/open-compute/workers/cache-worker/endpoints");
     let unavailable = crate::http::admin_router(
@@ -181,6 +181,19 @@ request_timeout_ms = 1000
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
     for operation in ["pause", "resume", "repair"] {
+        let forbidden = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/client/v4/open-compute/scheduler/{operation}"))
+                    .header(header::AUTHORIZATION, "Bearer read-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
         let response = app
             .clone()
             .oneshot(
@@ -193,7 +206,7 @@ request_timeout_ms = 1000
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.status(), StatusCode::OK);
     }
     let invalid_cache_query = app
         .clone()

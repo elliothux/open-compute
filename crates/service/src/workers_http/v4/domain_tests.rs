@@ -208,7 +208,7 @@ fn ready_bucket_with_id(api: &WorkerApiState, account: InstanceId, name: &str, i
 async fn r2_binding_uses_recreated_bucket_instead_of_tombstone() {
     let (_temp, _mock, state, account, _storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let api = state.worker_api().unwrap();
+    let api = state.worker_api();
     let resources = ResourceRepository::new(api.storage.db());
     let old: ResourceId = "018f0000-0000-7000-8000-000000000001".parse().unwrap();
     let current: ResourceId = "018f0000-0000-7000-8000-000000000002".parse().unwrap();
@@ -270,7 +270,7 @@ async fn r2_binding_uses_recreated_bucket_instead_of_tombstone() {
 async fn named_vectorize_binding_uses_recreated_index() {
     let (_temp, _mock, state, account, _storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let api = state.worker_api().unwrap();
+    let api = state.worker_api();
     let resources = ResourceRepository::new(api.storage.db());
     let old = ready_resource(api, account, BindingKind::VectorizeIndex, "reused-index");
     resources.begin_delete(account, old, 3).unwrap();
@@ -306,7 +306,7 @@ async fn named_vectorize_binding_uses_recreated_index() {
 async fn ai_search_binding_resolves_public_instance_key_inside_the_requested_namespace() {
     let (_temp, _mock, state, account, _storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let api = state.worker_api().unwrap();
+    let api = state.worker_api();
     let (_, default_instance) = ready_ai_search_instance(api, account, "default", "catalog");
     let (_, team_instance) = ready_ai_search_instance(api, account, "team", "catalog");
     let metadata: WorkerUploadMetadata = serde_json::from_value(serde_json::json!({
@@ -341,7 +341,7 @@ async fn ai_search_binding_resolves_public_instance_key_inside_the_requested_nam
 async fn deprecated_queue_binding_delay_does_not_change_queue_authority() {
     let (_temp, _mock, state, account, _storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let api = state.worker_api().unwrap();
+    let api = state.worker_api();
     let queue_id = QueueId::generate();
     let queues = QueueRepository::new(api.storage.db());
     let config = QueueConfig {
@@ -390,7 +390,7 @@ async fn deprecated_queue_binding_delay_does_not_change_queue_authority() {
 async fn service_binding_props_are_projected_into_the_immutable_version_input() {
     let (_temp, _mock, state, account, _storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let api = state.worker_api().unwrap();
+    let api = state.worker_api();
     let target = WorkerRepository::new(api.storage.db())
         .create_worker(account, "catalog", RequestId::generate(), 1, 1_000_000)
         .unwrap()
@@ -440,7 +440,7 @@ async fn service_binding_props_are_projected_into_the_immutable_version_input() 
 async fn failed_upload_content_releases_its_unconsumed_workflow_reservation() {
     let (_temp, _mock, state, account, _storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let api = state.worker_api().unwrap();
+    let api = state.worker_api();
     let metadata: WorkerUploadMetadata = serde_json::from_value(serde_json::json!({
         "main_module": "index.js",
         "compatibility_date": "2026-09-08",
@@ -497,7 +497,7 @@ async fn failed_upload_content_releases_its_unconsumed_workflow_reservation() {
 async fn explicit_binding_projection_accepts_every_day1_binding_kind() {
     let (_temp, _mock, state, account, _storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let api = state.worker_api().unwrap();
+    let api = state.worker_api();
     let authority = V4InstanceContext::new(account, 1);
     let worker = WorkerId::generate();
     let kv = ready_resource(api, account, BindingKind::KvNamespace, "kv-resource");
@@ -591,7 +591,7 @@ async fn explicit_binding_projection_accepts_every_day1_binding_kind() {
 async fn ai_search_instance_binding_rejects_ambiguous_keys_across_namespaces() {
     let (_temp, _mock, state, account, _storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let api = state.worker_api().unwrap();
+    let api = state.worker_api();
     let first = ready_ai_search_namespace(api, account, "first");
     let second = ready_ai_search_namespace(api, account, "second");
     ready_ai_search_instance_in_namespace(api, account, first, "shared");
@@ -627,7 +627,7 @@ async fn ai_search_instance_binding_rejects_ambiguous_keys_across_namespaces() {
 async fn explicit_binding_projection_rejects_cross_script_and_missing_resources() {
     let (_temp, _mock, state, account, _storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let api = state.worker_api().unwrap();
+    let api = state.worker_api();
     let authority = V4InstanceContext::new(account, 1);
     for binding in [
         serde_json::json!({"name":"DO","type":"durable_object_namespace","class_name":"State","script_name":"other"}),
@@ -667,7 +667,7 @@ async fn explicit_binding_projection_rejects_cross_script_and_missing_resources(
 async fn strict_inheritance_restores_each_persisted_binding_family() {
     let (_temp, _mock, state, account, storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let api = state.worker_api().unwrap();
+    let api = state.worker_api();
     let repository = WorkerRepository::new(storage.db());
     let source = repository
         .create_worker(account, "inherit-source", RequestId::generate(), 1, 100)
@@ -980,7 +980,7 @@ async fn strict_inheritance_restores_each_persisted_binding_family() {
 async fn explicit_workflow_owner_references_resolve_and_foreign_scripts_fail_closed() {
     let (_temp, _mock, state, account, _storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let api = state.worker_api().unwrap();
+    let api = state.worker_api();
     let authority = V4InstanceContext::new(account, 1);
     for (kind, script, accepted) in [
         ("workflow", "binding-owner", true),

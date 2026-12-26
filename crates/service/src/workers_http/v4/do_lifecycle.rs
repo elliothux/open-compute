@@ -43,14 +43,19 @@ pub(super) fn prepare(
     instance_id: InstanceId,
     worker_id: WorkerId,
     metadata: &WorkerUploadMetadata,
-    bundle: Option<&[u8]>,
+    bundle: Option<&open_compute_workers::CanonicalBundle>,
     now_ms: i64,
 ) -> Result<Option<PreparedDoMigration>, PlatformError> {
     validate_containers(metadata)?;
     let repository = DurableObjectRepository::new(&api.storage);
     let current = repository.current_worker_migration(worker_id)?;
     let current_tag = current.as_ref().map(|migration| migration.tag.clone());
-    let Some(mut plan) = migration_plan(metadata, current_tag, bundle)? else {
+    let Some(mut plan) = migration_plan(
+        metadata,
+        current_tag,
+        bundle.map(open_compute_workers::CanonicalBundle::sha256),
+    )?
+    else {
         return Ok(None);
     };
     normalize_declarative_replay_base(&mut plan, current.as_ref());
@@ -160,7 +165,7 @@ pub(super) fn validate_containers(metadata: &WorkerUploadMetadata) -> Result<(),
 fn migration_plan(
     metadata: &WorkerUploadMetadata,
     current_tag: Option<String>,
-    bundle: Option<&[u8]>,
+    bundle_sha256: Option<[u8; 32]>,
 ) -> Result<Option<DurableObjectMigrationPlan>, PlatformError> {
     let durable_exports = metadata.exports.as_ref().map_or_default(|exports| {
         exports
@@ -210,8 +215,9 @@ fn migration_plan(
     if durable_exports.is_empty() {
         return Ok(None);
     }
-    let bundle = bundle.ok_or_else(|| invalid("Durable Object exports require Worker code"))?;
-    declarative_export_plan(&durable_exports, current_tag, Sha256::digest(bundle).into()).map(Some)
+    let bundle_sha256 =
+        bundle_sha256.ok_or_else(|| invalid("Durable Object exports require Worker code"))?;
+    declarative_export_plan(&durable_exports, current_tag, bundle_sha256).map(Some)
 }
 
 fn declarative_export_plan(
@@ -298,6 +304,20 @@ fn declarative_export_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_compute_workers::{BundleLimits, CanonicalBundle, ModuleInput, ModuleType};
+
+    fn test_bundle(code: &[u8]) -> CanonicalBundle {
+        CanonicalBundle::build(
+            "index.js",
+            vec![ModuleInput {
+                name: "index.js".to_owned(),
+                module_type: ModuleType::EsModule,
+                bytes: code.to_vec(),
+            }],
+            BundleLimits::default(),
+        )
+        .unwrap()
+    }
 
     #[tokio::test]
     async fn repeated_cf_exports_do_not_claim_the_original_versions_migration() {
@@ -309,7 +329,7 @@ mod tests {
 
         let (_temp, _mock, state, account, _storage) =
             crate::tests::initialized_worker_http_fixture().await;
-        let api = state.worker_api().unwrap();
+        let api = state.worker_api();
         let workers = WorkerRepository::new(api.storage.db());
         let (worker, _) = workers
             .create_worker(account, "repeated-export", RequestId::generate(), 1, 100)
@@ -319,7 +339,8 @@ mod tests {
             "compatibility_date": "2026-09-08",
             "exports": {"Counter": {"type": "durable-object", "storage": "sqlite"}}
         }));
-        let migration = prepare(api, account, worker.id, &declaration, Some(b"code"), 2)
+        let code_bundle = test_bundle(b"code");
+        let migration = prepare(api, account, worker.id, &declaration, Some(&code_bundle), 2)
             .unwrap()
             .unwrap();
         let version = VersionId::generate();
@@ -357,7 +378,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            prepare(api, account, worker.id, &declaration, Some(b"code"), 5)
+            prepare(api, account, worker.id, &declaration, Some(&code_bundle), 5)
                 .unwrap()
                 .is_none()
         );
@@ -384,18 +405,19 @@ mod tests {
             "migrations": {"new_tag": original.tag, "steps": [{"new_sqlite_classes": ["Counter"]}]}
         }));
         assert_eq!(
-            prepare(api, account, worker.id, &conflicting, Some(b"code"), 6)
+            prepare(api, account, worker.id, &conflicting, Some(&code_bundle), 6)
                 .err()
                 .unwrap()
                 .code(),
             open_compute_core::ErrorCode::IdempotencyConflict
         );
+        let changed_bundle = test_bundle(b"changed code");
         let changed = prepare(
             api,
             account,
             worker.id,
             &declaration,
-            Some(b"changed code"),
+            Some(&changed_bundle),
             7,
         )
         .unwrap()
@@ -418,6 +440,8 @@ mod tests {
 
     #[test]
     fn fixed_wrangler_migrations_and_exports_map_to_one_sqlite_plan() {
+        let first_digest: [u8; 32] = Sha256::digest(b"first code").into();
+        let changed_digest: [u8; 32] = Sha256::digest(b"changed code").into();
         let migrations = metadata(serde_json::json!({
             "main_module": "index.js",
             "compatibility_date": "2026-09-08",
@@ -431,7 +455,7 @@ mod tests {
                 }]
             }
         }));
-        let plan = migration_plan(&migrations, Some("v1".to_owned()), Some(b"first code"))
+        let plan = migration_plan(&migrations, Some("v1".to_owned()), Some(first_digest))
             .unwrap()
             .unwrap();
         assert_eq!(plan.new_tag, "v2");
@@ -448,7 +472,7 @@ mod tests {
                 "Gone": {"type": "durable-object", "state": "deleted"}
             }
         }));
-        let plan = migration_plan(&exports, Some("prior".to_owned()), Some(b"first code"))
+        let plan = migration_plan(&exports, Some("prior".to_owned()), Some(first_digest))
             .unwrap()
             .unwrap();
         assert_eq!(plan.old_tag.as_deref(), Some("prior"));
@@ -457,7 +481,7 @@ mod tests {
         assert_eq!(plan.deleted_classes, ["Gone"]);
         assert!(declares_live_class(&exports, "NewName"));
 
-        let mut replay = migration_plan(&exports, Some(plan.new_tag.clone()), Some(b"first code"))
+        let mut replay = migration_plan(&exports, Some(plan.new_tag.clone()), Some(first_digest))
             .unwrap()
             .unwrap();
         assert_eq!(replay.old_tag.as_ref(), Some(&plan.new_tag));
@@ -472,7 +496,7 @@ mod tests {
         );
         assert_eq!(replay.fingerprint().unwrap(), plan.fingerprint().unwrap());
         assert_ne!(
-            migration_plan(&exports, Some(plan.new_tag.clone()), Some(b"changed code"))
+            migration_plan(&exports, Some(plan.new_tag.clone()), Some(changed_digest))
                 .unwrap()
                 .unwrap()
                 .new_tag,
@@ -482,6 +506,7 @@ mod tests {
 
     #[test]
     fn non_sqlite_and_transfer_lifecycle_fail_closed() {
+        let digest: [u8; 32] = Sha256::digest(b"code").into();
         for value in [
             serde_json::json!({
                 "main_module": "index.js",
@@ -494,7 +519,7 @@ mod tests {
                 "exports": {"Moved": {"type": "durable-object", "state": "transferred", "transferred_to": "other"}}
             }),
         ] {
-            assert!(migration_plan(&metadata(value), None, Some(b"code")).is_err());
+            assert!(migration_plan(&metadata(value), None, Some(digest)).is_err());
         }
     }
 }

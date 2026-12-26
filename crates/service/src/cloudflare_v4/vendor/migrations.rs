@@ -34,16 +34,11 @@ async fn list(
         Ok(value) => value,
         Err(response) => return response.into_response(),
     };
-    let (account, database) = match resolve_resource(
-        &state,
-        &account,
-        &database,
-        V4ResourceKind::D1Database,
-        BindingKind::D1Database,
-    ) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
+    let (account, database) =
+        match resolve_resource(&state, &account, &database, BindingKind::D1Database) {
+            Ok(value) => value,
+            Err(error) => return error_response(error, context.request_id()),
+        };
     execute(&state, account, database, context, None).await
 }
 
@@ -62,16 +57,11 @@ async fn apply(
     if request.uri().query().is_some() {
         return error_response(V4Error::InvalidRequest, context.request_id());
     }
-    let (account, database) = match resolve_resource(
-        &state,
-        &account,
-        &database,
-        V4ResourceKind::D1Database,
-        BindingKind::D1Database,
-    ) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
+    let (account, database) =
+        match resolve_resource(&state, &account, &database, BindingKind::D1Database) {
+            Ok(value) => value,
+            Err(error) => return error_response(error, context.request_id()),
+        };
     let body = match crate::cloudflare_v4::storage::json::<Vec<MigrationInput>>(
         request,
         context.request_id(),
@@ -117,9 +107,7 @@ async fn execute(
     context: V4RequestContext,
     migrations: Option<Vec<D1Migration>>,
 ) -> Response {
-    let Some(api) = state.d1_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.d1_api();
     let result = match migrations {
         Some(values) => {
             api.backend()

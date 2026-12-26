@@ -32,6 +32,7 @@ fn cancelled_checksum_task_keeps_file_quota_and_cpu_slot_until_finished() {
                 options: PutWireOptions::default(),
             },
             8,
+            None,
             StagingFile::new(path.clone()),
             reservation,
         ));
@@ -71,6 +72,7 @@ async fn checksum_failure_releases_staging_and_permit() {
                 options: PutWireOptions::default(),
             },
             1,
+            None,
             StagingFile::new(path.clone()),
             reservation,
         )

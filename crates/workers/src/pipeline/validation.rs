@@ -119,8 +119,8 @@ pub(super) fn request_fingerprint(
         frame(&mut canonical, &[])?;
     }
     if let Some(assets) = content.assets() {
-        frame(&mut canonical, &assets.manifest.canonical_bytes()?)?;
-        frame(&mut canonical, &assets.routing.canonical_bytes()?)?;
+        frame(&mut canonical, assets.manifest.canonical_bytes())?;
+        frame(&mut canonical, assets.routing.canonical_bytes())?;
     } else {
         frame(&mut canonical, &[])?;
         frame(&mut canonical, &[])?;

@@ -1,8 +1,8 @@
 use super::*;
 
 impl WorkflowBindingDescriptor {
-    /// Validate and hash the canonical binding identity used by `RuntimeSource` and the private backend.
-    pub fn sha256(&self) -> Result<[u8; 32], PlatformError> {
+    /// Validate canonical binding fields without serializing or hashing.
+    pub fn validate(&self) -> Result<(), PlatformError> {
         let name = self.name.as_bytes();
         if self.kind != open_compute_core::BindingKind::Workflow
             || self.schema_version != 1
@@ -33,6 +33,12 @@ impl WorkflowBindingDescriptor {
         {
             return Err(error(ErrorCode::WorkflowBindingStale));
         }
+        Ok(())
+    }
+
+    /// Validate and hash the canonical binding identity used by `RuntimeSource` and the private backend.
+    pub fn sha256(&self) -> Result<[u8; 32], PlatformError> {
+        self.validate()?;
         Ok(Sha256::digest(serde_json::to_vec(self).map_err(|_| invariant())?).into())
     }
 }

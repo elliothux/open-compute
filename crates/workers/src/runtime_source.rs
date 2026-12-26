@@ -245,7 +245,7 @@ impl RuntimeSource {
         let (container_declarations, container_classes) =
             containers::resolve(&self.storage, instance_id, worker_id, version_id)?;
 
-        let descriptor = WorkerCodeDescriptor::new(
+        let descriptor = WorkerCodeDescriptor::new_with_validated_assets(
             instance_id,
             worker_id,
             version_id,
@@ -294,7 +294,7 @@ impl RuntimeSource {
             resolution::decrypt_secrets(self, &snapshot, scope, identity, &environment.vars)?;
         let asset_binding = assets
             .as_ref()
-            .and_then(|(_, routing)| routing.binding.clone())
+            .and_then(|(_, routing)| routing.routing().binding.clone())
             .map(|name| RuntimeAssetBinding { name });
         Ok(RuntimeSnapshot {
             loader_key: key.to_owned(),
@@ -331,7 +331,10 @@ impl RuntimeSource {
             browser_bindings: builtins.browser_bindings,
             version_metadata_binding: builtins.version_metadata_binding,
             asset_binding,
-            assets: assets.map(|(manifest, routing)| RuntimeAssets { manifest, routing }),
+            assets: assets.map(|(manifest, routing)| RuntimeAssets {
+                manifest: manifest.into_manifest(),
+                routing: routing.into_routing(),
+            }),
         })
     }
 

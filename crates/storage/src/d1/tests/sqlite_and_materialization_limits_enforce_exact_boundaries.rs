@@ -69,16 +69,31 @@ fn sqlite_and_materialization_limits_enforce_exact_boundaries() {
     let function_args = |count: usize| format!("SELECT printf({})", vec!["'x'"; count].join(","));
     fixture
         .engine
-        .query(&statement(&function_args(32), vec![]), limits())
+        .query(&statement(&function_args(33), vec![]), limits())
+        .unwrap();
+    fixture
+        .engine
+        .query(&statement(&function_args(127), vec![]), limits())
         .unwrap();
     assert_eq!(
         fixture
             .engine
-            .query(&statement(&function_args(33), vec![]), limits())
+            .query(&statement(&function_args(128), vec![]), limits())
             .unwrap_err()
             .code(),
         ErrorCode::D1LimitError
     );
+    // Keep SQLITE_LIMIT_COMPOUND_SELECT at 100 in R8.1 so existing 6+ term UNION ALL views remain readable.
+    fixture
+        .engine
+        .query(
+            &statement(
+                "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6",
+                vec![],
+            ),
+            limits(),
+        )
+        .unwrap();
 
     let one_row = D1QueryLimits {
         max_result_rows: 1,

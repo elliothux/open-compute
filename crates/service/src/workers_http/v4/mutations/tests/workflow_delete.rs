@@ -41,7 +41,7 @@ async fn drained_workflow_allows_worker_delete_and_leaves_a_deletable_inactive_d
             .await
             .unwrap();
     });
-    let mut api = state.worker_api().unwrap().as_ref().clone();
+    let mut api = state.worker_api().as_ref().clone();
     let pins = api.pins.clone();
     let transport = WorkerdTransport::for_test_endpoint(&socket).with_version_pins(pins.clone());
     api.transport = transport.clone();
@@ -64,7 +64,7 @@ async fn drained_workflow_allows_worker_delete_and_leaves_a_deletable_inactive_d
     let prefix = format!("/client/v4/accounts/{}", authority.public_id());
     let state = state
         .with_worker_api(api)
-        .with_workflow_api(Some(workflow_api))
+        .with_workflow_api(workflow_api)
         .with_platform_storage(storage.clone())
         .with_v4_tokens(
             SecretString::new("deployer-token"),

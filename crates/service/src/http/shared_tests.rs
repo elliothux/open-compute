@@ -55,9 +55,14 @@ fn state(deployer: &str) -> HttpState {
 #[test]
 fn incomplete_composition_fails_before_listener_registration() {
     assert_eq!(
-        state("deployer").validate_composed().unwrap_err().code(),
+        state("deployer")
+            .with_dashboard_enabled(true)
+            .validate_composed()
+            .unwrap_err()
+            .code(),
         ErrorCode::ConfigInvalid
     );
+    assert!(state("deployer").validate_composed().is_ok());
 }
 
 #[test]

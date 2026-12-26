@@ -50,19 +50,12 @@ async fn kv_backups(
         Ok((value, _)) => value,
         Err(response) => return response.into_response(),
     };
-    let (account, namespace) = match resolve_resource(
-        &state,
-        &account,
-        &namespace,
-        V4ResourceKind::KvNamespace,
-        BindingKind::KvNamespace,
-    ) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
-    let Some(storage) = state.platform_storage() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let (account, namespace) =
+        match resolve_resource(&state, &account, &namespace, BindingKind::KvNamespace) {
+            Ok(value) => value,
+            Err(error) => return error_response(error, context.request_id()),
+        };
+    let storage = state.platform_storage();
     let storage = storage.clone();
     match tokio::task::spawn_blocking(move || {
         KvNamespaceRepository::new(storage.db()).list_backups(account)
@@ -91,19 +84,12 @@ async fn create_kv_backup(
         Ok(value) => value,
         Err(response) => return response.into_response(),
     };
-    let (account, namespace) = match resolve_resource(
-        &state,
-        &account,
-        &namespace,
-        V4ResourceKind::KvNamespace,
-        BindingKind::KvNamespace,
-    ) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
-    let Some(api) = state.kv_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let (account, namespace) =
+        match resolve_resource(&state, &account, &namespace, BindingKind::KvNamespace) {
+            Ok(value) => value,
+            Err(error) => return error_response(error, context.request_id()),
+        };
+    let api = state.kv_api();
     let now_ms = checked_now_ms();
     let metric = KvLifecycleGuard::new(state.metrics().clone(), KvLifecycle::Backup);
     match crate::kv_api::backup::create_backup(
@@ -139,9 +125,7 @@ async fn restore_kv_backup(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(api) = state.kv_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.kv_api();
     let now_ms = checked_now_ms();
     let metric = KvLifecycleGuard::new(state.metrics().clone(), KvLifecycle::Restore);
     match crate::kv_api::backup::restore_backup(
@@ -182,19 +166,12 @@ async fn d1_backups(
         Ok((value, _)) => value,
         Err(response) => return response.into_response(),
     };
-    let (account, database) = match resolve_resource(
-        &state,
-        &account,
-        &database,
-        V4ResourceKind::D1Database,
-        BindingKind::D1Database,
-    ) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
-    let Some(storage) = state.platform_storage() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let (account, database) =
+        match resolve_resource(&state, &account, &database, BindingKind::D1Database) {
+            Ok(value) => value,
+            Err(error) => return error_response(error, context.request_id()),
+        };
+    let storage = state.platform_storage();
     let storage = storage.clone();
     match tokio::task::spawn_blocking(move || {
         D1DatabaseRepository::new(storage.db()).list_backups(account, database)
@@ -218,19 +195,12 @@ async fn create_d1_backup(
         Ok(value) => value,
         Err(response) => return response.into_response(),
     };
-    let (account, database) = match resolve_resource(
-        &state,
-        &account,
-        &database,
-        V4ResourceKind::D1Database,
-        BindingKind::D1Database,
-    ) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
-    let Some(api) = state.d1_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let (account, database) =
+        match resolve_resource(&state, &account, &database, BindingKind::D1Database) {
+            Ok(value) => value,
+            Err(error) => return error_response(error, context.request_id()),
+        };
+    let api = state.d1_api();
     let now_ms = checked_now_ms();
     let metric = D1LifecycleGuard::new(state.metrics().clone(), D1Lifecycle::Backup);
     match crate::d1_backup::create_backup(
@@ -266,9 +236,7 @@ async fn restore_d1_backup(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(api) = state.d1_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.d1_api();
     let now_ms = checked_now_ms();
     let metric = D1LifecycleGuard::new(state.metrics().clone(), D1Lifecycle::Restore);
     match crate::d1_backup::restore_backup(
@@ -306,8 +274,8 @@ fn restored_resource(
     kind: V4ResourceKind,
     public_kind: &'static str,
 ) -> Result<RestoredResource, V4Error> {
-    let storage = state.platform_storage().ok_or(V4Error::Unavailable)?;
-    let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
+    let storage = state.platform_storage();
+    let authority = state.v4_instance_context();
     let record = ResourceRepository::new(storage.db())
         .get(account, resource_id)
         .map_err(|error| V4Error::from(&error))?;

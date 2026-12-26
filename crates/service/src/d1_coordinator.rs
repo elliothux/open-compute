@@ -462,6 +462,8 @@ fn complete_ingest(
         transfer.num_queries.ok_or_else(invariant)?,
         checked_wall_now_ms(),
     )?;
+    // Reopen cleanly before the caller's operation so recovered import rowids cannot leak.
+    engine.close_cached_connection();
     prune_snapshot_history(storage, paths, catalog, [None, None])
 }
 

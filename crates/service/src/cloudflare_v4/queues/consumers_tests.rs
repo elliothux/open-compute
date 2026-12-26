@@ -145,8 +145,8 @@ async fn consumer_routes_cover_create_read_update_delete_and_validation() {
     let public_queue = authority.public_queue_id(queue);
     let app = crate::http::admin_router(
         state
-            .with_queue_api(Some(api.clone()))
-            .with_scheduler(Some(scheduler))
+            .with_queue_api(api.clone())
+            .with_scheduler(scheduler)
             .with_platform_storage(storage.clone())
             .with_v4_tokens(
                 SecretString::new("deployer-token"),

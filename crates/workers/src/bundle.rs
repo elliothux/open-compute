@@ -1,9 +1,9 @@
 //! Canonical, length-framed `WorkerBundleV1` encoding.
 
+use bytes::Bytes;
 use open_compute_core::{ErrorCode, PlatformError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -109,7 +109,7 @@ pub struct WorkerBundleManifest {
 /// Verified canonical artifact and manifest.
 #[derive(Clone, Eq, PartialEq)]
 pub struct CanonicalBundle {
-    bytes: Vec<u8>,
+    bytes: Bytes,
     manifest: WorkerBundleManifest,
     sha256: [u8; 32],
     blob_offset: usize,
@@ -295,18 +295,7 @@ impl CanonicalBundle {
             if total > limits.max_total_module_bytes {
                 return Err(too_large());
             }
-            if matches!(
-                module.module_type,
-                ModuleType::Python | ModuleType::Text | ModuleType::Json | ModuleType::SourceMap
-            ) && std::str::from_utf8(&module.bytes).is_err()
-            {
-                return Err(invalid("Python, text and JSON modules must be valid UTF-8"));
-            }
-            if matches!(module.module_type, ModuleType::Json | ModuleType::SourceMap)
-                && serde_json::from_slice::<serde_json::Value>(&module.bytes).is_err()
-            {
-                return Err(invalid("JSON module is invalid"));
-            }
+            validate_module_content(module.module_type, &module.bytes)?;
             normalized.push(ModuleInput {
                 name,
                 module_type: module.module_type,
@@ -314,10 +303,9 @@ impl CanonicalBundle {
             });
         }
         normalized.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-        let mut names = BTreeSet::new();
         if normalized
-            .iter()
-            .any(|module| !names.insert(module.name.clone()))
+            .windows(2)
+            .any(|pair| pair[0].name.as_bytes() >= pair[1].name.as_bytes())
         {
             return Err(invalid("bundle contains duplicate module names"));
         }
@@ -347,13 +335,13 @@ impl CanonicalBundle {
         };
         let manifest_bytes = serde_json::to_vec(&manifest)
             .map_err(|_| invalid("bundle manifest could not be encoded"))?;
-        if manifest_bytes.len() > limits.max_manifest_bytes {
-            return Err(too_large());
+        if manifest_bytes.is_empty() || manifest_bytes.len() > limits.max_manifest_bytes {
+            return Err(too_large_or_invalid(manifest_bytes.is_empty()));
         }
-        let total_size = HEADER_BYTES
+        let blob_offset = HEADER_BYTES
             .checked_add(manifest_bytes.len())
-            .and_then(|n| n.checked_add(total))
             .ok_or_else(too_large)?;
+        let total_size = blob_offset.checked_add(total).ok_or_else(too_large)?;
         if total_size > limits.max_artifact_bytes {
             return Err(too_large());
         }
@@ -365,7 +353,13 @@ impl CanonicalBundle {
         for module in &normalized {
             bytes.extend_from_slice(&module.bytes);
         }
-        Self::parse(bytes, limits)
+        let sha256 = Sha256::digest(&bytes).into();
+        Ok(Self {
+            bytes: Bytes::from(bytes),
+            manifest,
+            sha256,
+            blob_offset,
+        })
     }
 
     /// Parse and verify canonical framing, offsets, sizes, and all digests.
@@ -438,18 +432,7 @@ impl CanonicalBundle {
                     "module digest does not match the canonical manifest",
                 ));
             }
-            if matches!(
-                module.module_type,
-                ModuleType::Python | ModuleType::Text | ModuleType::Json | ModuleType::SourceMap
-            ) && std::str::from_utf8(raw).is_err()
-            {
-                return Err(invalid("Python, text and JSON modules must be valid UTF-8"));
-            }
-            if matches!(module.module_type, ModuleType::Json | ModuleType::SourceMap)
-                && serde_json::from_slice::<serde_json::Value>(raw).is_err()
-            {
-                return Err(invalid("JSON module is invalid"));
-            }
+            validate_module_content(module.module_type, raw)?;
             if module.name == manifest.main_module {
                 validate_main_module(&module.name, module.module_type)?;
                 saw_main = true;
@@ -473,11 +456,25 @@ impl CanonicalBundle {
         }
         let sha256 = Sha256::digest(&bytes).into();
         Ok(Self {
-            bytes,
+            bytes: Bytes::from(bytes),
             manifest,
             sha256,
             blob_offset,
         })
+    }
+
+    /// Re-check structural limits against a controller's configured bounds without re-hashing.
+    pub fn validate_limits(&self, limits: BundleLimits) -> Result<(), PlatformError> {
+        let manifest_len = self.blob_offset.saturating_sub(HEADER_BYTES);
+        let module_bytes = self.bytes.len().saturating_sub(self.blob_offset);
+        if self.bytes.len() > limits.max_artifact_bytes
+            || manifest_len > limits.max_manifest_bytes
+            || self.manifest.modules.len() > limits.max_modules
+            || module_bytes > limits.max_total_module_bytes
+        {
+            return Err(too_large());
+        }
+        Ok(())
     }
 
     /// Canonical artifact bytes.
@@ -486,10 +483,16 @@ impl CanonicalBundle {
         &self.bytes
     }
 
+    /// Zero-copy shared handle to the canonical artifact bytes.
+    #[must_use]
+    pub fn bytes_shared(&self) -> Bytes {
+        self.bytes.clone()
+    }
+
     /// Consume into canonical artifact bytes.
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
-        self.bytes
+        self.bytes.into()
     }
 
     /// Verified manifest.
@@ -517,6 +520,22 @@ impl CanonicalBundle {
             .get(start..end)
             .ok_or_else(|| invalid("module range is outside the artifact"))
     }
+}
+
+fn validate_module_content(module_type: ModuleType, raw: &[u8]) -> Result<(), PlatformError> {
+    if matches!(
+        module_type,
+        ModuleType::Python | ModuleType::Text | ModuleType::Json | ModuleType::SourceMap
+    ) && std::str::from_utf8(raw).is_err()
+    {
+        return Err(invalid("Python, text and JSON modules must be valid UTF-8"));
+    }
+    if matches!(module_type, ModuleType::Json | ModuleType::SourceMap)
+        && serde_json::from_slice::<serde_json::Value>(raw).is_err()
+    {
+        return Err(invalid("JSON module is invalid"));
+    }
+    Ok(())
 }
 
 fn parse_manifest(
@@ -632,4 +651,55 @@ fn too_large() -> PlatformError {
 
 fn invalid(message: &'static str) -> PlatformError {
     PlatformError::new(ErrorCode::BundleInvalid, message)
+}
+
+#[cfg(test)]
+mod bundle_build_tests {
+    use super::*;
+
+    #[test]
+    fn build_matches_parse_bytes_and_digest_and_enforces_limits() {
+        let large_js = format!("export const data = \"{}\";\n", "a".repeat(256 * 1024));
+        let built = CanonicalBundle::build(
+            "index.js",
+            vec![
+                ModuleInput {
+                    name: "z.json".to_owned(),
+                    module_type: ModuleType::Json,
+                    bytes: br#"{"ok":true}"#.to_vec(),
+                },
+                ModuleInput {
+                    name: "index.js".to_owned(),
+                    module_type: ModuleType::EsModule,
+                    bytes: large_js.into_bytes(),
+                },
+            ],
+            BundleLimits::DEFAULT,
+        )
+        .unwrap();
+        let parsed = CanonicalBundle::parse(built.bytes().to_vec(), BundleLimits::DEFAULT).unwrap();
+        assert_eq!(built.bytes(), parsed.bytes());
+        assert_eq!(built.sha256(), parsed.sha256());
+        assert_eq!(built.manifest(), parsed.manifest());
+        assert_eq!(built.bytes_shared().as_ref(), built.bytes());
+        assert!(built.validate_limits(BundleLimits::DEFAULT).is_ok());
+        assert_eq!(
+            built
+                .validate_limits(BundleLimits {
+                    max_modules: 1,
+                    ..BundleLimits::DEFAULT
+                })
+                .unwrap_err()
+                .code(),
+            ErrorCode::BundleTooLarge
+        );
+        let mut corrupt = built.bytes().to_vec();
+        *corrupt.last_mut().unwrap() ^= 0xff;
+        assert_eq!(
+            CanonicalBundle::parse(corrupt, BundleLimits::DEFAULT)
+                .unwrap_err()
+                .code(),
+            ErrorCode::ArtifactIntegrityError
+        );
+    }
 }

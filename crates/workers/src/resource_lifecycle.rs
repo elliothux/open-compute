@@ -133,18 +133,7 @@ impl<'a, D: ResourceDriver> ResourceController<'a, D> {
         &self,
         request: &CreateResourceRequest,
     ) -> Result<CreateResourceOutcome, PlatformError> {
-        if request.kind != self.driver.kind()
-            || request.driver_schema_version == 0
-            || matches!(
-                request.kind,
-                BindingKind::QueueProducer | BindingKind::Workflow
-            )
-        {
-            return Err(PlatformError::new(
-                ErrorCode::BindingTypeMismatch,
-                "resource driver does not implement the requested kind",
-            ));
-        }
+        self.validate_create_request(request.kind, request.driver_schema_version)?;
         let _admission = self.storage.reserve_mutation(64 * 1024)?;
         let fingerprint_input =
             create_fingerprint(request, &self.driver.create_fingerprint_material())?;
@@ -209,6 +198,70 @@ impl<'a, D: ResourceDriver> ResourceController<'a, D> {
             &response,
         )?;
         Ok(CreateResourceOutcome::Applied(result))
+    }
+
+    /// Create and reconcile one resource without writing a one-shot control idempotency row.
+    pub fn create_direct(
+        &self,
+        instance_id: InstanceId,
+        kind: BindingKind,
+        name: &str,
+        driver_schema_version: u32,
+        request_id: RequestId,
+        now_ms: i64,
+    ) -> Result<CreateResourceResult, PlatformError> {
+        self.validate_create_request(kind, driver_schema_version)?;
+        let _admission = self.storage.reserve_mutation(64 * 1024)?;
+        let repository = ResourceRepository::new(self.storage.db());
+        let resource = repository.reserve_create_direct(
+            instance_id,
+            kind,
+            name,
+            ResourceId::generate(),
+            driver_schema_version,
+            request_id,
+            now_ms,
+            self.storage.hardening().max_resources_per_kind,
+        )?;
+        let resource = match self.reconcile_create(resource.clone(), now_ms) {
+            Ok(resource) => resource,
+            Err(error) => {
+                if matches!(
+                    self.driver.reconcile(&resource),
+                    Ok(ReconcileOutcome::Absent)
+                ) {
+                    repository.fail_create_direct(
+                        instance_id,
+                        resource.id,
+                        error.code(),
+                        request_id,
+                        now_ms,
+                    )?;
+                }
+                return Err(error);
+            }
+        };
+        Ok(CreateResourceResult {
+            resource_id: resource.id,
+            state: resource.state,
+        })
+    }
+
+    fn validate_create_request(
+        &self,
+        kind: BindingKind,
+        driver_schema_version: u32,
+    ) -> Result<(), PlatformError> {
+        if kind != self.driver.kind()
+            || driver_schema_version == 0
+            || matches!(kind, BindingKind::QueueProducer | BindingKind::Workflow)
+        {
+            return Err(PlatformError::new(
+                ErrorCode::BindingTypeMismatch,
+                "resource driver does not implement the requested kind",
+            ));
+        }
+        Ok(())
     }
 
     /// Read one resource in this product driver scope.

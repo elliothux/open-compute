@@ -90,7 +90,7 @@ async fn asset_session_bulk_upload_and_completion_token_round_trip() {
             SecretString::new("read-token"),
         )
         .with_v4_instance_context(authority);
-    let api = configured.worker_api().unwrap().clone();
+    let api = configured.worker_api().clone();
     let app = crate::http::admin_router(configured.clone());
     let content = b"asset body";
     let hash = wrangler_hash(content, "/index.html");
@@ -264,7 +264,7 @@ async fn bulk_upload_accepts_the_exact_base64_multipart_contract() {
     let s3 = loaded.config.object_storage.as_s3_mut().unwrap();
     s3.normalize_implicit_env_defaults();
     let credentials = open_compute_artifacts::resolve_s3_credentials(s3).unwrap();
-    let mut worker_api = state.worker_api().unwrap().as_ref().clone();
+    let mut worker_api = state.worker_api().as_ref().clone();
     worker_api.artifacts = open_compute_artifacts::ArtifactStore::new(
         open_compute_artifacts::ObjectBackend::connect_s3(s3, &credentials, 25 * 1024 * 1024)
             .unwrap(),
@@ -278,7 +278,7 @@ async fn bulk_upload_accepts_the_exact_base64_multipart_contract() {
             SecretString::new("read-token"),
         )
         .with_v4_instance_context(authority);
-    let api = configured.worker_api().unwrap().clone();
+    let api = configured.worker_api().clone();
     let app = crate::http::admin_router(configured);
     // One ordinary binary asset exceeds Axum's implicit 2 MiB multipart cap.
     let first = &vec![0xff; 2 * 1024 * 1024 + 1];

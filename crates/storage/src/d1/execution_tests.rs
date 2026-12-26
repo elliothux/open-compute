@@ -625,3 +625,114 @@ fn competing_writer_leaves_d1_write_entry_points_unmodified() {
         ErrorCode::D1SqlInvalid,
     );
 }
+
+#[test]
+fn from_record_reuses_connection_across_query_rollback_quota_and_restore() {
+    let temp = tempfile::tempdir().unwrap();
+    let live = temp.path().join("live.sqlite");
+    let snapshot = temp.path().join("snapshot.sqlite");
+    let instance_id = InstanceId::generate();
+    let resource_id = ResourceId::generate();
+    let quota_bytes = 64 * 1024 * 1024;
+    let created = D1Engine::create(&live, instance_id, resource_id, 10, quota_bytes).unwrap();
+    drop(created);
+
+    let record = super::super::D1DatabaseRecord {
+        resource: crate::resources::ResourceRecord {
+            id: resource_id,
+            instance_id,
+            kind: open_compute_core::BindingKind::D1Database,
+            name: "reuse-db".into(),
+            state: open_compute_core::ResourceState::Ready,
+            availability: open_compute_core::ResourceAvailability::Healthy,
+            availability_code: None,
+            spec_generation: 1,
+            driver_schema_version: super::super::D1_DATABASE_SCHEMA_VERSION,
+            created_at_ms: 10,
+            updated_at_ms: 10,
+            deleted_at_ms: None,
+        },
+        storage_key: "reuse-db".into(),
+        schema_version: super::super::D1_DATABASE_SCHEMA_VERSION,
+        quota_bytes,
+        last_opened_at_ms: None,
+        last_quick_check_ms: None,
+        last_backup_at_ms: None,
+        restore_backup_id: None,
+    };
+
+    let engine = D1Engine::from_record(live.clone(), &record).unwrap();
+    assert_eq!(engine.session_version().unwrap(), 0);
+    engine
+        .exec(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+             INSERT INTO items VALUES (1, 'v1');",
+            limits(),
+        )
+        .unwrap();
+    assert_eq!(engine.session_version().unwrap(), 1);
+    engine.checkpoint(true).unwrap();
+    engine.online_backup(&snapshot).unwrap();
+
+    // Failed write rolls back cleanly without poisoning the reused connection.
+    assert_code(
+        engine.query(
+            &statement("INSERT INTO items VALUES (1, 'dup')", vec![]),
+            limits(),
+        ),
+        ErrorCode::D1SqlInvalid,
+    );
+    assert_eq!(engine.session_version().unwrap(), 1);
+
+    // Mutate forward so we can verify in-place file replacement drops the old cached fd.
+    engine
+        .query(
+            &statement("INSERT INTO items VALUES (2, 'v2')", vec![]),
+            limits(),
+        )
+        .unwrap();
+    assert_eq!(engine.session_version().unwrap(), 2);
+
+    // Quota exhaustion maps cleanly and leaves the connection usable for reads.
+    let overflow = D1QueryLimits {
+        max_vm_steps: 2_000_000,
+        ..limits()
+    };
+    let blob = vec![b'x'; 1_000_000];
+    let mut hit_full = false;
+    for index in 10..90 {
+        match engine.query(
+            &statement(
+                "INSERT INTO items VALUES (?1, ?2)",
+                vec![D1Value::Integer(index), D1Value::Blob(blob.clone())],
+            ),
+            overflow,
+        ) {
+            Ok(_) => {}
+            Err(error) if error.code() == ErrorCode::D1DatabaseFull => {
+                hit_full = true;
+                break;
+            }
+            Err(error) => panic!("unexpected quota error: {error:?}"),
+        }
+    }
+    assert!(hit_full, "expected D1DatabaseFull at 64 MiB quota");
+
+    let before_restore = engine.session_version().unwrap();
+    let restored_version = before_restore + 1;
+    engine
+        .restore_in_place(&snapshot, &record, 1, restored_version)
+        .unwrap();
+    assert_eq!(engine.session_version().unwrap(), restored_version);
+    let rows = engine
+        .query(
+            &statement("SELECT id, body FROM items ORDER BY id", vec![]),
+            limits(),
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![vec![D1Value::Integer(1), D1Value::Text("v1".into())]]
+    );
+}

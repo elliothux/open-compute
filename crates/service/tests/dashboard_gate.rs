@@ -54,7 +54,7 @@ async fn dashboard_serves_embedded_spa_assets_and_cloudflare_v4_api() {
             )),
         },
     };
-    let state = HttpState::new(
+    let state = HttpState::for_test_with_auth(
         HealthCoordinator::new(),
         metrics,
         true,

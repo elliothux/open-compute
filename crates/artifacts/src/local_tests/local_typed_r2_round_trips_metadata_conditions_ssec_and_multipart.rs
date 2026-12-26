@@ -43,7 +43,9 @@ async fn local_typed_r2_round_trips_metadata_conditions_ssec_and_multipart() {
                     ..R2HttpMetadata::default()
                 },
                 custom_metadata: BTreeMap::from([("author".to_owned(), "local".to_owned())]),
-                checksum: Some(R2ChecksumAlgorithm::Sha256(source.checksums.sha256)),
+                checksum: Some(R2ChecksumAlgorithm::Sha256(
+                    source.checksums.sha256.unwrap(),
+                )),
                 storage_class: R2StorageClass::InfrequentAccess,
                 ssec: Some(ssec.clone()),
                 ..R2PutOptions::default()

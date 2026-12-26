@@ -1,8 +1,8 @@
 //! Cloudflare D1 export, import, and time-travel adapters.
 
 use super::{
-    HttpError, V4Error, V4Permission, V4RequestContext, V4ResourceKind, error_response,
-    request_context, success_response,
+    HttpError, V4Error, V4Permission, V4RequestContext, error_response, request_context,
+    success_response,
 };
 use crate::d1_backend::{D1TimeTravelTarget, D1TransferGrant};
 use crate::http::{HttpState, REQUEST_ID_HEADER};
@@ -105,9 +105,7 @@ async fn export_database(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(api) = state.d1_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.d1_api();
     let grant = if let Some(session) = body.current_bookmark {
         match api
             .backend()
@@ -163,9 +161,7 @@ async fn import_database(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(api) = state.d1_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.d1_api();
 
     match body {
         ImportRequest::Init { etag } => {
@@ -276,9 +272,7 @@ async fn time_travel_bookmark(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(api) = state.d1_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.d1_api();
     match api
         .backend()
         .time_travel_bookmark(account, database, timestamp)
@@ -309,9 +303,7 @@ async fn time_travel_restore(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(api) = state.d1_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.d1_api();
     let previous = match api
         .backend()
         .time_travel_bookmark(account, database, None)
@@ -595,22 +587,12 @@ fn resolve_database(
     public_account: &str,
     public_database: &str,
 ) -> Result<(InstanceId, ResourceId), V4Error> {
-    let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
-    let account = authority.resolve(public_account)?;
-    let storage = state.platform_storage().ok_or(V4Error::Unavailable)?;
+    let account = state.v4_instance_context().resolve(public_account)?;
+    let storage = state.platform_storage();
     let database = ResourceRepository::new(storage.db())
-        .list(account, Some(BindingKind::D1Database))
+        .get_by_public_id(account, BindingKind::D1Database, public_database)
         .map_err(|error| V4Error::from(&error))?
-        .into_iter()
-        .find(|resource| {
-            authority.matches_public_resource_id(
-                V4ResourceKind::D1Database,
-                resource.id,
-                public_database,
-            )
-        })
-        .map(|resource| resource.id)
-        .ok_or(V4Error::NotFound)?;
+        .id;
     Ok((account, database))
 }
 

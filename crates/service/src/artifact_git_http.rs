@@ -324,8 +324,8 @@ fn authorize<'a>(
     crate::artifact_api::leases::RepositoryLease,
 )> {
     let repository = repository.strip_suffix(".git")?;
-    let api = state.artifact_api()?;
-    let authorized_instance_id = state.v4_instance_context()?.instance_id();
+    let api = state.artifact_api();
+    let authorized_instance_id = state.v4_instance_context().instance_id();
     if InstanceId::from_str(instance_id).ok()? != authorized_instance_id {
         return None;
     }

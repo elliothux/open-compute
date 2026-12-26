@@ -661,19 +661,29 @@ fn prepare_new_namespace(
         };
     }
     let resource_id = ResourceId::generate();
+    let instance_id: InstanceId = tx
+        .query_row(
+            "SELECT instance_id FROM instance_identity LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| db_error())?;
+    let public_id =
+        crate::resources::public_resource_id(instance_id, BindingKind::DoNamespace, resource_id);
     // Class names are Worker-scoped; the backing resource name must be instance-unique
     // and remain stable when a class is renamed.
     tx.execute(
         "INSERT INTO resources
          (id, kind, name, state, availability, availability_code,
-          spec_generation, driver_schema_version, created_at_ms, updated_at_ms, deleted_at_ms)
+          spec_generation, driver_schema_version, created_at_ms, updated_at_ms, deleted_at_ms, public_id)
          VALUES (?1, 'do_namespace', ?2, 'creating', 'healthy', NULL,
-                 1, ?3, ?4, ?4, NULL)",
+                 1, ?3, ?4, ?4, NULL, ?5)",
         params![
             resource_id,
             resource_id,
             i64::from(DO_NAMESPACE_SCHEMA_VERSION),
             now_ms,
+            public_id,
         ],
     )
     .map_err(|_| db_error())?;

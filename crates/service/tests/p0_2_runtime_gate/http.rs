@@ -46,7 +46,7 @@ pub(super) async fn api_matrix(
         open_compute_core::WorkflowsConfig::default(),
     );
 
-    let state = HttpState::new(health, metrics, false, false, &server, &auth)
+    let state = HttpState::for_test_with_auth(health, metrics, false, false, &server, &auth)
         .unwrap()
         .with_worker_api(WorkerApiState::new(
             storage.clone(),
@@ -56,7 +56,7 @@ pub(super) async fn api_matrix(
             BundleLimits::default(),
             Duration::from_secs(5),
         ))
-        .with_workflow_api(Some(workflow_api));
+        .with_workflow_api(workflow_api);
     let (state, public_account) =
         open_compute_service::cloudflare_v4_for_test(state, storage.clone());
     cf::exercise(state, storage, account, &public_account, CF_TOKEN).await;

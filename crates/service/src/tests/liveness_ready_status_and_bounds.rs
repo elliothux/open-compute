@@ -6,7 +6,7 @@ async fn liveness_ready_status_and_bounds() {
     let state = test_state(health.clone(), None);
     let debug = format!("{state:?}");
     assert!(debug.contains("HttpState"));
-    assert!(debug.contains("worker_api: false"));
+    assert!(debug.contains("browser: false"));
     let app = http::merged_router(state.clone());
     let res = app
         .clone()

@@ -229,11 +229,12 @@ impl GatewayControl {
             open_compute_storage::fs::atomic_write(&state_dir.join("previous.json"), &bytes)?;
         }
         open_compute_storage::fs::atomic_write(&current, &adapted)?;
+        let config_sha256 = hex::encode(Sha256::digest(&adapted));
         let meta = SnapshotMeta {
             schema_version: 2,
             intent_sha256: intent_digest(&self.shared, domains)?,
             payload_sha256: open_compute_runtime::embedded_payload_sha256().to_owned(),
-            config_sha256: hex::encode(Sha256::digest(&adapted)),
+            config_sha256: config_sha256.clone(),
         };
         let meta = serde_json::to_vec(&meta)
             .map_err(|_| control_error("failed to encode Caddy snapshot metadata"))?;
@@ -246,7 +247,7 @@ impl GatewayControl {
             &self.upstream_path,
             &self.provider_path,
         )?;
-        Ok(hex::encode(Sha256::digest(&adapted)))
+        Ok(config_sha256)
     }
 
     fn adapt_candidate(

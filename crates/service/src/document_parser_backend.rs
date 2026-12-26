@@ -15,8 +15,8 @@ use open_compute_core::{
     VersionId, WorkerId,
 };
 use open_compute_document_parser::{
-    HtmlConversionOptions, InputHeader, PARSER_CONTRACT_SHA256, ParseOutput, ParseRequest,
-    ParseSuccess, ParsedContentKind, VisionCandidate, decode_output_frame, encode_input_frame,
+    HtmlConversionOptions, InputHeader, PARSER_CONTRACT_SHA256, ParseOutput, ParseSuccess,
+    ParsedContentKind, VisionCandidate, decode_output_frame, encode_new_input_frame,
     markdown_conversion_formats, materialize_tessdata,
 };
 use open_compute_images::ImageEngine;
@@ -178,12 +178,12 @@ impl DocumentParserBindingService {
             .clone()
             .try_acquire_owned()
             .map_err(|_| unavailable())?;
-        let request = ParseRequest {
-            header: InputHeader {
+        let frame = encode_new_input_frame(
+            InputHeader {
                 request_id: Uuid::now_v7().to_string(),
                 filename: filename.to_owned(),
                 declared_content_type: declared_content_type.to_owned(),
-                content_sha256: hex::encode(Sha256::digest(&body)),
+                content_sha256: String::new(),
                 parser_contract_sha256: PARSER_CONTRACT_SHA256.to_owned(),
                 max_input_bytes: self.config.max_input_bytes,
                 tessdata_path: Some(self.tessdata_path.to_string_lossy().into_owned()),
@@ -193,9 +193,9 @@ impl DocumentParserBindingService {
                     .map_or(0, |contract| contract.max_images_per_document),
                 html_options: None,
             },
-            body,
-        };
-        let frame = encode_input_frame(&request).map_err(|_| protocol())?;
+            &body,
+        )
+        .map_err(|_| protocol())?;
         let tmp_root = self.storage.data_dir().prepare_tmp_dir()?;
         let output = run_parser_child(
             &self.executable,
@@ -479,12 +479,12 @@ impl DocumentParserBindingService {
             .clone()
             .try_acquire_owned()
             .map_err(|_| ErrorCode::DocumentUnavailable)?;
-        let request = ParseRequest {
-            header: InputHeader {
+        let frame = encode_new_input_frame(
+            InputHeader {
                 request_id: Uuid::now_v7().to_string(),
                 filename: filename.to_owned(),
                 declared_content_type: declared_content_type.to_owned(),
-                content_sha256: hex::encode(Sha256::digest(&body)),
+                content_sha256: String::new(),
                 parser_contract_sha256: PARSER_CONTRACT_SHA256.to_owned(),
                 max_input_bytes: self.config.max_input_bytes,
                 tessdata_path: Some(self.tessdata_path.to_string_lossy().into_owned()),
@@ -494,9 +494,9 @@ impl DocumentParserBindingService {
                     .map_or(0, |contract| contract.max_images_per_document),
                 html_options,
             },
-            body,
-        };
-        let frame = encode_input_frame(&request).map_err(map_parser_protocol)?;
+            &body,
+        )
+        .map_err(map_parser_protocol)?;
         let tmp_root = self
             .storage
             .data_dir()

@@ -608,11 +608,7 @@ async fn authenticated_vendor_status_and_upgrade_surfaces() {
         ))
         .await
         .unwrap();
-    assert!(
-        response.status().is_client_error() || response.status().is_server_error(),
-        "{}",
-        response.status()
-    );
+    assert_eq!(response.status(), StatusCode::OK);
 
     let response = router
         .clone()
@@ -634,11 +630,7 @@ async fn authenticated_vendor_status_and_upgrade_surfaces() {
             .oneshot(admin(Method::POST, uri, Body::empty()))
             .await
             .unwrap();
-        assert!(
-            response.status().is_client_error() || response.status().is_server_error(),
-            "{uri} {}",
-            response.status()
-        );
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
     }
 
     let response = router
@@ -732,7 +724,7 @@ async fn d1_migration_routes_authenticate_and_resolve_authority_before_body_pars
         .unwrap();
     assert_eq!(
         router.clone().oneshot(unresolved).await.unwrap().status(),
-        StatusCode::SERVICE_UNAVAILABLE
+        StatusCode::NOT_FOUND
     );
 
     assert_eq!(

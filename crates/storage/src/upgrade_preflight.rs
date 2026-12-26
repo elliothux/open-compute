@@ -636,6 +636,7 @@ fn check_control_post_migration_invariants(
                 )
             })
             .and_then(|tx| {
+                crate::resources::backfill_public_ids(&tx)?;
                 migrations::run_invariants(&tx)?;
                 tx.commit().map_err(|_| {
                     PlatformError::new(

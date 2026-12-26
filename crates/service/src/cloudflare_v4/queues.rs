@@ -21,7 +21,7 @@ use axum::routing::get;
 use open_compute_core::{ErrorCode, InstanceId, PlatformError};
 use open_compute_storage::queue_consumers::QueueConsumerRepository;
 use open_compute_storage::queues::{QueueConfig, QueueRecord, QueueRepository};
-use open_compute_workers::{CreateQueueOutcome, CreateQueueRequest, QueueController};
+use open_compute_workers::QueueController;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::form_urlencoded;
 
@@ -160,11 +160,11 @@ async fn create_queue(
     let result = tokio::task::spawn_blocking(move || {
         let now = now_ms();
         let settings = body.settings.unwrap_or_default();
-        let outcome = QueueController::new(api.storage(), api.scheduler().clone()).create(
-            &CreateQueueRequest {
-                instance_id: account_id,
-                name: body.queue_name,
-                config: QueueConfig {
+        let queue = QueueController::new(api.storage(), api.scheduler().clone())
+            .create_direct(
+                account_id,
+                &body.queue_name,
+                QueueConfig {
                     delivery_delay_seconds: settings.delivery_delay.unwrap_or_default(),
                     retention_seconds: settings
                         .message_retention_period
@@ -172,15 +172,9 @@ async fn create_queue(
                     max_backlog_bytes: api.default_max_backlog_bytes(),
                     ..QueueConfig::default()
                 },
-                idempotency_key: request_id.to_string(),
-                request_id,
-                now_ms: now,
-            },
-        )?;
-        let queue = match outcome {
-            CreateQueueOutcome::Applied(value) => value.queue,
-            CreateQueueOutcome::Replay(_) => return Err(internal()),
-        };
+                now,
+            )?
+            .queue;
         let queue = if settings.delivery_paused.unwrap_or(false) {
             api.set_delivery_paused(account_id, queue.id, true, request_id, now)?
         } else {
@@ -383,8 +377,8 @@ pub(super) fn authority<'a>(
     ),
     V4Error,
 > {
-    let api = state.queue_api().ok_or(V4Error::Unavailable)?;
-    let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
+    let api = state.queue_api();
+    let authority = state.v4_instance_context();
     let account = authority.resolve(public_account)?;
     Ok((api, authority, account))
 }

@@ -129,7 +129,9 @@ async fn typed_store_round_trips_ssec_storage_class_and_multipart() {
             &upload_source(ia_path, b"ia"),
             &R2PutOptions {
                 storage_class: R2StorageClass::InfrequentAccess,
-                checksum: Some(R2ChecksumAlgorithm::Sha256(hash_bytes(b"ia").sha256)),
+                checksum: Some(R2ChecksumAlgorithm::Sha256(
+                    hash_bytes(b"ia").sha256.unwrap(),
+                )),
                 ..R2PutOptions::default()
             },
             None,
