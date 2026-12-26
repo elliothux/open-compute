@@ -45,4 +45,4 @@
 
 - **实时 `browser` Gate**：Phase 3 开发机上的 Playwright `chrome-headless-shell` 非固定 `HeadlessChrome/153.*`，未在该机执行实时 `browser` Gate；对应构建、`browser-actions`、`browser-preparation.test.mjs` 与 `worker-browser-binding.test.ts` 已通过。
 - **实时 `containers` Gate**：Phase 3 开发机 `OPEN_COMPUTE_TEST_CONTAINERS_INPUT` 指向 `build-input.json` 且无 CI rootful Broker 宿主环境，未在该机执行实时 `containers` Gate；`containers-fixture`（24/24）、`container-surface-fixture` 与 `p23-cf-wire.test.mjs`（7/7）已通过。
-- **上游边界与后续归属**：OpenAPI `194ec6f3` 留待后续新版稳定 `cloudflare` SDK 闭合；`pywrangler` 仍依赖 `scripts/build-python.ts` 生成临时配置。64 MiB 原始模块上限、Rust Workers、Python 应用库与跨语言绑定归 [I203](../i203-worker-languages.md)。
+- **上游边界与后续归属**：OpenAPI `194ec6f3` 留待后续新版稳定 `cloudflare` SDK 闭合；`pywrangler` 仍依赖 `scripts/build-python.ts` 生成临时配置。64 MiB 原始模块上限、Rust Workers、Python 应用库与跨语言绑定已由 [I203](i203-worker-languages.md) 交付归档。

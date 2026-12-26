@@ -66,7 +66,7 @@
 - **[R6 简化哈希](implemented/r6-hash-simplification.md)**：已随 Phase 1（`81a0f7c`）与 Phase 2（`101c6f3`）全部完成并归档，解除版本摘要对根目录 `bun.lock` 等构建输入的依赖，并消除 R2、静态清单与 Worker 上传的重复哈希。
 - **[R7 替换 Dashboard](r7-dashboard-replacement.md)**：内置存储服务不能自动提供资源发现、会话鉴权和操作路由；R7 继续按自身功能清单验收后一次性切换。
 - **[W4 workerd fork 收薄](workerd/w4-thin-fork.md)**：Phase 4 已证实 W1/W2/`openComputeBindings`/`openComputeCache`/Python 快照接线需保留，`open-compute-service.c++` 的 Service 策略 hook 可在 R8.4/W4.2 删除；`DoHost`、R2、W3 与 Containers 维持现状至对应阶段。
-- **[I202](implemented/i202-cf-python-and-docs.md) 与 [I203](i203-worker-languages.md)**：应用构建与官方 `cf` 单一入口保持不变，不与数据面替换捆绑；Phase 4 已为 I203 证实 Dynamic Python 在 1 s 启动限制下必须走专用快照 prepare/restore。
+- **[I202](implemented/i202-cf-python-and-docs.md) 与 [I203](implemented/i203-worker-languages.md)**：应用构建与官方 `cf` 单一入口保持不变，不与数据面替换捆绑；Phase 4 与 Phase 5（`952c3cf`，I202/I203 已归档）一致证实 Dynamic Python 在 1 s 启动限制下必须走专用快照 prepare/restore。
 
 ## 5. 过度设计审查项处置索引
 

@@ -30,7 +30,7 @@
 
 ## 已转交或撤销的方向
 
-Python 构建桥接、Flask 流式上下文和旧配置迁移提示已由 [I202](implemented/i202-cf-python-and-docs.md) 完成归档。Python 应用库与 Rust 构建由 [I203](i203-worker-languages.md) 跟进。[P20](implemented/p20-cf-cli-migration.md) 的 cf 单一管理入口保持不变。
+Python 构建桥接、Flask 流式上下文和旧配置迁移提示已由 [I202](implemented/i202-cf-python-and-docs.md) 完成归档。Python 应用库、Rust/Wasm、跨脚本 DO/Workflow 与 64 MiB 限制已由 [I203](implemented/i203-worker-languages.md) 完成归档。[P20](implemented/p20-cf-cli-migration.md) 的 cf 单一管理入口保持不变。
 
 上面的 `.env` 待办只针对 instance 配置，不是应用项目 dotenv；应用配置与 CLI 凭据文件规则由官方 cf 负责，见 P20。
 
