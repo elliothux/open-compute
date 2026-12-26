@@ -2195,3 +2195,63 @@ test("installer refuses a host below the Linux glibc baseline before downloading
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("verifyPackageArtifact parses windows-x64 report destinations with win32.basename on POSIX hosts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oc-win-basename-test-"));
+  const identity = {
+    version: "0.5.0",
+    revision: "a".repeat(40),
+    workerd: "v1.20261201.1-open-compute-r28.6c573ed5a",
+    workerdLockSha256: "b".repeat(64),
+  };
+  const payload = Buffer.from("fake-release-binary");
+  const writeArtifact = async (target, destination) => {
+    const filename = targetExecutableName(
+      `ocd-v${identity.version}-${target}`,
+      target,
+    );
+    await writeFile(join(root, filename), payload);
+    await writeFile(
+      join(root, `release-report-${target}.json`),
+      JSON.stringify({
+        schemaVersion: 1,
+        destination,
+        target,
+        version: identity.version,
+        revision: identity.revision,
+        workerd: identity.workerd,
+        workerdLockSha256: identity.workerdLockSha256,
+        bytes: payload.length,
+        sha256: sha256(payload),
+      }),
+    );
+  };
+  try {
+    await writeArtifact(
+      "windows-x64",
+      "D:\\a\\open-compute\\open-compute\\.temp\\release\\ocd-v0.5.0-windows-x64.exe",
+    );
+    const verified = await verifyPackageArtifact(root, "windows-x64", identity);
+    assert.equal(verified.report.target, "windows-x64");
+
+    await writeArtifact(
+      "windows-x64",
+      "D:\\a\\open-compute\\open-compute\\.temp\\release\\wrong-name.exe",
+    );
+    await assert.rejects(
+      verifyPackageArtifact(root, "windows-x64", identity),
+      /windows-x64 package report does not match the immutable release inputs/,
+    );
+
+    await writeArtifact(
+      "linux-x64",
+      "D:\\a\\open-compute\\open-compute\\.temp\\release\\ocd-v0.5.0-linux-x64",
+    );
+    await assert.rejects(
+      verifyPackageArtifact(root, "linux-x64", identity),
+      /linux-x64 package report does not match the immutable release inputs/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
