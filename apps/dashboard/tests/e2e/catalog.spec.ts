@@ -36,9 +36,9 @@ test.describe("operator dashboard catalogs", () => {
     await expect(page.getByText("Unable to load system status.")).toHaveCount(
       0,
     );
-    await expect(
-      page.locator("a.text-kumo-link", { hasText: "Unavailable" }),
-    ).toHaveCount(0);
+    await expect(page.getByRole("link", { name: /Unavailable/i })).toHaveCount(
+      0,
+    );
   });
 
   for (const catalog of catalogPages) {

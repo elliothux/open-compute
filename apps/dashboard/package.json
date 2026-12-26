@@ -17,19 +17,14 @@
     "typecheck": "tsc --project tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@cloudflare/kumo": "catalog:",
+    "@base-ui/react": "catalog:",
     "@open-compute/sdk": "workspace:*",
     "@tabler/icons-react": "catalog:",
     "@tanstack/react-query": "catalog:",
     "@tanstack/react-router": "catalog:",
-    "@wooorm/starry-night": "^3.11.0",
-    "cloudflare": "catalog:",
     "date-fns": "catalog:",
-    "hast-util-to-html": "^9.0.5",
-    "jotai": "catalog:",
     "react": "catalog:",
-    "react-dom": "catalog:",
-    "vscode-oniguruma": "^2.0.1"
+    "react-dom": "catalog:"
   },
   "devDependencies": {
     "@playwright/test": "1.63.0",

@@ -1,26 +1,22 @@
-import { TooltipProvider } from "@cloudflare/kumo/components/tooltip";
-import { LinkProvider, type LinkComponentProps } from "@cloudflare/kumo/utils";
 import {
   QueryCache,
   QueryClient,
   QueryClientProvider,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
-import { Provider as JotaiProvider } from "jotai";
-import { forwardRef, StrictMode, useMemo, type ReactNode } from "react";
+import { RouterProvider } from "@tanstack/react-router";
+import { StrictMode, useMemo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { APIError } from "@open-compute/sdk";
-import { AppRouter } from "./app-router";
-import { AlertDialogHost, DialogHost } from "./components/dialog-manager";
-import { useAuth } from "./features/auth/auth-atoms";
-import { AuthBootstrap } from "./features/auth/auth-bootstrap";
-import { ThemeSync } from "./features/theme/theme-sync";
-import { ToastBridge } from "./features/toast/toast-bridge";
+import { LoadingState } from "./components/ui/spinner";
+import { ToastViewport } from "./components/ui/toast-viewport";
+import { AuthProvider, useAuth } from "./lib/operator-auth";
+import { ThemeSync } from "./lib/theme-store";
+import { router } from "./router";
 import "./app.css";
 
 function redirectToLogin() {
-  window.location.replace("/operator/login");
+  window.location.replace(`${import.meta.env.BASE_URL}login`);
 }
 
 function AuthenticatedQueryProvider({ children }: { children: ReactNode }) {
@@ -68,59 +64,31 @@ function AuthenticatedQueryProvider({ children }: { children: ReactNode }) {
   );
 }
 
-function AuthAwareRouter() {
+function DashboardRouter() {
+  const auth = useAuth();
   const queryClient = useQueryClient();
-  return <AppRouter queryClient={queryClient} />;
-}
 
-const DashboardLink = forwardRef<HTMLAnchorElement, LinkComponentProps>(
-  ({ href, onClick, target, ...props }, ref) => {
-    const navigate = useNavigate();
+  if (!auth.ready) {
     return (
-      <a
-        ref={ref}
-        href={href}
-        target={target}
-        {...props}
-        onClick={(event) => {
-          onClick?.(event);
-          if (
-            !event.defaultPrevented &&
-            event.button === 0 &&
-            !event.metaKey &&
-            !event.ctrlKey &&
-            !event.shiftKey &&
-            !event.altKey &&
-            target !== "_blank" &&
-            href?.startsWith("/")
-          ) {
-            event.preventDefault();
-            void navigate({ to: href });
-          }
-        }}
-      />
+      <div className="mx-auto flex min-h-dvh max-w-md items-center justify-center p-6">
+        <div className="w-full">
+          <LoadingState rows={2} />
+        </div>
+      </div>
     );
-  },
-);
-DashboardLink.displayName = "DashboardLink";
+  }
+
+  return <RouterProvider router={router} context={{ queryClient, auth }} />;
+}
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <JotaiProvider>
-      <ThemeSync />
-      <LinkProvider component={DashboardLink}>
-        <TooltipProvider>
-          <ToastBridge>
-            <AuthBootstrap>
-              <AuthenticatedQueryProvider>
-                <AlertDialogHost />
-                <DialogHost />
-                <AuthAwareRouter />
-              </AuthenticatedQueryProvider>
-            </AuthBootstrap>
-          </ToastBridge>
-        </TooltipProvider>
-      </LinkProvider>
-    </JotaiProvider>
+    <ThemeSync />
+    <AuthProvider>
+      <AuthenticatedQueryProvider>
+        <DashboardRouter />
+        <ToastViewport />
+      </AuthenticatedQueryProvider>
+    </AuthProvider>
   </StrictMode>,
 );
