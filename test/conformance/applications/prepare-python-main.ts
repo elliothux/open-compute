@@ -522,14 +522,18 @@ async function main() {
     if (!address || typeof address === "string")
       throw new Error("missing capture address");
     const env = captureEnvironment(`http://127.0.0.1:${address.port}`);
+    const cliPackage = JSON.parse(
+      await readFile(join(repository, "node_modules/cf/package.json"), "utf8"),
+    ) as { name?: string; version?: string };
     const versionOutput = await command(
       "node",
       [cli, "--version"],
       project,
       env,
     );
-    const cf = /\bv?(1\.0\.0-rc\.7)(?:\s|$)/.exec(versionOutput)?.[1];
-    if (!cf) throw new Error("cf version differs from fixture pin");
+    const cf = /\bv?(1\.4\.0)(?:\s|$)/.exec(versionOutput)?.[1];
+    if (!cf || cliPackage.name !== "cf" || cliPackage.version !== cf)
+      throw new Error("cf version differs from fixture pin");
     const output = await command(
       "node",
       [

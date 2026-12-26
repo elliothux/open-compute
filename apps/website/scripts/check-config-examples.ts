@@ -54,19 +54,15 @@ interface ValidationIssue {
   path?: readonly (string | number)[];
 }
 
-interface ParsedConfigResult {
-  error?: {
-    issues?: readonly ValidationIssue[];
-    message?: string;
-  };
-  success?: boolean;
+interface ConfigValidationErrorLike extends Error {
+  issues?: readonly ValidationIssue[];
 }
 
 interface ConfigLoaderApi {
   loadAndParseConfig: (
     configPath: string,
     ctx: { isPreview: boolean; mode: string },
-  ) => Promise<{ result?: ParsedConfigResult } & ParsedConfigResult>;
+  ) => Promise<{ config: unknown; dependencies?: Set<string> }>;
 }
 
 interface Token {
@@ -470,25 +466,31 @@ async function main(): Promise<void> {
           isPreview: false,
           mode: "production",
         });
-        const result = loaded.result ?? loaded;
-        if (result.success !== true) {
-          const details =
-            result.error?.issues
-              ?.map((issue) => {
-                const pathLabel =
-                  issue.path && issue.path.length > 0
-                    ? issue.path.join(".")
-                    : "(root)";
-                return `${pathLabel}: ${issue.message ?? "invalid"}`;
-              })
-              .join("; ") ??
-            result.error?.message ??
-            "unknown validation error";
-          failures.push(`${location}: ${details}`);
+        if (
+          typeof loaded.config !== "object" ||
+          loaded.config === null ||
+          Array.isArray(loaded.config)
+        ) {
+          failures.push(`${location}: loader returned invalid config`);
         }
       } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : String(error);
-        failures.push(`${location}: loader failed: ${message}`);
+        const validation = error as ConfigValidationErrorLike;
+        if (Array.isArray(validation?.issues) && validation.issues.length > 0) {
+          const details = validation.issues
+            .map((issue) => {
+              const pathLabel =
+                issue.path && issue.path.length > 0
+                  ? issue.path.join(".")
+                  : "(root)";
+              return `${pathLabel}: ${issue.message ?? "invalid"}`;
+            })
+            .join("; ");
+          failures.push(`${location}: ${details}`);
+        } else {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          failures.push(`${location}: loader failed: ${message}`);
+        }
       }
     }
   } finally {

@@ -67,3 +67,7 @@ formal workerd release alone do not prove product acceptance.
 ## cf 1.0.0-beta.21 recapture (2026-11-08)
 
 The pinned cf moved to 1.0.0-beta.21, so these captures were rebuilt from fresh maintained project copies under `.temp/p21-recapture-beta21/` with PyWrangler 1.17.6, uv 0.12.3 and the official build bridge, then captured with `prepare-python-main.ts`. Each rebuilt `pylock.toml` is byte-identical to the reviewed lock, and executable modules match the previous capture.
+
+## cf 1.4.0 and workers-runtime-sdk 1.9.7 recapture (2026-12-26)
+
+All 10 Python captures (including `python-main` with the `/formdata` route and `python-frameworks/flask` with multi-chunk `/stream` support) were cleanly rebuilt from fresh directories under `.temp/i202-python-recapture/` using `workers-py==1.17.10` (`pywrangler`), `uv==0.13.9`, Python 3.14 (`cpython-3.14.10` + `pyodide-3.14.2-emscripten-wasm32-musl`), `wrangler@4.177.0`, and `workers-runtime-sdk==1.9.7` (`2bda7f2d640aef09cb7c3d2f3c07ad87e649340b313b80b08a06a85b2202bd1e`, 21 runtime modules), then recaptured with `cf@1.4.0` via `prepare-python-main.ts`. Embedded Pyodide in `packages/runtime/workerd.lock.json` remains unchanged (`314.0.6_2026-08-17_13`).

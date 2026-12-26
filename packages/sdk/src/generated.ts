@@ -287,7 +287,7 @@ export type CacheStatus = {
 
 export type Capabilities = {
   readonly release: string;
-  readonly cf_version: "1.0.0-rc.7";
+  readonly cf_version: "1.4.0";
   readonly compatibility: {
     readonly validation: "workerd_code_version";
     readonly binary_maximum_date: string;

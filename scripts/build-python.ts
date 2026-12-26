@@ -35,10 +35,8 @@ async function pythonConfig(project: string, mode?: string) {
       isPreview: process.env.CLOUDFLARE_PREVIEW_BUILD === "true",
     },
   );
-  const result = record(record(loaded).result);
-  if (result.success !== true)
-    throw new Error("Invalid cloudflare.config.ts for Python build.");
-  const worker = record(record(result.data).worker);
+  const config = record(record(loaded).config);
+  const worker = record(config.worker);
   if (
     typeof worker.entrypoint !== "string" ||
     !worker.entrypoint.endsWith(".py")

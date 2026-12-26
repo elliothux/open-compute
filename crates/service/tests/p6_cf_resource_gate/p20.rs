@@ -89,7 +89,6 @@ pub(super) async fn exercise_p20_project_workflow(fixture: &Fixture) {
     )
     .unwrap();
     common::set_private_file(&secret_file);
-    let body = format!("@{}", secret_file.display());
     let prefix = [
         "cf",
         "--target",
@@ -105,8 +104,8 @@ pub(super) async fn exercise_p20_project_workflow(fixture: &Fixture) {
         "P20_SECRET",
         "--worker",
         "p20-wrapper-alpha-dev",
-        "--body",
-        &body,
+        "--body:file",
+        secret_file.to_str().unwrap(),
     ]);
     assert_success(&run_ocd(&config_home, &args, Some(&alpha)).await);
     args = prefix.to_vec();

@@ -23,18 +23,32 @@ pub(super) fn preflight(
             "cloudflare.config.ts is missing; run cf init or configure the official builder explicitly. No files were changed by ocd.",
         ));
     }
-    for file in legacy {
+    for file in &legacy {
         writeln!(
             diagnostic,
-            "Found ./{file}; migrate explicitly with cf migrate ./{file} --bundler vite"
+            "Found ./{file}; migrate explicitly with cf migrate --wrangler-config ./{file} --dry-run"
         )
         .map_err(|_| {
             PlatformError::new(ErrorCode::CfInvalid, "failed to write project diagnostics")
         })?;
     }
+    let message = match legacy.as_slice() {
+        ["wrangler.json"] => {
+            "cloudflare.config.ts is missing; run cf migrate --wrangler-config ./wrangler.json --dry-run. Complete the required follow-up steps, then retry. No files were changed by ocd."
+        }
+        ["wrangler.jsonc"] => {
+            "cloudflare.config.ts is missing; run cf migrate --wrangler-config ./wrangler.jsonc --dry-run. Complete the required follow-up steps, then retry. No files were changed by ocd."
+        }
+        ["wrangler.toml"] => {
+            "cloudflare.config.ts is missing; run cf migrate --wrangler-config ./wrangler.toml --dry-run. Complete the required follow-up steps, then retry. No files were changed by ocd."
+        }
+        _ => {
+            "cloudflare.config.ts is missing; select an exact Wrangler file and run cf migrate --wrangler-config <exact-file> --dry-run. Complete the required follow-up steps, then retry. No files were changed by ocd."
+        }
+    };
     Err(PlatformError::new(
         ErrorCode::WranglerProjectUnsupported,
-        "cloudflare.config.ts is missing; select an exact Wrangler file and run cf migrate <exact-file> --bundler vite. Complete the required follow-up steps, then retry. No files were changed by ocd.",
+        message,
     ))
 }
 
@@ -73,7 +87,9 @@ fn requires_config(arguments: &[OsString]) -> bool {
             | "--secrets-file"
             | "--worker"
             | "--dispatch-namespace"
-            | "--containers-rollout" => {
+            | "--containers-rollout"
+            | "--durable-objects-code-update-mode"
+            | "--durable-objects-code-update-max-delay" => {
                 if value.is_none() {
                     args.next();
                 }

@@ -58,7 +58,7 @@ fn serve_target(requests: usize) -> (String, thread::JoinHandle<()>) {
             let body = if first_line.contains("/accounts/") {
                 format!(r#"{{"success":true,"result":{{"id":"{ACCOUNT_ID}"}}}}"#)
             } else {
-                r#"{"success":true,"result":{"cf_version":"1.0.0-rc.7"}}"#.to_owned()
+                r#"{"success":true,"result":{"cf_version":"1.4.0"}}"#.to_owned()
             };
             write!(
                 stream,
@@ -128,7 +128,7 @@ fn target_commands_and_cf_wrapper_preserve_the_day1_boundary() {
     common::set_private_dir(&user_root);
     let token = temp.path().join("deployer.token");
     common::write_file_mode(&token, "fixture-deployer-token\n", 0o600);
-    let (api_base_url, server) = serve_target(5);
+    let (api_base_url, server) = serve_target(6);
 
     let add = run(ocd(&config_home)
         .args(["target", "add", "remote", "--api-base-url"])
@@ -151,14 +151,33 @@ fn target_commands_and_cf_wrapper_preserve_the_day1_boundary() {
     let test = run(ocd(&config_home).args(["target", "test", "remote", "--json"]));
     assert_success(&test);
     let test_body = String::from_utf8(test.stdout).unwrap();
-    assert!(test_body.contains("\"cf_version\":\"1.0.0-rc.7\""));
+    assert!(test_body.contains("\"cf_version\":\"1.4.0\""));
     assert!(!test_body.contains("fixture-deployer-token"));
+
+    let legacy_project = temp.path().join("legacy-project");
+    fs::create_dir(&legacy_project).unwrap();
+    fs::write(legacy_project.join("wrangler.jsonc"), r#"{"name":"old"}"#).unwrap();
+    let legacy = run(ocd(&config_home)
+        .args(["cf", "--target", "remote", "--project"])
+        .arg(&legacy_project)
+        .arg("deploy"));
+    assert_eq!(legacy.status.code(), Some(3));
+    let legacy_stderr = String::from_utf8(legacy.stderr).unwrap();
+    assert!(legacy_stderr.contains("WRANGLER_PROJECT_UNSUPPORTED"));
+    assert!(legacy_stderr.contains("cf migrate --wrangler-config ./wrangler.jsonc --dry-run"));
+    assert!(!legacy_stderr.contains("--bundler vite"));
+    assert!(!legacy_stderr.contains("fixture-deployer-token"));
+    assert_eq!(
+        fs::read_to_string(legacy_project.join("wrangler.jsonc")).unwrap(),
+        r#"{"name":"old"}"#
+    );
+    assert_eq!(fs::read_dir(&legacy_project).unwrap().count(), 1);
 
     let project = temp.path().join("project");
     fs::create_dir(&project).unwrap();
     fs::write(project.join("cloudflare.config.ts"), "export default {};\n").unwrap();
     let started = temp.path().join("cf-started");
-    write_fake_cf(&project, &api_base_url, &started, "1.0.0-rc.7");
+    write_fake_cf(&project, &api_base_url, &started, "1.4.0");
     let wrapped = run(ocd(&config_home)
         .env("CLOUDFLARE_API_KEY", "legacy-key")
         .env("CLOUDFLARE_EMAIL", "legacy@example.invalid")
@@ -171,21 +190,27 @@ fn target_commands_and_cf_wrapper_preserve_the_day1_boundary() {
     assert_eq!(wrapped.status.code(), Some(37));
     let wrapped_stderr = String::from_utf8(wrapped.stderr).unwrap();
     assert!(wrapped_stderr.contains("CF_TARGET kind=target name=remote"));
+    assert!(wrapped_stderr.contains("cf=1.4.0 certified_cf=1.4.0"));
+    assert!(!wrapped_stderr.contains("CF_VERSION_WARNING"));
     assert!(!wrapped_stderr.contains("fixture-deployer-token"));
 
-    write_fake_cf(&project, &api_base_url, &started, "1.1.0");
-    let cross_major = run(ocd(&config_home)
-        .args(["cf", "--target", "remote", "--project"])
-        .arg(&project)
-        .args(["deploy", "--config", "配置.jsonc", "", "--cwd", "nested"]));
-    assert_eq!(cross_major.status.code(), Some(37));
-    let cross_major_stderr = String::from_utf8(cross_major.stderr).unwrap();
-    assert!(cross_major_stderr.contains("CF_VERSION_WARNING"));
-    assert!(cross_major_stderr.contains("detected=1.1.0 certified=1.0.0-rc.7"));
-    assert!(cross_major_stderr.contains("certified_cf=1.0.0-rc.7"));
-    assert!(!cross_major_stderr.contains("fixture-deployer-token"));
+    for (version, difference) in [("1.5.0", "newer"), ("1.0.0-rc.7", "prerelease")] {
+        write_fake_cf(&project, &api_base_url, &started, version);
+        let drifted = run(ocd(&config_home)
+            .args(["cf", "--target", "remote", "--project"])
+            .arg(&project)
+            .args(["deploy", "--config", "配置.jsonc", "", "--cwd", "nested"]));
+        assert_eq!(drifted.status.code(), Some(37));
+        let drifted_stderr = String::from_utf8(drifted.stderr).unwrap();
+        assert!(drifted_stderr.contains("CF_VERSION_WARNING"));
+        assert!(drifted_stderr.contains(&format!(
+            "detected={version} certified=1.4.0 difference={difference}"
+        )));
+        assert!(drifted_stderr.contains("certified_cf=1.4.0"));
+        assert!(!drifted_stderr.contains("fixture-deployer-token"));
+    }
 
-    let mut terminated = ocd(&config_home)
+    let terminated = ocd(&config_home)
         .args(["cf", "--target", "remote", "--project"])
         .arg(&project)
         .arg("hold")
@@ -215,6 +240,7 @@ fn target_commands_and_cf_wrapper_preserve_the_day1_boundary() {
     };
     #[cfg(windows)]
     let terminated = {
+        let mut terminated = terminated;
         terminated.kill().unwrap();
         let output = terminated.wait_with_output().unwrap();
         assert!(!output.status.success());

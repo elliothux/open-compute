@@ -97,7 +97,7 @@ fn remote_fixture(version: &str) -> (TempDir, TargetRegistry, FixtureHttp, PathB
     fs::write(project.join("cloudflare.config.ts"), "export default {};\n").unwrap();
     write_fake_cf(&workspace.join("node_modules"), version);
     let http = FixtureHttp::default();
-    http.capabilities("https://compute.example/client/v4", "1.0.0-beta.12");
+    http.capabilities("https://compute.example/client/v4", "1.4.0");
     (temp, registry, http, project, name)
 }
 
@@ -152,7 +152,7 @@ prefix = "system/"
 
 #[tokio::test]
 async fn remote_launch_preserves_opaque_args_and_uses_nearest_hoisted_binary() {
-    let (temp, registry, http, project, name) = remote_fixture("1.0.0-beta.12");
+    let (temp, registry, http, project, name) = remote_fixture("1.4.0");
     let instances = InstanceRegistry::with_roots(
         temp.path().join("instances/system"),
         temp.path().join("instances/user"),
@@ -193,8 +193,8 @@ async fn remote_launch_preserves_opaque_args_and_uses_nearest_hoisted_binary() {
             .join("node_modules/cf/bin/cf")
     );
     assert_eq!(launch.target_kind, "target");
-    assert_eq!(launch.cf_version, "1.0.0-beta.12");
-    assert_eq!(launch.certified_cf_version, "1.0.0-beta.12");
+    assert_eq!(launch.cf_version, "1.4.0");
+    assert_eq!(launch.certified_cf_version, "1.4.0");
     assert!(diagnostic.is_empty());
 
     let mut failed_diagnostic = std::io::Cursor::new(&mut [][..]);
@@ -238,37 +238,17 @@ async fn remote_launch_preserves_opaque_args_and_uses_nearest_hoisted_binary() {
 }
 
 #[tokio::test]
-async fn same_release_family_drift_launches_without_a_warning() {
-    let (temp, registry, http, project, name) = remote_fixture("1.0.0-beta.10");
-    let instances = InstanceRegistry::with_roots(
-        temp.path().join("instances/system"),
-        temp.path().join("instances/user"),
-    );
-    let mut diagnostic = Vec::new();
-    let launch = prepare_cf_launch(
-        Some(&name),
-        None,
-        None,
-        Some(&project),
-        &[OsString::from("deploy")],
-        temp.path(),
-        &instances,
-        ServiceScope::User,
-        &registry,
-        &http,
-        None,
-        &mut diagnostic,
-    )
-    .await
-    .unwrap();
-    assert_eq!(launch.cf_version, "1.0.0-beta.10");
-    assert_eq!(launch.certified_cf_version, "1.0.0-beta.12");
-    assert!(diagnostic.is_empty());
-}
-
-#[tokio::test]
-async fn other_release_families_warn_but_still_launch() {
-    for version in ["0.9.9", "1.1.0-beta.1", "2.0.0-beta.1"] {
+async fn version_differences_warn_clearly_and_still_launch() {
+    for (version, expected_difference) in [
+        ("1.0.0-rc.7", "prerelease"),
+        ("1.4.0-rc.1", "prerelease"),
+        ("0.9.9", "older"),
+        ("1.3.9", "older"),
+        ("1.4.1", "newer"),
+        ("1.5.0", "newer"),
+        ("2.0.0", "newer"),
+        ("1.4.0+local.1", "build_metadata"),
+    ] {
         let (temp, registry, http, project, name) = remote_fixture(version);
         let instances = InstanceRegistry::with_roots(
             temp.path().join("instances/system"),
@@ -292,18 +272,69 @@ async fn other_release_families_warn_but_still_launch() {
         .await
         .unwrap();
         assert_eq!(launch.cf_version, version);
-        assert_eq!(launch.certified_cf_version, "1.0.0-beta.12");
+        assert_eq!(launch.certified_cf_version, "1.4.0");
         let diagnostic = String::from_utf8(diagnostic).unwrap();
-        assert!(diagnostic.contains("CF_VERSION_WARNING"));
-        assert!(diagnostic.contains(&format!("path={}", launch.executable.display())));
-        assert!(diagnostic.contains(&format!("detected={version} certified=1.0.0-beta.12")));
+        assert!(diagnostic.contains("CF_VERSION_WARNING"), "{diagnostic}");
+        assert!(
+            diagnostic.contains(&format!("path={}", launch.executable.display())),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains(&format!(
+                "detected={version} certified=1.4.0 difference={expected_difference}"
+            )),
+            "{diagnostic}"
+        );
         assert!(!diagnostic.contains("test-deployer-token"));
     }
+    assert_eq!(cf_version_difference("1.4.0", "1.4.0"), None);
+    assert_eq!(cf_version_difference("invalid", "1.4.0"), Some("unparsed"));
+}
+
+#[tokio::test]
+async fn legacy_wrangler_preflight_rejects_before_credentials_or_writes() {
+    let temp = TempDir::new().unwrap();
+    let project = temp.path().join("legacy");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("wrangler.jsonc"), r#"{"name":"legacy"}"#).unwrap();
+    let instances = InstanceRegistry::with_roots(
+        temp.path().join("instances/system"),
+        temp.path().join("instances/user"),
+    );
+    let targets = TargetRegistry::at(temp.path().join("targets/targets.toml"));
+    let http = FixtureHttp::default();
+    let mut diagnostic = Vec::new();
+    let error = prepare_cf_launch(
+        None,
+        None,
+        None,
+        Some(&project),
+        &[OsString::from("deploy")],
+        temp.path(),
+        &instances,
+        ServiceScope::User,
+        &targets,
+        &http,
+        None,
+        &mut diagnostic,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::WranglerProjectUnsupported);
+    let expected = "cf migrate --wrangler-config ./wrangler.jsonc --dry-run";
+    let diagnostic = String::from_utf8(diagnostic).unwrap();
+    assert!(diagnostic.contains(expected), "{diagnostic}");
+    assert!(error.to_string().contains(expected), "{error}");
+    assert_eq!(
+        fs::read_to_string(project.join("wrangler.jsonc")).unwrap(),
+        r#"{"name":"legacy"}"#
+    );
+    assert_eq!(fs::read_dir(&project).unwrap().count(), 1);
 }
 
 #[tokio::test]
 async fn failed_version_process_remains_a_hard_failure() {
-    let (temp, registry, http, project, name) = remote_fixture("1.0.0-beta.12");
+    let (temp, registry, http, project, name) = remote_fixture("1.4.0");
     let executable = temp.path().join("workspace/node_modules/cf/bin/cf");
     fs::write(&executable, "process.exit(23);\n").unwrap();
     let instances = InstanceRegistry::with_roots(
@@ -333,7 +364,7 @@ async fn failed_version_process_remains_a_hard_failure() {
 
 #[tokio::test]
 async fn unusable_binary_empty_arguments_and_selector_conflicts_fail_closed() {
-    let (temp, registry, http, project, name) = remote_fixture("1.0.0-beta.12");
+    let (temp, registry, http, project, name) = remote_fixture("1.4.0");
     let package = temp.path().join("workspace/node_modules/cf");
     fs::remove_file(package.join("bin/cf")).unwrap();
     let instances = InstanceRegistry::with_roots(
@@ -464,10 +495,10 @@ async fn unique_running_local_instance_supplies_config_token_listener_and_accoun
     let project = temp.path().join("project");
     fs::create_dir(&project).unwrap();
     fs::write(project.join("cloudflare.config.ts"), "export default {};\n").unwrap();
-    write_fake_cf(&project.join("node_modules"), "1.0.0-beta.12");
+    write_fake_cf(&project.join("node_modules"), "1.4.0");
     let targets = TargetRegistry::at(temp.path().join("targets/targets.toml"));
     let http = FixtureHttp::default();
-    http.capabilities("http://127.0.0.1:8787/client/v4", "1.0.0-beta.12");
+    http.capabilities("http://127.0.0.1:8787/client/v4", "1.4.0");
     let mut diagnostic = Vec::new();
     let launch = prepare_cf_launch(
         None,
@@ -489,6 +520,7 @@ async fn unique_running_local_instance_supplies_config_token_listener_and_accoun
     assert_eq!(launch.target_name, record.instance_id);
     assert_eq!(launch.api_base_url, "http://127.0.0.1:8787/client/v4");
     assert_eq!(launch.instance_id.as_str(), record.instance_id);
+    assert!(diagnostic.is_empty());
     assert!(
         launch
             .child_command()
@@ -539,7 +571,7 @@ fn project_cf_resolves_the_package_entry_through_symlinks_and_rejects_escapes() 
     let temp = TempDir::new().unwrap();
     let project = temp.path().join("project");
     let store = project.join("node_modules/.store/cf@1/node_modules");
-    write_fake_cf(&store, "1.0.0-beta.12");
+    write_fake_cf(&store, "1.4.0");
     fs::create_dir_all(project.join("node_modules/.bin")).unwrap();
     std::os::unix::fs::symlink(store.join("cf"), project.join("node_modules/cf")).unwrap();
     std::os::unix::fs::symlink("../cf/bin/cf", project.join("node_modules/.bin/cf")).unwrap();

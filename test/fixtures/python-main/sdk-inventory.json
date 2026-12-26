@@ -1,13 +1,13 @@
 {
   "package": "workers-runtime-sdk",
-  "version": "1.9.2",
-  "wheelSha256": "f928e20afddaaf01f216b3ced8884ca1e7675681bb44692add753317fc9ce89d",
+  "version": "1.9.7",
+  "wheelSha256": "2bda7f2d640aef09cb7c3d2f3c07ad87e649340b313b80b08a06a85b2202bd1e",
   "modules": [
     {
       "name": "python_modules/_workers_sdk_entropy_import_context.py",
       "mime": "application/octet-stream",
-      "size": 7113,
-      "sha256": "604040e7befae759261369fe48987c88e969728c366a0929693cf60659e14a6b"
+      "size": 8237,
+      "sha256": "df8774fd26c3da798fe91629e6fbdebb289458c3784628861f793c4772286bb8"
     },
     {
       "name": "python_modules/_workers_sdk_package_patches.py",
@@ -42,8 +42,8 @@
     {
       "name": "python_modules/workers/asgi.py",
       "mime": "application/octet-stream",
-      "size": 17891,
-      "sha256": "f606250b2087c7bfffcdcae8a9dd95f080954820e457e932daa77803c4fdd35d"
+      "size": 18586,
+      "sha256": "dc50b5f4b3e8b815f963ecd8d8706bfea5f2d5bc72a26a94602ed8665ca8af5a"
     },
     {
       "name": "python_modules/workers/blob.py",
@@ -66,8 +66,20 @@
     {
       "name": "python_modules/workers/formdata.py",
       "mime": "application/octet-stream",
-      "size": 3025,
-      "sha256": "54c4efc11b7c94a774a60b94fe0943c8e34b22568e44409e74a4624a21019aff"
+      "size": 3036,
+      "sha256": "26b1486acea214de48fffdccbf72897cc537e426f2a1626fa92d9be5a623088e"
+    },
+    {
+      "name": "python_modules/workers/gateway/__init__.py",
+      "mime": "application/octet-stream",
+      "size": 148,
+      "sha256": "58031699ae603054721df1f861913c3afb2ec3bd89263699f155403b113b31d9"
+    },
+    {
+      "name": "python_modules/workers/gateway/options.py",
+      "mime": "application/octet-stream",
+      "size": 1054,
+      "sha256": "c3b5ba0954cb5b12f45f5b1de02a377659f28de2b79c795230b82814345da76e"
     },
     {
       "name": "python_modules/workers/request.py",
@@ -114,8 +126,8 @@
     {
       "name": "python_modules/workers/wsgi.py",
       "mime": "application/octet-stream",
-      "size": 13426,
-      "sha256": "64738dbf226a764a1085befaefa8f69c8aee47a1a7ac22ac33458315eb33e97f"
+      "size": 14567,
+      "sha256": "7eaba54345c5898e34fba1f236bebb42b5ad42c7aa0da7c8f2221c602b6da045"
     }
   ]
 }

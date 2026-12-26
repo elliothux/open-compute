@@ -79,7 +79,7 @@ Write standard module workers (`export default { fetch }`) with the bindings you
 | Version Metadata, WebSocket Hibernation                    |                                                                                                                                                                                                          | mTLS certificates             |
 | Vectorize, Markdown Conversion, AI Search                  |                                                                                                                                                                                                          | Tail Workers, traces, Logpush |
 | Artifacts, Dynamic Workers (JS/Wasm; experimental blocked) |                                                                                                                                                                                                          | Cloudflare Sandbox            |
-| cf `1.0.0-rc.7` deploys and manages the supported products |                                                                                                                                                                                                          |                               |
+| cf `1.4.0` deploys and manages the supported products      |                                                                                                                                                                                                          |                               |
 
 Uploads or configuration that need a "Not yet" capability are rejected.
 
@@ -128,7 +128,7 @@ curl -fsSL https://open-compute.dev/install.sh | sudo sh
 sudo ocd setup --system --yes
 ```
 
-Use `cloudflare.config.ts` and the official cf + Vite plugin v2 workflow from a project with `dev` and `build` scripts (for example [`examples/hello-worker`](examples/hello-worker/) or the step-by-step project in [Get started](https://open-compute.dev/docs/get-started/)). Node.js 22.18+ runs cf; `ocd cf` selects the deployment target. CI pins cf 1.0.0-rc.7; user versions outside 1.0.x only warn:
+Use `cloudflare.config.ts` and the official cf + Vite plugin v2 workflow from a project with `dev` and `build` scripts (for example [`examples/hello-worker`](examples/hello-worker/) or the step-by-step project in [Get started](https://open-compute.dev/docs/get-started/)). Node.js 22.19+ runs cf; `ocd cf` selects the deployment target. CI pins cf 1.4.0; user versions differing from 1.4.0 only warn:
 
 ```sh
 cd examples/hello-worker

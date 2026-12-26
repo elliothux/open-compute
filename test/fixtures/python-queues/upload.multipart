@@ -1,8 +1,8 @@
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="metadata"
 
 {"main_module":"main.py","bindings":[{"name":"REVISION","type":"plain_text","text":"first"},{"name":"TOKEN","type":"secret_text","text":"python-capture-fixture-token"},{"name":"KV","type":"kv_namespace","namespace_id":"019c0000-0000-7000-8000-000000000002"},{"type":"queue","name":"EVENTS","queue_name":"python-queues-events"}],"compatibility_date":"2026-09-08","compatibility_flags":["python_workers","enable_python_external_sdk","python_dedicated_snapshot"],"keep_bindings":["secret_text","secret_key"],"annotations":{}}
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="main.py"; filename="main.py"
 Content-Type: text/x-python
 
@@ -121,12 +121,12 @@ class Default(WorkerEntrypoint):
             message.ack()
         batch.ackAll()
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/.synced"; filename="python_modules/.synced"
 Content-Type: application/octet-stream
 
-1.17.6
-------formdata-undici-052772421351
+1.17.10
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/_cloudflare_compat_flags.pyi"; filename="python_modules/_cloudflare_compat_flags.pyi"
 Content-Type: application/octet-stream
 
@@ -135,7 +135,7 @@ python_request_headers_preserve_commas: bool
 
 def __getattr__(name: str) -> bool: ...
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/_pyodide_entrypoint_helper.pyi"; filename="python_modules/_pyodide_entrypoint_helper.pyi"
 Content-Type: application/octet-stream
 
@@ -149,7 +149,7 @@ def doAnImport(module_name: str) -> Any: ...
 def patch_env_helper(kwds: Any) -> Generator[None]: ...
 def patchWaitUntil(ctx: Any) -> None: ...
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/_workers_sdk_entropy_import_context.py"; filename="python_modules/_workers_sdk_entropy_import_context.py"
 Content-Type: application/octet-stream
 
@@ -304,13 +304,41 @@ class NoSslFinder:
             ) from None
 
 
+def add_lazy_ssl_attribute(module):
+    """
+    When `import ssl` fails inside a module, the fallback code would leave the name `ssl`
+    unbound. Other packages may still re-export it from there, e.g. botocore does
+    `from urllib3.util.ssl_ import ssl`.
+
+    This is a rare situation, and actually something that needs to be fixed in the package.
+    However, boto3 is a very commonly downloaded package in Python, so we handle this case specifically.
+    TODO: We can drop this when https://github.com/boto/botocore/pull/3640 is merged.
+    """
+    if "ssl" in module.__dict__:
+        return
+
+    orig_getattr = module.__dict__.get("__getattr__")
+
+    def __getattr__(name):
+        if name == "ssl":
+            import ssl
+
+            module.ssl = ssl
+            return ssl
+        if orig_getattr is not None:
+            return orig_getattr(name)
+        raise AttributeError(f"module {module.__name__!r} has no attribute {name!r}")
+
+    module.__getattr__ = __getattr__
+
+
 @contextmanager
-def no_ssl():
+def no_ssl(module):
     """
     Various packages will call ssl.create_default_context() at top level which uses entropy if they
     can import ssl. By temporarily making importing ssl raise an import error, we exercise the
     workaround code and so avoid the entropy calls. After, we put the ssl module back to the normal
-    value.
+    value and make `module.ssl` available again in case the workaround code left it unbound.
     """
     try:
         f = NoSslFinder()
@@ -321,26 +349,27 @@ def no_ssl():
         sys.meta_path.remove(f)
         if ssl:
             sys.modules["ssl"] = ssl
+    add_lazy_ssl_attribute(module)
 
 
 @register_exec_patch("aiohttp.connector")
 @contextmanager
 def aiohttp_connector_context(module):
-    with no_ssl():
+    with no_ssl(module):
         yield
 
 
 @register_exec_patch("requests.adapters")
 @contextmanager
 def requests_adapters_context(module):
-    with no_ssl():
+    with no_ssl(module):
         yield
 
 
 @register_exec_patch("urllib3.util.ssl_")
 @contextmanager
 def urllib3_util_ssl__context(module):
-    with no_ssl():
+    with no_ssl(module):
         yield
 
 
@@ -403,7 +432,7 @@ def litestar_context(module):
     with allow_bad_entropy_calls(1):
         yield
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/_workers_sdk_package_patches.py"; filename="python_modules/_workers_sdk_package_patches.py"
 Content-Type: application/octet-stream
 
@@ -453,13 +482,13 @@ def anyio_to_thread_context(module):
 
     module.run_sync = run_sync
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/_workers_sdk_patch_loader.pth"; filename="python_modules/_workers_sdk_patch_loader.pth"
 Content-Type: application/octet-stream
 
 import _workers_sdk_patch_loader
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/_workers_sdk_patch_loader.py"; filename="python_modules/_workers_sdk_patch_loader.py"
 Content-Type: application/octet-stream
 
@@ -480,7 +509,7 @@ if importlib.util.find_spec("_cloudflare") is not None:
     import _workers_sdk_entropy_import_context  # noqa: F401
     import _workers_sdk_package_patches  # noqa: F401
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/asgi.py"; filename="python_modules/asgi.py"
 Content-Type: application/octet-stream
 
@@ -491,12 +520,12 @@ from workers import asgi as _asgi
 
 sys.modules[__name__] = _asgi
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/pyvenv.cfg"; filename="python_modules/pyvenv.cfg"
 Content-Type: application/octet-stream
 
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/workers/__init__.py"; filename="python_modules/workers/__init__.py"
 Content-Type: application/octet-stream
 
@@ -562,7 +591,7 @@ def __getattr__(key):
         return cloudflare_workers.waitUntil
     raise AttributeError(f"module {__name__!r} has no attribute {key!r}")
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/workers/asgi.py"; filename="python_modules/workers/asgi.py"
 Content-Type: application/octet-stream
 
@@ -570,18 +599,28 @@ import logging
 from asyncio import Event, Future, Queue, create_task, ensure_future
 from collections.abc import Awaitable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote
 
 import js
 
 from workers import Context, Request, WorkerEntrypoint
+from workers.gateway import BaseOptions
 from workers.utils import _to_js_headers
 
 ASGI = {"spec_version": "2.0", "version": "3.0"}
 NULL_BODY_STATUSES = frozenset({101, 103, 204, 205, 304})
 logger = logging.getLogger("asgi")
 background_tasks = set()
+
+
+@dataclass(frozen=True, kw_only=True)
+class Options(BaseOptions):
+    """Options for the ASGI adapter"""
+
+
+DEFAULT_OPTIONS = Options()
 
 
 def run_in_background(coro: Awaitable[Any]) -> Future:
@@ -763,10 +802,12 @@ async def process_request(  # noqa: PLR0913
     # TODO(later): remove this parameter after unvendoring Python SDK from workerd
     ctx: Context | None,
     state: dict[str, Any] | None = None,
+    options: Options = DEFAULT_OPTIONS,
 ) -> tuple[js.Response, Future[None]]:
     from js import Response, TransformStream
     from pyodide.ffi import create_proxy
 
+    response_init = options.response_init()
     status = None
     headers = None
     result = Future()
@@ -830,7 +871,10 @@ async def process_request(  # noqa: PLR0913
                 readable = transform_stream.readable
                 writer = transform_stream.writable.getWriter()
                 resp = Response.new(
-                    readable, headers=_to_js_headers(headers), status=status
+                    readable,
+                    headers=_to_js_headers(headers),
+                    status=status,
+                    **response_init,
                 )
                 result.set_result(resp)
                 with acquire_js_buffer(body) as jsbytes:
@@ -839,7 +883,10 @@ async def process_request(  # noqa: PLR0913
                 # 101/103/204/205/304 must not carry a body per the Fetch spec.
                 # https://fetch.spec.whatwg.org/#null-body-status
                 resp = Response.new(
-                    None, headers=_to_js_headers(headers), status=status
+                    None,
+                    headers=_to_js_headers(headers),
+                    status=status,
+                    **response_init,
                 )
                 result.set_result(resp)
                 finished_response.set()
@@ -849,7 +896,10 @@ async def process_request(  # noqa: PLR0913
                 buf = px.getBuffer()
                 px.destroy()
                 resp = Response.new(
-                    buf.data, headers=_to_js_headers(headers), status=status
+                    buf.data,
+                    headers=_to_js_headers(headers),
+                    status=status,
+                    **response_init,
                 )
                 result.set_result(resp)
                 finished_response.set()
@@ -1004,12 +1054,19 @@ async def process_websocket(
 
 
 async def fetch(
-    app: Any, req: "Request | js.Request", env: Any, ctx: Context | None = None
+    app: Any,
+    req: "Request | js.Request",
+    env: Any,
+    ctx: Context | None = None,
+    *,
+    options: Options | None = None,
 ) -> js.Response:
     logger.debug("ASGI request: %s %s", req.method, req.url)
     shutdown, state = await start_application(app)
     try:
-        result, request_task = await process_request(app, req, env, ctx, state=state)
+        result, request_task = await process_request(
+            app, req, env, ctx, state=state, options=options or DEFAULT_OPTIONS
+        )
     except Exception:
         logger.exception("ASGI request failed")
         await shutdown()
@@ -1037,14 +1094,14 @@ async def websocket(
     return await process_websocket(app, req, env)
 
 
-def entrypoint(app: Any) -> type[WorkerEntrypoint]:
+def entrypoint(app: Any, *, options: Options | None = None) -> type[WorkerEntrypoint]:
     """Create the default Worker entrypoint for an ASGI application."""
 
     class Default(WorkerEntrypoint):
         async def fetch(self, request):
             if (request.headers.get("upgrade") or "").lower() == "websocket":
                 return await websocket(app, request, self.env)
-            return await fetch(app, request, self.env, self.ctx)
+            return await fetch(app, request, self.env, self.ctx, options=options)
 
     return Default
 
@@ -1061,7 +1118,7 @@ def __getattr__(name):
 
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/workers/blob.py"; filename="python_modules/workers/blob.py"
 Content-Type: application/octet-stream
 
@@ -1220,7 +1277,7 @@ def _make_blob_entry(e):
             px.destroy()
     raise TypeError(f"Don't know how to handle {type(e)} for Blob()")
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/workers/entrypoints.py"; filename="python_modules/workers/entrypoints.py"
 Content-Type: application/octet-stream
 
@@ -1635,7 +1692,7 @@ class WorkflowEntrypoint:
         _wrap_class(cls)
         _wrap_workflow_step(cls)
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/workers/fetch.py"; filename="python_modules/workers/fetch.py"
 Content-Type: application/octet-stream
 
@@ -1684,7 +1741,7 @@ async def fetch(
     resp = await _pyfetch_patched(resource, **other_options)
     return Response(resp.js_response)
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/workers/formdata.py"; filename="python_modules/workers/formdata.py"
 Content-Type: application/octet-stream
 
@@ -1777,7 +1834,7 @@ class FormData(MutableMapping[str, FormDataValue]):
         self.delete(key)
 
     def __len__(self):
-        return len(self.keys())
+        return sum(1 for _ in self.keys())
 
     def get_all(self, key: str) -> list[FormDataValue]:
         return [_js_value_to_py(x) for x in self._js_form_data.getAll(key)]
@@ -1786,12 +1843,57 @@ class FormData(MutableMapping[str, FormDataValue]):
     def js_object(self) -> "js.FormData":
         return self._js_form_data
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
+Content-Disposition: form-data; name="python_modules/workers/gateway/__init__.py"; filename="python_modules/workers/gateway/__init__.py"
+Content-Type: application/octet-stream
+
+"""Shared building blocks for the ASGI and WSGI adapters."""
+
+from .options import BaseOptions, EncodeBody
+
+__all__ = ["BaseOptions", "EncodeBody"]
+
+------formdata-undici-095143811276
+Content-Disposition: form-data; name="python_modules/workers/gateway/options.py"; filename="python_modules/workers/gateway/options.py"
+Content-Type: application/octet-stream
+
+from dataclasses import dataclass
+from typing import Any, Literal, get_args
+
+EncodeBody = Literal["automatic", "manual"]
+
+
+@dataclass(frozen=True, kw_only=True)
+class BaseOptions:
+    """Options shared by the ASGI and WSGI adapters.
+
+    Downstream adapters should inherit from this class to define their own options.
+    """
+
+    # Whether to encode the body according to the ``Content-Encoding`` header
+    # See https://developers.cloudflare.com/workers/runtime-apis/response/#the-encodebody-option
+    encode_body: EncodeBody = "automatic"
+
+    def __post_init__(self) -> None:
+        if self.encode_body not in get_args(EncodeBody):
+            raise ValueError(
+                f"encode_body must be one of {get_args(EncodeBody)}, "
+                f"got {self.encode_body!r}"
+            )
+
+    def response_init(self) -> dict[str, Any]:
+        """Extra keyword arguments for ``Response.new``."""
+        init: dict[str, Any] = {}
+        if self.encode_body != "automatic":
+            init["encodeBody"] = self.encode_body
+        return init
+
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/workers/py.typed"; filename="python_modules/workers/py.typed"
 Content-Type: application/octet-stream
 
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/workers/request.py"; filename="python_modules/workers/request.py"
 Content-Type: application/octet-stream
 
@@ -1977,7 +2079,7 @@ class Request:
         self._raise_if_failed()
         return await self.js_object.text()
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/workers/response.py"; filename="python_modules/workers/response.py"
 Content-Type: application/octet-stream
 
@@ -2181,7 +2283,7 @@ class Response(FetchResponse):
             options["webSocket"] = web_socket
         return options
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/workers/rpc.py"; filename="python_modules/workers/rpc.py"
 Content-Type: application/octet-stream
 
@@ -2635,7 +2737,7 @@ class _EnvWrapper:
         setattr(self, name, result)
         return result
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/workers/types.py"; filename="python_modules/workers/types.py"
 Content-Type: application/octet-stream
 
@@ -2689,7 +2791,7 @@ class FetchKwargs(TypedDict, total=False):
     cf: RequestInitCfProperties | None
     fetcher: type[pyfetch] | None
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/workers/utils.py"; filename="python_modules/workers/utils.py"
 Content-Type: application/octet-stream
 
@@ -3005,7 +3107,7 @@ def _is_iterable(obj):
     else:
         return True
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/workers/workflows.js"; filename="python_modules/workers/workflows.js"
 Content-Type: application/javascript+module
 
@@ -3101,7 +3203,7 @@ export function wrapWorkflowStep(step) {
   });
 }
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/workers/workflows.py"; filename="python_modules/workers/workflows.py"
 Content-Type: application/octet-stream
 
@@ -3118,23 +3220,34 @@ class NonRetryableError(Exception):
 
     pass
 
-------formdata-undici-052772421351
+------formdata-undici-095143811276
 Content-Disposition: form-data; name="python_modules/workers/wsgi.py"; filename="python_modules/workers/wsgi.py"
 Content-Type: application/octet-stream
 
+import contextvars
 import io
 import logging
 import sys
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
 import js
 
 from workers import Context, Request, WorkerEntrypoint
+from workers.gateway import BaseOptions
 
 logger = logging.getLogger("wsgi")
 NULL_BODY_STATUSES = frozenset({101, 103, 204, 205, 304})
+
+
+@dataclass(frozen=True, kw_only=True)
+class Options(BaseOptions):
+    """Options for the WSGI adapter, see ``BaseOptions`` for shared fields."""
+
+
+DEFAULT_OPTIONS = Options()
 
 
 def _wsgi_native_string(value: str) -> str:
@@ -3336,11 +3449,20 @@ def _close_iterable(iterable: Any) -> None:
 _END = object()
 
 
+def _iter_in_context(
+    context: contextvars.Context, iterator: "Iterator[Any]"
+) -> "Iterator[Any]":
+    """Make sure every chunk is produced in the given context."""
+    while (chunk := context.run(next, iterator, _END)) is not _END:
+        yield chunk
+
+
 def _make_streaming_response(
     status: str,
     headers: "list[tuple[str, str]]",
     chunks: "Iterator[bytes]",
     on_close: "Callable[[], None]",
+    response_init: dict[str, Any],
 ) -> js.Response:
     """Build a ``js.Response`` whose body is pulled lazily from *chunks*.
 
@@ -3356,7 +3478,7 @@ def _make_streaming_response(
     # WSGI status is e.g. "200 OK"; split into code + reason phrase.
     code_str, _, reason = status.partition(" ")
     code = int(code_str)
-    options: dict[str, Any] = {"status": code}
+    options: dict[str, Any] = {"status": code, **response_init}
     if reason:
         options["statusText"] = reason
 
@@ -3415,6 +3537,7 @@ def process_request(
     req: "Request | js.Request",
     env: Any,
     body: "bytes | io.IOBase",
+    options: Options = DEFAULT_OPTIONS,
 ) -> js.Response:
     environ = build_environ(req, env, body)
 
@@ -3445,15 +3568,21 @@ def process_request(
         response_state["headers"] = response_headers
         return write
 
-    result = app(environ, start_response)
-    result_iter = iter(result)
+    # Make sure a single context is used per response.
+    # Otherwise, stack switching could cause context variables set by the app
+    # to be lost when the iterable is consumed.
+    context = contextvars.copy_context()
+    result = context.run(app, environ, start_response)
+    result_iter = _iter_in_context(context, context.run(iter, result))
 
     def close_all() -> None:
-        _close_iterable(result)
         try:
-            environ["wsgi.input"].close()
-        except Exception:  # noqa: BLE001 - best-effort cleanup
-            logger.exception("Failed to close wsgi.input")
+            context.run(_close_iterable, result)
+        finally:
+            try:
+                environ["wsgi.input"].close()
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                logger.exception("Failed to close wsgi.input")
 
     # WSGI apps must call start_response before yielding the first body chunk,
     # but some defer it until the first non-empty chunk is produced. Pull that
@@ -3481,7 +3610,11 @@ def process_request(
                 yield chunk
 
     return _make_streaming_response(
-        response_state["status"], response_state["headers"], body_chunks(), close_all
+        response_state["status"],
+        response_state["headers"],
+        body_chunks(),
+        close_all,
+        options.response_init(),
     )
 
 
@@ -3491,6 +3624,8 @@ async def fetch(
     env: Any,
     # Accepted for parity with asgi.fetch; WSGI has no use for it.
     ctx: Context | None = None,
+    *,
+    options: Options | None = None,
 ) -> js.Response:
     logger.debug("WSGI request: %s %s", req.method, req.url)
     # Prefer lazily streaming the body through `wsgi.input` (no full buffering);
@@ -3499,36 +3634,38 @@ async def fetch(
     if body is None:
         body = await _read_body(req)
     try:
-        return process_request(app, req, env, body)
+        return process_request(app, req, env, body, options or DEFAULT_OPTIONS)
     except Exception:
         logger.exception("WSGI request failed")
         raise
 
 
-def entrypoint(app: Any) -> type[WorkerEntrypoint]:
+def entrypoint(app: Any, *, options: Options | None = None) -> type[WorkerEntrypoint]:
     """Create the default Worker entrypoint for a WSGI application."""
 
     class Default(WorkerEntrypoint):
         async def fetch(self, request):
-            return await fetch(app, request, self.env)
+            return await fetch(app, request, self.env, options=options)
 
     return Default
 
-------formdata-undici-052772421351
-Content-Disposition: form-data; name="python_modules/workers_runtime_sdk-1.9.2.dist-info/INSTALLER"; filename="python_modules/workers_runtime_sdk-1.9.2.dist-info/INSTALLER"
+------formdata-undici-095143811276
+Content-Disposition: form-data; name="python_modules/workers_runtime_sdk-1.9.7.dist-info/INSTALLER"; filename="python_modules/workers_runtime_sdk-1.9.7.dist-info/INSTALLER"
 Content-Type: application/octet-stream
 
 uv
-------formdata-undici-052772421351
-Content-Disposition: form-data; name="python_modules/workers_runtime_sdk-1.9.2.dist-info/METADATA"; filename="python_modules/workers_runtime_sdk-1.9.2.dist-info/METADATA"
+------formdata-undici-095143811276
+Content-Disposition: form-data; name="python_modules/workers_runtime_sdk-1.9.7.dist-info/METADATA"; filename="python_modules/workers_runtime_sdk-1.9.7.dist-info/METADATA"
 Content-Type: application/octet-stream
 
 Metadata-Version: 2.5
 Name: workers-runtime-sdk
-Version: 1.9.2
+Version: 1.9.7
 Summary: Python SDK for Cloudflare Workers
 Project-URL: Homepage, https://github.com/cloudflare/workers-py
 Project-URL: Bug Tracker, https://github.com/cloudflare/workers-py/issues
+License-Expression: MIT
+License-File: LICENSE
 Classifier: License :: OSI Approved :: MIT License
 Classifier: Operating System :: OS Independent
 Classifier: Programming Language :: Python :: 3
@@ -3539,23 +3676,25 @@ Description-Content-Type: text/markdown
 
 Runtime SDK for Python Cloudflare Workers.
 
-------formdata-undici-052772421351
-Content-Disposition: form-data; name="python_modules/workers_runtime_sdk-1.9.2.dist-info/RECORD"; filename="python_modules/workers_runtime_sdk-1.9.2.dist-info/RECORD"
+------formdata-undici-095143811276
+Content-Disposition: form-data; name="python_modules/workers_runtime_sdk-1.9.7.dist-info/RECORD"; filename="python_modules/workers_runtime_sdk-1.9.7.dist-info/RECORD"
 Content-Type: application/octet-stream
 
 _cloudflare_compat_flags.pyi,sha256=xvA4GFtXkDbK6rIv4GMZ_4WYo--45cOvP7kuNcaehFk,131
 _pyodide_entrypoint_helper.pyi,sha256=WbDYGJQbNnFIFDlrVIeHeEukU-HuAn33e9wShldLkyU,264
-_workers_sdk_entropy_import_context.py,sha256=YEBA577651kmE2n-SJh8iOlpcow2agkpaTz2BlnhSms,7113
+_workers_sdk_entropy_import_context.py,sha256=34d0_SbD2nmP6RYp5vveuyiUWMN4RiiGH3k8R3Ioa7g,8237
 _workers_sdk_package_patches.py,sha256=Xbsukr-l2_SBWRJ1aErQ7eoGo4sqDFFDfHWSbWE2WX4,1868
 _workers_sdk_patch_loader.pth,sha256=lTY3O3PXGtu03qdoLPGlqtSp0RIChHJCnbmceloDmLY,33
 _workers_sdk_patch_loader.py,sha256=TygDci5ljg_MAKdVliDikOv0xMWG4DdWeEnjn2gX3CQ,683
 asgi.py,sha256=kau0kFV0ZD-PXsf8TNJXXG1cCSkLhD8o1ljjgvei9bQ,148
 workers/__init__.py,sha256=fDxbzDwspZQji5bJoKqU7y5F51i92bYIw8dHsRyPbiU,1446
-workers/asgi.py,sha256=9gYlCyCHx7__zcroqd2V8ICVSCDkV-ky2qd4A8T9010,17891
+workers/asgi.py,sha256=3FC19LPouBX5Y-zY2HBr_qXy1bxyomqUYC7YZlyor1o,18586
 workers/blob.py,sha256=pggk_3X3fAZhrsP1HcSg-IepuicNPYQdSHgOMfRgSi4,4767
 workers/entrypoints.py,sha256=B9w3HPaOXr1Gg6jEbPUVZUeYxTIKM_LgFMWIsV6Jrkk,12987
 workers/fetch.py,sha256=HwLSL5O4R_Xh0NPelslju1nRgK3hCM_CdbjOGMMB33Q,1416
-workers/formdata.py,sha256=VMTvwRt8lKd0pguU_glDyONLIlaORECedKRiSiEBmv8,3025
+workers/formdata.py,sha256=JrFIas6iFN5I__3Mv3KJfMU35CbyoWJvqS2b5aYjCI4,3036
+workers/gateway/__init__.py,sha256=WAMWma5gMFRyHfH4YZE8Ovsuw72JJjaZ8VVAOxE7Mdk,148
+workers/gateway/options.py,sha256=w7W6CVTLWxL0X1sd4Co3dlnyjeK3nHlSMLgoFDRdp24,1054
 workers/py.typed,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
 workers/request.py,sha256=KvsMblv5FJXUj2zskTWKSIKFS5QF4G7La5E1KCoAecU,5270
 workers/response.py,sha256=qHKCrf9RlgfSujpopuevStZqK5VQfZ3fp56nI5Ma24A,7128
@@ -3564,25 +3703,52 @@ workers/types.py,sha256=EnqP7x-QyRz0SdinTbKWzO37SOVPfKioo2tVHmQDNJw,1468
 workers/utils.py,sha256=ci2IbW-XDmdnOijVz-NwbHLtMB5kPpVLGFdAA6W1w4I,9708
 workers/workflows.js,sha256=eRIrON3i5ZdkbLzJmJpbeJIfHORrP7UfYl7cFUc7IqE,2898
 workers/workflows.py,sha256=k3n99BbaVtJAA2kWWlG3Lag_ckrqiTrHhShWMdCYA78,270
-workers/wsgi.py,sha256=ZHONvyJqdkoQhb7676j2nIruR6GnrCKsM0WDFesz6X8,13426
-workers_runtime_sdk-1.9.2.dist-info/INSTALLER,sha256=5hhM4Q4mYTT9z6QB6PGpUAW81PGNFrYrdXMj4oM_6ak,2
-workers_runtime_sdk-1.9.2.dist-info/METADATA,sha256=LTekmXin60eOwxtpb1RH9lwNHQ_fotqUBmcePFdZBUY,521
-workers_runtime_sdk-1.9.2.dist-info/RECORD,,
-workers_runtime_sdk-1.9.2.dist-info/REQUESTED,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
-workers_runtime_sdk-1.9.2.dist-info/WHEEL,sha256=W3fkpkm7-wf9vBI5Z-7s0eWkeM-spu78I8Neb98DeEg,87
+workers/wsgi.py,sha256=fqulQ0XFiY40-6HyNr67QrWtQseqDafI8iIcYCttoEU,14567
+workers_runtime_sdk-1.9.7.dist-info/INSTALLER,sha256=5hhM4Q4mYTT9z6QB6PGpUAW81PGNFrYrdXMj4oM_6ak,2
+workers_runtime_sdk-1.9.7.dist-info/METADATA,sha256=F1iJLtkz2NNw14Gq-JJd2KyYCk5Lhfc-E_JRcRbNdD0,567
+workers_runtime_sdk-1.9.7.dist-info/RECORD,,
+workers_runtime_sdk-1.9.7.dist-info/REQUESTED,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
+workers_runtime_sdk-1.9.7.dist-info/WHEEL,sha256=2iZrJkDIkeDh0k9SikKMqFuRP-ua6mb4Ir1AsER4BEw,87
+workers_runtime_sdk-1.9.7.dist-info/licenses/LICENSE,sha256=Gae4UEbrd8irMIxoVpq7u1kjWBQpe5yV3JBID3HscZg,1073
 
-------formdata-undici-052772421351
-Content-Disposition: form-data; name="python_modules/workers_runtime_sdk-1.9.2.dist-info/REQUESTED"; filename="python_modules/workers_runtime_sdk-1.9.2.dist-info/REQUESTED"
+------formdata-undici-095143811276
+Content-Disposition: form-data; name="python_modules/workers_runtime_sdk-1.9.7.dist-info/REQUESTED"; filename="python_modules/workers_runtime_sdk-1.9.7.dist-info/REQUESTED"
 Content-Type: application/octet-stream
 
 
-------formdata-undici-052772421351
-Content-Disposition: form-data; name="python_modules/workers_runtime_sdk-1.9.2.dist-info/WHEEL"; filename="python_modules/workers_runtime_sdk-1.9.2.dist-info/WHEEL"
+------formdata-undici-095143811276
+Content-Disposition: form-data; name="python_modules/workers_runtime_sdk-1.9.7.dist-info/WHEEL"; filename="python_modules/workers_runtime_sdk-1.9.7.dist-info/WHEEL"
 Content-Type: application/octet-stream
 
 Wheel-Version: 1.0
-Generator: hatchling 1.32.4
+Generator: hatchling 1.33.0
 Root-Is-Purelib: true
 Tag: py3-none-any
 
-------formdata-undici-052772421351--
+------formdata-undici-095143811276
+Content-Disposition: form-data; name="python_modules/workers_runtime_sdk-1.9.7.dist-info/licenses/LICENSE"; filename="python_modules/workers_runtime_sdk-1.9.7.dist-info/licenses/LICENSE"
+Content-Type: application/octet-stream
+
+MIT License
+
+Copyright (c) 2026 Cloudflare, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------formdata-undici-095143811276--

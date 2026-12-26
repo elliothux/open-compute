@@ -180,10 +180,10 @@ pub async fn prepare_cf_launch(
     };
     let capabilities =
         fetch_capabilities_at(http, &execution.api_base_url, &execution.token).await?;
-    if semver::Version::parse(&detected_version).is_ok_and(|v| v.major != 1 || v.minor != 0) {
+    if let Some(difference) = cf_version_difference(&detected_version, &capabilities.cf_version) {
         let _ = writeln!(
             diagnostic,
-            "CF_VERSION_WARNING path={} detected={} certified={}",
+            "CF_VERSION_WARNING path={} detected={} certified={} difference={difference}",
             executable.display(),
             detected_version,
             capabilities.cf_version
@@ -453,16 +453,36 @@ fn cf_package_entry(package: &Path) -> Result<PathBuf, PlatformError> {
     Ok(entry)
 }
 
+fn cf_version_difference(detected: &str, certified: &str) -> Option<&'static str> {
+    let (Ok(detected), Ok(certified)) = (
+        semver::Version::parse(detected),
+        semver::Version::parse(certified),
+    ) else {
+        return Some("unparsed");
+    };
+    if detected == certified {
+        return None;
+    }
+    if !detected.pre.is_empty() {
+        return Some("prerelease");
+    }
+    match detected.cmp_precedence(&certified) {
+        std::cmp::Ordering::Less => Some("older"),
+        std::cmp::Ordering::Greater => Some("newer"),
+        std::cmp::Ordering::Equal => Some("build_metadata"),
+    }
+}
+
 fn detect_cf_version(executable: &Path, cwd: &Path) -> Result<String, PlatformError> {
     let node = Command::new("node")
         .arg("--version")
         .output()
-        .map_err(|_| cf_invalid("Node.js 22.18 or later is required; install Node explicitly"))?;
+        .map_err(|_| cf_invalid("Node.js 22.19 or later is required; install Node explicitly"))?;
     let node_version = std::str::from_utf8(&node.stdout)
         .ok()
         .and_then(|s| semver::Version::parse(s.trim().trim_start_matches('v')).ok());
-    if !node.status.success() || node_version.is_none_or(|v| v < semver::Version::new(22, 18, 0)) {
-        return Err(cf_invalid("Node.js 22.18 or later is required"));
+    if !node.status.success() || node_version.is_none_or(|v| v < semver::Version::new(22, 19, 0)) {
+        return Err(cf_invalid("Node.js 22.19 or later is required"));
     }
     let mut command = Command::new("node");
     command.arg(executable).current_dir(cwd).arg("--version");
@@ -527,7 +547,7 @@ fn resolve_windows_node() -> Result<PathBuf, PlatformError> {
         }
     }
     Err(cf_invalid(
-        "Node.js 22.18 or later is required; install Node explicitly",
+        "Node.js 22.19 or later is required; install Node explicitly",
     ))
 }
 

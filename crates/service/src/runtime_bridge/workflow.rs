@@ -152,7 +152,7 @@ impl WorkerdTransport {
     pub async fn probe_workflow(&self, version: &WorkflowTarget) -> Result<(), PlatformError> {
         let target = dispatch_target(version, 1)?;
         let (reply, _): (serde_json::Value, _) = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             self.custom_event_request(
                 "/internal/validate-workflow",
                 &target,

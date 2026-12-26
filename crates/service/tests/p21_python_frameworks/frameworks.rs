@@ -168,27 +168,26 @@ async fn verify_wsgi(fixture: &Fixture, framework: Framework, script: &str, revi
         serde_json::from_slice::<Value>(&body).unwrap(),
         json!({"method":"POST","body":"hello-body","query":["one","two"],"revision":revision})
     );
-    // Flask context-bearing streams are explicitly deferred: workers-py#287.
-    // Its ordinary HTTP/template adapter remains in scope.
-    if matches!(framework, Framework::Django) {
-        let initial = fixture.invoke(script, "/state").await["closed"]
-            .as_u64()
-            .unwrap();
-        let (status, _, body) = fixture
-            .request(
-                "/stream?value=stream-body",
-                "GET",
-                "text/plain",
-                Vec::new(),
-                RequestTarget::Worker(script),
-            )
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(body, b"django:stream-body");
-        assert_eq!(
-            fixture.invoke(script, "/state").await["closed"],
-            initial + 1
-        );
+    let initial = fixture.invoke(script, "/state").await["closed"]
+        .as_u64()
+        .unwrap();
+    let (status, _, body) = fixture
+        .request(
+            "/stream?value=stream-body",
+            "GET",
+            "text/plain",
+            Vec::new(),
+            RequestTarget::Worker(script),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(body, format!("{}:stream-body", framework.name()).as_bytes());
+    assert_eq!(
+        fixture.invoke(script, "/state").await["closed"],
+        initial + 1
+    );
+    if matches!(framework, Framework::Flask) {
+        verify_flask_concurrent_and_disconnect_streams(fixture, script).await;
     }
     let (status, _, body) = fixture
         .request(
@@ -214,6 +213,104 @@ async fn verify_wsgi(fixture: &Fixture, framework: Framework, script: &str, revi
         assert_eq!(status, 200);
         assert_eq!(body, b"<p>&lt;tag&gt;&amp;</p>");
     }
+}
+
+async fn verify_flask_concurrent_and_disconnect_streams(fixture: &Fixture, script: &str) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let before_concurrent = fixture.invoke(script, "/state").await["closed"]
+        .as_u64()
+        .unwrap();
+    let (r0, r1, r2, r3) = tokio::join!(
+        fixture.request(
+            "/stream?value=ctx-0&chunks=64",
+            "GET",
+            "text/plain",
+            Vec::new(),
+            RequestTarget::Worker(script),
+        ),
+        fixture.request(
+            "/stream?value=ctx-1&chunks=64",
+            "GET",
+            "text/plain",
+            Vec::new(),
+            RequestTarget::Worker(script),
+        ),
+        fixture.request(
+            "/stream?value=ctx-2&chunks=64",
+            "GET",
+            "text/plain",
+            Vec::new(),
+            RequestTarget::Worker(script),
+        ),
+        fixture.request(
+            "/stream?value=ctx-3&chunks=64",
+            "GET",
+            "text/plain",
+            Vec::new(),
+            RequestTarget::Worker(script),
+        ),
+    );
+    for (idx, (status, _, body)) in [r0, r1, r2, r3].into_iter().enumerate() {
+        assert_eq!(status, 200);
+        let mut expected = String::from("flask:");
+        for chunk in 0..64 {
+            expected.push_str(&format!("ctx-{idx}:{chunk}\n"));
+        }
+        assert_eq!(body, expected.as_bytes());
+    }
+    assert_eq!(
+        fixture.invoke(script, "/state").await["closed"],
+        before_concurrent + 4
+    );
+
+    let before_abort = fixture.invoke(script, "/state").await["closed"]
+        .as_u64()
+        .unwrap();
+    let mut stream = tokio::net::TcpStream::connect(fixture.public)
+        .await
+        .unwrap();
+    let host = format!("{script}.{}.localhost", fixture.internal_account);
+    let raw_request = format!(
+        "GET /stream?value=abort&chunks=4096 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(raw_request.as_bytes()).await.unwrap();
+    let mut received = Vec::new();
+    let mut buf = [0u8; 256];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        let count = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(count > 0, "stream ended before initial response");
+        received.extend_from_slice(&buf[..count]);
+        if String::from_utf8_lossy(&received).contains("flask:") {
+            break;
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&received).contains("flask:"),
+        "Flask stream did not emit initial chunk before disconnect"
+    );
+    drop(stream);
+
+    let mut cleaned = false;
+    let cleanup_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tokio::time::Instant::now() < cleanup_deadline {
+        let closed = fixture.invoke(script, "/state").await["closed"]
+            .as_u64()
+            .unwrap();
+        if closed > before_abort {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        cleaned,
+        "Flask @stream_with_context generator did not run finally cleanup after client disconnect"
+    );
 }
 
 async fn verify_asgi(fixture: &Fixture, script: &str, revision: &str) {

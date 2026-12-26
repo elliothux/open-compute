@@ -14,9 +14,9 @@ startup does not download a Python runtime or install packages.
 
 open-compute supports ordinary Python deployments with multi-module imports,
 package data and supported Pyodide/PyEmscripten dependencies. The supported framework
-paths include Django and FastAPI HTTP and streaming, and Flask HTTP and templates.
-Prepared deployments preserve their identity and resource access across restart
-and rollback.
+paths include Django, FastAPI, and Flask HTTP, templates, and streaming (including
+`stream_with_context` with `workers-runtime-sdk` 1.9.7). Prepared deployments preserve
+their identity and resource access across restart and rollback.
 
 The embedded interpreter bundle supplies Python runtime bytes. A prepared
 application snapshot separately captures deployment initialization; embedding
@@ -40,16 +40,18 @@ cancelling a Python task does not guarantee immediate abort of the underlying
 Fetch. TLS, database drivers, higher-level AI clients and HTTP MCP remain in
 [#128](https://github.com/elliothux/open-compute/issues/128).
 
-## Known upstream issue: Flask streaming
+## Runtime SDK 1.9.7 verification
 
-The unmodified runtime SDK 1.9.2 has a
-[WSGI context handling failure](https://github.com/cloudflare/workers-py/issues/287)
-when Flask streams a response with `stream_with_context`. Later stream reads or
-cleanup can lose the request context and fail. This was reproduced with stock
-workerd, independently of the open-compute daemon; hosted Cloudflare behavior has
-not been verified. Flask streams that depend on request/app context are excluded
-from the current support scope. Ordinary Flask HTTP and templates are supported. The SDK remains unmodified; this limitation will be
-revalidated after an upstream fix.
+The qualification captures use unmodified `workers-runtime-sdk` 1.9.7 built with
+PyWrangler (`workers-py` 1.17.10, `uv` 0.13.9, Python 3.14) and uploaded via
+`cf` 1.4.0 (`--prebuilt`), running on the unchanged embedded Pyodide bundle
+(`314.0.6_2026-08-17_13`). Compared with 1.9.2, SDK 1.9.7 resolves the
+[Flask WSGI `stream_with_context` issue](https://github.com/cloudflare/workers-py/issues/287)
+(verified with single-stream, 4-way concurrent streaming context isolation, and early
+client-disconnect cleanup) and the `FormData` `File` handling fix (verified end-to-end
+through `request.form_data()` and `FormData` round-trips). Native Emscripten wheels
+such as `pydantic-core` in FastAPI are verified through the same clean build and
+pre-built upload path.
 
 ## Python project build tooling
 

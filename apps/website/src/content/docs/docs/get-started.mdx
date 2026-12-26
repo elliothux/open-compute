@@ -56,16 +56,16 @@ sudo ocd setup --system --yes
 
 ## 3. Create a Worker project
 
-Use Node.js 22.18 or later. Bun manages dependencies; Node runs cf. You can also start from the complete [`examples/hello-worker`](https://github.com/elliothux/open-compute/tree/main/examples/hello-worker) project in the repository.
+Use Node.js 22.19 or later. Bun manages dependencies; Node runs cf. You can also start from the complete [`examples/hello-worker`](https://github.com/elliothux/open-compute/tree/main/examples/hello-worker) project in the repository.
 
 ```sh
 mkdir hello-worker && cd hello-worker
 bun init -y
-bun add -d cf@1.0.0-rc.7 @cloudflare/vite-plugin@2.0.0-rc.8 vite typescript
+bun add -d cf@1.4.0 @cloudflare/vite-plugin@2.2.3 vite typescript
 mkdir src
 ```
 
-These versions match our internal CI baseline. User projects may choose another cf version: `1.0.x` does not warn; other versions warn and still execute.
+These versions match our internal CI baseline. User projects may choose another cf version: `1.4.0` does not warn; other versions warn and still execute.
 
 Create `cloudflare.config.ts`:
 
@@ -146,16 +146,14 @@ ocd cf deploy --prebuilt --mode production
 
 `cf dev` uses official local simulations. Deployment uses the selected open-compute instance. Inspect logs through Dashboard Live Tail; cf currently has no equivalent terminal streaming command.
 
-For **stable cf 1.0**, preview an existing Wrangler project before migrating:
+To migrate an existing Wrangler project, preview first and then apply:
 
 ```sh
 cf migrate --wrangler-config ./wrangler.jsonc --dry-run
 cf migrate --wrangler-config ./wrangler.jsonc
 ```
 
-For a plain Worker using Vite, declare `@cloudflare/vite-plugin` in the project's dependencies before migrating so cf detects Vite. Review the generated configuration and finish any TODOs. The stable CLI requires Node.js 22.23+, 24.22+, or 26.12+ within those major versions. See [Cloudflare's migration guide](https://developers.cloudflare.com/cf/wrangler/migrate/).
-
-If you are using the release candidate pinned above, its syntax is `cf migrate ./wrangler.jsonc --bundler vite` instead. `ocd` only diagnoses old configuration files; it never runs migration automatically.
+For a plain Worker using Vite, declare `@cloudflare/vite-plugin` in the project's dependencies before migrating so cf detects Vite. Review the generated configuration and finish any TODOs. `ocd` only diagnoses old configuration files; it never runs migration automatically. See [Cloudflare's migration guide](https://developers.cloudflare.com/cf/wrangler/migrate/).
 
 Continue with [Develop](/docs/develop/), [Operate](/docs/operate/), and [Products](/docs/products/).
 

@@ -8,9 +8,9 @@ const cfRoot = new URL("../../node_modules/cf/", import.meta.url);
 const cfVersion = JSON.parse(
   readFileSync(new URL("package.json", cfRoot)),
 ).version;
-// The rc.7 deploy implementation imports export g from this exact bundle.
+// The 1.4.0 deploy implementation imports export g from this exact bundle.
 // Exports f and _ configure its API client and Worker Version discovery.
-const source = new URL("dist/deploy-context-Cxykpw8I.mjs", cfRoot);
+const source = new URL("dist/deploy-context-d03c905d.mjs", cfRoot);
 const sourceSha256 = createHash("sha256")
   .update(readFileSync(source))
   .digest("hex");

@@ -12,8 +12,8 @@ Cloudflare Python Workers 使用 `workers` SDK、`WorkerEntrypoint` class 和
 Pyodide runtime 内嵌在 `ocd` 中；生产启动不下载 Python runtime，也不安装 package。
 
 open-compute 支持普通 Python 部署，包括多模块 import、package data 和支持的
-Pyodide/PyEmscripten 依赖。框架支持范围包括 Django、FastAPI 的 HTTP 与流式响应，以及
-Flask 的普通 HTTP 和模板。准备后的部署在重启和 rollback 后保持身份与资源访问。
+Pyodide/PyEmscripten 依赖。框架支持范围包括 Django、FastAPI 与 Flask 的 HTTP、模板与流式响应
+（使用 `workers-runtime-sdk` 1.9.7 时含 `stream_with_context`）。准备后的部署在重启和 rollback 后保持身份与资源访问。
 
 内嵌解释器 bundle 提供 Python runtime 字节；应用准备 snapshot 则另外保存部署初始化结果。
 仅内嵌 Pyodide 并不消除应用 cold-start 工作。
@@ -31,13 +31,10 @@ requests、同步/异步 httpx 均通过受控 HTTP 服务验证 Unicode 请求�
 TLS、数据库驱动、上层 AI 客户端和 HTTP MCP 仍留在
 [#128](https://github.com/elliothux/open-compute/issues/128)。
 
-## 已知上游问题：Flask 流式响应
+## Runtime SDK 1.9.7 验收
 
-未修改的 runtime SDK 1.9.2 存在
-[WSGI 上下文处理问题](https://github.com/cloudflare/workers-py/issues/287)：Flask 使用
-`stream_with_context` 时，后续读取或清理可能丢失请求上下文并失败。官方原版 workerd 已独立复现，
-不经过 open-compute daemon；尚未验证 Cloudflare 托管环境。依赖 request/app context 的 Flask
-流式响应暂不在当前支持范围。普通 Flask HTTP 和模板在支持范围内，SDK 保持未修改；上游修复后重新验证此限制。
+资格捕获使用原版 `workers-runtime-sdk` 1.9.7，经 PyWrangler（`workers-py` 1.17.10、`uv` 0.13.9、Python 3.14）干净构建并由 `cf` 1.4.0（`--prebuilt`）上传，运行在未变更的内嵌 Pyodide bundle（`314.0.6_2026-08-17_13`）上。相较 1.9.2，SDK 1.9.7 修复了
+[Flask WSGI `stream_with_context` 上下文问题](https://github.com/cloudflare/workers-py/issues/287)（已验证单路流式、4 路并发流式上下文隔离与客户端提前断开回收）以及 `FormData` 的 `File` 处理修复（已验证 `request.form_data()` 与 `FormData` 往返）。FastAPI 中的原生 Emscripten wheel（如 `pydantic-core`）同样经此干净构建与预构建上传路径验收。
 
 ## Python 项目构建工具
 

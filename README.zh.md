@@ -79,7 +79,7 @@ open-compute 补上了这一层，并把它交付为一个文件。
 | Version Metadata、WebSocket Hibernation                 |                                                                                                                                                                                    | mTLS certificates             |
 | Vectorize、Markdown Conversion、AI Search               |                                                                                                                                                                                    | Tail Workers、traces、Logpush |
 | Artifacts、Dynamic Workers（JS/Wasm；实验控制保持阻塞） |                                                                                                                                                                                    | Cloudflare Sandbox            |
-| cf `1.0.0-rc.7` 可部署和管理上述支持的产品              |                                                                                                                                                                                    |                               |
+| cf `1.4.0` 可部署和管理上述支持的产品                   |                                                                                                                                                                                    |                               |
 
 依赖“尚未支持”能力的上传或配置会被拒绝。
 
@@ -128,7 +128,7 @@ curl -fsSL https://open-compute.dev/install.sh | sudo sh
 sudo ocd setup --system --yes
 ```
 
-在已配置 `dev` 与 `build` 脚本的项目中（例如 [`examples/hello-worker`](examples/hello-worker/) 或[快速开始](https://open-compute.dev/zh/docs/get-started/)中的完整示例）使用 `cloudflare.config.ts` 和官方 cf + Vite 插件 v2。Node.js 22.18+ 执行 cf，`ocd cf` 选择部署目标。内部 CI 固定 cf 1.0.0-rc.7；用户的非 1.0.x 版本仅警告：
+在已配置 `dev` 与 `build` 脚本的项目中（例如 [`examples/hello-worker`](examples/hello-worker/) 或[快速开始](https://open-compute.dev/zh/docs/get-started/)中的完整示例）使用 `cloudflare.config.ts` 和官方 cf + Vite 插件 v2。Node.js 22.19+ 执行 cf，`ocd cf` 选择部署目标。内部 CI 固定 cf 1.4.0；用户的其他版本仅警告：
 
 ```sh
 cd examples/hello-worker

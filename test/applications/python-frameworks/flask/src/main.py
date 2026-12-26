@@ -18,7 +18,12 @@ def stream():
         global closed
         try:
             yield "flask:"
-            yield request.args["value"]
+            chunks = int(request.args.get("chunks", "1"))
+            if chunks <= 1:
+                yield request.args["value"]
+            else:
+                for index in range(chunks):
+                    yield f"{request.args['value']}:{index}\n"
         finally:
             closed += 1
     return Response(body(), content_type="text/plain")

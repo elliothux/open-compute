@@ -2,7 +2,7 @@
 name = "open-compute-python-queues-fixture"
 version = "0.1.0"
 requires-python = "==3.14.*"
-dependencies = ["workers-runtime-sdk==1.9.2"]
+dependencies = ["workers-runtime-sdk==1.9.7"]
 
 [dependency-groups]
-dev = ["uv==0.12.3"]
+dev = ["uv==0.13.9"]

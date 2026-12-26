@@ -127,4 +127,4 @@ unknown 降级成 compatible。PR 合并后关闭当前 tracking cycle，下一�
 scanner、classification fixture 与 workflow 本身属于普通 CI 检查范围。上游布局、npm metadata 或 schema 格式变化导致 scanner 无法继续时，
 必须显式失败并更新 issue，不能把“没有结果”解释为“没有更新”。
 
-P20 当前内部 CI 固定 `cf@1.0.0-rc.7`；用户版本不受该准确 pin 限制。scanner 若无法加载候选的准确 `cf/config` 依赖图，必须报告 blocked，不能用已安装旧 schema 代替。安装并资格验证该候选后才能刷新正式组合。
+P20 当前内部 CI 固定 `cf@1.4.0`（2026-12-26 经 three-way closure 保持 OpenAPI `6ec8f104045b1c32c5f2e58975fb32f274d403a6` 与 SDK `7.5.0` 不变，仅前进 `cf` 至 `1.4.0`；OpenAPI `194ec6f335455631b89ae8d33a1ceb991831076b` 因改动 47 个已选操作及 19 个新 schema 而 `cloudflare@7.5.0` 尚未发布对应稳定 SDK，scanner 判定为 `blocked`）；用户版本不受该准确 pin 限制。scanner 若无法加载候选的准确 `cf/config` 依赖图，必须报告 blocked，不能用已安装旧 schema 代替。安装并资格验证该候选后才能刷新正式组合。

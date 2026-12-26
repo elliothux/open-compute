@@ -27,7 +27,7 @@ revision 与四目标 binary/archive digest 一起固定。`ocd capabilities --j
 平台 system Workers 继续使用 formal lock 中独立的 `systemCompatibilityDate` / `systemCompatibilityFlags`，这些值不会注入 tenant
 Version。compatibility date 只选择当前 binary 内的运行时行为，不选择旧 binary、旧 schema、旧 artifact 或旧持久化模型。
 
-管理合同使用固定 cf `1.0.0-rc.7`、Cloudflare OpenAPI revision `6ec8f104045b1c32c5f2e58975fb32f274d403a6`（blob
+管理合同使用固定 cf `1.4.0`、Cloudflare OpenAPI revision `6ec8f104045b1c32c5f2e58975fb32f274d403a6`（blob
 `4b57e9066e4054417fd2ad3b48b041d22b64852d`）与官方 SDK `cloudflare@7.5.0`。Script/Version
 上传统一使用一个 JSON `metadata` multipart part 加具名 module parts；SDK 扩展覆盖官方 SDK 尚未声明的
 Artifacts binding。正式 runtime lock 的 `workersSdk` 字段记录 integration reference 与 cf/Vite pin；CLI 版本只有
@@ -518,31 +518,25 @@ qualification 仍是有效证据，但当前 token 不能生成新的合并报�
 workerd、SQLite 与选定的 Local/S3 object authority、restart/crash tests 和最终 workspace/coverage 共同组成。最终命令、报告和
 实际限制记录在归档完成报告中；机器可读 capability/catalog 仍是支持状态的唯一 authority。
 
-[P20](../implemented/p20-cf-cli-migration.md) 当前应用入口为项目内 cf 与官方 Vite 插件 v2，配置为 `cloudflare.config.ts`，构建产物为 Cloudflare Build Output。内部 CI 固定 cf 1.0.0-rc.7；用户的非 1.0.x 版本警告后仍执行。旧 Wrangler 项目需显式使用 `cf migrate <exact-file> --bundler vite`。终端流式 tail 尚无等价 cf 入口，使用 Dashboard Live Tail。
+[P20](../implemented/p20-cf-cli-migration.md) 当前应用入口为项目内 cf 与官方 Vite 插件 v2，配置为 `cloudflare.config.ts`，构建产物为 Cloudflare Build Output。内部 CI 固定 cf 1.4.0；用户版本与 1.4.0 不同时警告后仍执行。旧 Wrangler 项目需显式使用 `cf migrate --wrangler-config <exact-file> --dry-run` / `cf migrate --wrangler-config <exact-file>`。终端流式 tail 尚无等价 cf 入口，使用 Dashboard Live Tail。
 
 P21 临时例外只限开发侧 Python 构建：调用用户安装的 PyWrangler，不校验版本、不自动安装；
 Worker 配置仍为 `cloudflare.config.ts`，上游构建的 Build Output 只由 cf `--prebuilt` 上传/部署。
 认证与资源管理保持 cf。官方 cf Python builder 可用且资格通过后删除桥接，不保留双构建路径；
-fresh sync/build 与 cf loopback prebuilt capture 已通过并保留真实静态输入；七类 ordinary 场景已在完整 workspace coverage 中执行。Flask context-bearing stream 仍受 SDK 1.9.2 gap 影响并按已知问题暂缓。
+fresh sync/build 与 cf loopback prebuilt capture 已通过并保留真实静态输入；七类 ordinary 场景已随 `cf@1.4.0` 与 `workers-runtime-sdk@1.9.7` 重新验证。
 移除 TODO 与具体资格边界见 [P28 构建桥接移除待办](../p28-platform-follow-ups.md)。
 支持范围以本页的普通部署合同和已接受限制为准。
 
 2026-10-04 的 P21 扩展源码审查核对了 shared materializer、核心 binding policy 与 prepared artifact 的
 authority/加密/恢复边界，未发现已审路径的新确定性 mismatch；逐表面证据与未验收项目保留于
 `.temp/p21-cf-full-review/iteration-01/review-01.md`。这不代表全部 diff 或完整 Python contract 已通过。
-各 ordinary case 的完整生命周期和 workspace coverage 已验证；最终未插桩验收记录与 coverage 报告分别保留。当前补充复核包含 Fetcher 构造、Workflow FFI rejection、Cache API scope 与工具边界，逐项证据保留在 `.temp/p21-final-preflight/`。Flask 流式上下文限制见下述已知问题。
+各 ordinary case 的完整生命周期和 workspace coverage 已验证；最终未插桩验收记录与 coverage 报告分别保留。当前补充复核包含 Fetcher 构造、Workflow FFI rejection、Cache API scope 与工具边界，逐项证据保留在 `.temp/p21-final-preflight/`。
 
-### Python 已知上游问题：Flask 流式上下文
+### Python SDK 1.9.7：Flask 流式上下文与 FormData 复验
 
-2026-10-04 用户明确暂缓处理 [cloudflare/workers-py#287](https://github.com/cloudflare/workers-py/issues/287)。
-SDK 1.9.2 的 WSGI adapter 在首次读取与异步 `pull`/`cancel` 之间未保持同一个 Python Context，
-Flask `stream_with_context` 因此出现 request/app ContextVar 错误，可能截断响应或使清理失败。
-官方 stock workerd `v1.20260929.1` 配合未修改 SDK、直接 service binding 已复现；这不是托管端验证。
-Flask 带 request/app context 的流式响应暂不在本轮支持与验收范围，不能从普通 Flask HTTP/template
-Gate 推断 streaming 已通过。原应用路由、失败日志与诊断补丁保留，正式 SDK 不改动。
-Flask 用例验证 HTTP、模板与日志安全；Main 用例验证不可变部署、restart/rollback 和密文损坏拒绝。
-TODO(P28)：上游发布修复后重新验证该路由的完整 body、并发上下文与 cancellation cleanup，恢复流式验收并移除该限制。
-证据见 `.temp/p20-python-flask/diagnostic-01.json` 和 `.temp/p21-flask-context-diagnostic/qualification-01.json`。
+2026-10-04 记录的 [cloudflare/workers-py#287](https://github.com/cloudflare/workers-py/issues/287)（SDK 1.9.2 的 WSGI `stream_with_context` 上下文丢失）已在 2026-12-26 随 `workers-runtime-sdk@1.9.7`（含 1.9.6 WSGI 修复与 1.9.7 FormData `File` 修复）与 `cf@1.4.0` 重新构建捕获并在真实 `ocd` Gate 中验证通过：
+`python-frameworks` 覆盖 Flask `/stream`（`@stream_with_context`）、4 路并发流式上下文隔离与原始 TCP 客户端提前断开回收（`closed` 递增），`python-main` 覆盖 `POST /formdata` 的 `request.form_data()` 与 `FormData`/`File` 往返；嵌入 Pyodide 保持 `314.0.6_2026-08-17_13` 不变。
+历史 SDK 1.9.2 诊断证据保留于 `.temp/p20-python-flask/diagnostic-01.json` 和 `.temp/p21-flask-context-diagnostic/qualification-01.json`。
 
 P20 支持 cf 当前 Beta Version GET/list 的扁平响应、分页与 `include=modules`；模块来自校验后的不可变 artifact，secret 只返回 binding 名称。版本与 Service 元数据以 `open-compute` 标识平台 producer，不冒充某个客户端品牌或 Cloudflare Dashboard。cf/Vite 动态导入分片的 `./` 模块前缀在上传入口规范化；路径穿越与规范化后的重复名称仍拒绝。Workflow export 与同 Script binding 引用复用现有 definition reservation 和 WorkerId，不开放跨 Script 引用。
 
@@ -550,10 +544,10 @@ P20 的应用 Env 由官方 cf 生成（其 runtime types 输入为 workerd 1.20
 
 ### cf/Vite 构建配置类型检查
 
-开发构建使用 cf 1.0.0-rc.7 和 Vite 插件 2.0.0-rc.8，生成 `.cloudflare/output/v1/`。
+开发构建使用 cf 1.4.0 和 Vite 插件 2.2.3，生成 `.cloudflare/output/v1/`。
 Container surface fixture 分开检查 Cloudflare 配置与 Vite 配置。Cloudflare 配置使用 `cf workers types`
 生成的 runtime 声明，Vite 配置使用 Node 类型。两项检查均启用 strict 并检查依赖声明。
 
 历史记录中的 cf 1.0.0-beta.21 已有 Worker redeploy 先 POST Version（带 observability），再创建 Deployment 并 PATCH script-settings。该非版本化字段在上传入口完整验证；单独 Version POST 不更改现有 Script 日志策略，Script PUT 或显式 script-settings PATCH 才更新。正式 OpenAPI 的 Version POST metadata 尚未列出该字段；该差异来自 beta.21 的记录。
 
-AI Search 实例创建使用 `cf ai-search create <namespace> <id> --body '{"id":"<id>","embedding_model":"<operator-alias>","chunk_size":64}'`。当前 cf 的逐项 flags 自动加入已明确不支持的 hosted cache / hybrid 字段，并将 `@cf/…` 形式的模型别名按文件参数读取；显式 JSON body 保留已声明配置，服务端仍拒绝 unsupported 字段，不静默剥除或忽略。其余 instance 查询、更新、搜索及 jobs 操作按官方命令执行。
+AI Search 实例创建使用 `cf ai-search create <id> --namespace <namespace> --body '{"id":"<id>","embedding_model":"<operator-alias>","chunk_size":64}'`。`cf@1.4.0` 通过 `--<flag>:file <path>` 读取文件参数（不再把 `@cf/…` 误判为文件），逐项 flags 仍可能带入已明确不支持的 hosted cache / hybrid 字段；显式 JSON body 保留已声明配置，服务端仍拒绝 unsupported 字段，不静默剥除或忽略。其余 instance 查询、更新、搜索及 jobs 操作按官方命令执行。

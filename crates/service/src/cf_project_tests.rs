@@ -28,6 +28,8 @@ fn preflight_recognizes_only_project_operations_and_real_flags() {
         vec!["deploy", "--prebuilt", "--no-prebuilt"],
         vec!["deploy", "--help=false"],
         vec!["dev", "--prebuilt"],
+        vec!["--durable-objects-code-update-mode", "immediate", "deploy"],
+        vec!["--durable-objects-code-update-max-delay", "30", "deploy"],
     ] {
         assert!(requires_config(&args(&command)), "{command:?}");
     }
@@ -73,14 +75,42 @@ fn preflight_diagnoses_all_legacy_files_without_editing_or_searching_parents() {
         ErrorCode::CfInvalid
     );
     for name in ["wrangler.json", "wrangler.jsonc", "wrangler.toml"] {
-        fs::write(project.join(name), "unchanged").unwrap();
+        let single = temp.path().join(format!("single-{name}"));
+        fs::create_dir(&single).unwrap();
+        fs::write(single.join(name), "unchanged").unwrap();
         let mut diagnostic = Vec::new();
-        let error = preflight(&project, &args(&["deploy"]), &mut diagnostic).unwrap_err();
+        let error = preflight(&single, &args(&["deploy"]), &mut diagnostic).unwrap_err();
+        let expected_cmd = format!("cf migrate --wrangler-config ./{name} --dry-run");
         assert_eq!(error.code(), ErrorCode::WranglerProjectUnsupported);
-        assert!(String::from_utf8(diagnostic).unwrap().contains(name));
-        assert!(error.to_string().contains("--bundler vite"));
+        let diagnostic = String::from_utf8(diagnostic).unwrap();
+        assert!(diagnostic.contains(&expected_cmd), "{diagnostic}");
+        assert!(!diagnostic.contains("--bundler vite"), "{diagnostic}");
+        assert!(error.to_string().contains(&expected_cmd), "{error}");
+        assert!(!error.to_string().contains("--bundler vite"), "{error}");
+        assert_eq!(fs::read_to_string(single.join(name)).unwrap(), "unchanged");
+        assert_eq!(fs::read_dir(&single).unwrap().count(), 1);
+    }
+
+    for name in ["wrangler.json", "wrangler.jsonc", "wrangler.toml"] {
+        fs::write(project.join(name), "unchanged").unwrap();
+    }
+    let mut diagnostic = Vec::new();
+    let error = preflight(&project, &args(&["deploy"]), &mut diagnostic).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::WranglerProjectUnsupported);
+    let diagnostic = String::from_utf8(diagnostic).unwrap();
+    for name in ["wrangler.json", "wrangler.jsonc", "wrangler.toml"] {
+        let expected_cmd = format!("cf migrate --wrangler-config ./{name} --dry-run");
+        assert!(diagnostic.contains(&expected_cmd), "{diagnostic}");
         assert_eq!(fs::read_to_string(project.join(name)).unwrap(), "unchanged");
     }
+    assert!(
+        error
+            .to_string()
+            .contains("cf migrate --wrangler-config <exact-file> --dry-run"),
+        "{error}"
+    );
+    assert_eq!(fs::read_dir(&project).unwrap().count(), 3);
+
     assert!(preflight(&project, &args(&["deploy", "--prebuilt"]), &mut Vec::new()).is_ok());
     assert!(preflight(&project, &args(&["d1", "list"]), &mut Vec::new()).is_ok());
     fs::write(

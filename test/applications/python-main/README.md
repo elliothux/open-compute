@@ -7,7 +7,7 @@ The secret-proof route returns an HMAC of a fixed test challenge, allowing the
 Gate to verify the actual bound secret after promotion, restart and rollback
 without returning plaintext. It is test Worker code, not a platform endpoint.
 
-`pyproject.toml` fixes Python 3.14, workers-runtime-sdk 1.9.2 and uv 0.12.3.
+`pyproject.toml` fixes Python 3.14, workers-runtime-sdk 1.9.7 and uv 0.13.9.
 `cloudflare.config.ts` uses the repository-pinned cf configuration API. Resource
 identifiers are fixture declarations; the Gate must bind isolated resources.
 Python-only development builds use `scripts/build-python.ts`: the project's
@@ -15,7 +15,7 @@ Python-only development builds use `scripts/build-python.ts`: the project's
 error with `uv tool install workers-py` guidance. We do not bundle, install or
 check its version. Install Wrangler yourself as a development dependency with
 `bun add --dev wrangler`. PyWrangler calls the project-local Wrangler to build.
-The qualification build used Wrangler 4.170.0 and produced Build Output v1.
+The qualification build used Wrangler 4.177.0 and produced Build Output v1.
 Use cf for authentication, uploads, deployment and resource management.
 
 Keep the Python entrypoint and local package/data in a separate directory inside
@@ -55,7 +55,7 @@ After the build writes `.cloudflare/output/v1/config.json` in a project under
 node test/conformance/applications/prepare-python-main.ts /absolute/prebuilt-project /absolute/new-destination
 ```
 
-The capture runs cf 1.0.0-rc.7 with `workers versions create --prebuilt`
+The capture runs cf 1.4.0 with `workers versions create --prebuilt`
 against an authenticated loopback fixture. It records the original multipart
 bytes, MIME types, wire and canonical module names, and digests for the modules,
 CLI and output config. The fixture supplies a fixed test `TOKEN` value and the

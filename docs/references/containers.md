@@ -229,7 +229,7 @@ openFiles = 1024
 前者限制快照数量，范围为 1–100000；后者限制保留字节，范围为 1–9223372036854775807。
 
 应用使用固定 cf、官方 Vite 插件和 `@cloudflare/containers`，配置方式见 [P23 标准配置](../implemented/p23-cloudflare-containers.md#51-标准配置)。
-cf 1.0.0-rc.7 使用的 `@cloudflare/config@1.0.0-rc.5` 要求 DO 绑定声明 `worker`。
+cf 1.4.0 使用的 `@cloudflare/config@1.3.1` 要求 DO 绑定声明 `worker`。
 上传的 `script_name` 可以是当前 Worker 名称。版本响应以 `namespace_id` 标识本地 DO 命名空间。
 cf 在开发者侧构建和上传镜像。平台验证完整 OCI graph，将 tag 解析为不可变 digest，保存离线 artifact。
 SQLite 同时保存配置 digest 和有序的 layer diff IDs；最多 128 个，每个为 32 bytes。

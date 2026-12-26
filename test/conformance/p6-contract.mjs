@@ -26,7 +26,7 @@ function sha256(value) {
 // check, and pre-commit hooks agree on the exact bytes.
 export function prettierJson(text) {
   const formatted = spawnSync(
-    process.execPath,
+    "node",
     [
       join(ROOT, "node_modules/prettier/bin/prettier.cjs"),
       "--stdin-filepath",

@@ -1,4 +1,4 @@
-const CF_VERSION: &str = "1.0.0-rc.7";
+const CF_VERSION: &str = "1.4.0";
 
 #[derive(Serialize, schemars::JsonSchema)]
 struct Capabilities<'a> {

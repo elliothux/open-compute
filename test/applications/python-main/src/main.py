@@ -3,7 +3,7 @@ import hmac
 import json
 from urllib.parse import urlsplit
 
-from workers import Blob, Response, WorkerEntrypoint, fetch
+from workers import Blob, File, FormData, Response, WorkerEntrypoint, fetch
 from greeting import MESSAGE
 
 
@@ -19,6 +19,29 @@ class Default(WorkerEntrypoint):
                 self.env.TOKEN.encode(), b"python-main-secret-proof", hashlib.sha256,
             ).hexdigest()
             return reply({"proof": proof})
+        if path == "/formdata":
+            form = await request.form_data()
+            uploaded = form["file"]
+            text = await uploaded.text()
+            built = FormData(
+                {
+                    "field": form["field"],
+                    "file": File([text], uploaded.name, content_type="text/plain"),
+                }
+            )
+            roundtrip = built["file"]
+            return reply(
+                {
+                    "field": form["field"],
+                    "tags": form.get_all("tag"),
+                    "is_file": isinstance(uploaded, File),
+                    "name": uploaded.name,
+                    "text": text,
+                    "roundtrip_is_file": isinstance(roundtrip, File),
+                    "roundtrip_name": roundtrip.name,
+                    "roundtrip_text": await roundtrip.text(),
+                }
+            )
         if path == "/write":
             value = self.env.REVISION
             await self.env.KV.put("value", value)

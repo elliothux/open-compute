@@ -94,7 +94,7 @@ pub(super) async fn cf(project: &Path, state: &Path, address: &str, account: &st
     let package: Value =
         serde_json::from_slice(&std::fs::read(root.join("node_modules/cf/package.json")).unwrap())
             .unwrap();
-    assert_eq!(package["version"], "1.0.0-rc.7");
+    assert_eq!(package["version"], "1.4.0");
     let mut command = tokio::process::Command::new("node");
     command
         .arg(root.join("node_modules/cf/bin/cf"))
