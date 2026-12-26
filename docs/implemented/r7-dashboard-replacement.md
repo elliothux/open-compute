@@ -41,4 +41,4 @@
 
 - 主题、语言与导航偏好保存于内存状态，不使用 `localStorage` 以维持内嵌发布包的离线与安全不变量。
 - Durable Objects 不提供 Miniflare 私有存储调试接口；Browser Run 绑定受 `limits["browser.max_sessions"] > 0` 门控，AI Search 受 `configuration.ai_search` 门控。
-- 后续 [P29](../p29-deploy-builds-templates.md) 的 `/operator/deploy` 部署向导与 `/operator/templates` 模板目录直接接入本新应用。
+- [P29](p29-deploy-builds-templates.md) 已将 `/operator/deploy` 部署向导与 `/operator/templates` 模板目录直接接入本新应用。
