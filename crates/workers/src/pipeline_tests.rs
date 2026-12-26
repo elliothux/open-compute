@@ -648,6 +648,16 @@ prefix = "system/"
             config: CanonicalBindingConfig::default(),
         },
     );
+    let prepared = controller
+        .prepare_bindings(&request, VersionId::generate())
+        .expect("cross-script DO binding to active live owner should prepare");
+    assert!(
+        prepared.durable_object_classes.is_empty(),
+        "caller must not be asked to export another Worker's DO class"
+    );
+    workers
+        .delete_worker(account, other_worker.id, &[], RequestId::generate(), 8)
+        .unwrap();
     assert_binding_error(&request, ErrorCode::DoNamespaceNotFound);
 
     let queue_id = QueueId::generate();

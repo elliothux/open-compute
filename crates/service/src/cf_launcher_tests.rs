@@ -611,3 +611,55 @@ fn project_cf_resolves_the_package_entry_through_symlinks_and_rejects_escapes() 
         ErrorCode::CfInvalid
     );
 }
+
+#[tokio::test]
+async fn rust_and_python_project_preflight_runs_read_only_before_credentials() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/api\", \"crates/jobs\"]\n",
+    )
+    .unwrap();
+    fs::write(workspace.join("Cargo.lock"), "# lock\n").unwrap();
+    let instances = InstanceRegistry::with_roots(
+        temp.path().join("instances/system"),
+        temp.path().join("instances/user"),
+    );
+    let targets = TargetRegistry::at(temp.path().join("targets/targets.toml"));
+    let http = FixtureHttp::default();
+    let mut diagnostic = Vec::new();
+    let error = prepare_cf_launch(
+        None,
+        None,
+        None,
+        Some(&workspace),
+        &[OsString::from("deploy")],
+        temp.path(),
+        &instances,
+        ServiceScope::User,
+        &targets,
+        &http,
+        None,
+        &mut diagnostic,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::CfInvalid);
+    assert!(error.to_string().contains("--project"), "{error}");
+    let diagnostic = String::from_utf8(diagnostic).unwrap();
+    assert!(
+        diagnostic.contains("CF_PROJECT language=rust manifest=Cargo.toml lockfile=Cargo.lock"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("CF_WORKSPACE_ENTRYPOINT path=./crates/api language=rust"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("CF_WORKSPACE_ENTRYPOINT path=./crates/jobs language=rust"),
+        "{diagnostic}"
+    );
+    assert_eq!(fs::read_dir(&workspace).unwrap().count(), 2);
+}

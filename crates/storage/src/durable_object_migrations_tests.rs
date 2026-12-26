@@ -899,3 +899,171 @@ fn rollback_retires_referenced_pending_namespace_instead_of_tripping_referrer_gu
         .unwrap();
     assert_eq!(retried.resource.id, pending.resource.id);
 }
+
+#[test]
+fn cross_script_binding_blocks_durable_object_class_retirement() {
+    use crate::bindings::NewVersionBinding;
+    use crate::worker_repository::NewVersionProducts;
+
+    let temp = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::bootstrap(&storage_config(temp.path()), &SystemClock).unwrap();
+    let account = storage.identity().instance_id;
+    let workers = WorkerRepository::new(storage.db());
+    let repository = DurableObjectRepository::new(&storage);
+
+    let owner = workers
+        .create_worker(account, "do-owner", RequestId::generate(), 1, 1_000_000)
+        .unwrap()
+        .0;
+    let caller = workers
+        .create_worker(account, "do-caller", RequestId::generate(), 2, 1_000_000)
+        .unwrap()
+        .0;
+
+    let v1_plan = DurableObjectMigrationPlan {
+        declarative: false,
+        old_tag: None,
+        new_tag: "v1".to_owned(),
+        new_sqlite_classes: vec!["Counter".to_owned()],
+        renamed_classes: Vec::new(),
+        deleted_classes: Vec::new(),
+    };
+    repository
+        .prepare_worker_migration(account, owner.id, &v1_plan, 3)
+        .unwrap();
+    let namespace = repository
+        .namespace_for_worker_upload(account, owner.id, "Counter", Some("v1"))
+        .unwrap();
+    let owner_v1 = VersionId::generate();
+    workers
+        .insert_staging_version(
+            &NewVersion {
+                id: owner_v1,
+                instance_id: account,
+                worker_id: owner.id,
+                content_kind: crate::worker_repository::VersionContentKind::Worker,
+                artifact_sha256: Some([1; 32]),
+                artifact_size: Some(1),
+                artifact_schema_version: Some(1),
+                main_module: Some("index.js".to_owned()),
+                worker_code_sha256: [2; 32],
+                compatibility_date: "2026-09-08".to_owned(),
+                compatibility_flags: Vec::new(),
+                resource_limits: EffectiveResourceLimits::standard_defaults(),
+                vars: BTreeMap::new(),
+                secrets: BTreeMap::new(),
+                request_id: RequestId::generate(),
+                now_ms: 4,
+            },
+            &NewVersionProducts {
+                durable_object_migration: Some(&v1_plan),
+                ..NewVersionProducts::default()
+            },
+            1_000_000,
+        )
+        .unwrap();
+    workers.begin_validation(owner_v1).unwrap();
+    workers
+        .mark_ready_with_durable_object_migration(owner_v1, owner.id, &v1_plan, 5)
+        .unwrap();
+
+    // Caller binds owner's active DO namespace cross-script.
+    let caller_v1 = VersionId::generate();
+    workers
+        .insert_staging_version(
+            &NewVersion {
+                id: caller_v1,
+                instance_id: account,
+                worker_id: caller.id,
+                content_kind: crate::worker_repository::VersionContentKind::Worker,
+                artifact_sha256: Some([3; 32]),
+                artifact_size: Some(1),
+                artifact_schema_version: Some(1),
+                main_module: Some("index.js".to_owned()),
+                worker_code_sha256: [4; 32],
+                compatibility_date: "2026-09-08".to_owned(),
+                compatibility_flags: Vec::new(),
+                resource_limits: EffectiveResourceLimits::standard_defaults(),
+                vars: BTreeMap::new(),
+                secrets: BTreeMap::new(),
+                request_id: RequestId::generate(),
+                now_ms: 6,
+            },
+            &NewVersionProducts {
+                bindings: &[NewVersionBinding {
+                    id: BindingId::generate(),
+                    name: "COUNTER".to_owned(),
+                    kind: BindingKind::DoNamespace,
+                    resource_id: namespace.resource.id,
+                    resource_spec_generation: 1,
+                    capability_version: 1,
+                    permissions_json: br#"{"read":true,"write":true}"#.to_vec(),
+                    config_json: br#"{}"#.to_vec(),
+                    descriptor_sha256: [5; 32],
+                }],
+                ..NewVersionProducts::default()
+            },
+            1_000_000,
+        )
+        .unwrap();
+    workers.begin_validation(caller_v1).unwrap();
+    workers.mark_ready(caller_v1, 7).unwrap();
+
+    // Owner cannot prepare a migration deleting Counter while caller retains a cross-script binding.
+    let delete_plan = DurableObjectMigrationPlan {
+        declarative: false,
+        old_tag: Some("v1".to_owned()),
+        new_tag: "v2-delete".to_owned(),
+        new_sqlite_classes: Vec::new(),
+        renamed_classes: Vec::new(),
+        deleted_classes: vec!["Counter".to_owned()],
+    };
+    assert_eq!(
+        repository
+            .prepare_worker_migration(account, owner.id, &delete_plan, 8)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ResourceReferenced
+    );
+
+    // Deleting the caller releases the cross-script reference and allows retiring Counter.
+    workers
+        .delete_worker(account, caller.id, &[caller_v1], RequestId::generate(), 9)
+        .unwrap();
+    repository
+        .prepare_worker_migration(account, owner.id, &delete_plan, 10)
+        .unwrap();
+    let owner_v2 = VersionId::generate();
+    workers
+        .insert_staging_version(
+            &NewVersion {
+                id: owner_v2,
+                instance_id: account,
+                worker_id: owner.id,
+                content_kind: crate::worker_repository::VersionContentKind::Worker,
+                artifact_sha256: Some([6; 32]),
+                artifact_size: Some(1),
+                artifact_schema_version: Some(1),
+                main_module: Some("index.js".to_owned()),
+                worker_code_sha256: [7; 32],
+                compatibility_date: "2026-09-08".to_owned(),
+                compatibility_flags: Vec::new(),
+                resource_limits: EffectiveResourceLimits::standard_defaults(),
+                vars: BTreeMap::new(),
+                secrets: BTreeMap::new(),
+                request_id: RequestId::generate(),
+                now_ms: 11,
+            },
+            &NewVersionProducts {
+                durable_object_migration: Some(&delete_plan),
+                ..NewVersionProducts::default()
+            },
+            1_000_000,
+        )
+        .unwrap();
+    workers.begin_validation(owner_v2).unwrap();
+    workers
+        .mark_ready_with_durable_object_migration(owner_v2, owner.id, &delete_plan, 12)
+        .unwrap();
+    assert!(repository.list_namespaces(account).unwrap().is_empty());
+}

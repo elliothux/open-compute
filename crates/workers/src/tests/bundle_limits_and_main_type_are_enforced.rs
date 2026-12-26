@@ -26,11 +26,39 @@ fn bundle_limits_and_main_type_are_enforced() {
 fn default_bundle_limits_admit_a_full_bounded_module_set_and_reject_overflow() {
     let limits = BundleLimits::default();
     assert_eq!(limits.max_modules, 4096);
-    assert_eq!(limits.max_total_module_bytes, 32 * 1024 * 1024);
+    assert_eq!(limits.max_total_module_bytes, 64 * 1024 * 1024);
     assert_eq!(limits.max_manifest_bytes, 1024 * 1024);
     assert_eq!(
-        limits.max_artifact_bytes as u64,
-        open_compute_core::WorkersConfig::default().max_bundle_bytes
+        limits.max_artifact_bytes,
+        64 * 1024 * 1024 + 1024 * 1024 + 12
+    );
+    assert_eq!(
+        limits.max_total_module_bytes as u64,
+        open_compute_core::WorkersConfig::default().max_total_module_bytes
+    );
+    let lowered = BundleLimits::with_max_total_module_bytes(16 * 1024 * 1024).unwrap();
+    assert_eq!(lowered.max_total_module_bytes, 16 * 1024 * 1024);
+    assert_eq!(
+        lowered.max_artifact_bytes,
+        16 * 1024 * 1024 + 1024 * 1024 + 12
+    );
+    assert_eq!(
+        BundleLimits::derived_artifact_bytes(usize::MAX, 1024 * 1024)
+            .unwrap_err()
+            .code(),
+        ErrorCode::LimitInvalid
+    );
+    assert_eq!(
+        BundleLimits::with_max_total_module_bytes(0)
+            .unwrap_err()
+            .code(),
+        ErrorCode::LimitInvalid
+    );
+    assert_eq!(
+        BundleLimits::with_max_total_module_bytes(64 * 1024 * 1024 + 1)
+            .unwrap_err()
+            .code(),
+        ErrorCode::LimitInvalid
     );
     let mut modules = (0..limits.max_modules)
         .map(|index| ModuleInput {

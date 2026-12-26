@@ -413,7 +413,9 @@ impl<'a> VersionController<'a> {
             if binding.kind == BindingKind::DoNamespace {
                 let namespace = DurableObjectRepository::new(self.storage)
                     .get_namespace(request.instance_id, binding.resource_id)?;
-                durable_object_classes.push(namespace.class_name);
+                if namespace.owner_worker_id == request.worker_id {
+                    durable_object_classes.push(namespace.class_name);
+                }
             }
         }
         durable_object_classes.sort();

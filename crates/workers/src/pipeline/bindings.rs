@@ -163,13 +163,37 @@ impl VersionController<'_> {
             if input.kind == BindingKind::DoNamespace {
                 let namespace = DurableObjectRepository::new(self.storage)
                     .get_namespace(request.instance_id, input.id)?;
-                if namespace.owner_worker_id != request.worker_id {
-                    return Err(PlatformError::new(
-                        ErrorCode::DoNamespaceNotFound,
-                        "Durable Object namespace is not owned by this Worker",
-                    ));
+                if namespace.owner_worker_id == request.worker_id {
+                    durable_object_classes.push(namespace.class_name);
+                } else {
+                    let owner = WorkerRepository::new(self.storage.db())
+                        .get_worker(request.instance_id, namespace.owner_worker_id)
+                        .map_err(|_| {
+                            PlatformError::new(
+                                ErrorCode::DoNamespaceNotFound,
+                                "Durable Object namespace owner was not found",
+                            )
+                        })?;
+                    if owner.deleted_at_ms.is_some() {
+                        return Err(PlatformError::new(
+                            ErrorCode::DoNamespaceNotFound,
+                            "Durable Object namespace owner is unavailable",
+                        ));
+                    }
+                    let active = DurableObjectRepository::new(self.storage)
+                        .namespace_for_worker_upload(
+                            request.instance_id,
+                            namespace.owner_worker_id,
+                            &namespace.class_name,
+                            None,
+                        )?;
+                    if active.resource.id != namespace.resource.id {
+                        return Err(PlatformError::new(
+                            ErrorCode::DoNamespaceNotFound,
+                            "Durable Object namespace is not active",
+                        ));
+                    }
                 }
-                durable_object_classes.push(namespace.class_name);
             }
             let descriptor = BindingDescriptorV1::new(
                 BindingId::generate(),

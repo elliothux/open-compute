@@ -33,6 +33,7 @@ pub struct WorkerApiState {
     observability: Option<Arc<crate::observability::ObservabilityService>>,
     traffic: Arc<WorkerTrafficRegistry>,
     upload_serial: Arc<tokio::sync::Mutex<()>>,
+    upload_admission: Arc<v4::multipart::UploadAdmission>,
     local_extensions: Arc<crate::local_extensions::LocalExtensionRegistry>,
 }
 
@@ -81,6 +82,7 @@ impl WorkerApiState {
             observability: None,
             traffic: Arc::new(WorkerTrafficRegistry::default()),
             upload_serial: Arc::new(tokio::sync::Mutex::new(())),
+            upload_admission: Arc::new(v4::multipart::UploadAdmission::default()),
             local_extensions: Arc::new(crate::local_extensions::LocalExtensionRegistry::empty()),
         }
     }

@@ -43,19 +43,14 @@ pub(super) fn prepare(
     instance_id: InstanceId,
     worker_id: WorkerId,
     metadata: &WorkerUploadMetadata,
-    bundle: Option<&open_compute_workers::CanonicalBundle>,
+    bundle_sha256: Option<[u8; 32]>,
     now_ms: i64,
 ) -> Result<Option<PreparedDoMigration>, PlatformError> {
     validate_containers(metadata)?;
     let repository = DurableObjectRepository::new(&api.storage);
     let current = repository.current_worker_migration(worker_id)?;
     let current_tag = current.as_ref().map(|migration| migration.tag.clone());
-    let Some(mut plan) = migration_plan(
-        metadata,
-        current_tag,
-        bundle.map(open_compute_workers::CanonicalBundle::sha256),
-    )?
-    else {
+    let Some(mut plan) = migration_plan(metadata, current_tag, bundle_sha256)? else {
         return Ok(None);
     };
     normalize_declarative_replay_base(&mut plan, current.as_ref());
@@ -340,9 +335,16 @@ mod tests {
             "exports": {"Counter": {"type": "durable-object", "storage": "sqlite"}}
         }));
         let code_bundle = test_bundle(b"code");
-        let migration = prepare(api, account, worker.id, &declaration, Some(&code_bundle), 2)
-            .unwrap()
-            .unwrap();
+        let migration = prepare(
+            api,
+            account,
+            worker.id,
+            &declaration,
+            Some(code_bundle.sha256()),
+            2,
+        )
+        .unwrap()
+        .unwrap();
         let version = VersionId::generate();
         workers
             .insert_staging_version(
@@ -378,9 +380,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            prepare(api, account, worker.id, &declaration, Some(&code_bundle), 5)
-                .unwrap()
-                .is_none()
+            prepare(
+                api,
+                account,
+                worker.id,
+                &declaration,
+                Some(code_bundle.sha256()),
+                5
+            )
+            .unwrap()
+            .is_none()
         );
         assert_eq!(
             repository
@@ -405,10 +414,17 @@ mod tests {
             "migrations": {"new_tag": original.tag, "steps": [{"new_sqlite_classes": ["Counter"]}]}
         }));
         assert_eq!(
-            prepare(api, account, worker.id, &conflicting, Some(&code_bundle), 6)
-                .err()
-                .unwrap()
-                .code(),
+            prepare(
+                api,
+                account,
+                worker.id,
+                &conflicting,
+                Some(code_bundle.sha256()),
+                6
+            )
+            .err()
+            .unwrap()
+            .code(),
             open_compute_core::ErrorCode::IdempotencyConflict
         );
         let changed_bundle = test_bundle(b"changed code");
@@ -417,7 +433,7 @@ mod tests {
             account,
             worker.id,
             &declaration,
-            Some(&changed_bundle),
+            Some(changed_bundle.sha256()),
             7,
         )
         .unwrap()

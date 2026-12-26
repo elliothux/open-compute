@@ -626,27 +626,80 @@ impl WorkerRepository<'_> {
                     "Worker version set changed during deletion admission",
                 ));
             }
-            let inbound: bool = tx
-                .query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM version_services s
-                        JOIN worker_versions d ON d.id = s.version_id
-                        JOIN workers caller ON caller.id = d.worker_id
-                        WHERE s.target_kind = 'worker' AND s.target_worker_id = ?1
-                          AND caller.id != ?1
-                          AND (SELECT instance_id FROM instance_identity) = ?2
-                          AND caller.deleted_at_ms IS NULL
-                          AND d.state IN ('staging', 'validating', 'ready')
-                    )",
-                    params![worker_id, instance_id],
-                    |row| row.get(0),
-                )
-                .map_err(|_| db_error())?;
-            if inbound && !force {
-                return Err(PlatformError::new(
-                    ErrorCode::ServiceTargetReferenced,
-                    "Worker is retained by another version Service declaration",
-                ));
+            if !force {
+                let inbound_service: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM version_services s
+                            JOIN worker_versions d ON d.id = s.version_id
+                            JOIN workers caller ON caller.id = d.worker_id
+                            WHERE s.target_kind = 'worker' AND s.target_worker_id = ?1
+                              AND caller.id != ?1
+                              AND (SELECT instance_id FROM instance_identity) = ?2
+                              AND caller.deleted_at_ms IS NULL
+                              AND d.state IN ('staging', 'validating', 'ready')
+                        )",
+                        params![worker_id, instance_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| db_error())?;
+                if inbound_service {
+                    return Err(PlatformError::new(
+                        ErrorCode::ServiceTargetReferenced,
+                        "Worker is retained by another version Service declaration",
+                    ));
+                }
+                let inbound_do: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM version_bindings b
+                            JOIN do_namespaces n ON n.resource_id = b.resource_id
+                            JOIN worker_versions d ON d.id = b.version_id
+                            JOIN workers caller ON caller.id = d.worker_id
+                            WHERE b.kind = 'do_namespace'
+                              AND n.owner_worker_id = ?1
+                              AND caller.id != ?1
+                              AND (SELECT instance_id FROM instance_identity) = ?2
+                              AND caller.deleted_at_ms IS NULL
+                              AND d.deleted_at_ms IS NULL
+                              AND d.state IN ('staging', 'validating', 'ready')
+                        )",
+                        params![worker_id, instance_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| db_error())?;
+                if inbound_do {
+                    return Err(PlatformError::new(
+                        ErrorCode::ResourceReferenced,
+                        "Worker Durable Object namespace is retained by another Worker version",
+                    ));
+                }
+                let inbound_workflow: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM workflow_bindings b
+                            JOIN workflow_definitions f ON f.id = b.definition_id
+                            JOIN workflow_versions v ON v.id = f.current_version_id
+                            JOIN worker_versions d ON d.id = b.version_id
+                            JOIN workers caller ON caller.id = d.worker_id
+                            WHERE v.worker_id = ?1
+                              AND f.state != 'tombstoned'
+                              AND caller.id != ?1
+                              AND (SELECT instance_id FROM instance_identity) = ?2
+                              AND caller.deleted_at_ms IS NULL
+                              AND d.deleted_at_ms IS NULL
+                              AND d.state IN ('staging', 'validating', 'ready')
+                        )",
+                        params![worker_id, instance_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| db_error())?;
+                if inbound_workflow {
+                    return Err(PlatformError::new(
+                        ErrorCode::WorkflowReferenced,
+                        "Worker Workflow definition is retained by another Worker version",
+                    ));
+                }
             }
             let generation = worker
                 .route_generation

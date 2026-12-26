@@ -135,7 +135,7 @@ pub(super) async fn resolve_bundle(
         source.cache.as_deref(),
         snapshot,
         assets,
-        source.limits,
+        source.limits.persisted_read_limits(),
     )
     .await
 }

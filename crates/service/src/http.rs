@@ -439,6 +439,8 @@ async fn bounds_middleware(
             .unwrap_or(MAX_BODY)
     } else if request.uri().path().starts_with("/git/") {
         usize::try_from(state.artifact_api().max_request_bytes()).unwrap_or(MAX_V4_BODY)
+    } else if is_worker_upload_route(request.method(), request.extensions().get::<MatchedPath>()) {
+        workers_http::v4::multipart::MAX_BODY_BYTES
     } else if request.uri().path().starts_with("/client/v4/") {
         MAX_V4_BODY
     } else {
@@ -528,6 +530,19 @@ async fn local_worker_host_first(
     } else {
         next.run(request).await
     }
+}
+
+fn is_worker_upload_route(method: &Method, matched: Option<&MatchedPath>) -> bool {
+    matches!(
+        (method, matched.map(MatchedPath::as_str)),
+        (
+            &Method::PUT,
+            Some("/client/v4/accounts/{account}/workers/scripts/{script}")
+        ) | (
+            &Method::POST,
+            Some("/client/v4/accounts/{account}/workers/scripts/{script}/versions")
+        )
+    )
 }
 
 fn product_operation(path: &str) -> Option<OperationClass> {

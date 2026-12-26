@@ -139,8 +139,12 @@ fn checked_in_default_config_matches_the_current_schema() {
         .validate()
         .expect("checked-in default config validates");
     assert_eq!(
-        config.workers.max_bundle_bytes,
-        WorkersConfig::default().max_bundle_bytes
+        config.workers.max_total_module_bytes,
+        WorkersConfig::default().max_total_module_bytes
+    );
+    assert_eq!(
+        config.workers.max_total_module_bytes,
+        WorkersConfig::OFFICIAL_MAX_TOTAL_MODULE_BYTES
     );
 }
 
@@ -903,7 +907,7 @@ fn remaining_authority_and_worker_limit_boundaries_fail_closed() {
         "[storage]\nbackend = \"s3\"\nbucket = \"\"\n",
         "[runtime]\nrestart_backoff_initial_ms = 0\n",
         "[runtime]\nrestart_backoff_max_ms = 0\n",
-        "[workers]\nmax_bundle_bytes = 0\n",
+        "[workers]\nmax_total_module_bytes = 0\n",
         "[workers]\ndelete_drain_timeout_ms = 0\n",
         "[workers]\nartifact_gc_grace_ms = 0\n",
         "[workers]\nartifact_gc_interval_ms = 0\n",
@@ -911,7 +915,7 @@ fn remaining_authority_and_worker_limit_boundaries_fail_closed() {
         "[workers]\nretain_ready_versions = 0\n",
         "[workers]\nretain_rejected_versions = 0\n",
         "[workers]\nversion_min_retention_ms = 0\n",
-        "[workers]\nmax_bundle_bytes = 67108865\n",
+        "[workers]\nmax_total_module_bytes = 67108865\n",
         "[workers]\ndelete_recovery_batch = 10001\n",
         "[scheduler]\npoll_interval_ms = 0\n",
         "[scheduler]\nmax_in_flight = 0\n",
@@ -935,6 +939,50 @@ fn remaining_authority_and_worker_limit_boundaries_fail_closed() {
         let input = format!("[storage]\nbackend = \"s3\"\nendpoint = {endpoint:?}\n");
         assert_eq!(parse_err(&input).code(), ErrorCode::ConfigInvalid);
     }
+}
+
+#[test]
+fn workers_max_total_module_bytes_allows_lowering_only_and_rejects_removed_max_bundle_bytes() {
+    assert_eq!(
+        parse_ok("").workers.max_total_module_bytes,
+        64 * 1024 * 1024
+    );
+    assert_eq!(
+        parse_ok("[workers]\nmax_total_module_bytes = 1\n")
+            .workers
+            .max_total_module_bytes,
+        1
+    );
+    assert_eq!(
+        parse_ok("[workers]\nmax_total_module_bytes = 33554432\n")
+            .workers
+            .max_total_module_bytes,
+        32 * 1024 * 1024
+    );
+    assert_eq!(
+        parse_ok("[workers]\nmax_total_module_bytes = 67108864\n")
+            .workers
+            .max_total_module_bytes,
+        64 * 1024 * 1024
+    );
+    assert_eq!(
+        parse_err("[workers]\nmax_total_module_bytes = 0\n").code(),
+        ErrorCode::LimitInvalid
+    );
+    assert_eq!(
+        parse_err("[workers]\nmax_total_module_bytes = 67108865\n").code(),
+        ErrorCode::LimitInvalid
+    );
+
+    let removed = parse_err("[workers]\nmax_bundle_bytes = 35651584\n");
+    assert_eq!(removed.code(), ErrorCode::ConfigParseFailed);
+    assert!(
+        removed.message().contains("max_bundle_bytes")
+            && removed.message().contains("workers.max_total_module_bytes")
+            && removed.message().contains("64 MiB"),
+        "unexpected migration message: {}",
+        removed.message()
+    );
 }
 
 #[test]

@@ -374,8 +374,12 @@ fn platform_limits(config: &PlatformConfig) -> BTreeMap<String, u64> {
         .pool(open_compute_core::SchedulerKind::Cron);
     BTreeMap::from([
         (
-            "workers.max_bundle_bytes".to_owned(),
-            config.workers.max_bundle_bytes,
+            "workers.official_max_total_module_bytes".to_owned(),
+            WorkersConfig::OFFICIAL_MAX_TOTAL_MODULE_BYTES,
+        ),
+        (
+            "workers.max_total_module_bytes".to_owned(),
+            config.workers.max_total_module_bytes,
         ),
         (
             "observability.retention_ms".to_owned(),

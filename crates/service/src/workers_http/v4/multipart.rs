@@ -3,8 +3,19 @@
 use super::model::WorkerUploadMetadata;
 use axum::extract::Multipart;
 use open_compute_core::{ErrorCode, PlatformError};
-use open_compute_workers::{BundleLimits, CanonicalBundle, ModuleInput, ModuleType};
+#[cfg(test)]
+use open_compute_workers::ModuleInput;
+use open_compute_workers::bundle::StagedModuleInput;
+use open_compute_workers::{
+    BundleLimits, CanonicalBundle, ModuleType, StagedBundle, VersionBundle,
+};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 const METADATA_PART: &str = "metadata";
 pub(super) const MAX_METADATA_BYTES: usize = 1024 * 1024;
@@ -21,8 +32,163 @@ const MAX_MULTIPART_WIRE_OVERHEAD: usize = MAX_SDK_METADATA_FIELDS * MAX_SDK_FIE
     + MAX_BOUNDARY_BYTES;
 
 /// Maximum complete Worker upload wire body accepted by the fixed P6 surface.
-pub(super) const MAX_BODY_BYTES: usize =
+pub(crate) const MAX_BODY_BYTES: usize =
     BundleLimits::DEFAULT.max_total_module_bytes + MAX_METADATA_BYTES + MAX_MULTIPART_WIRE_OVERHEAD;
+
+/// Maximum concurrent streaming Worker uploads admitted before upload serialization.
+pub(crate) const DEFAULT_MAX_CONCURRENT_UPLOADS: usize = 4;
+/// Maximum cumulative bytes staged across concurrent Worker uploads before rejecting with 429.
+pub(crate) const DEFAULT_MAX_STAGED_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
+const UPLOAD_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Pre-allocation concurrency and byte budget for streaming Worker multipart uploads.
+///
+/// Stops concurrent uploaders from exhausting host memory or staging disk before
+/// upload serialization runs. Leases release concurrency and reserved bytes on drop.
+#[derive(Debug)]
+pub(crate) struct UploadAdmission {
+    concurrency: Arc<tokio::sync::Semaphore>,
+    max_staged_bytes: usize,
+    in_flight_bytes: Arc<AtomicUsize>,
+}
+
+impl Default for UploadAdmission {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_MAX_CONCURRENT_UPLOADS,
+            DEFAULT_MAX_STAGED_UPLOAD_BYTES,
+        )
+    }
+}
+
+impl UploadAdmission {
+    pub(crate) fn new(max_concurrent_uploads: usize, max_staged_bytes: usize) -> Self {
+        Self {
+            concurrency: Arc::new(tokio::sync::Semaphore::new(max_concurrent_uploads.max(1))),
+            max_staged_bytes: max_staged_bytes.max(1),
+            in_flight_bytes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn try_acquire(&self) -> Result<UploadLease, PlatformError> {
+        let permit = self
+            .concurrency
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| admission_busy("Worker upload concurrency limit reached"))?;
+        Ok(UploadLease {
+            _permit: permit,
+            in_flight_bytes: self.in_flight_bytes.clone(),
+            max_staged_bytes: self.max_staged_bytes,
+            reserved_bytes: 0,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_bytes(&self) -> usize {
+        self.in_flight_bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_concurrency(&self) -> usize {
+        self.concurrency.available_permits()
+    }
+}
+
+/// RAII concurrency + byte reservation released automatically on completion, abort, or error.
+#[derive(Debug)]
+pub(crate) struct UploadLease {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    in_flight_bytes: Arc<AtomicUsize>,
+    max_staged_bytes: usize,
+    reserved_bytes: usize,
+}
+
+impl UploadLease {
+    fn reserve(&mut self, additional: usize) -> Result<(), PlatformError> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let mut current = self.in_flight_bytes.load(Ordering::Acquire);
+        loop {
+            let next = current
+                .checked_add(additional)
+                .filter(|total| *total <= self.max_staged_bytes)
+                .ok_or_else(|| admission_busy("Worker upload staging byte budget exceeded"))?;
+            match self.in_flight_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.reserved_bytes = self.reserved_bytes.saturating_add(additional);
+                    return Ok(());
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn shrink_to(&mut self, retained: usize) {
+        if retained < self.reserved_bytes {
+            let released = self.reserved_bytes - retained;
+            self.in_flight_bytes.fetch_sub(released, Ordering::AcqRel);
+            self.reserved_bytes = retained;
+        }
+    }
+}
+
+impl Drop for UploadLease {
+    fn drop(&mut self) {
+        if self.reserved_bytes != 0 {
+            self.in_flight_bytes
+                .fetch_sub(self.reserved_bytes, Ordering::AcqRel);
+            self.reserved_bytes = 0;
+        }
+    }
+}
+
+/// Verified Worker bundle handed to the domain adapter either in memory or staged on disk.
+#[derive(Clone, Debug)]
+pub(crate) enum UploadedBundle {
+    Canonical(CanonicalBundle),
+    Staged(StagedBundle),
+}
+
+impl UploadedBundle {
+    pub(crate) const fn sha256(&self) -> [u8; 32] {
+        match self {
+            Self::Canonical(bundle) => bundle.sha256(),
+            Self::Staged(bundle) => bundle.sha256(),
+        }
+    }
+
+    pub(crate) fn into_version_bundle(self) -> VersionBundle {
+        match self {
+            Self::Canonical(bundle) => VersionBundle::Canonical(bundle),
+            Self::Staged(bundle) => VersionBundle::Staged(bundle),
+        }
+    }
+}
+
+/// Fully validated upload ready for the domain adapter, optionally holding a staged upload lease.
+#[derive(Debug)]
+pub(crate) struct ReadyWorkerUpload {
+    pub metadata: WorkerUploadMetadata,
+    pub bundle: Option<UploadedBundle>,
+    _lease: Option<UploadLease>,
+}
+
+impl From<ParsedWorkerUpload> for ReadyWorkerUpload {
+    fn from(upload: ParsedWorkerUpload) -> Self {
+        Self {
+            metadata: upload.metadata,
+            bundle: upload.bundle.map(UploadedBundle::Canonical),
+            _lease: None,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct RawPart {
@@ -30,6 +196,14 @@ pub(super) struct RawPart {
     pub(super) file_name: Option<String>,
     pub(super) content_type: Option<String>,
     pub(super) bytes: Vec<u8>,
+}
+
+struct StagedPart {
+    name: String,
+    content_type: Option<String>,
+    offset: u64,
+    size: u64,
+    sha256: String,
 }
 
 /// Fully validated upload ready for the immutable Version pipeline.
@@ -41,7 +215,211 @@ pub(crate) struct ParsedWorkerUpload {
     pub bundle: Option<CanonicalBundle>,
 }
 
-/// Incrementally read and bound a Worker multipart request.
+/// Stream a Worker multipart request to disk under pre-allocation concurrency and byte bounds.
+pub(crate) async fn parse_worker_upload_staged(
+    multipart: Multipart,
+    limits: BundleLimits,
+    staging_dir: &Path,
+    admission: &UploadAdmission,
+) -> Result<ReadyWorkerUpload, PlatformError> {
+    let lease = admission.try_acquire()?;
+    tokio::time::timeout(
+        UPLOAD_STREAM_TIMEOUT,
+        parse_worker_upload_staged_inner(multipart, limits, staging_dir, lease),
+    )
+    .await
+    .map_err(|_| {
+        PlatformError::new(
+            ErrorCode::BundleInvalid,
+            "Worker multipart upload timed out",
+        )
+    })?
+}
+
+async fn parse_worker_upload_staged_inner(
+    mut multipart: Multipart,
+    limits: BundleLimits,
+    staging_dir: &Path,
+    mut lease: UploadLease,
+) -> Result<ReadyWorkerUpload, PlatformError> {
+    std::fs::create_dir_all(staging_dir).map_err(map_staging_io_error)?;
+    let parts_dir = tempfile::Builder::new()
+        .prefix("oc-parts-")
+        .tempdir_in(staging_dir)
+        .map_err(map_staging_io_error)?;
+    // Hold a single staging blob file for all module parts so 4,096-module uploads
+    // (e.g. Python/Django bundles) use O(1) file descriptors instead of hitting EMFILE.
+    let parts_blob = tempfile::tempfile_in(parts_dir.path()).map_err(map_staging_io_error)?;
+    let mut parts_writer = BufWriter::with_capacity(64 * 1024, parts_blob);
+    let mut blob_offset = 0_u64;
+    let mut module_total = 0_usize;
+    let mut metadata_total = 0_usize;
+    let mut module_count = 0_usize;
+    let mut metadata_field_count = 0_usize;
+    let mut metadata_parts = Vec::new();
+    let mut staged_parts = Vec::new();
+
+    while let Some(mut field) = multipart.next_field().await.map_err(|_| invalid())? {
+        let name = field.name().ok_or_else(invalid)?.to_owned();
+        let is_metadata = name == METADATA_PART || name.starts_with("metadata[");
+        if is_metadata {
+            metadata_field_count = metadata_field_count.checked_add(1).ok_or_else(too_large)?;
+            if metadata_field_count > MAX_SDK_METADATA_FIELDS {
+                return Err(too_large());
+            }
+            super::sdk_multipart::validate_metadata_field_name(&name)?;
+        } else {
+            module_count = module_count.checked_add(1).ok_or_else(too_large)?;
+            if module_count > limits.max_modules {
+                return Err(too_large());
+            }
+            validate_part_name(&name)?;
+        }
+        let mut file_name = field.file_name().map(ToOwned::to_owned);
+        if file_name.as_ref().is_some_and(|value| {
+            value.len() > MAX_MODULE_PART_NAME_BYTES || value.chars().any(char::is_control)
+        }) {
+            return Err(invalid());
+        }
+        validate_part_headers(field.headers(), is_metadata)?;
+        let content_type = field.content_type().map(ToOwned::to_owned);
+
+        if is_metadata {
+            let mut bytes = Vec::new();
+            while let Some(chunk) = field.chunk().await.map_err(|_| invalid())? {
+                metadata_total = metadata_total
+                    .checked_add(chunk.len())
+                    .ok_or_else(too_large)?;
+                if metadata_total > MAX_METADATA_BYTES {
+                    return Err(too_large());
+                }
+                lease.reserve(chunk.len())?;
+                bytes.extend_from_slice(&chunk);
+            }
+            metadata_parts.push(RawPart {
+                name,
+                file_name,
+                content_type,
+                bytes,
+            });
+        } else {
+            let part_name = if name == "files[]" {
+                let resolved = file_name.take().ok_or_else(invalid)?;
+                validate_part_name(&resolved)?;
+                resolved
+            } else {
+                name
+            };
+            let part_offset = blob_offset;
+            let mut hasher = Sha256::new();
+            let mut part_size = 0_u64;
+            while let Some(chunk) = field.chunk().await.map_err(|_| invalid())? {
+                module_total = module_total
+                    .checked_add(chunk.len())
+                    .ok_or_else(too_large)?;
+                // A part never exceeds its aggregate, so one module may use the whole module budget.
+                if module_total > limits.max_total_module_bytes {
+                    return Err(too_large());
+                }
+                lease.reserve(chunk.len())?;
+                parts_writer
+                    .write_all(&chunk)
+                    .map_err(map_staging_io_error)?;
+                hasher.update(&chunk);
+                let chunk_u64 = u64::try_from(chunk.len()).map_err(|_| too_large())?;
+                part_size = part_size.checked_add(chunk_u64).ok_or_else(too_large)?;
+                blob_offset = blob_offset.checked_add(chunk_u64).ok_or_else(too_large)?;
+            }
+            staged_parts.push(StagedPart {
+                name: part_name,
+                content_type,
+                offset: part_offset,
+                size: part_size,
+                sha256: hex::encode(hasher.finalize()),
+            });
+        }
+    }
+    parts_writer.flush().map_err(map_staging_io_error)?;
+    let parts_blob = parts_writer
+        .into_inner()
+        .map_err(|error| map_staging_io_error(error.into_error()))?;
+
+    super::sdk_multipart::normalize_parts(&mut metadata_parts)?;
+    let (metadata, entrypoint) = parse_metadata_parts(metadata_parts)?;
+    let mut names = BTreeSet::from([METADATA_PART.to_owned()]);
+    for part in &mut staged_parts {
+        normalize_module_name(&mut part.name)?;
+        if !names.insert(part.name.clone()) {
+            return Err(invalid());
+        }
+    }
+    let Some((main_module, expected_type)) = entrypoint else {
+        if !staged_parts.is_empty() {
+            return Err(invalid());
+        }
+        drop(parts_blob);
+        drop(parts_dir);
+        lease.shrink_to(0);
+        return Ok(ReadyWorkerUpload {
+            metadata,
+            bundle: None,
+            _lease: Some(lease),
+        });
+    };
+
+    let referenced_parts = collect_referenced_parts(&metadata)?;
+    let mut modules = Vec::with_capacity(staged_parts.len());
+    for part in staged_parts {
+        let module_type = module_type(part.content_type.as_deref())?;
+        if part.name == main_module && module_type != expected_type {
+            return Err(invalid());
+        }
+        if expected_type == ModuleType::CommonJsModule
+            && part.name != main_module
+            && module_type != ModuleType::SourceMap
+            && referenced_parts.get(part.name.as_str()) != Some(&module_type)
+        {
+            return Err(invalid());
+        }
+        modules.push(StagedModuleInput {
+            name: part.name,
+            module_type,
+            offset: part.offset,
+            size: part.size,
+            sha256: part.sha256,
+        });
+    }
+
+    // Account for temporary overlap while streaming parts into the canonical staged bundle.
+    lease.reserve(module_total)?;
+    let staging_dir = staging_dir.to_path_buf();
+    let staged = tokio::task::spawn_blocking(move || {
+        StagedBundle::build_from_staged_blob(
+            &main_module,
+            modules,
+            parts_blob,
+            limits,
+            &staging_dir,
+        )
+    })
+    .await
+    .map_err(|_| {
+        PlatformError::new(
+            ErrorCode::ArtifactUnavailable,
+            "failed to assemble staged Worker bundle",
+        )
+    })??;
+    drop(parts_dir);
+    lease.shrink_to(usize::try_from(staged.size()).unwrap_or(usize::MAX));
+    Ok(ReadyWorkerUpload {
+        metadata,
+        bundle: Some(UploadedBundle::Staged(staged)),
+        _lease: Some(lease),
+    })
+}
+
+/// Incrementally read and bound a Worker multipart request in memory (test helper).
+#[cfg(test)]
 pub(crate) async fn parse_worker_upload(
     mut multipart: Multipart,
     limits: BundleLimits,
@@ -73,25 +451,7 @@ pub(crate) async fn parse_worker_upload(
         }) {
             return Err(invalid());
         }
-        let header_bytes = field
-            .headers()
-            .iter()
-            .try_fold(0_usize, |total, (name, value)| {
-                total
-                    .checked_add(name.as_str().len())
-                    .and_then(|total| total.checked_add(value.as_bytes().len()))
-                    .and_then(|total| total.checked_add(4))
-            });
-        let variable_header_bytes = if is_metadata {
-            MAX_SDK_FIELD_NAME_BYTES
-        } else {
-            MAX_MODULE_PART_NAME_BYTES * 2
-        };
-        if header_bytes
-            .is_none_or(|value| value > MAX_PART_FIXED_WIRE_BYTES + variable_header_bytes)
-        {
-            return Err(too_large());
-        }
+        validate_part_headers(field.headers(), is_metadata)?;
         let content_type = field.content_type().map(ToOwned::to_owned);
         let mut bytes = Vec::new();
         while let Some(chunk) = field.chunk().await.map_err(|_| invalid())? {
@@ -123,32 +483,34 @@ pub(crate) async fn parse_worker_upload(
     parse_parts(parts, limits)
 }
 
-fn parse_parts(
-    mut parts: Vec<RawPart>,
-    limits: BundleLimits,
-) -> Result<ParsedWorkerUpload, PlatformError> {
-    let mut names = BTreeSet::new();
-    for part in &mut parts {
-        if part.name != METADATA_PART {
-            normalize_module_name(&mut part.name)?;
-        }
-        if !names.insert(part.name.clone()) {
-            return Err(invalid());
-        }
+fn validate_part_headers(
+    headers: &axum::http::HeaderMap,
+    is_metadata: bool,
+) -> Result<(), PlatformError> {
+    let header_bytes = headers.iter().try_fold(0_usize, |total, (name, value)| {
+        total
+            .checked_add(name.as_str().len())
+            .and_then(|total| total.checked_add(value.as_bytes().len()))
+            .and_then(|total| total.checked_add(4))
+    });
+    let variable_header_bytes = if is_metadata {
+        MAX_SDK_FIELD_NAME_BYTES
+    } else {
+        MAX_MODULE_PART_NAME_BYTES * 2
+    };
+    if header_bytes.is_none_or(|value| value > MAX_PART_FIXED_WIRE_BYTES + variable_header_bytes) {
+        return Err(too_large());
     }
-    if parts
-        .iter()
-        .filter(|part| part.name == METADATA_PART)
-        .count()
-        != 1
-    {
+    Ok(())
+}
+
+fn parse_metadata_parts(
+    mut metadata_parts: Vec<RawPart>,
+) -> Result<(WorkerUploadMetadata, Option<(String, ModuleType)>), PlatformError> {
+    if metadata_parts.len() != 1 || metadata_parts[0].name != METADATA_PART {
         return Err(invalid());
     }
-    let metadata_index = parts
-        .iter()
-        .position(|part| part.name == METADATA_PART)
-        .ok_or_else(invalid)?;
-    let metadata_part = parts.remove(metadata_index);
+    let metadata_part = metadata_parts.remove(0);
     if !metadata_part
         .content_type
         .as_deref()
@@ -180,27 +542,23 @@ fn parse_parts(
     validate_metadata(&metadata)?;
     let entrypoint = match (&metadata.main_module, &metadata.body_part) {
         (Some(main), None) => Some((
-            main.as_str(),
+            main.clone(),
             if main.ends_with(".py") {
                 ModuleType::Python
             } else {
                 ModuleType::EsModule
             },
         )),
-        (None, Some(main)) => Some((main.as_str(), ModuleType::CommonJsModule)),
+        (None, Some(main)) => Some((main.clone(), ModuleType::CommonJsModule)),
         (None, None) if metadata.assets.is_some() => None,
         _ => return Err(invalid()),
     };
-    if entrypoint.is_none() {
-        if !parts.is_empty() {
-            return Err(invalid());
-        }
-        return Ok(ParsedWorkerUpload {
-            metadata,
-            bundle: None,
-        });
-    }
-    let (main_module, expected_type) = entrypoint.ok_or_else(invalid)?;
+    Ok((metadata, entrypoint))
+}
+
+fn collect_referenced_parts(
+    metadata: &WorkerUploadMetadata,
+) -> Result<std::collections::BTreeMap<&str, ModuleType>, PlatformError> {
     let mut referenced_parts = std::collections::BTreeMap::new();
     for (part, module_type) in metadata
         .bindings
@@ -211,6 +569,47 @@ fn parse_parts(
             return Err(invalid());
         }
     }
+    Ok(referenced_parts)
+}
+
+#[cfg(test)]
+fn parse_parts(
+    mut parts: Vec<RawPart>,
+    limits: BundleLimits,
+) -> Result<ParsedWorkerUpload, PlatformError> {
+    let mut names = BTreeSet::new();
+    for part in &mut parts {
+        if part.name != METADATA_PART {
+            normalize_module_name(&mut part.name)?;
+        }
+        if !names.insert(part.name.clone()) {
+            return Err(invalid());
+        }
+    }
+    if parts
+        .iter()
+        .filter(|part| part.name == METADATA_PART)
+        .count()
+        != 1
+    {
+        return Err(invalid());
+    }
+    let metadata_index = parts
+        .iter()
+        .position(|part| part.name == METADATA_PART)
+        .ok_or_else(invalid)?;
+    let metadata_part = parts.remove(metadata_index);
+    let (metadata, entrypoint) = parse_metadata_parts(vec![metadata_part])?;
+    let Some((main_module, expected_type)) = entrypoint else {
+        if !parts.is_empty() {
+            return Err(invalid());
+        }
+        return Ok(ParsedWorkerUpload {
+            metadata,
+            bundle: None,
+        });
+    };
+    let referenced_parts = collect_referenced_parts(&metadata)?;
     let mut modules = Vec::with_capacity(parts.len());
     for part in parts {
         let module_type = module_type(part.content_type.as_deref())?;
@@ -230,7 +629,7 @@ fn parse_parts(
             bytes: part.bytes,
         });
     }
-    let bundle = CanonicalBundle::build(main_module, modules, limits)?;
+    let bundle = CanonicalBundle::build(&main_module, modules, limits)?;
     Ok(ParsedWorkerUpload {
         metadata,
         bundle: Some(bundle),
@@ -475,6 +874,24 @@ pub(super) fn too_large() -> PlatformError {
         ErrorCode::BundleTooLarge,
         "Worker multipart upload exceeds limits",
     )
+}
+
+fn admission_busy(message: &'static str) -> PlatformError {
+    PlatformError::new(ErrorCode::AdmissionBusy, message)
+}
+
+fn map_staging_io_error(error: std::io::Error) -> PlatformError {
+    if error.kind() == std::io::ErrorKind::StorageFull || error.raw_os_error() == Some(28) {
+        PlatformError::new(
+            ErrorCode::StoragePressure,
+            "insufficient disk space to stage Worker upload",
+        )
+    } else {
+        PlatformError::new(
+            ErrorCode::ArtifactUnavailable,
+            "failed to stage Worker upload on disk",
+        )
+    }
 }
 
 #[cfg(test)]

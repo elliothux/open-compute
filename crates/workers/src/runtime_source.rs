@@ -340,13 +340,20 @@ impl RuntimeSource {
 
     /// Encode the scoped snapshot for the authenticated loader-host bridge.
     pub fn internal_payload(snapshot: &RuntimeSnapshot) -> Result<RuntimePayload, PlatformError> {
+        struct Base64Bytes<'a>(&'a [u8]);
+        impl Serialize for Base64Bytes<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(self.0);
+                serializer.serialize_str(&encoded)
+            }
+        }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Module<'a> {
             name: &'a str,
             #[serde(rename = "type")]
             module_type: ModuleType,
-            bytes_base64: String,
+            bytes_base64: Base64Bytes<'a>,
         }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -411,13 +418,24 @@ impl RuntimeSource {
             Queue(QueueBindingPayload<'a>),
             Workflow(&'a RuntimeWorkflowBinding),
         }
+        let estimated_b64_bytes = snapshot
+            .modules
+            .iter()
+            .map(|module| module.bytes.len().div_ceil(3).saturating_mul(4))
+            .chain(
+                snapshot
+                    .module_bindings
+                    .iter()
+                    .map(|binding| binding.bytes.len().div_ceil(3).saturating_mul(4)),
+            )
+            .fold(4096_usize, usize::saturating_add);
         let modules = snapshot
             .modules
             .iter()
             .map(|module| Module {
                 name: &module.name,
                 module_type: module.module_type,
-                bytes_base64: base64::engine::general_purpose::STANDARD.encode(&module.bytes),
+                bytes_base64: Base64Bytes(&module.bytes),
             })
             .collect();
         let module_bindings = snapshot
@@ -426,7 +444,7 @@ impl RuntimeSource {
             .map(|binding| Module {
                 name: &binding.name,
                 module_type: binding.module_type,
-                bytes_base64: base64::engine::general_purpose::STANDARD.encode(&binding.bytes),
+                bytes_base64: Base64Bytes(&binding.bytes),
             })
             .collect();
         let mut env: BTreeMap<&str, serde_json::Value> = snapshot
@@ -470,7 +488,7 @@ impl RuntimeSource {
                     .map(BindingPayload::Workflow),
             )
             .collect();
-        let bytes = serde_json::to_vec(&Payload {
+        let payload = Payload {
             schema_version: 1,
             loader_key: &snapshot.loader_key,
             worker_code_sha256: &snapshot.worker_code_sha256,
@@ -497,8 +515,9 @@ impl RuntimeSource {
             version_metadata_binding: snapshot.version_metadata_binding.as_ref(),
             asset_binding: snapshot.asset_binding.as_ref(),
             assets: snapshot.assets.as_ref(),
-        })
-        .map_err(|_| invariant())?;
+        };
+        let mut bytes = Vec::with_capacity(estimated_b64_bytes);
+        serde_json::to_writer(&mut bytes, &payload).map_err(|_| invariant())?;
         Ok(RuntimePayload { bytes })
     }
 }

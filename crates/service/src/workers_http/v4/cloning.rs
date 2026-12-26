@@ -222,7 +222,7 @@ pub(super) async fn clone_version(
         &api.storage,
         api.artifacts.clone(),
         validator,
-        api.bundle_limits,
+        open_compute_workers::BundleLimits::DEFAULT,
     )
     .with_queue_consumer_limit(api.max_queue_consumer_concurrency);
     let workflow_reservations = std::mem::take(&mut input.workflow_reservations);

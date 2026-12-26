@@ -390,9 +390,12 @@ async fn explicit_worker_limit_accepts_one_module_above_the_old_per_module_cap()
 async fn derived_worker_wire_limit_accepts_the_bounded_sdk_shape() {
     let boundary = "open-compute-near-limit-sdk";
     let body = near_limit_sdk_body(boundary);
-    assert!(body.len() > 39 * 1024 * 1024);
+    assert!(body.len() > 71 * 1024 * 1024);
     assert!(body.len() <= MAX_BODY_BYTES);
-    const { assert!(MAX_BODY_BYTES < 64 * 1024 * 1024) };
+    const {
+        assert!(MAX_BODY_BYTES > BundleLimits::DEFAULT.max_total_module_bytes);
+        assert!(MAX_BODY_BYTES < 96 * 1024 * 1024);
+    };
     let app = Router::new()
         .route("/", post(bounded_upload))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));

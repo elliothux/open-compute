@@ -178,17 +178,24 @@ impl DurableObjectRepository<'_> {
                 prepare_namespace_rename(tx, worker_id, rename, &plan.new_tag, now_ms)?;
             }
             for class_name in &plan.deleted_classes {
-                let exists: bool = tx
+                let resource_id: Option<String> = tx
                     .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM do_namespaces
+                        "SELECT resource_id FROM do_namespaces
                          WHERE owner_worker_id = ?1 AND class_name = ?2
-                           AND lifecycle_state = 'active')",
+                           AND lifecycle_state = 'active'",
                         params![worker_id, class_name],
                         |row| row.get(0),
                     )
+                    .optional()
                     .map_err(|_| db_error())?;
-                if !exists {
+                let Some(resource_id) = resource_id else {
                     return Err(namespace_not_found());
+                };
+                if has_cross_script_do_referrers(tx, worker_id, &resource_id)? {
+                    return Err(PlatformError::new(
+                        ErrorCode::ResourceReferenced,
+                        "Durable Object class is retained by another Worker version",
+                    ));
                 }
             }
             Ok(DurableObjectMigrationPreparation::Pending)
@@ -480,17 +487,24 @@ pub(crate) fn publish_worker_migration_tx(
         }
     }
     for class_name in &plan.deleted_classes {
-        let exact: bool = tx
+        let resource_id: Option<String> = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM do_namespaces
+                "SELECT resource_id FROM do_namespaces
                  WHERE owner_worker_id = ?1 AND class_name = ?2
-                   AND lifecycle_state = 'active')",
+                   AND lifecycle_state = 'active'",
                 params![worker_id, class_name],
                 |row| row.get(0),
             )
+            .optional()
             .map_err(|_| db_error())?;
-        if !exact {
+        let Some(resource_id) = resource_id else {
             return Err(invariant());
+        };
+        if has_cross_script_do_referrers(tx, worker_id, &resource_id)? {
+            return Err(PlatformError::new(
+                ErrorCode::ResourceReferenced,
+                "Durable Object class is retained by another Worker version",
+            ));
         }
     }
 
@@ -567,6 +581,29 @@ fn read_migration_head(
         })
     })
     .transpose()
+}
+
+fn has_cross_script_do_referrers(
+    conn: &rusqlite::Connection,
+    owner_worker_id: WorkerId,
+    resource_id: &str,
+) -> Result<bool, PlatformError> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM version_bindings b
+            JOIN worker_versions d ON d.id = b.version_id
+            JOIN workers caller ON caller.id = d.worker_id
+            WHERE b.resource_id = ?1
+              AND b.kind = 'do_namespace'
+              AND caller.id != ?2
+              AND caller.deleted_at_ms IS NULL
+              AND d.deleted_at_ms IS NULL
+              AND d.state IN ('staging', 'validating', 'ready')
+        )",
+        params![resource_id, owner_worker_id],
+        |row| row.get(0),
+    )
+    .map_err(|_| db_error())
 }
 
 fn frame(bytes: &mut Vec<u8>, value: &str) -> Result<(), PlatformError> {

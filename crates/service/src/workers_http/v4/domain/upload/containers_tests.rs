@@ -217,7 +217,7 @@ async fn container_cf_declarative_multipart_prepares_sqlite_without_legacy_migra
             instance,
             worker,
             &ambiguous.metadata,
-            ambiguous.bundle.as_ref(),
+            ambiguous.bundle.as_ref().map(CanonicalBundle::sha256),
             10
         )
         .err()
@@ -233,7 +233,7 @@ async fn container_cf_declarative_multipart_prepares_sqlite_without_legacy_migra
         instance,
         worker,
         &upload.metadata,
-        upload.bundle.as_ref(),
+        upload.bundle.as_ref().map(CanonicalBundle::sha256),
         11,
     )
     .unwrap()

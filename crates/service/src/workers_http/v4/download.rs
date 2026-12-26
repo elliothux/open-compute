@@ -64,10 +64,11 @@ pub(super) async fn download_script(
         Ok(value) => value,
         Err(error) => return platform_error(context.request_id(), &error),
     };
-    let bundle = match CanonicalBundle::parse(bytes.to_vec(), api.bundle_limits) {
-        Ok(value) => value,
-        Err(error) => return platform_error(context.request_id(), &error),
-    };
+    let bundle =
+        match CanonicalBundle::parse(bytes.to_vec(), open_compute_workers::BundleLimits::DEFAULT) {
+            Ok(value) => value,
+            Err(error) => return platform_error(context.request_id(), &error),
+        };
     let Some(main) = bundle
         .manifest()
         .modules

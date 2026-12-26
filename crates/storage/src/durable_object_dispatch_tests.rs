@@ -278,3 +278,289 @@ fn concurrent_first_create_delete_recreate_and_stale_generation_rejection() {
     assert_eq!(ready_gen2.state, DurableObjectState::Ready);
     assert_eq!(ready_gen2.generation, 2);
 }
+
+#[test]
+fn cross_script_dispatch_tracks_owner_active_version_and_blocks_delete_or_hijack() {
+    let (_temp, storage) = storage();
+    let fixture = ready_fixture(&storage);
+    let workers = WorkerRepository::new(storage.db());
+    let repo = DurableObjectRepository::new(&storage);
+
+    let caller = workers
+        .create_worker(
+            fixture.account,
+            "do-caller",
+            RequestId::generate(),
+            30,
+            1_000_000,
+        )
+        .unwrap()
+        .0;
+    let insert_caller_version =
+        |code_sha: [u8; 32], now_ms: i64| -> (VersionId, BindingId, [u8; 32]) {
+            let version_id = VersionId::generate();
+            let binding_id = BindingId::generate();
+            let descriptor = [code_sha[0]; 32];
+            workers
+                .insert_staging_version(
+                    &NewVersion {
+                        id: version_id,
+                        instance_id: fixture.account,
+                        worker_id: caller.id,
+                        content_kind: crate::worker_repository::VersionContentKind::Worker,
+                        artifact_sha256: Some(code_sha),
+                        artifact_size: Some(1),
+                        artifact_schema_version: Some(1),
+                        main_module: Some("index.js".to_owned()),
+                        worker_code_sha256: code_sha,
+                        compatibility_date: "2026-09-08".into(),
+                        compatibility_flags: Vec::new(),
+                        resource_limits: EffectiveResourceLimits::standard_defaults(),
+                        vars: BTreeMap::new(),
+                        secrets: BTreeMap::new(),
+                        request_id: RequestId::generate(),
+                        now_ms,
+                    },
+                    &crate::worker_repository::NewVersionProducts {
+                        bindings: &[NewVersionBinding {
+                            id: binding_id,
+                            name: "REMOTE_DO".to_owned(),
+                            kind: BindingKind::DoNamespace,
+                            resource_id: fixture.namespace,
+                            resource_spec_generation: 1,
+                            capability_version: 1,
+                            permissions_json: br#"{"read":true,"write":true}"#.to_vec(),
+                            config_json: br#"{}"#.to_vec(),
+                            descriptor_sha256: descriptor,
+                        }],
+                        ..crate::worker_repository::NewVersionProducts::default()
+                    },
+                    1_000_000,
+                )
+                .unwrap();
+            workers.begin_validation(version_id).unwrap();
+            workers.mark_ready(version_id, now_ms + 1).unwrap();
+            workers
+                .promote(
+                    fixture.account,
+                    caller.id,
+                    version_id,
+                    None,
+                    RequestId::generate(),
+                    now_ms + 2,
+                )
+                .unwrap();
+            (version_id, binding_id, descriptor)
+        };
+
+    let (caller_v1, caller_binding_v1, caller_desc_v1) = insert_caller_version([21; 32], 31);
+    let object = public_id(fixture.namespace, 77);
+    let dispatch_v1 = repo
+        .authorize_dispatch(
+            caller_binding_v1,
+            caller_v1,
+            &caller_desc_v1,
+            object,
+            35,
+            true,
+        )
+        .unwrap();
+    assert_eq!(dispatch_v1.worker_id, fixture.worker);
+    assert_eq!(dispatch_v1.version_id, fixture.version);
+    assert_eq!(dispatch_v1.route_generation, fixture.route_generation);
+    assert_eq!(dispatch_v1.class_name, "Counter");
+    repo.finish_object_create(fixture.namespace, object, dispatch_v1.object_generation, 36)
+        .unwrap();
+
+    // Upgrade owner Worker v1 -> v2; caller immediately dispatches to owner v2.
+    let owner_v2 = VersionId::generate();
+    workers
+        .insert_staging_version(
+            &NewVersion {
+                id: owner_v2,
+                instance_id: fixture.account,
+                worker_id: fixture.worker,
+                content_kind: crate::worker_repository::VersionContentKind::Worker,
+                artifact_sha256: Some([22; 32]),
+                artifact_size: Some(1),
+                artifact_schema_version: Some(1),
+                main_module: Some("index.js".to_owned()),
+                worker_code_sha256: [42; 32],
+                compatibility_date: "2026-09-08".into(),
+                compatibility_flags: Vec::new(),
+                resource_limits: EffectiveResourceLimits::standard_defaults(),
+                vars: BTreeMap::new(),
+                secrets: BTreeMap::new(),
+                request_id: RequestId::generate(),
+                now_ms: 37,
+            },
+            &crate::worker_repository::NewVersionProducts::default(),
+            1_000_000,
+        )
+        .unwrap();
+    workers.begin_validation(owner_v2).unwrap();
+    workers.mark_ready(owner_v2, 38).unwrap();
+    let owner_promoted = workers
+        .promote(
+            fixture.account,
+            fixture.worker,
+            owner_v2,
+            None,
+            RequestId::generate(),
+            39,
+        )
+        .unwrap();
+    let dispatch_v2 = repo
+        .authorize_dispatch(
+            caller_binding_v1,
+            caller_v1,
+            &caller_desc_v1,
+            object,
+            40,
+            false,
+        )
+        .unwrap();
+    assert_eq!(dispatch_v2.worker_id, fixture.worker);
+    assert_eq!(dispatch_v2.version_id, owner_v2);
+    assert_eq!(dispatch_v2.worker_code_sha256, hex::encode([42; 32]));
+    assert_eq!(
+        dispatch_v2.route_generation,
+        owner_promoted.route_generation
+    );
+    assert_eq!(dispatch_v2.host_key, dispatch_v1.host_key);
+
+    // Caller upgrade and rollback both continue resolving to owner's active v2.
+    let (caller_v2, caller_binding_v2, caller_desc_v2) = insert_caller_version([23; 32], 41);
+    let dispatch_from_caller_v2 = repo
+        .authorize_dispatch(
+            caller_binding_v2,
+            caller_v2,
+            &caller_desc_v2,
+            object,
+            45,
+            false,
+        )
+        .unwrap();
+    assert_eq!(dispatch_from_caller_v2.version_id, owner_v2);
+    workers
+        .promote(
+            fixture.account,
+            caller.id,
+            caller_v1,
+            None,
+            RequestId::generate(),
+            46,
+        )
+        .unwrap();
+    let dispatch_after_rollback = repo
+        .authorize_dispatch(
+            caller_binding_v1,
+            caller_v1,
+            &caller_desc_v1,
+            object,
+            47,
+            false,
+        )
+        .unwrap();
+    assert_eq!(dispatch_after_rollback.version_id, owner_v2);
+
+    // Non-force delete of owner Worker is blocked while caller retains the cross-script DO binding.
+    let owner_versions = vec![fixture.version, owner_v2];
+    assert_eq!(
+        workers
+            .delete_worker(
+                fixture.account,
+                fixture.worker,
+                &owner_versions,
+                RequestId::generate(),
+                48,
+            )
+            .unwrap_err()
+            .code(),
+        ErrorCode::ResourceReferenced
+    );
+
+    // Force-delete owner Worker; caller's cross-script dispatch fails closed.
+    let force_req = RequestId::generate();
+    workers
+        .begin_force_delete(fixture.account, fixture.worker, force_req, 49)
+        .unwrap();
+    workers
+        .finish_force_delete(
+            fixture.account,
+            fixture.worker,
+            &owner_versions,
+            force_req,
+            50,
+        )
+        .unwrap();
+    assert_eq!(
+        repo.authorize_dispatch(
+            caller_binding_v1,
+            caller_v1,
+            &caller_desc_v1,
+            object,
+            51,
+            false,
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::DoNamespaceNotFound
+    );
+
+    // Recreating a same-name owner Worker creates a new Worker/namespace ID and never hijacks old bindings.
+    let owner_name = workers
+        .get_worker(fixture.account, fixture.worker)
+        .unwrap()
+        .name;
+    let recreated = workers
+        .create_worker(
+            fixture.account,
+            &owner_name,
+            RequestId::generate(),
+            52,
+            1_000_000,
+        )
+        .unwrap()
+        .0;
+    assert_ne!(recreated.id, fixture.worker);
+    assert_ne!(
+        recreated.do_storage_id,
+        workers
+            .get_worker(fixture.account, fixture.worker)
+            .unwrap()
+            .do_storage_id
+    );
+    let plan = DurableObjectMigrationPlan {
+        declarative: false,
+        old_tag: None,
+        new_tag: "recreated-v1".to_owned(),
+        new_sqlite_classes: vec!["Counter".to_owned()],
+        renamed_classes: Vec::new(),
+        deleted_classes: Vec::new(),
+    };
+    repo.prepare_worker_migration(fixture.account, recreated.id, &plan, 53)
+        .unwrap();
+    let recreated_ns = repo
+        .namespace_for_worker_upload(
+            fixture.account,
+            recreated.id,
+            "Counter",
+            Some("recreated-v1"),
+        )
+        .unwrap();
+    assert_ne!(recreated_ns.resource.id, fixture.namespace);
+    assert_eq!(
+        repo.authorize_dispatch(
+            caller_binding_v1,
+            caller_v1,
+            &caller_desc_v1,
+            object,
+            54,
+            false,
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::DoNamespaceNotFound
+    );
+}

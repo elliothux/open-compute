@@ -150,8 +150,11 @@ async fn beta_version_modules(
         .open(&artifact)
         .await
         .map_err(|error| V4Error::from(&error))?;
-    let bundle = open_compute_workers::CanonicalBundle::parse(bytes.to_vec(), api.bundle_limits)
-        .map_err(|error| V4Error::from(&error))?;
+    let bundle = open_compute_workers::CanonicalBundle::parse(
+        bytes.to_vec(),
+        open_compute_workers::BundleLimits::DEFAULT,
+    )
+    .map_err(|error| V4Error::from(&error))?;
     let modules = bundle
         .manifest()
         .modules

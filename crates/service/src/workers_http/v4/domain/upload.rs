@@ -470,30 +470,38 @@ impl UploadInput {
                     script_name,
                     ..
                 } => {
-                    if script_name
+                    let namespace = if let Some(target_script) = script_name
                         .as_deref()
-                        .is_some_and(|script| script != owner_script)
+                        .filter(|script| *script != owner_script)
                     {
-                        return Err(unsupported(
-                            "cross-Script Durable Object bindings are unsupported",
-                        ));
-                    }
-                    let namespace = match DurableObjectRepository::new(&api.storage)
-                        .namespace_for_worker_upload(account, worker, class_name, migration_tag)
-                    {
-                        Ok(value) => value,
-                        Err(error)
-                            if allow_declared_do
-                                && super::super::do_lifecycle::declares_live_class(
-                                    &self.metadata,
-                                    class_name,
-                                ) =>
+                        let target_worker = worker_by_name(api, account, target_script)
+                            .map_err(|_| invalid("Durable Object target Script was not found"))?;
+                        DurableObjectRepository::new(&api.storage)
+                            .namespace_for_worker_upload(
+                                account,
+                                target_worker.id,
+                                class_name,
+                                None,
+                            )
+                            .map_err(|_| invalid("Durable Object namespace was not found"))?
+                    } else {
+                        match DurableObjectRepository::new(&api.storage)
+                            .namespace_for_worker_upload(account, worker, class_name, migration_tag)
                         {
-                            let _ = error;
-                            continue;
-                        }
-                        Err(_) => {
-                            return Err(invalid("Durable Object namespace was not found"));
+                            Ok(value) => value,
+                            Err(error)
+                                if allow_declared_do
+                                    && super::super::do_lifecycle::declares_live_class(
+                                        &self.metadata,
+                                        class_name,
+                                    ) =>
+                            {
+                                let _ = error;
+                                continue;
+                            }
+                            Err(_) => {
+                                return Err(invalid("Durable Object namespace was not found"));
+                            }
                         }
                     };
                     self.bindings.insert(
@@ -538,18 +546,113 @@ impl UploadInput {
                     script_name,
                     ..
                 } => {
-                    if script_name
+                    let repository = WorkflowRepository::new(api.storage.db());
+                    if let Some(target_script) = script_name
                         .as_deref()
-                        .is_some_and(|script| script != owner_script)
+                        .filter(|script| *script != owner_script)
                     {
-                        return Err(unsupported(
-                            "cross-Script Workflow bindings are unsupported",
-                        ));
+                        let target_worker = worker_by_name(api, account, target_script)
+                            .map_err(|_| invalid("Workflow target Script was not found"))?;
+                        let definition = repository
+                            .definitions(
+                                account,
+                                Some(workflow_name.as_str()),
+                                Some(ResourceState::Ready),
+                                CatalogSort::Name,
+                                CatalogDirection::Asc,
+                                None,
+                                100,
+                            )?
+                            .items
+                            .into_iter()
+                            .find(|value| value.name == *workflow_name)
+                            .ok_or_else(|| invalid("Workflow definition was not found"))?;
+                        if definition.availability
+                            != open_compute_core::ResourceAvailability::Healthy
+                        {
+                            return Err(invalid("Workflow definition is unavailable"));
+                        }
+                        let current_version_id = definition
+                            .current_version_id
+                            .ok_or_else(|| invalid("Workflow definition is not ready"))?;
+                        let current = repository
+                            .version(account, current_version_id)
+                            .map_err(|_| invalid("Workflow definition is not ready"))?;
+                        if current.state
+                            != open_compute_storage::worker_repository::VersionState::Ready
+                            || current.target.definition_id != definition.id
+                            || current.target.worker_id != target_worker.id
+                        {
+                            return Err(invalid(
+                                "Workflow target Script does not own this Workflow",
+                            ));
+                        }
+                        let resolved_class_name = match class_name.as_deref() {
+                            Some(requested) if requested != current.target.class_name => {
+                                return Err(invalid(
+                                    "Workflow class name does not match target Workflow",
+                                ));
+                            }
+                            Some(requested) => requested.to_owned(),
+                            None => current.target.class_name,
+                        };
+                        self.bindings.insert(
+                            name,
+                            VersionBindingInput {
+                                kind: BindingKind::Workflow,
+                                id: ResourceId::from_uuid(definition.id.as_uuid())
+                                    .map_err(|_| invariant())?,
+                                permissions: CanonicalPermissions::default(),
+                                config: CanonicalBindingConfig {
+                                    workflow_class_name: Some(resolved_class_name),
+                                    workflow_reservation_fence: None,
+                                    workflow_schedules: Vec::new(),
+                                },
+                            },
+                        );
+                        continue;
                     }
                     let class_name = class_name
                         .as_deref()
                         .ok_or_else(|| invalid("Workflow class name is required"))?;
-                    let repository = WorkflowRepository::new(api.storage.db());
+                    let existing = repository
+                        .definitions(
+                            account,
+                            Some(workflow_name.as_str()),
+                            None,
+                            CatalogSort::Name,
+                            CatalogDirection::Asc,
+                            None,
+                            100,
+                        )?
+                        .items
+                        .into_iter()
+                        .find(|value| value.name == *workflow_name);
+                    if let Some(existing) = &existing {
+                        let mut after = 0;
+                        loop {
+                            let versions =
+                                repository.versions(account, existing.id, after, 1000)?;
+                            let count = versions.len();
+                            if versions.iter().any(|version| {
+                                version.target.worker_id != worker
+                                    && version.state
+                                        == open_compute_storage::worker_repository::VersionState::Ready
+                            }) {
+                                return Err(PlatformError::new(
+                                    ErrorCode::WorkflowNameConflict,
+                                    "Workflow definition is already owned by another Worker",
+                                ));
+                            }
+                            let Some(last) = versions.last() else {
+                                break;
+                            };
+                            after = last.version_number;
+                            if count < 1000 {
+                                break;
+                            }
+                        }
+                    }
                     let (definition, reservation_fence) = if reserve_workflows {
                         let reservation = repository.reserve_definition(
                             account,
@@ -563,20 +666,7 @@ impl UploadInput {
                         self.workflow_reservations.push(reservation);
                         (definition, Some(fence))
                     } else {
-                        let definition = repository
-                            .definitions(
-                                account,
-                                Some(workflow_name.as_str()),
-                                None,
-                                CatalogSort::Name,
-                                CatalogDirection::Asc,
-                                None,
-                                100,
-                            )?
-                            .items
-                            .into_iter()
-                            .find(|value| value.name == *workflow_name);
-                        let Some(definition) = definition else {
+                        let Some(definition) = existing else {
                             continue;
                         };
                         (definition, None)
@@ -713,12 +803,12 @@ impl UploadInput {
         Ok(())
     }
 
-    pub(in crate::workers_http::v4) async fn content(
+    pub(in crate::workers_http::v4) async fn content<B: Into<VersionBundle>>(
         &self,
         api: &WorkerApiState,
         instance_id: InstanceId,
         script_name: &str,
-        bundle: Option<open_compute_workers::CanonicalBundle>,
+        bundle: Option<B>,
         reservation_id: Option<&str>,
         now_ms: i64,
     ) -> Result<
@@ -758,14 +848,8 @@ impl UploadInput {
             Some((assets, session)) => (Some(assets), Some(session)),
             None => (None, None),
         };
-        match bundle {
-            Some(bundle) => Ok((
-                VersionContent::Worker {
-                    bundle: VersionBundle::Canonical(bundle),
-                    assets,
-                },
-                session,
-            )),
+        match bundle.map(Into::into) {
+            Some(bundle) => Ok((VersionContent::Worker { bundle, assets }, session)),
             None => Ok((
                 VersionContent::AssetsOnly {
                     assets: assets.ok_or_else(|| invalid("Worker bundle is missing"))?,

@@ -623,3 +623,254 @@ fn cf_split_modules_are_canonicalized_and_ambiguous_paths_are_rejected() {
     );
     assert!(duplicate.is_err());
 }
+
+fn build_multipart_request(
+    boundary: &str,
+    parts: &[(&str, Option<&str>, &str, &[u8])],
+) -> Multipart {
+    let mut body = Vec::new();
+    for (name, filename, content_type, data) in parts {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        if let Some(filename) = filename {
+            body.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n"
+                )
+                .as_bytes(),
+            );
+        } else {
+            body.extend_from_slice(
+                format!("Content-Disposition: form-data; name=\"{name}\"\r\n").as_bytes(),
+            );
+        }
+        body.extend_from_slice(format!("Content-Type: {content_type}\r\n\r\n").as_bytes());
+        body.extend_from_slice(data);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let request = axum::http::Request::builder()
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    futures::executor::block_on(<Multipart as axum::extract::FromRequest<()>>::from_request(
+        request,
+        &(),
+    ))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn staged_upload_streams_to_disk_enforces_admission_permits_and_cleans_up_on_drop_and_abort()
+{
+    let staging = tempfile::tempdir().unwrap();
+    let admission = UploadAdmission::new(1, 256 * 1024);
+    let js = b"export default { fetch() { return new Response('staged'); } };";
+    let data = vec![0xAB_u8; 32 * 1024];
+    let map = br#"{"version":3,"sources":["index.js"]}"#;
+    let metadata = br#"{"main_module":"index.js","compatibility_date":"2026-09-08"}"#;
+
+    let multipart = build_multipart_request(
+        "staged-ok",
+        &[
+            ("metadata", None, "application/json", metadata),
+            (
+                "files[]",
+                Some("index.js"),
+                "application/javascript+module",
+                js,
+            ),
+            (
+                "payload.bin",
+                Some("payload.bin"),
+                "application/octet-stream",
+                &data,
+            ),
+            (
+                "index.js.map",
+                Some("index.js.map"),
+                "application/source-map",
+                map,
+            ),
+        ],
+    );
+    let ready =
+        parse_worker_upload_staged(multipart, BundleLimits::DEFAULT, staging.path(), &admission)
+            .await
+            .unwrap();
+    let staged_path = match ready.bundle.as_ref().unwrap() {
+        UploadedBundle::Staged(bundle) => {
+            assert_eq!(bundle.manifest().main_module, "index.js");
+            assert_eq!(bundle.manifest().modules.len(), 3);
+            assert!(bundle.path().exists());
+            bundle.path().to_path_buf()
+        }
+        UploadedBundle::Canonical(_) => panic!("expected disk-staged bundle"),
+    };
+    // While the upload lease is held, a second concurrent upload is rejected with AdmissionBusy.
+    assert_eq!(admission.available_concurrency(), 0);
+    assert!(admission.in_flight_bytes() > 0);
+    let second = build_multipart_request(
+        "staged-busy",
+        &[
+            ("metadata", None, "application/json", metadata),
+            (
+                "index.js",
+                Some("index.js"),
+                "application/javascript+module",
+                js,
+            ),
+        ],
+    );
+    let busy =
+        parse_worker_upload_staged(second, BundleLimits::DEFAULT, staging.path(), &admission)
+            .await
+            .unwrap_err();
+    assert_eq!(busy.code(), ErrorCode::AdmissionBusy);
+
+    // Dropping the upload releases the concurrency permit, byte budget, and staging directory.
+    drop(ready);
+    assert!(!staged_path.exists());
+    assert_eq!(admission.available_concurrency(), 1);
+    assert_eq!(admission.in_flight_bytes(), 0);
+    assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+
+    // Tight byte budget rejects before allocating past budget and cleans up all temp files.
+    let tight = UploadAdmission::new(2, 16 * 1024);
+    let over_budget = build_multipart_request(
+        "staged-budget",
+        &[
+            ("metadata", None, "application/json", metadata),
+            (
+                "index.js",
+                Some("index.js"),
+                "application/javascript+module",
+                js,
+            ),
+            (
+                "payload.bin",
+                Some("payload.bin"),
+                "application/octet-stream",
+                &data,
+            ),
+        ],
+    );
+    let err =
+        parse_worker_upload_staged(over_budget, BundleLimits::DEFAULT, staging.path(), &tight)
+            .await
+            .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::AdmissionBusy);
+    assert_eq!(tight.available_concurrency(), 2);
+    assert_eq!(tight.in_flight_bytes(), 0);
+    assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+
+    // Mid-stream abort releases permits, bytes, and temporary part directories immediately.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(2);
+    let boundary = "staged-abort";
+    tx.send(Ok(bytes::Bytes::from(format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"index.js\"; filename=\"index.js\"\r\nContent-Type: application/javascript+module\r\n\r\n"
+    ))))
+    .await
+    .unwrap();
+    tx.send(Ok(bytes::Bytes::from(vec![b'x'; 8 * 1024])))
+        .await
+        .unwrap();
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let request = axum::http::Request::builder()
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap();
+    let streaming_mp = <Multipart as axum::extract::FromRequest<()>>::from_request(request, &())
+        .await
+        .unwrap();
+    let abort_admission = Arc::new(UploadAdmission::new(1, 64 * 1024));
+    let staging_path = staging.path().to_path_buf();
+    let handle = tokio::spawn({
+        let abort_admission = abort_admission.clone();
+        async move {
+            let _ = parse_worker_upload_staged(
+                streaming_mp,
+                BundleLimits::DEFAULT,
+                &staging_path,
+                &abort_admission,
+            )
+            .await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    handle.abort();
+    let _ = handle.await;
+    drop(tx);
+    assert_eq!(abort_admission.available_concurrency(), 1);
+    assert_eq!(abort_admission.in_flight_bytes(), 0);
+    assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn staged_upload_handles_max_4096_modules_with_constant_file_descriptors() {
+    let staging = tempfile::tempdir().unwrap();
+    let admission = UploadAdmission::default();
+    let boundary = "staged-4096-modules";
+    let metadata = br#"{"main_module":"entry.py","compatibility_date":"2026-09-08","compatibility_flags":["python_workers"]}"#;
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"metadata\"\r\nContent-Type: application/json\r\n\r\n",
+    );
+    body.extend_from_slice(metadata);
+    body.extend_from_slice(b"\r\n");
+
+    let entry = b"from workers import WorkerEntrypoint\nclass Default(WorkerEntrypoint): pass\n";
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"entry.py\"; filename=\"entry.py\"\r\nContent-Type: text/x-python\r\n\r\n",
+    );
+    body.extend_from_slice(entry);
+    body.extend_from_slice(b"\r\n");
+
+    for index in 1..BundleLimits::DEFAULT.max_modules {
+        let name = format!("python_modules/pkg/mod_{index:04}.py");
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name=\"{name}\"; filename=\"{name}\"\r\nContent-Type: text/x-python\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(b"X = 1\n");
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+    let request = axum::http::Request::builder()
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let multipart = <Multipart as axum::extract::FromRequest<()>>::from_request(request, &())
+        .await
+        .unwrap();
+    let ready =
+        parse_worker_upload_staged(multipart, BundleLimits::DEFAULT, staging.path(), &admission)
+            .await
+            .unwrap();
+    let UploadedBundle::Staged(bundle) = ready.bundle.as_ref().unwrap() else {
+        panic!("expected staged bundle");
+    };
+    assert_eq!(
+        bundle.manifest().modules.len(),
+        BundleLimits::DEFAULT.max_modules
+    );
+    drop(ready);
+    assert_eq!(admission.in_flight_bytes(), 0);
+    assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+}

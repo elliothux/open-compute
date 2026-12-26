@@ -15,6 +15,26 @@ fn durable_object_capabilities_expose_configured_disk_reserves_in_bytes() {
 }
 
 #[test]
+fn worker_capabilities_expose_official_ceiling_and_effective_module_limit() {
+    let mut config = PlatformConfig::local_test_config();
+    let defaults = limit_registry(&config);
+    assert_eq!(
+        defaults["workers.official_max_total_module_bytes"],
+        64 * 1024 * 1024
+    );
+    assert_eq!(defaults["workers.max_total_module_bytes"], 64 * 1024 * 1024);
+    assert!(!defaults.contains_key("workers.max_bundle_bytes"));
+
+    config.workers.max_total_module_bytes = 16 * 1024 * 1024;
+    let lowered = limit_registry(&config);
+    assert_eq!(
+        lowered["workers.official_max_total_module_bytes"],
+        64 * 1024 * 1024
+    );
+    assert_eq!(lowered["workers.max_total_module_bytes"], 16 * 1024 * 1024);
+}
+
+#[test]
 fn browser_capabilities_expose_only_configured_numeric_limits() {
     use open_compute_core::{BrowserBackendConfig, BrowserConfig};
     let mut config = PlatformConfig::local_test_config();

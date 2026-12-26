@@ -204,26 +204,35 @@ pub struct PlatformConfig {
 }
 
 fn platform_toml_error(source: &str) -> PlatformError {
-    if let Ok(table) = toml::from_str::<toml::Table>(source)
-        && let Some(durable_objects) = table.get("durable_objects").and_then(toml::Value::as_table)
-    {
-        let migration = match (
-            durable_objects.contains_key("disk_stop_writes_percent"),
-            durable_objects.contains_key("disk_high_watermark_percent"),
-        ) {
-            (true, true) => Some(
-                "[durable_objects] replace disk_stop_writes_percent with disk_stop_writes_free_bytes and disk_high_watermark_percent with disk_degraded_free_bytes in bytes",
-            ),
-            (true, false) => Some(
-                "[durable_objects] replace disk_stop_writes_percent with disk_stop_writes_free_bytes in bytes",
-            ),
-            (false, true) => Some(
-                "[durable_objects] replace disk_high_watermark_percent with disk_degraded_free_bytes in bytes",
-            ),
-            (false, false) => None,
-        };
-        if let Some(message) = migration {
-            return PlatformError::new(ErrorCode::ConfigParseFailed, message);
+    if let Ok(table) = toml::from_str::<toml::Table>(source) {
+        if let Some(workers) = table.get("workers").and_then(toml::Value::as_table)
+            && workers.contains_key("max_bundle_bytes")
+        {
+            return PlatformError::new(
+                ErrorCode::ConfigParseFailed,
+                "[workers] max_bundle_bytes was removed; delete it to use the official 64 MiB default or set workers.max_total_module_bytes (1..=67108864 bytes)",
+            );
+        }
+        if let Some(durable_objects) = table.get("durable_objects").and_then(toml::Value::as_table)
+        {
+            let migration = match (
+                durable_objects.contains_key("disk_stop_writes_percent"),
+                durable_objects.contains_key("disk_high_watermark_percent"),
+            ) {
+                (true, true) => Some(
+                    "[durable_objects] replace disk_stop_writes_percent with disk_stop_writes_free_bytes and disk_high_watermark_percent with disk_degraded_free_bytes in bytes",
+                ),
+                (true, false) => Some(
+                    "[durable_objects] replace disk_stop_writes_percent with disk_stop_writes_free_bytes in bytes",
+                ),
+                (false, true) => Some(
+                    "[durable_objects] replace disk_high_watermark_percent with disk_degraded_free_bytes in bytes",
+                ),
+                (false, false) => None,
+            };
+            if let Some(message) = migration {
+                return PlatformError::new(ErrorCode::ConfigParseFailed, message);
+            }
         }
     }
     PlatformError::new(ErrorCode::ConfigParseFailed, "invalid platform config TOML")

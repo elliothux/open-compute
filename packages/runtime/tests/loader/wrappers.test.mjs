@@ -45,6 +45,7 @@ const cloudflare = moduleUrl(`
     promise.catch(() => undefined);
   }
   export class RpcTarget {}
+  export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
   export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
   export class WorkflowEntrypoint extends WorkerEntrypoint {}
 `);
@@ -154,6 +155,7 @@ const facets = moduleUrl(`
 const { wrapDurableObject } = await importRuntime(
   "loader/wrappers/durable-object.ts",
   {
+    "cloudflare:workers": cloudflare,
     "../../durable-objects/alarm-shim.js": alarmShim,
     "../../durable-objects/facets.js": facets,
     "../../durable-objects/output-gate.js": outputGate,
@@ -1374,6 +1376,7 @@ test("Durable Object methods share the root Service scope and tracked waitUntil 
         OBJECTS: new Capability("trusted", true),
       }),
   );
+  assert.ok(instance instanceof cloudflareModule.DurableObject);
   assert.equal(await instance.fetch(), "ok:native:trusted:true");
   assert.equal(context.exports.__OpenComputeDefaultService, undefined);
   assert.equal(

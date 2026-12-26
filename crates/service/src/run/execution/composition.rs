@@ -100,13 +100,8 @@ fn recover_force_delete_intents(
     Ok(())
 }
 
-fn worker_bundle_limits(max_artifact_bytes: u64) -> Result<BundleLimits, PlatformError> {
-    Ok(BundleLimits {
-        max_artifact_bytes: usize::try_from(max_artifact_bytes).map_err(|_| {
-            PlatformError::new(ErrorCode::LimitInvalid, "Worker bundle limit is invalid")
-        })?,
-        ..BundleLimits::default()
-    })
+fn worker_bundle_limits(max_total_module_bytes: u64) -> Result<BundleLimits, PlatformError> {
+    BundleLimits::from_config_max_total_module_bytes(max_total_module_bytes)
 }
 
 fn compose_extensions(
@@ -367,7 +362,7 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         &metrics,
         &health,
     )?;
-    let bundle_limits = worker_bundle_limits(loaded.config.workers.max_bundle_bytes)?;
+    let bundle_limits = worker_bundle_limits(loaded.config.workers.max_total_module_bytes)?;
     let resource_pins = ResourcePins::new();
     let (r2_backend, r2_api) = compose_r2(
         &storage,

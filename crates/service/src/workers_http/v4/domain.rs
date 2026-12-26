@@ -1,7 +1,9 @@
 //! Worker v4 domain adapter over the immutable Version/Deployment authority.
 
 use super::model::{WorkerUploadBinding, WorkerUploadExport, WorkerUploadMetadata};
+#[cfg(test)]
 use super::multipart::ParsedWorkerUpload;
+use super::multipart::{ReadyWorkerUpload, UploadedBundle};
 use crate::cloudflare_v4::V4ResourceKind;
 use crate::cloudflare_v4::accounts::V4InstanceContext;
 use crate::workers_http::WorkerApiState;
@@ -30,20 +32,21 @@ use std::sync::Arc;
 
 pub(super) use super::authority::{ensure_worker, resolve_instance, worker_by_name};
 pub(super) use super::cloning::{CloneVersionOptions, clone_version};
-use super::errors::{invalid, invariant, unsupported};
+use super::errors::{invalid, invariant};
 
 pub(super) async fn create_from_upload(
     api: &WorkerApiState,
     account_authority: &V4InstanceContext,
     instance_id: InstanceId,
     worker: &WorkerRecord,
-    upload: ParsedWorkerUpload,
+    upload: impl Into<ReadyWorkerUpload>,
     strict_inheritance: bool,
     deployment_source: Option<DeploymentSource>,
     observability: Option<open_compute_storage::worker_repository::WorkerObservabilityPatch>,
     request_id: RequestId,
     now_ms: i64,
 ) -> Result<CreateVersionOutcome, PlatformError> {
+    let upload = upload.into();
     super::do_lifecycle::validate_containers(&upload.metadata)?;
     if !upload.metadata.containers.is_empty() {
         api.require_containers().await?;
@@ -53,7 +56,7 @@ pub(super) async fn create_from_upload(
         instance_id,
         worker.id,
         &upload.metadata,
-        upload.bundle.as_ref(),
+        upload.bundle.as_ref().map(UploadedBundle::sha256),
         now_ms,
     )?;
     let result = create_from_prepared_upload(
@@ -86,7 +89,7 @@ async fn create_from_prepared_upload(
     account_authority: &V4InstanceContext,
     instance_id: InstanceId,
     worker: &WorkerRecord,
-    upload: ParsedWorkerUpload,
+    upload: ReadyWorkerUpload,
     strict_inheritance: bool,
     deployment_source: Option<DeploymentSource>,
     observability: Option<open_compute_storage::worker_repository::WorkerObservabilityPatch>,
@@ -134,7 +137,7 @@ async fn create_from_prepared_upload(
             api,
             instance_id,
             &worker.name,
-            upload.bundle,
+            upload.bundle.map(UploadedBundle::into_version_bundle),
             Some(&reservation_owner),
             now_ms,
         )
@@ -209,7 +212,7 @@ pub(super) async fn validate_new_upload(
     account_authority: &V4InstanceContext,
     instance_id: InstanceId,
     script_name: &str,
-    upload: &ParsedWorkerUpload,
+    upload: &ReadyWorkerUpload,
     strict_inheritance: bool,
     now_ms: i64,
 ) -> Result<(), PlatformError> {
@@ -236,7 +239,10 @@ pub(super) async fn validate_new_upload(
             api,
             instance_id,
             script_name,
-            upload.bundle.clone(),
+            upload
+                .bundle
+                .clone()
+                .map(UploadedBundle::into_version_bundle),
             None,
             now_ms,
         )

@@ -86,7 +86,14 @@ pub(super) async fn upload(
     let Ok(multipart) = Multipart::from_request(request, &state).await else {
         return error_response(V4Error::InvalidRequest, context.request_id());
     };
-    let upload = match multipart::parse_worker_upload(multipart, api.bundle_limits).await {
+    let upload = match multipart::parse_worker_upload_staged(
+        multipart,
+        api.bundle_limits,
+        &api.storage.data_dir().version_staging_dir(),
+        &api.upload_admission,
+    )
+    .await
+    {
         Ok(value) => value,
         Err(error) => return platform_error(context.request_id(), &error),
     };

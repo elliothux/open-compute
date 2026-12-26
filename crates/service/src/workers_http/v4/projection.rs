@@ -34,6 +34,7 @@ pub(super) fn public_bindings(
             .map(|name| serde_json::json!({"name": name, "type": "secret_text"})),
     );
     let resources = ResourceRepository::new(api.storage.db());
+    let worker_repo = WorkerRepository::new(api.storage.db());
     for binding in &snapshot.bindings {
         let resource = resources.get(snapshot.instance_id, binding.resource_id)?;
         let value = match binding.kind {
@@ -50,12 +51,21 @@ pub(super) fn public_bindings(
             BindingKind::DoNamespace => {
                 let namespace = DurableObjectRepository::new(&api.storage)
                     .get_namespace(snapshot.instance_id, resource.id)?;
-                serde_json::json!({
+                let mut value = serde_json::json!({
                     "name": binding.name,
                     "type": "durable_object_namespace",
                     "class_name": namespace.class_name,
                     "namespace_id": authority.public_resource_id(V4ResourceKind::DurableObjectNamespace, resource.id),
-                })
+                });
+                if namespace.owner_worker_id != snapshot.worker.id {
+                    let owner =
+                        worker_repo.get_worker(snapshot.instance_id, namespace.owner_worker_id)?;
+                    value.as_object_mut().ok_or_else(invariant)?.insert(
+                        "script_name".to_owned(),
+                        serde_json::Value::String(owner.name),
+                    );
+                }
+                value
             }
             BindingKind::R2Bucket => {
                 named_binding(&binding.name, "r2_bucket", "bucket_name", &resource.name)
@@ -111,14 +121,26 @@ pub(super) fn public_bindings(
     for binding in &snapshot.workflow_bindings {
         let definition =
             workflows.definition(snapshot.instance_id, binding.descriptor.definition_id)?;
-        values.push(serde_json::json!({
+        let mut value = serde_json::json!({
             "name": binding.descriptor.name,
             "type": "workflow",
             "workflow_name": definition.name,
             "class_name": binding.descriptor.class_name,
-        }));
+        });
+        if let Some(current_version_id) = definition.current_version_id {
+            let current = workflows.version(snapshot.instance_id, current_version_id)?;
+            if current.target.worker_id != snapshot.worker.id {
+                let owner =
+                    worker_repo.get_worker(snapshot.instance_id, current.target.worker_id)?;
+                value.as_object_mut().ok_or_else(invariant)?.insert(
+                    "script_name".to_owned(),
+                    serde_json::Value::String(owner.name),
+                );
+            }
+        }
+        values.push(value);
     }
-    let workers = WorkerRepository::new(api.storage.db()).list_workers(snapshot.instance_id)?;
+    let workers = worker_repo.list_workers(snapshot.instance_id)?;
     for binding in &snapshot.services {
         let props = binding
             .props_json

@@ -469,7 +469,14 @@ async fn failed_upload_content_releases_its_unconsumed_workflow_reservation() {
         .unwrap();
     assert!(
         input
-            .content(api, account, "caller", None, Some("failed-operation"), 2)
+            .content(
+                api,
+                account,
+                "caller",
+                None::<VersionBundle>,
+                Some("failed-operation"),
+                2,
+            )
             .await
             .is_err()
     );
@@ -1054,4 +1061,220 @@ fn upload_limits_are_validated_and_materialized_at_conversion() {
             ErrorCode::LimitInvalid
         );
     }
+}
+
+#[tokio::test]
+async fn cross_script_do_and_workflow_upload_resolution_and_hijack_protection() {
+    let (_temp, _mock, state, account, storage) =
+        crate::tests::initialized_worker_http_fixture().await;
+    let api = state.worker_api();
+    let authority = V4InstanceContext::new(account, 1);
+    let workers = WorkerRepository::new(storage.db());
+    let do_repo = DurableObjectRepository::new(&storage);
+    let wf_repo = WorkflowRepository::new(storage.db());
+
+    let producer = workers
+        .create_worker(account, "producer", RequestId::generate(), 1, 1_000_000)
+        .unwrap()
+        .0;
+    let caller = workers
+        .create_worker(account, "caller", RequestId::generate(), 2, 1_000_000)
+        .unwrap()
+        .0;
+    let bystander = workers
+        .create_worker(account, "bystander", RequestId::generate(), 3, 1_000_000)
+        .unwrap()
+        .0;
+
+    // Publish an active DO namespace and a ready Workflow owned by producer.
+    let do_plan = DurableObjectMigrationPlan {
+        declarative: false,
+        old_tag: None,
+        new_tag: "prod-v1".to_owned(),
+        new_sqlite_classes: vec!["Counter".to_owned()],
+        renamed_classes: Vec::new(),
+        deleted_classes: Vec::new(),
+    };
+    do_repo
+        .prepare_worker_migration(account, producer.id, &do_plan, 4)
+        .unwrap();
+    let do_ns = do_repo
+        .namespace_for_worker_upload(account, producer.id, "Counter", Some("prod-v1"))
+        .unwrap();
+    let producer_v1 = VersionId::generate();
+    workers
+        .insert_staging_version(
+            &NewVersion {
+                id: producer_v1,
+                instance_id: account,
+                worker_id: producer.id,
+                content_kind: VersionContentKind::Worker,
+                artifact_sha256: Some([1; 32]),
+                artifact_size: Some(1),
+                artifact_schema_version: Some(1),
+                main_module: Some("index.js".to_owned()),
+                worker_code_sha256: [2; 32],
+                compatibility_date: "2026-09-08".to_owned(),
+                compatibility_flags: Vec::new(),
+                resource_limits: EffectiveResourceLimits::standard_defaults(),
+                vars: BTreeMap::new(),
+                secrets: BTreeMap::new(),
+                request_id: RequestId::generate(),
+                now_ms: 5,
+            },
+            &NewVersionProducts {
+                durable_object_migration: Some(&do_plan),
+                ..NewVersionProducts::default()
+            },
+            1_000_000,
+        )
+        .unwrap();
+    workers.begin_validation(producer_v1).unwrap();
+    workers
+        .mark_ready_with_durable_object_migration(producer_v1, producer.id, &do_plan, 6)
+        .unwrap();
+
+    let definition = wf_repo
+        .create_definition(account, "producer-orders", 7)
+        .unwrap();
+    let wf_v1 = wf_repo
+        .stage_version(account, definition.id, producer_v1, "OrderFlow", 8)
+        .unwrap();
+    wf_repo
+        .finish_version(account, wf_v1.target.workflow_version_id, true, 9)
+        .unwrap();
+
+    // Caller binds producer's DO and Workflow (both with and without explicit class_name).
+    let metadata: WorkerUploadMetadata = serde_json::from_value(serde_json::json!({
+        "main_module": "index.js",
+        "compatibility_date": "2026-09-08",
+        "bindings": [
+            {"name":"REMOTE_DO","type":"durable_object_namespace","class_name":"Counter","script_name":"producer"},
+            {"name":"REMOTE_WF","type":"workflow","workflow_name":"producer-orders","class_name":"OrderFlow","script_name":"producer"},
+            {"name":"REMOTE_WF_INFERRED","type":"workflow","workflow_name":"producer-orders","script_name":"producer"}
+        ]
+    }))
+    .unwrap();
+    let mut input = UploadInput::new(metadata).unwrap();
+    input
+        .apply_explicit_bindings(
+            api,
+            &authority,
+            account,
+            caller.id,
+            "caller",
+            None,
+            false,
+            true,
+            Some("caller-upload"),
+            10,
+        )
+        .unwrap();
+    assert_eq!(input.bindings["REMOTE_DO"].id, do_ns.resource.id);
+    assert_eq!(
+        input.bindings["REMOTE_WF"].id,
+        ResourceId::from_uuid(definition.id.as_uuid()).unwrap()
+    );
+    assert_eq!(
+        input.bindings["REMOTE_WF"]
+            .config
+            .workflow_class_name
+            .as_deref(),
+        Some("OrderFlow")
+    );
+    assert_eq!(
+        input.bindings["REMOTE_WF"]
+            .config
+            .workflow_reservation_fence,
+        None
+    );
+    assert_eq!(
+        input.bindings["REMOTE_WF_INFERRED"]
+            .config
+            .workflow_class_name
+            .as_deref(),
+        Some("OrderFlow")
+    );
+    assert!(
+        input.workflow_reservations.is_empty(),
+        "cross-script Workflow bindings must not reserve the definition as caller-owned"
+    );
+
+    // Wrong owner script_name, wrong class_name, and cross-instance references all fail closed.
+    for (target_account, binding) in [
+        (
+            account,
+            serde_json::json!({"name":"WF","type":"workflow","workflow_name":"producer-orders","class_name":"OrderFlow","script_name":"bystander"}),
+        ),
+        (
+            account,
+            serde_json::json!({"name":"WF","type":"workflow","workflow_name":"producer-orders","class_name":"WrongFlow","script_name":"producer"}),
+        ),
+        (
+            account,
+            serde_json::json!({"name":"DO","type":"durable_object_namespace","class_name":"Counter","script_name":"bystander"}),
+        ),
+        (
+            InstanceId::generate(),
+            serde_json::json!({"name":"DO","type":"durable_object_namespace","class_name":"Counter","script_name":"producer"}),
+        ),
+        (
+            InstanceId::generate(),
+            serde_json::json!({"name":"WF","type":"workflow","workflow_name":"producer-orders","class_name":"OrderFlow","script_name":"producer"}),
+        ),
+    ] {
+        let bad_metadata: WorkerUploadMetadata = serde_json::from_value(serde_json::json!({
+            "main_module": "index.js",
+            "compatibility_date": "2026-09-08",
+            "bindings": [binding]
+        }))
+        .unwrap();
+        let mut bad = UploadInput::new(bad_metadata).unwrap();
+        assert!(
+            bad.apply_explicit_bindings(
+                api,
+                &V4InstanceContext::new(target_account, 1),
+                target_account,
+                caller.id,
+                "caller",
+                None,
+                false,
+                true,
+                Some("bad-upload"),
+                11,
+            )
+            .is_err()
+        );
+        assert!(bad.workflow_reservations.is_empty());
+    }
+
+    // Another Worker cannot hijack producer's Workflow definition via a same-script declaration.
+    let hijack_metadata: WorkerUploadMetadata = serde_json::from_value(serde_json::json!({
+        "main_module": "index.js",
+        "compatibility_date": "2026-09-08",
+        "bindings": [
+            {"name":"FLOW","type":"workflow","workflow_name":"producer-orders","class_name":"OrderFlow"}
+        ]
+    }))
+    .unwrap();
+    let mut hijack = UploadInput::new(hijack_metadata).unwrap();
+    assert_eq!(
+        hijack
+            .apply_explicit_bindings(
+                api,
+                &authority,
+                account,
+                bystander.id,
+                "bystander",
+                None,
+                false,
+                true,
+                Some("hijack-upload"),
+                12,
+            )
+            .unwrap_err()
+            .code(),
+        ErrorCode::WorkflowNameConflict
+    );
+    assert!(hijack.workflow_reservations.is_empty());
 }
