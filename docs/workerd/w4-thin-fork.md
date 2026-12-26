@@ -1,6 +1,6 @@
 # W4：workerd fork 收薄
 
-状态：**planned**。2026-10-04 完成源码差异与调用方复核，尚未实施收薄，也未完成替代路径的运行时资格化。
+状态：**Phase 4 原型验证已完成，补丁留存边界已实证确认（2026-12-26）；正式收薄随 R8.4（Phase 7）实施。** 2026-10-04 完成初版源码差异与调用方复核，2026-12-26 在正式锁定 `workerd 2026-12-01` 上通过 [R8.2 Hybrid 原型](../r8-2-hybrid-runtime-prototype.md) 实测确认了必需留存补丁与可删除的 Service 策略 hook（见第 8 节）；生产源码与正式 pin 尚未改动。
 
 目标：让 fork 只承担上游 standalone 缺少的执行器和宿主接入能力。Python、原生 binding、RPC、Queue、DO 的公开行为尽量由上游实现；open-compute 的部署身份、授权、路由、持久化与私有协议由平台拥有。衡量收薄既看 fork 差异，也看平台与 fork 的合计复杂度，不能通过把同一套模拟实现搬到 TypeScript 来达标。
 
@@ -79,7 +79,7 @@ formal pin 的唯一实时 authority 是 [workerd.lock.json](../../packages/runt
 
 目标边界：平台用持久 authority 决定身份、权限、不可变部署 pin 和有效期；native 用上游 Fetcher／RPC 对象完成公开调用、序列化、pipeline 和 disposal。先在 `SubrequestChannel`、`ActorChannel`、现有 outgoing factory 等接入处验证最小实现，只补不可由现有接口表达的能力生命周期。
 
-**替代尚未证实。** 上游 dynamic entrypoint／facet stub 存在传递限制，简单把对象返回给 tenant 不能证明权限、callback 或跨请求寿命正确。必须覆盖 callback、返回 capability、pipeline、dup/dispose、源 IoContext 结束、部署切换、撤销和重启；通过后同批移除原生 policy 分支及平台重复 RPC 实现。把现有 RPC Proxy 全部搬回 JS 不算完成。
+**替代进展（2026-12-26 Phase 4 实测）：** Service Binding 侧已在 [R8.2 Hybrid 原型](../r8-2-hybrid-runtime-prototype.md#5-隔离原型验收实测六项全通过) 中脱离 `open-compute-service.c++` 策略 hook，通过 `loader-host` 暴露的标准 `Fetcher`（`DynamicServiceDispatcher`）验证了 HTTP、JS RPC、异常传播、流取消、深度上限与 `v1 → v2` 动态切流，已排期在 R8.4/W4.2 删除 Service 策略分支。DO stub 及跨请求 callback、返回 capability、pipeline、dup/dispose 与撤销/重启的完整替代仍待随 DO 迁移在 W4.2 正式资格化；把现有 RPC Proxy 全部搬回 JS 不算完成。
 
 ### 4.3 Queue 复用原生 wire 与 output gate
 
@@ -172,11 +172,27 @@ compatibility catalog 暂不优先删除。改成构建期生成只有在降低�
 
 未决事项必须在实施时回答，不能在当前文档标为已通过：
 
-1. 原生 channel 能否完整承载现有 Service／DO 的准入、返回 capability 与持久 target pin？具体还缺哪个最小 native hook？
+1. 原生 channel 能否完整承载现有 DO（以及 Service 返回 capability / 跨请求回调）的准入与持久 target pin？Service Binding 主路径已在 Phase 4 实测由标准 `Fetcher` + `DynamicServiceDispatcher` 承载，DO 侧具体还缺哪个最小 native hook？
 2. 当前 Queue outbox 的每项恢复保证分别来自哪条公开合同或明确的平台承诺？使用原生 gate 后仍需多少平台状态？
 3. DO jurisdiction 与身份如何在现有 factory 边界实现？数据格式变化如何显式拒绝不支持状态并保护现存数据？
 4. nested facet 的上游局部修复能否消除扁平化模型，还是平台还有独立的所有权需求？
 5. native invocation 完成语义和静态 tails 能否覆盖当前 observer／动态 collector 的实际要求？
 6. W3 使用上游传输是否降低整体复杂度，并保持当前受支持 provider 行为？
 
-以上均是可继续调查的设计问题，不是外部阻塞。当前仅完成收薄方案，未执行 runtime 改动或发行操作，也未产生新的 runtime／产品验收 PASS。
+以上均是可继续调查的设计问题，不是外部阻塞。Phase 4 已在隔离环境完成原型实证，尚未修改 `third_party/workerd` 或正式 pin，也不产生新的发行资格 PASS。
+
+## 8. Phase 4（R8.2 原型）实证后的补丁留存边界
+
+2026 年 12 月 26 日在正式锁定 `workerd 2026-12-01` 上完成 [R8.2 Hybrid 原型 6 项验收与三组同场对照](../r8-2-hybrid-runtime-prototype.md#5-隔离原型验收实测六项全通过) 后，各补丁组在后续阶段（R8.3 / R8.4 / W4）的实证去留范围如下：
+
+| 类别                        | 补丁组                                                                                                  | Phase 4 实证依据与后续动作                                                                                                                                                                                                   |
+| --------------------------- | ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **确认保留（Hybrid 必需）** | **W1 Loader delegation、撤销与 in-flight 计数**                                                         | 租户隔离、单调撤销与在途租约均被常驻 `Hybrid` 直接依赖。后续收薄：移出 `server/loader.rs:173-186` 65/82 位 hex 命名规则；实测 `server/loader.rs:242-251` 硬编码 64 隔离体上限在并发 >64 个在途 Worker 时报错，建议改为可配置 |
+| **确认保留（Hybrid 必需）** | **W2 Standalone 资源限额**（CPU/内存/startup/subrequest/连接 + actor top-up）                           | 同进程多租户隔离与失控隔离体中断必需；Phase 4 已在 50 租户压测与 1 s Python 冷启动限制中验证其执行                                                                                                                           |
+| **确认保留（Hybrid 必需）** | **`openComputeBindings` 与 private env 隔离**                                                           | 上游 `kv.c++:140` 与 `r2-bucket.c++:792` 拒绝 `WorkerCode.env` 序列化；原型依赖该通道把同进程 KV/D1/Queue 宿主 `Fetcher` 构造为原生绑定且不泄漏内部 transport                                                                |
+| **确认保留（Hybrid 必需）** | **`openComputeCache`**                                                                                  | `CacheService::token` 不可直接传递；原型通过 `ScopedCacheTransport` 注入 `openComputeCache` 接入同进程 `CacheDirectory`，实测跨 Worker 隔离与 0/600 `cache_miss` 错误                                                        |
+| **确认保留（Hybrid 必需）** | **Python dedicated snapshot prepare/restore 与 helper 独立 bugfix**                                     | Phase 4 实测无快照动态 Python 冷加载在 1 s 启动 CPU 限制下失败（`1,889 ms`），prepare/restore 恢复 `523 ms` 并直连同进程 `/workerd/kv.js` 通过，证明快照接线为运行期硬需求                                                   |
+| **确认保留（基础正确性）**  | **owner/内存安全、Tokio 就绪、KJ HTTP/1.0 close、R3 compatibility catalog**                             | 生命周期安全与 exact-binary catalog 所需，不随策略移除                                                                                                                                                                       |
+| **排期在 R8.4 / W4 删除**   | **`open-compute-service.c++` 的 Service 策略 hook**（`OPEN_COMPUTE_SERVICE_FETCHER` / `PrivatePolicy`） | Phase 4 已用标准 `Fetcher` + `loader-host` `DynamicServiceDispatcher` 跑通 HTTP、JS RPC、异常、流取消（chunk 2）、深度上限 8 与 `v1 → v2` 切流，零 C++ Service 策略 hook；随 R8.4/W4.2 删除                                  |
+| **保持不变至对应阶段**      | **`DoHost`（`HostFacets`、`logicalDepth`、DO 私有策略/ID）**                                            | R8.2/R8.3 继续保留 `DoHost`（已验证与内置 `kv.js`/`workflows.js` 原生 `AlarmScheduler` 零争用共存）；待原生 DO 迁移与 nested facet 上游修复后再在 W4.2/W4.3 收敛                                                             |
+| **保持不变至对应阶段**      | **R2 后端、Queue publication/codec、W3 HostExtension、Containers、P26 Windows IPC**                     | R2 因上游忽略 SSE-C 及 `bucket.rs` 64 MiB 单片限制暂留现网；Queue 补丁待 R8.3 补齐动态消费者与恢复对等后再在 R8.4/W4.3 删除；W3、Containers 与 P26 属 R8.4 §4 独立议题，原样保留至对应阶段评估                               |
