@@ -13,6 +13,7 @@ pub mod cron;
 pub mod crypto;
 pub mod d1;
 pub mod data_dir;
+pub mod deploy_builds;
 pub mod disk_admission;
 pub mod durable_objects;
 pub mod fs;

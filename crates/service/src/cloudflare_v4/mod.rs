@@ -4,6 +4,7 @@ pub(crate) mod accounts;
 mod ai_search;
 mod artifacts;
 mod browser;
+mod builds;
 mod container_instances;
 mod container_registry;
 mod containers;
@@ -38,6 +39,7 @@ pub(crate) fn storage_router() -> Router<HttpState> {
         .merge(artifacts::router())
         .merge(browser::router())
         .merge(containers::router())
+        .merge(builds::router())
 }
 
 use crate::http::HttpState;
@@ -66,6 +68,7 @@ pub(crate) fn router(
         .merge(crate::workers_http::v4::signed_router())
         .merge(d1_transfer::signed_router())
         .merge(crate::browser::live::router())
+        .merge(builds::public_router())
         .merge(authenticated)
 }
 

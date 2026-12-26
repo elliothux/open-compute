@@ -11,10 +11,12 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as AiSearchRouteRouteImport } from './routes/ai-search/route'
+import { Route as DeployRouteImport } from './routes/deploy'
 import { Route as ExplorerRouteImport } from './routes/explorer'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as ObservabilityRouteImport } from './routes/observability'
 import { Route as PlatformRouteImport } from './routes/platform'
+import { Route as TemplatesRouteImport } from './routes/templates'
 import { Route as AiSearchIndexRouteImport } from './routes/ai-search/index'
 import { Route as AiSearchNewRouteImport } from './routes/ai-search/new'
 import { Route as D1IndexRouteImport } from './routes/d1/index'
@@ -53,6 +55,11 @@ const AiSearchRouteRoute = AiSearchRouteRouteImport.update({
   path: '/ai-search',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DeployRoute = DeployRouteImport.update({
+  id: '/deploy',
+  path: '/deploy',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ExplorerRoute = ExplorerRouteImport.update({
   id: '/explorer',
   path: '/explorer',
@@ -71,6 +78,11 @@ const ObservabilityRoute = ObservabilityRouteImport.update({
 const PlatformRoute = PlatformRouteImport.update({
   id: '/platform',
   path: '/platform',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const TemplatesRoute = TemplatesRouteImport.update({
+  id: '/templates',
+  path: '/templates',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AiSearchIndexRoute = AiSearchIndexRouteImport.update({
@@ -217,10 +229,12 @@ const R2BucketIdObjectsObjectKeyDetailsRoute =
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/ai-search': typeof AiSearchRouteRouteWithChildren
+  '/deploy': typeof DeployRoute
   '/explorer': typeof ExplorerRoute
   '/login': typeof LoginRoute
   '/observability': typeof ObservabilityRoute
   '/platform': typeof PlatformRoute
+  '/templates': typeof TemplatesRoute
   '/ai-search/new': typeof AiSearchNewRoute
   '/d1/$databaseId': typeof D1DatabaseIdRoute
   '/d1/new': typeof D1NewRoute
@@ -251,10 +265,12 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/deploy': typeof DeployRoute
   '/explorer': typeof ExplorerRoute
   '/login': typeof LoginRoute
   '/observability': typeof ObservabilityRoute
   '/platform': typeof PlatformRoute
+  '/templates': typeof TemplatesRoute
   '/ai-search/new': typeof AiSearchNewRoute
   '/d1/$databaseId': typeof D1DatabaseIdRoute
   '/d1/new': typeof D1NewRoute
@@ -287,10 +303,12 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/ai-search': typeof AiSearchRouteRouteWithChildren
+  '/deploy': typeof DeployRoute
   '/explorer': typeof ExplorerRoute
   '/login': typeof LoginRoute
   '/observability': typeof ObservabilityRoute
   '/platform': typeof PlatformRoute
+  '/templates': typeof TemplatesRoute
   '/ai-search/new': typeof AiSearchNewRoute
   '/d1/$databaseId': typeof D1DatabaseIdRoute
   '/d1/new': typeof D1NewRoute
@@ -324,10 +342,12 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/ai-search'
+    | '/deploy'
     | '/explorer'
     | '/login'
     | '/observability'
     | '/platform'
+    | '/templates'
     | '/ai-search/new'
     | '/d1/$databaseId'
     | '/d1/new'
@@ -358,10 +378,12 @@ export interface FileRouteTypes {
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
+    | '/deploy'
     | '/explorer'
     | '/login'
     | '/observability'
     | '/platform'
+    | '/templates'
     | '/ai-search/new'
     | '/d1/$databaseId'
     | '/d1/new'
@@ -393,10 +415,12 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/ai-search'
+    | '/deploy'
     | '/explorer'
     | '/login'
     | '/observability'
     | '/platform'
+    | '/templates'
     | '/ai-search/new'
     | '/d1/$databaseId'
     | '/d1/new'
@@ -429,10 +453,12 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AiSearchRouteRoute: typeof AiSearchRouteRouteWithChildren
+  DeployRoute: typeof DeployRoute
   ExplorerRoute: typeof ExplorerRoute
   LoginRoute: typeof LoginRoute
   ObservabilityRoute: typeof ObservabilityRoute
   PlatformRoute: typeof PlatformRoute
+  TemplatesRoute: typeof TemplatesRoute
   D1DatabaseIdRoute: typeof D1DatabaseIdRoute
   D1NewRoute: typeof D1NewRoute
   DurableObjectsNamespaceIdRoute: typeof DurableObjectsNamespaceIdRoute
@@ -473,6 +499,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AiSearchRouteRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/deploy': {
+      id: '/deploy'
+      path: '/deploy'
+      fullPath: '/deploy'
+      preLoaderRoute: typeof DeployRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/explorer': {
       id: '/explorer'
       path: '/explorer'
@@ -499,6 +532,13 @@ declare module '@tanstack/react-router' {
       path: '/platform'
       fullPath: '/platform'
       preLoaderRoute: typeof PlatformRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/templates': {
+      id: '/templates'
+      path: '/templates'
+      fullPath: '/templates'
+      preLoaderRoute: typeof TemplatesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/ai-search/': {
@@ -718,10 +758,12 @@ const AiSearchRouteRouteWithChildren = AiSearchRouteRoute._addFileChildren(
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AiSearchRouteRoute: AiSearchRouteRouteWithChildren,
+  DeployRoute: DeployRoute,
   ExplorerRoute: ExplorerRoute,
   LoginRoute: LoginRoute,
   ObservabilityRoute: ObservabilityRoute,
   PlatformRoute: PlatformRoute,
+  TemplatesRoute: TemplatesRoute,
   D1DatabaseIdRoute: D1DatabaseIdRoute,
   D1NewRoute: D1NewRoute,
   DurableObjectsNamespaceIdRoute: DurableObjectsNamespaceIdRoute,

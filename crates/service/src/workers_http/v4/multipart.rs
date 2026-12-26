@@ -180,6 +180,19 @@ pub(crate) struct ReadyWorkerUpload {
     _lease: Option<UploadLease>,
 }
 
+impl ReadyWorkerUpload {
+    pub(crate) fn from_canonical(
+        metadata: WorkerUploadMetadata,
+        bundle: Option<UploadedBundle>,
+    ) -> Self {
+        Self {
+            metadata,
+            bundle,
+            _lease: None,
+        }
+    }
+}
+
 impl From<ParsedWorkerUpload> for ReadyWorkerUpload {
     fn from(upload: ParsedWorkerUpload) -> Self {
         Self {

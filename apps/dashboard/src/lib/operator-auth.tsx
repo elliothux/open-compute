@@ -15,6 +15,28 @@ import {
 } from "./management-client";
 
 export const AUTH_SESSION_KEY = "open-compute.operator.auth";
+export const POST_LOGIN_PATH_KEY = "open-compute.operator.post-login-path";
+
+type RestorableLocalRoute = "/deploy" | "/templates";
+
+export interface RestoredLocalPath {
+  to: RestorableLocalRoute;
+  search: Record<string, string>;
+}
+
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+const ALLOWED_SEARCH_KEYS: Record<RestorableLocalRoute, readonly string[]> = {
+  "/deploy": [
+    "repo",
+    "ref",
+    "subdir",
+    "template",
+    "name",
+    "operation",
+    "build",
+  ],
+  "/templates": ["category", "q"],
+};
 
 const AUTH_HEADER_NAME = ["Author", "ization"].join("");
 const AUTH_SCHEME = ["Be", "arer"].join("");
@@ -60,6 +82,116 @@ function isSessionIssueResponse(value: unknown): value is SessionIssueResponse {
     record.session_token.length > 0 &&
     typeof record.expires_at_ms === "number"
   );
+}
+
+/** Validate and normalize a local dashboard path eligible for post-login restore. */
+export function parseSafePostLoginPath(
+  pathname: string,
+  search: string,
+  basePath = "/operator",
+): RestoredLocalPath | null {
+  if (!pathname.startsWith("/") || pathname.startsWith("//")) return null;
+  if (CONTROL_CHAR_PATTERN.test(pathname) || pathname.includes("..")) {
+    return null;
+  }
+  const normalizedBase = basePath.replace(/\/+$/, "");
+  let routePath = pathname;
+  if (normalizedBase && routePath === normalizedBase) {
+    routePath = "/";
+  } else if (normalizedBase && routePath.startsWith(`${normalizedBase}/`)) {
+    routePath = routePath.slice(normalizedBase.length);
+  }
+  routePath = routePath.replace(/\/+$/, "") || "/";
+  if (routePath !== "/deploy" && routePath !== "/templates") {
+    return null;
+  }
+  const allowedKeys = ALLOWED_SEARCH_KEYS[routePath];
+  const params = new URLSearchParams(search);
+  const safeSearch: Record<string, string> = {};
+  for (const key of allowedKeys) {
+    const raw = params.get(key);
+    if (raw === null) continue;
+    const trimmed = raw.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.length > 512 ||
+      CONTROL_CHAR_PATTERN.test(trimmed)
+    ) {
+      continue;
+    }
+    safeSearch[key] = trimmed;
+  }
+  return { to: routePath, search: safeSearch };
+}
+
+/** Capture the current browser location for post-login restore when it targets /deploy or /templates. */
+export function capturePostLoginPathFromWindow(
+  basePath = "/operator",
+): RestoredLocalPath | null {
+  if (typeof window === "undefined" || typeof sessionStorage === "undefined") {
+    return null;
+  }
+  const parsed = parseSafePostLoginPath(
+    window.location.pathname,
+    window.location.search,
+    basePath,
+  );
+  if (!parsed) return null;
+  sessionStorage.setItem(POST_LOGIN_PATH_KEY, JSON.stringify(parsed));
+  return parsed;
+}
+
+/** Read and re-validate any pending post-login local path from sessionStorage. */
+export function readPostLoginPath(): RestoredLocalPath | null {
+  if (typeof sessionStorage === "undefined") return null;
+  try {
+    const raw = sessionStorage.getItem(POST_LOGIN_PATH_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object") {
+      sessionStorage.removeItem(POST_LOGIN_PATH_KEY);
+      return null;
+    }
+    const record = parsed as Record<string, unknown>;
+    if (record.to !== "/deploy" && record.to !== "/templates") {
+      sessionStorage.removeItem(POST_LOGIN_PATH_KEY);
+      return null;
+    }
+    const query = new URLSearchParams();
+    if (record.search && typeof record.search === "object") {
+      for (const [key, value] of Object.entries(
+        record.search as Record<string, unknown>,
+      )) {
+        if (typeof value === "string") {
+          query.set(key, value);
+        }
+      }
+    }
+    const validated = parseSafePostLoginPath(record.to, query.toString(), "");
+    if (!validated) {
+      sessionStorage.removeItem(POST_LOGIN_PATH_KEY);
+      return null;
+    }
+    return validated;
+  } catch {
+    sessionStorage.removeItem(POST_LOGIN_PATH_KEY);
+    return null;
+  }
+}
+
+/** Consume and remove any pending post-login local path from sessionStorage. */
+export function consumePostLoginPath(): RestoredLocalPath | null {
+  const path = readPostLoginPath();
+  if (typeof sessionStorage !== "undefined") {
+    sessionStorage.removeItem(POST_LOGIN_PATH_KEY);
+  }
+  return path;
+}
+
+/** Remove any pending post-login local path from sessionStorage. */
+export function clearPostLoginPath(): void {
+  if (typeof sessionStorage === "undefined") return;
+  sessionStorage.removeItem(POST_LOGIN_PATH_KEY);
 }
 
 /** Read the short-lived operator session for this browser tab. */
@@ -244,7 +376,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<{
     token: string | null;
     instanceId: string | null;
-  }>(() => readAuthSession() ?? { token: null, instanceId: null });
+  }>(() => {
+    const existing = readAuthSession();
+    if (existing) return existing;
+    capturePostLoginPathFromWindow();
+    return { token: null, instanceId: null };
+  });
   const [ready, setReady] = useState(initialLoginCode === null);
 
   useEffect(() => {
@@ -325,6 +462,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const clearAuth = useCallback(() => {
     stopLiveTail();
+    capturePostLoginPathFromWindow();
     clearAuthSession();
     setState({ token: null, instanceId: null });
   }, []);
@@ -335,6 +473,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (currentToken !== null) {
       await revokeSession(currentToken).catch(() => undefined);
     }
+    clearPostLoginPath();
     clearAuthSession();
     setState({ token: null, instanceId: null });
   }, [state.token]);

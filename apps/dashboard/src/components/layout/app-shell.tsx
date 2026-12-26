@@ -19,9 +19,11 @@ import {
   IconPlayerStop,
   IconPlus,
   IconRefresh,
+  IconRocket,
   IconSelector,
   IconServer,
   IconSun,
+  IconTemplate,
   IconX,
 } from "@tabler/icons-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -40,6 +42,8 @@ import {
   type SupportedProductGroup,
 } from "../../lib/navigation-store";
 import {
+  clearPostLoginPath,
+  consumePostLoginPath,
   controlDaemonInstance,
   listDaemonInstances,
   useAuth,
@@ -60,7 +64,8 @@ type NavIcon = ComponentType<ProductIconProps>;
 
 interface NavItem {
   to: string;
-  labelKey: TranslationKey;
+  labelKey?: TranslationKey;
+  labels?: { en: string; zh: string };
   fallbackLabel: string;
   icon: NavIcon;
 }
@@ -68,6 +73,16 @@ interface NavItem {
 interface NavGroup {
   labelKey: TranslationKey | null;
   items: NavItem[];
+}
+
+function resolveNavLabel(
+  item: NavItem,
+  locale: "en" | "zh",
+  t: (key: TranslationKey) => string,
+): string {
+  if (item.labelKey) return t(item.labelKey);
+  if (item.labels) return item.labels[locale];
+  return item.fallbackLabel;
 }
 
 const navGroups: NavGroup[] = [
@@ -101,12 +116,28 @@ const navGroups: NavGroup[] = [
         icon: productIcon(product.icon),
       }));
     if (group === "Compute") {
-      productItems.splice(1, 0, {
-        to: "/observability",
-        labelKey: "nav.observability",
-        fallbackLabel: "Observability",
-        icon: IconActivity,
-      });
+      productItems.splice(
+        1,
+        0,
+        {
+          to: "/deploy",
+          labels: { en: "Deploy", zh: "部署" },
+          fallbackLabel: "Deploy",
+          icon: IconRocket,
+        },
+        {
+          to: "/templates",
+          labels: { en: "Templates", zh: "模板目录" },
+          fallbackLabel: "Templates",
+          icon: IconTemplate,
+        },
+        {
+          to: "/observability",
+          labelKey: "nav.observability",
+          fallbackLabel: "Observability",
+          icon: IconActivity,
+        },
+      );
     }
     return { labelKey, items: productItems };
   }),
@@ -247,11 +278,33 @@ export function AppShell({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    const label = currentItem ? t(currentItem.labelKey) : "open-compute";
+    const label = currentItem
+      ? resolveNavLabel(currentItem, locale, t)
+      : "open-compute";
     document.title = currentItem
       ? `${label} | open-compute`
       : "open-compute dashboard";
-  }, [currentItem, t]);
+  }, [currentItem, locale, t]);
+
+  useEffect(() => {
+    if (!token) return;
+    if (pathname === "/deploy" || pathname === "/templates") {
+      clearPostLoginPath();
+      return;
+    }
+    if (pathname !== "/") return;
+    const restored = consumePostLoginPath();
+    if (!restored) return;
+    if (restored.to === "/deploy") {
+      void navigate({ to: "/deploy", search: restored.search, replace: true });
+    } else {
+      void navigate({
+        to: "/templates",
+        search: restored.search,
+        replace: true,
+      });
+    }
+  }, [navigate, pathname, token]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -318,12 +371,26 @@ export function AppShell({ children }: { children: ReactNode }) {
   const paletteCommands = useMemo(() => {
     const base = allNavItems.map((item) => ({
       id: item.to,
-      label: t(item.labelKey),
+      label: resolveNavLabel(item, locale, t),
       subtitle: item.to,
       icon: item.icon,
       run: () => void navigate({ to: item.to }),
     }));
     const quick = [
+      {
+        id: "action-deploy-git",
+        label: "Deploy from Git repository",
+        subtitle: "/deploy",
+        icon: IconRocket,
+        run: () => void navigate({ to: "/deploy" }),
+      },
+      {
+        id: "action-browse-templates",
+        label: "Browse template catalog",
+        subtitle: "/templates",
+        icon: IconTemplate,
+        run: () => void navigate({ to: "/templates" }),
+      },
       {
         id: "action-create-worker",
         label: "Create Worker",
@@ -530,7 +597,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           {navGroups.map((group) => {
             const matching = group.items.filter((item) => {
               if (!navNeedle) return true;
-              const translated = t(item.labelKey).toLowerCase();
+              const translated = resolveNavLabel(item, locale, t).toLowerCase();
               return (
                 translated.includes(navNeedle) ||
                 item.fallbackLabel.toLowerCase().includes(navNeedle)
@@ -547,7 +614,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                 {matching.map((item) => {
                   const Icon = item.icon;
                   const active = isRouteActive(pathname, item.to);
-                  const label = t(item.labelKey);
+                  const label = resolveNavLabel(item, locale, t);
                   return (
                     <Link
                       key={item.to}
@@ -574,7 +641,9 @@ export function AppShell({ children }: { children: ReactNode }) {
           {navNeedle &&
           !allNavItems.some(
             (item) =>
-              t(item.labelKey).toLowerCase().includes(navNeedle) ||
+              resolveNavLabel(item, locale, t)
+                .toLowerCase()
+                .includes(navNeedle) ||
               item.fallbackLabel.toLowerCase().includes(navNeedle),
           ) ? (
             <p className="text-fg-muted px-2.5 py-2 text-xs">
@@ -734,7 +803,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                     to={currentItem.to}
                     className="text-fg truncate font-medium hover:underline"
                   >
-                    {t(currentItem.labelKey)}
+                    {resolveNavLabel(currentItem, locale, t)}
                   </Link>
                 </>
               ) : null}

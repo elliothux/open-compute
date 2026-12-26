@@ -30,11 +30,12 @@ use open_compute_workers::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-pub(super) use super::authority::{ensure_worker, resolve_instance, worker_by_name};
+pub(super) use super::authority::resolve_instance;
+pub(crate) use super::authority::{ensure_worker, worker_by_name};
 pub(super) use super::cloning::{CloneVersionOptions, clone_version};
 use super::errors::{invalid, invariant};
 
-pub(super) async fn create_from_upload(
+pub(crate) async fn create_from_upload(
     api: &WorkerApiState,
     account_authority: &V4InstanceContext,
     instance_id: InstanceId,

@@ -187,6 +187,26 @@ impl WorkerApiState {
     pub fn pins(&self) -> &VersionPins {
         &self.pins
     }
+
+    pub(crate) fn storage(&self) -> &Arc<PlatformStorage> {
+        &self.storage
+    }
+
+    pub(crate) const fn artifacts(&self) -> &ArtifactStore {
+        &self.artifacts
+    }
+
+    pub(crate) const fn transport(&self) -> &WorkerdTransport {
+        &self.transport
+    }
+
+    pub(crate) const fn bundle_limits(&self) -> BundleLimits {
+        self.bundle_limits
+    }
+
+    pub(crate) fn upload_serial(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.upload_serial
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -351,7 +371,14 @@ async fn dispatch_ingress(
     let repo = WorkerRepository::new(api.storage.db());
     let snapshot = match repo.resolve_route(&hostname, request.uri().path(), transport) {
         Ok(snapshot) => snapshot,
-        Err(error) if error.code() == ErrorCode::RouteNotFound => return not_found(&error),
+        Err(error) if error.code() == ErrorCode::RouteNotFound => {
+            if let Some(response) =
+                try_dispatch_preview_route(&state, api, &hostname, request_id, request).await
+            {
+                return response;
+            }
+            return not_found(&error);
+        }
         Err(error) => return crate::http::platform_error_response(&error, request_id),
     };
     // External origins check the public port in Host against the binding, not the listener.
@@ -408,6 +435,46 @@ async fn dispatch_ingress(
     api.traffic
         .observe(worker_id, response.status().as_u16(), started.elapsed());
     response
+}
+
+async fn try_dispatch_preview_route(
+    state: &HttpState,
+    api: &WorkerApiState,
+    hostname: &str,
+    request_id: RequestId,
+    request: Request,
+) -> Option<Response> {
+    let instance_id = state.v4_instance_context().instance_id();
+    let builds_repo = open_compute_storage::deploy_builds::BuildsRepository::new(api.storage.db());
+    let preview = builds_repo
+        .get_preview_route_by_hostname(instance_id, hostname)
+        .ok()??;
+    let worker_repo = WorkerRepository::new(api.storage.db());
+    let worker = worker_repo
+        .get_worker(instance_id, preview.worker_id)
+        .ok()?;
+    if worker.deleted_at_ms.is_some() {
+        return None;
+    }
+    let version = worker_repo
+        .get_version(instance_id, preview.worker_id, preview.version_id)
+        .ok()?;
+    let pin = api.pins.pin(version.id).ok()?;
+    let route_generation = i64::try_from(worker.route_generation).ok()?;
+    let target = DispatchTarget {
+        instance_id,
+        worker_id: preview.worker_id,
+        version_id: version.id,
+        worker_code_sha256: hex::encode(version.worker_code_sha256),
+        entrypoint: None,
+        route_generation,
+        request_id,
+    };
+    let response = match api.transport.dispatch(target, request).await {
+        Ok(response) => pin_response(response, pin),
+        Err(error) => crate::http::platform_error_response(&error, request_id),
+    };
+    Some(response)
 }
 
 fn request_id(request: &Request) -> RequestId {

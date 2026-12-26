@@ -81,6 +81,42 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     source.push_str("];\n");
     fs::write(out.join("embedded_dashboard.rs"), source)?;
+
+    embed_templates(&root, &out)?;
+    Ok(())
+}
+
+fn embed_templates(root: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
+    let templates_dir = root.join("share/templates");
+    println!("cargo:rerun-if-changed={}", templates_dir.display());
+    let catalog_path = templates_dir.join("catalog.json");
+    let sig_path = templates_dir.join("catalog.json.sig");
+    println!("cargo:rerun-if-changed={}", catalog_path.display());
+    println!("cargo:rerun-if-changed={}", sig_path.display());
+    let catalog_bytes = read_bounded(&catalog_path, 2 * 1024 * 1024)?;
+    let sig_bytes = read_bounded(&sig_path, 4096)?;
+    fs::write(out.join("templates-catalog.json"), &catalog_bytes)?;
+    fs::write(out.join("templates-catalog.json.sig"), &sig_bytes)?;
+
+    let mut starter_files = BTreeMap::new();
+    collect(&templates_dir, &templates_dir, &mut starter_files)?;
+    starter_files.remove("catalog.json");
+    starter_files.remove("catalog.json.sig");
+
+    let mut source = String::from(
+        "pub(super) const EMBEDDED_CATALOG_JSON: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/templates-catalog.json\"));\n\
+         pub(super) const EMBEDDED_CATALOG_SIG: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/templates-catalog.json.sig\"));\n\
+         pub(super) const EMBEDDED_TEMPLATE_FILES: &[(&str, &[u8])] = &[\n",
+    );
+    for (index, (path, bytes)) in starter_files.iter().enumerate() {
+        let out_name = format!("template-file-{index}");
+        fs::write(out.join(&out_name), bytes)?;
+        source.push_str(&format!(
+            "({path:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{out_name}\"))),\n"
+        ));
+    }
+    source.push_str("];\n");
+    fs::write(out.join("embedded_templates.rs"), source)?;
     Ok(())
 }
 

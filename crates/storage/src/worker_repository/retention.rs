@@ -668,6 +668,8 @@ fn delete_version_products(tx: &Transaction<'_>, version: VersionId) -> Result<(
         "DELETE FROM version_python_prepared WHERE version_id=?1",
         "DELETE FROM version_legacy_digests WHERE version_id=?1",
         "DELETE FROM version_containers WHERE version_id=?1",
+        "DELETE FROM worker_preview_routes WHERE version_id=?1",
+        "DELETE FROM version_provenance WHERE version_id=?1",
     ] {
         tx.execute(statement, [version]).map_err(|_| db_error())?;
     }

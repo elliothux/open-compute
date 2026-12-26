@@ -14,7 +14,7 @@ pub(super) fn resolve_instance(
     state.v4_instance_context().resolve(public_id)
 }
 
-pub(super) fn worker_by_name(
+pub(crate) fn worker_by_name(
     api: &WorkerApiState,
     instance_id: InstanceId,
     name: &str,
@@ -22,7 +22,7 @@ pub(super) fn worker_by_name(
     WorkerRepository::new(api.storage.db()).live_worker_by_name(instance_id, name)
 }
 
-pub(super) fn ensure_worker(
+pub(crate) fn ensure_worker(
     api: &WorkerApiState,
     instance_id: InstanceId,
     name: &str,

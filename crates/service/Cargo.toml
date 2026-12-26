@@ -232,6 +232,11 @@ path = "tests/dashboard_gate.rs"
 required-features = ["test-support"]
 
 [[test]]
+name = "p29_deploy_builds_templates"
+path = "tests/p29_deploy_builds_templates.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "recorded_contracts"
 path = "tests/recorded_contracts.rs"
 

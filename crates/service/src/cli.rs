@@ -32,6 +32,7 @@ use std::time::Duration;
 mod cache;
 mod container_broker;
 mod daemon;
+mod deploy;
 mod instance;
 mod loaded;
 /// `ocd` command line.
@@ -247,6 +248,78 @@ async fn run(
         crate::update_check::run_update_check_helper_live(&cache_path).await?;
         return Ok(ExitCode::from(ExitClass::Ok.code()));
     }
+
+    match cli.command {
+        Command::Templates { command } => {
+            return deploy::run_templates(command, scope, stdout).await;
+        }
+        Command::Deploy {
+            source,
+            git_ref,
+            subdir,
+            name,
+            template,
+            build_mode,
+            plan,
+            yes,
+            json,
+            secret_env,
+            api_url,
+            account_id,
+            token_env,
+        } => {
+            let parsed_mode = match build_mode.as_str() {
+                "auto" => crate::deploy::RequestedBuildMode::Auto,
+                "direct_upload" => crate::deploy::RequestedBuildMode::DirectUpload,
+                "local_build" => crate::deploy::RequestedBuildMode::LocalBuild,
+                "broker_build" => crate::deploy::RequestedBuildMode::BrokerBuild,
+                _ => {
+                    return Err(PlatformError::new(
+                        ErrorCode::ConfigInvalid,
+                        "build-mode must be one of auto, direct_upload, local_build, broker_build",
+                    ));
+                }
+            };
+            return deploy::run_deploy(
+                deploy::DeployCliArgs {
+                    source,
+                    template,
+                    git_ref,
+                    subdir,
+                    name,
+                    build_mode: parsed_mode,
+                    plan_only: plan,
+                    yes,
+                    json,
+                    secrets_env: secret_env,
+                    api_url,
+                    account_id,
+                    token_env,
+                },
+                scope,
+                stdout,
+            )
+            .await;
+        }
+        other => {
+            let cli = Cli {
+                command: other,
+                ..cli
+            };
+            return run_remaining(cli, stdout, stderr, startup_cwd, deps, scope).await;
+        }
+    }
+}
+
+async fn run_remaining(
+    cli: Cli,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    startup_cwd: &Path,
+    deps: Option<&OperatorDeps>,
+    scope: ServiceScope,
+) -> Result<ExitCode, PlatformError> {
+    let _ = scope;
 
     if let Command::UpgradePreflight { json } = &cli.command {
         return run_upgrade_preflight(&cli, *json, stdout, stderr, startup_cwd).await;

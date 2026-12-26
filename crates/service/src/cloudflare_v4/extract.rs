@@ -54,6 +54,13 @@ impl V4PermissionMarker for ProductWrite {
     const PERMISSION: V4Permission = V4Permission::ProductWrite;
 }
 
+/// Marker requiring [`V4Permission::Maintenance`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Maintenance;
+impl V4PermissionMarker for Maintenance {
+    const PERMISSION: V4Permission = V4Permission::Maintenance;
+}
+
 /// Authenticated and permission-checked v4 request context.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct V4Auth<P: V4PermissionMarker> {
@@ -111,6 +118,11 @@ impl<P: V4PermissionMarker> V4Account<P> {
     #[must_use]
     pub(crate) const fn account_id(&self) -> InstanceId {
         self.account_id
+    }
+
+    #[must_use]
+    pub(crate) const fn err(&self, error: V4Error) -> ApiError {
+        ApiError::new(error, self.context.request_id())
     }
 
     #[must_use]

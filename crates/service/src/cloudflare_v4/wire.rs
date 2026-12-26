@@ -54,6 +54,14 @@ impl V4RequestContext {
     }
 }
 
+/// Context for token/HMAC-authenticated public v4 trigger and webhook endpoints.
+pub(super) const fn public_context(request_id: RequestId) -> V4RequestContext {
+    V4RequestContext {
+        role: V4Role::Deployer,
+        request_id,
+    }
+}
+
 /// Endpoint permission independent of the concrete token role.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum V4Permission {

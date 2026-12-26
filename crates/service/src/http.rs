@@ -570,6 +570,10 @@ fn bound_route(path: &str) -> &'static str {
         "/metrics" => "/metrics",
         _ if path.starts_with("/client/v4/accounts/") => "/client/v4/accounts/:account/*",
         _ if path.starts_with("/client/v4/open-compute/") => "/client/v4/open-compute/*",
+        _ if path.starts_with("/client/v4/deploy-hooks/") => "/client/v4/deploy-hooks/[REDACTED]",
+        _ if path.starts_with("/client/v4/builds/webhooks/") => {
+            "/client/v4/builds/webhooks/:provider/:connection"
+        }
         _ => "/other",
     }
 }

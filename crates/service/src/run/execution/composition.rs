@@ -495,6 +495,8 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
     .with_browser(browser.clone())
     .with_containers(containers);
     state.validate_composed()?;
+    let _ =
+        crate::builds::scheduler::reconcile_push_intents(&state, storage.identity().instance_id)?;
 
     Ok(ComposedPlatform {
         browser,

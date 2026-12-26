@@ -207,6 +207,15 @@ pub(crate) fn run_invariants(tx: &Transaction<'_>) -> Result<(), PlatformError> 
         "version_cache_policies",
         "version_builtin_bindings",
         "ai_search_r2_sources",
+        "deploy_operations",
+        "artifact_push_intents",
+        "artifact_outbox_events",
+        "deploy_hooks",
+        "build_connections",
+        "build_jobs",
+        "build_external_deliveries",
+        "worker_preview_routes",
+        "version_provenance",
     ]
     .into_iter()
     .chain(crate::scheduler_import::TABLES.iter().copied())

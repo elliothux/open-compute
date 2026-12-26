@@ -6,7 +6,7 @@ pub(crate) mod assets;
 mod authority;
 mod cloning;
 mod do_lifecycle;
-mod domain;
+pub(crate) mod domain;
 mod download;
 mod errors;
 mod handlers;

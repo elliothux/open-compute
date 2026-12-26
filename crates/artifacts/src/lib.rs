@@ -36,7 +36,10 @@ pub use container_image::{
     write_container_docker_archive, write_container_image_archive, write_container_snapshot_image,
 };
 pub use credentials::{S3Credentials, resolve_s3_credentials};
-pub use git_repo::{GitObject, GitObjectKind, GitRepositoryStore};
+pub use git_repo::{
+    CheckedOutSubtree, CheckoutLimits, GitObject, GitObjectKind, GitRepositoryStore,
+    checkout_pinned_subtree, resolve_commit_oid, validate_safe_remote_url,
+};
 pub use inspect::{CacheSample, probe_object_storage};
 pub use preflight::{PreflightOutcome, preflight_object_storage, verify_object_authority};
 pub use r2::R2ObjectStore;

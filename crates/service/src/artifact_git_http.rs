@@ -199,17 +199,131 @@ async fn receive_pack(
             std::io::Error::other(error)
         });
     let mut reader = StreamReader::new(stream);
-    let commands = match inspect_receive_commands(&mut reader).await {
+    let (commands_bytes, parsed_commands) = match inspect_receive_commands(&mut reader).await {
         Ok(value) => value,
         Err(()) if exceeded.load(Ordering::Relaxed) => {
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
         }
         Err(()) => return StatusCode::BAD_REQUEST.into_response(),
     };
-    let reader = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(commands), reader);
+
+    // P29.2 Pre-receive checks: paused ref check + expected old-oid CAS check against bare repo.
+    let db = state.platform_storage().db();
+    let push_repo = open_compute_storage::deploy_builds::ArtifactPushRepository::new(db);
+    let authorized_instance_id = state.v4_instance_context().instance_id();
+    let repo_path = api.git().path(repository.id);
+    for cmd in &parsed_commands {
+        match push_repo.is_ref_paused(authorized_instance_id, repository.id, &cmd.ref_name) {
+            Ok(true) => return StatusCode::CONFLICT.into_response(),
+            Ok(false) => {}
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+        let current_oid =
+            open_compute_artifacts::resolve_commit_oid(&repo_path, Some(&cmd.ref_name))
+                .ok()
+                .unwrap_or_else(|| "0000000000000000000000000000000000000000".to_owned());
+        if !current_oid.eq_ignore_ascii_case(&cmd.old_oid) {
+            return StatusCode::CONFLICT.into_response();
+        }
+    }
+
+    // Persist durable `Pending` push intents BEFORE mutating the bare repository!
+    let now_before = open_compute_core::wall_time_ms();
+    let mut recorded_intents = Vec::with_capacity(parsed_commands.len());
+    for cmd in &parsed_commands {
+        let intent_id = format!("pi_{}", uuid::Uuid::now_v7());
+        let Ok(intent) =
+            push_repo.record_pending_intent(open_compute_storage::deploy_builds::NewPushIntent {
+                id: &intent_id,
+                instance_id: authorized_instance_id,
+                repo_id: repository.id,
+                repo_generation: repository.updated_at_ms.max(1),
+                ref_name: &cmd.ref_name,
+                old_oid: &cmd.old_oid,
+                new_oid: &cmd.new_oid,
+                now_ms: now_before,
+            })
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        recorded_intents.push((intent, cmd.clone()));
+    }
+
+    let reader = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(commands_bytes), reader);
     let response = match backend.receive_pack(reader).await {
         Ok(body) => {
-            let _ = api.record_push(repository.id, open_compute_core::wall_time_ms());
+            let now_after = open_compute_core::wall_time_ms();
+            let _ = api.record_push(repository.id, now_after);
+            let builds_repo = open_compute_storage::deploy_builds::BuildsRepository::new(db);
+            let connections = builds_repo
+                .find_connections_for_artifact_repo(authorized_instance_id, repository.id)
+                .unwrap_or_default();
+
+            for (intent, cmd) in recorded_intents {
+                let actual_oid =
+                    open_compute_artifacts::resolve_commit_oid(&repo_path, Some(&cmd.ref_name))
+                        .ok()
+                        .unwrap_or_else(|| "0000000000000000000000000000000000000000".to_owned());
+                if !actual_oid.eq_ignore_ascii_case(&cmd.new_oid) {
+                    // Bare repo ref update did not apply; pause intent if diverged, else leave old ref clean.
+                    let _ = push_repo.pause_intent(authorized_instance_id, &intent.id, now_after);
+                    continue;
+                }
+                let branch = cmd
+                    .ref_name
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(&cmd.ref_name);
+                let is_delete = cmd.new_oid.bytes().all(|b| b == b'0');
+                let mut outbox_owned = Vec::new();
+                if is_delete {
+                    for conn in &connections {
+                        let _ = crate::builds::previews::teardown_branch(
+                            &state,
+                            authorized_instance_id,
+                            conn.worker_id,
+                            branch,
+                        );
+                    }
+                } else if cmd.ref_name.starts_with("refs/heads/") {
+                    for conn in &connections {
+                        if conn.branch == branch || conn.preview_enabled {
+                            let payload = serde_json::json!({
+                                "connection_id": conn.id,
+                                "worker_id": conn.worker_id.to_string(),
+                                "repo_id": repository.id.to_string(),
+                                "branch": branch,
+                                "commit_oid": cmd.new_oid,
+                                "push_intent_id": intent.id,
+                            })
+                            .to_string();
+                            outbox_owned.push((
+                                format!("evt_{}_{}", intent.id, conn.id),
+                                conn.id.clone(),
+                                payload,
+                            ));
+                        }
+                    }
+                }
+                let outbox_refs = outbox_owned
+                    .iter()
+                    .map(|(event_id, target_ref, payload_json)| {
+                        open_compute_storage::deploy_builds::NewOutboxEvent {
+                            event_id,
+                            target_kind:
+                                open_compute_storage::deploy_builds::OutboxTargetKind::Build,
+                            target_ref,
+                            payload_json,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let _ = push_repo.commit_intent_with_outbox(
+                    authorized_instance_id,
+                    &intent.id,
+                    &outbox_refs,
+                    now_after,
+                );
+            }
+
             Response::builder()
                 .status(StatusCode::OK)
                 .header(
@@ -227,19 +341,27 @@ async fn receive_pack(
     response
 }
 
+#[derive(Clone, Debug)]
+struct RefUpdateCommand {
+    old_oid: String,
+    new_oid: String,
+    ref_name: String,
+}
+
 async fn inspect_receive_commands<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
-) -> Result<Vec<u8>, ()> {
+) -> Result<(Vec<u8>, Vec<RefUpdateCommand>), ()> {
     use tokio::io::AsyncReadExt as _;
 
     let mut encoded = Vec::new();
+    let mut parsed = Vec::new();
     let mut count = 0_usize;
     loop {
         let mut prefix = [0_u8; 4];
         reader.read_exact(&mut prefix).await.map_err(|_| ())?;
         encoded.extend_from_slice(&prefix);
         if &prefix == b"0000" {
-            return Ok(encoded);
+            return Ok((encoded, parsed));
         }
         let length = std::str::from_utf8(&prefix)
             .ok()
@@ -253,13 +375,14 @@ async fn inspect_receive_commands<R: tokio::io::AsyncRead + Unpin>(
         }
         let mut payload = vec![0_u8; length - 4];
         reader.read_exact(&mut payload).await.map_err(|_| ())?;
-        validate_receive_command(&payload)?;
+        let cmd = validate_receive_command(&payload)?;
+        parsed.push(cmd);
         encoded.extend_from_slice(&payload);
         count += 1;
     }
 }
 
-fn validate_receive_command(payload: &[u8]) -> Result<(), ()> {
+fn validate_receive_command(payload: &[u8]) -> Result<RefUpdateCommand, ()> {
     let command = payload.split(|byte| *byte == 0).next().ok_or(())?;
     let command = std::str::from_utf8(command).map_err(|_| ())?;
     let mut fields = command.trim_end_matches('\n').split_ascii_whitespace();
@@ -273,7 +396,11 @@ fn validate_receive_command(payload: &[u8]) -> Result<(), ()> {
     {
         return Err(());
     }
-    Ok(())
+    Ok(RefUpdateCommand {
+        old_oid: old.to_ascii_lowercase(),
+        new_oid: new.to_ascii_lowercase(),
+        ref_name: reference.to_owned(),
+    })
 }
 
 fn valid_ref_name(reference: &str) -> bool {

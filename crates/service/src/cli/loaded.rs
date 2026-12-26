@@ -290,6 +290,8 @@ pub(super) async fn run_loaded(
         | Command::UpgradePreflight { .. }
         | Command::Target { .. }
         | Command::Cf { .. }
+        | Command::Deploy { .. }
+        | Command::Templates { .. }
         | Command::Config {
             command: ConfigCommand::Init { .. },
         } => {

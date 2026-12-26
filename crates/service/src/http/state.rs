@@ -74,6 +74,7 @@ pub(super) struct ProductState {
     pub(super) search_api: Arc<SearchApiState>,
     pub(super) browser: Option<Arc<crate::browser::BrowserService>>,
     pub(super) containers: Option<Arc<crate::containers::ContainerService>>,
+    pub(super) deploy_hook_limiter: Arc<crate::builds::DeployHookRateLimiter>,
 }
 
 impl ProductState {
@@ -93,6 +94,7 @@ impl ProductState {
             search_api: products.search_api,
             browser: None,
             containers: None,
+            deploy_hook_limiter: Arc::new(crate::builds::DeployHookRateLimiter::default()),
         }
     }
 }
@@ -613,6 +615,12 @@ impl HttpState {
     #[must_use]
     pub(crate) const fn platform_storage(&self) -> &Arc<PlatformStorage> {
         &self.products.platform_storage
+    }
+
+    /// Borrow the per-instance Deploy Hook sliding-window rate limiter.
+    #[must_use]
+    pub(crate) fn deploy_hook_limiter(&self) -> &crate::builds::DeployHookRateLimiter {
+        &self.products.deploy_hook_limiter
     }
 }
 

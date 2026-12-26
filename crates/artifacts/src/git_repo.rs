@@ -13,7 +13,12 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 
+mod checkout;
 mod import_http;
+pub use checkout::{
+    CheckedOutSubtree, CheckoutLimits, checkout_pinned_subtree, resolve_commit_oid,
+    validate_safe_remote_url,
+};
 use import_http::{PinnedHttp, remote_invalid, upstream_unavailable, validate_public_remote};
 
 /// Direct bare-Git repository authority. Paths are derived only from typed IDs.
