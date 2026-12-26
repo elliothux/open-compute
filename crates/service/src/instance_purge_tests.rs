@@ -1207,3 +1207,395 @@ fn purge_rejects_case_variant_overlapping_roots() {
         assert!(validate_no_overlaps(&[left, right], &[], &[]).is_ok());
     }
 }
+
+#[test]
+fn purge_empty_scope_and_invalid_or_ambiguous_selections_fail_closed() {
+    let temp = TempDir::new().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let registry =
+        InstanceRegistry::with_roots(base.join("registry/system"), base.join("registry/user"));
+    let manager = FakeServiceManager::default();
+
+    // Empty purge succeeds cleanly with instances=0.
+    let mut empty_out = Vec::new();
+    purge_records(&[], &registry, &manager, true, false, &mut empty_out).unwrap();
+    assert!(
+        String::from_utf8(empty_out)
+            .unwrap()
+            .contains("PURGE_OK instances=0")
+    );
+
+    // Empty offline_guards fails closed.
+    assert_eq!(
+        offline_guards(&[], &registry, &manager)
+            .err()
+            .expect("expected instance not found error")
+            .code(),
+        ErrorCode::InstanceNotFound
+    );
+
+    // Unknown selector on empty registry returns InstanceNotFound.
+    let missing_sel: InstanceSelector = "missing-name".parse().unwrap();
+    assert_eq!(
+        select_record(
+            None,
+            Some(&missing_sel),
+            &base,
+            &registry,
+            ServiceScope::User,
+            &mut Vec::new()
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::InstanceNotFound
+    );
+
+    // Write failure on unregister_preserving_data.
+    let healthy_data = base.join("healthy-data");
+    let healthy_config = named_config(
+        &base.join("healthy-cfg"),
+        &healthy_data,
+        &base.join("healthy-objects"),
+        "shared-name",
+    );
+    initialize_config(&healthy_config);
+    let healthy = registry
+        .register(
+            &healthy_config.canonicalize().unwrap(),
+            ServiceScope::User,
+            SystemTime::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        unregister_preserving_data(
+            std::slice::from_ref(&healthy),
+            &registry,
+            &manager,
+            false,
+            &mut NeedleFailWriter::new("INSTANCE_UNREGISTERED"),
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::Internal
+    );
+
+    // Re-register healthy and add a second record in System scope to reject cross-scope purge.
+    let healthy = registry
+        .register(
+            &healthy_config.canonicalize().unwrap(),
+            ServiceScope::User,
+            SystemTime::now(),
+        )
+        .unwrap();
+    let sys_data = base.join("sys-data");
+    let sys_config = named_config(
+        &base.join("sys-cfg"),
+        &sys_data,
+        &base.join("sys-objects"),
+        "sys-name",
+    );
+    initialize_config(&sys_config);
+    let sys_record = registry
+        .register(
+            &sys_config.canonicalize().unwrap(),
+            ServiceScope::System,
+            SystemTime::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        build_plans(&[healthy.clone(), sys_record], &registry, false)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+
+    // write_plan output failure on external_authority line.
+    let mut ext_plan = plan_from(&healthy);
+    ext_plan.external_authority = Some("s3 endpoint=https://example.test bucket=b".to_owned());
+    assert_eq!(
+        write_plan(
+            &ext_plan,
+            "PLAN",
+            &mut NeedleFailWriter::new("EXTERNAL_RETAINED")
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::Internal
+    );
+
+    // offline_guards rejects a locked instance data directory.
+    let held_lock = InspectLock::try_acquire(&healthy_data.join("platform.lock"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        offline_guards(&[plan_from(&healthy)], &registry, &manager)
+            .err()
+            .expect("expected instance registry invalid error")
+            .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    drop(held_lock);
+
+    // Missing-data siblings: register both before deleting control.sqlite so sibling checks pass.
+    let missing1_data = base.join("missing1-data");
+    let missing1_config = named_config(
+        &base.join("missing1-cfg"),
+        &missing1_data,
+        &base.join("missing1-objects"),
+        "temp-name-1",
+    );
+    initialize_config(&missing1_config);
+    registry
+        .register(
+            &missing1_config.canonicalize().unwrap(),
+            ServiceScope::User,
+            SystemTime::now(),
+        )
+        .unwrap();
+    let missing2_data = base.join("missing2-data");
+    let missing2_config = named_config(
+        &base.join("missing2-cfg"),
+        &missing2_data,
+        &base.join("missing2-objects"),
+        "temp-name-2",
+    );
+    initialize_config(&missing2_config);
+    registry
+        .register(
+            &missing2_config.canonicalize().unwrap(),
+            ServiceScope::User,
+            SystemTime::now(),
+        )
+        .unwrap();
+    fs::remove_file(missing1_data.join("control.sqlite")).unwrap();
+    let mut m1_parsed: open_compute_core::PlatformConfig =
+        toml::from_str(&fs::read_to_string(&missing1_config).unwrap()).unwrap();
+    m1_parsed.instance.name = Some("shared-name".parse().unwrap());
+    fs::write(
+        &missing1_config,
+        toml::to_string_pretty(&m1_parsed).unwrap(),
+    )
+    .unwrap();
+    let shared_sel: InstanceSelector = "shared-name".parse().unwrap();
+    assert_eq!(
+        select_record(
+            None,
+            Some(&shared_sel),
+            &base,
+            &registry,
+            ServiceScope::User,
+            &mut Vec::new()
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+
+    // Output failure when reporting unverified missing-data entries.
+    let other_sel: InstanceSelector = "unrelated-name".parse().unwrap();
+    assert_eq!(
+        select_record(
+            None,
+            Some(&other_sel),
+            &base,
+            &registry,
+            ServiceScope::User,
+            &mut NeedleFailWriter::new("INSTANCE_DATA_MISSING"),
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::Internal
+    );
+
+    // Two missing-data entries sharing a selector fail closed.
+    fs::remove_file(missing2_data.join("control.sqlite")).unwrap();
+    let mut m2_parsed: open_compute_core::PlatformConfig =
+        toml::from_str(&fs::read_to_string(&missing2_config).unwrap()).unwrap();
+    m2_parsed.instance.name = Some("dup-missing".parse().unwrap());
+    fs::write(
+        &missing2_config,
+        toml::to_string_pretty(&m2_parsed).unwrap(),
+    )
+    .unwrap();
+    m1_parsed.instance.name = Some("dup-missing".parse().unwrap());
+    fs::write(
+        &missing1_config,
+        toml::to_string_pretty(&m1_parsed).unwrap(),
+    )
+    .unwrap();
+    let dup_sel: InstanceSelector = "dup-missing".parse().unwrap();
+    assert_eq!(
+        select_record(
+            None,
+            Some(&dup_sel),
+            &base,
+            &registry,
+            ServiceScope::User,
+            &mut Vec::new()
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+}
+
+#[test]
+fn purge_handles_invalid_manifest_entries_and_permission_failures() {
+    let temp = TempDir::new().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let registry =
+        InstanceRegistry::with_roots(base.join("registry/system"), base.join("registry/user"));
+    let manager = FakeServiceManager::default();
+
+    let healthy_data = base.join("healthy-data");
+    let healthy_config = named_config(
+        &base.join("healthy-cfg"),
+        &healthy_data,
+        &base.join("healthy-objects"),
+        "healthy-one",
+    );
+    initialize_config(&healthy_config);
+    let healthy = registry
+        .register(
+            &healthy_config.canonicalize().unwrap(),
+            ServiceScope::User,
+            SystemTime::now(),
+        )
+        .unwrap();
+
+    let invalid_data = base.join("invalid-data");
+    let invalid_config = named_config(
+        &base.join("invalid-cfg"),
+        &invalid_data,
+        &base.join("invalid-objects"),
+        "invalid-one",
+    );
+    initialize_config(&invalid_config);
+    registry
+        .register(
+            &invalid_config.canonicalize().unwrap(),
+            ServiceScope::User,
+            SystemTime::now(),
+        )
+        .unwrap();
+    fs::write(&invalid_config, b"not valid toml").unwrap();
+
+    // Invalid sibling entry surfaces across select_record (by selector and exact path) and build_plans.
+    let unknown_sel: InstanceSelector = "no-such-instance".parse().unwrap();
+    assert_eq!(
+        select_record(
+            None,
+            Some(&unknown_sel),
+            &base,
+            &registry,
+            ServiceScope::User,
+            &mut Vec::new()
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    assert!(
+        select_record(
+            Some(&invalid_config),
+            None,
+            &base,
+            &registry,
+            ServiceScope::User,
+            &mut Vec::new()
+        )
+        .is_err()
+    );
+    assert_eq!(
+        build_plans(std::slice::from_ref(&healthy), &registry, true)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+
+    // Unreadable tree roots trigger symlink_metadata and read_dir errors in validate_delete_tree.
+    let locked_parent = base.join("locked-parent");
+    fs::create_dir(&locked_parent).unwrap();
+    fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        validate_delete_tree(&locked_parent.join("child"))
+            .unwrap_err()
+            .code(),
+        ErrorCode::PathInvalid
+    );
+    assert_eq!(
+        validate_delete_tree(&locked_parent).unwrap_err().code(),
+        ErrorCode::PathInvalid
+    );
+    fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Remove invalid sibling so purge_records can proceed to delete_state_roots and delete_config failures.
+    let clean_registry =
+        InstanceRegistry::with_roots(base.join("clean/system"), base.join("clean/user"));
+    let ro_data = base.join("ro-data");
+    let ro_cfg_dir = base.join("ro-cfg");
+    let ro_config = named_config(&ro_cfg_dir, &ro_data, &base.join("ro-objects"), "ro-one");
+    initialize_config(&ro_config);
+    let ro_record = clean_registry
+        .register(
+            &ro_config.canonicalize().unwrap(),
+            ServiceScope::User,
+            SystemTime::now(),
+        )
+        .unwrap();
+    let ro_sub = ro_data.join("readonly-sub");
+    fs::create_dir(&ro_sub).unwrap();
+    fs::write(ro_sub.join("file"), b"data").unwrap();
+    fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut ro_out = Vec::new();
+    let ro_err = purge_records(
+        std::slice::from_ref(&ro_record),
+        &clean_registry,
+        &manager,
+        true,
+        false,
+        &mut ro_out,
+    )
+    .unwrap_err();
+    fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(ro_err.code(), ErrorCode::PathInvalid);
+    assert!(String::from_utf8(ro_out).unwrap().contains("PURGE_REMAINS"));
+
+    // Read-only config directory fails delete_config after unregister and emits PURGE_REMAINS.
+    let cfg_registry =
+        InstanceRegistry::with_roots(base.join("cfg-reg/system"), base.join("cfg-reg/user"));
+    let cfg_fail_data = base.join("cfg-fail-data");
+    let cfg_fail_dir = base.join("cfg-fail-dir");
+    let cfg_fail_path = named_config(
+        &cfg_fail_dir,
+        &cfg_fail_data,
+        &base.join("cfg-fail-objects"),
+        "cfg-fail",
+    );
+    initialize_config(&cfg_fail_path);
+    let cfg_fail_record = cfg_registry
+        .register(
+            &cfg_fail_path.canonicalize().unwrap(),
+            ServiceScope::User,
+            SystemTime::now(),
+        )
+        .unwrap();
+    fs::set_permissions(&cfg_fail_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut cfg_out = Vec::new();
+    let cfg_err = purge_records(
+        std::slice::from_ref(&cfg_fail_record),
+        &cfg_registry,
+        &manager,
+        true,
+        false,
+        &mut cfg_out,
+    )
+    .unwrap_err();
+    fs::set_permissions(&cfg_fail_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(cfg_err.code(), ErrorCode::PathInvalid);
+    assert!(
+        String::from_utf8(cfg_out)
+            .unwrap()
+            .contains("PURGE_REMAINS")
+    );
+}

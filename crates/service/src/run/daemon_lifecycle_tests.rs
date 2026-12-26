@@ -294,3 +294,278 @@ async fn stopped_instance_cache_clean_is_locked_scoped_and_dry_run_safe() {
         0
     );
 }
+
+#[tokio::test]
+async fn offline_cache_clean_rejects_mismatched_paths_identities_and_bad_extensions() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("ocd");
+    let registry = InstanceRegistry::with_roots(temp.path().join("system"), root.clone());
+    let config = temp.path().join("compute.toml");
+    let data = temp.path().join("data");
+    crate::setup::create_instance(&root, ServiceScope::User, &config, &data, None).unwrap();
+    let record = registry
+        .register(&config, ServiceScope::User, SystemTime::now())
+        .unwrap();
+    let id = record.instance_id().unwrap();
+    let plan = DaemonPlan {
+        root: root.clone(),
+        scope: ServiceScope::User,
+        records: vec![record.clone()],
+        registry,
+        credentials: Vec::new(),
+    };
+
+    // Missing cache directory returns default empty report.
+    assert_eq!(
+        clean_stopped_cache(&plan, &id, true).await.unwrap().bytes,
+        0
+    );
+
+    // Non-dry-run recovers extension provider directories cleanly.
+    let providers = data.join("runtime/extensions");
+    fs::create_dir_all(providers.join("stale-provider")).unwrap();
+    assert_eq!(
+        clean_stopped_cache(&plan, &id, false).await.unwrap().bytes,
+        0
+    );
+
+    // Mismatched data path.
+    let mut bad_path = record.clone();
+    bad_path.data_path = temp
+        .path()
+        .join("other-data")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        clean_registered_instance_cache(&root, &bad_path, true)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+
+    // Mismatched instance identity.
+    let mut bad_id = record.clone();
+    bad_id.instance_id = InstanceId::generate().to_string();
+    assert_eq!(
+        clean_registered_instance_cache(&root, &bad_id, true)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+
+    // Non-UTF-8 extension directory entry name.
+    let bad_entry = providers.join(std::ffi::OsStr::from_bytes(b"bad\xffname"));
+    fs::create_dir_all(&bad_entry).unwrap();
+    assert_eq!(
+        clean_stopped_cache(&plan, &id, true)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::PathInvalid
+    );
+    fs::remove_dir(&bad_entry).unwrap();
+
+    if !rustix::process::getuid().is_root() {
+        let runtime_dir = data.join("runtime");
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let err = clean_stopped_cache(&plan, &id, true).await.unwrap_err();
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(err.code(), ErrorCode::PathInvalid);
+
+        let cache_dir = data.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let err = clean_stopped_cache(&plan, &id, true).await.unwrap_err();
+        fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(err.code(), ErrorCode::PathInvalid);
+    }
+}
+
+#[tokio::test]
+async fn daemon_commands_reject_shutdown_missing_api_duplicate_start_and_drift() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("ocd");
+    let registry = InstanceRegistry::with_roots(temp.path().join("system"), root.clone());
+    let config = temp.path().join("first.toml");
+    let data = temp.path().join("first-data");
+    crate::setup::create_instance(&root, ServiceScope::User, &config, &data, None).unwrap();
+    let admin_path = temp.path().join("admin.token");
+    fs::write(&admin_path, "admin").unwrap();
+    fs::set_permissions(&admin_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let record = registry
+        .register_first_with_server(
+            &config,
+            ServiceScope::User,
+            DaemonServerConfig {
+                admin_auth: open_compute_core::SecretReference {
+                    env: None,
+                    file: Some(admin_path),
+                },
+                ..Default::default()
+            },
+            SystemTime::now(),
+        )
+        .unwrap();
+    let id = record.instance_id().unwrap();
+    let tokens = daemon_control::RegisteredTokens {
+        instance_id: id,
+        deployer: open_compute_core::SecretString::new("first-deployer"),
+        read_only: open_compute_core::SecretString::new("first-reader"),
+    };
+    let (api, _commands) = daemon_control::DaemonApi::channel(
+        std::slice::from_ref(&record),
+        vec![tokens],
+        open_compute_core::SecretString::new("admin"),
+    )
+    .unwrap();
+    let mut plan = DaemonPlan {
+        root: root.clone(),
+        scope: ServiceScope::User,
+        records: vec![record.clone()],
+        registry,
+        credentials: Vec::new(),
+    };
+    let opts = RunInner {
+        daemon_server: plan.registry.server_config(ServiceScope::User).unwrap(),
+        fail_after: Some(FailAfter::Config),
+        ..Default::default()
+    };
+    let mut tasks = RuntimeTasks::new();
+    let mut active = HashMap::new();
+    let mut shutdowns = Vec::new();
+
+    // ShutdownDaemon is rejected as a lifecycle command.
+    let (reply, _) = tokio::sync::oneshot::channel();
+    assert_eq!(
+        handle_daemon_command(
+            &daemon_control::DaemonCommand {
+                request: daemon_control::ControlRequest::ShutdownDaemon,
+                reply,
+            },
+            Some(&mut plan),
+            None,
+            &opts,
+            &mut tasks,
+            &mut active,
+            &mut shutdowns,
+            Some(&api),
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::ConfigInvalid
+    );
+
+    // Start without daemon API fails explicitly.
+    let (reply, _) = tokio::sync::oneshot::channel();
+    assert_eq!(
+        handle_daemon_command(
+            &daemon_control::DaemonCommand {
+                request: daemon_control::ControlRequest::Start { instance_id: id },
+                reply,
+            },
+            Some(&mut plan),
+            None,
+            &opts,
+            &mut tasks,
+            &mut active,
+            &mut shutdowns,
+            None,
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::RuntimeUnavailable
+    );
+
+    // Add without daemon API fails explicitly.
+    let second_config = temp.path().join("second.toml");
+    let second_data = temp.path().join("second-data");
+    crate::setup::create_instance(
+        &root,
+        ServiceScope::User,
+        &second_config,
+        &second_data,
+        None,
+    )
+    .unwrap();
+    let (reply, _) = tokio::sync::oneshot::channel();
+    assert_eq!(
+        handle_daemon_command(
+            &daemon_control::DaemonCommand {
+                request: daemon_control::ControlRequest::Add {
+                    config_path: second_config.clone(),
+                },
+                reply,
+            },
+            Some(&mut plan),
+            None,
+            &opts,
+            &mut tasks,
+            &mut active,
+            &mut shutdowns,
+            None,
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::RuntimeUnavailable
+    );
+
+    // Add with public_gateway but no shared daemon gateway fails explicitly.
+    let mut second_body = fs::read_to_string(&second_config).unwrap();
+    second_body.push_str("\n[public_gateway]\nbase_domain = \"compute.example.com\"\n");
+    fs::write(&second_config, second_body).unwrap();
+    let (reply, _) = tokio::sync::oneshot::channel();
+    assert_eq!(
+        handle_daemon_command(
+            &daemon_control::DaemonCommand {
+                request: daemon_control::ControlRequest::Add {
+                    config_path: second_config,
+                },
+                reply,
+            },
+            Some(&mut plan),
+            None,
+            &opts,
+            &mut tasks,
+            &mut active,
+            &mut shutdowns,
+            Some(&api),
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::ConfigInvalid
+    );
+
+    // spawn_runtime rejects an already-active instance.
+    let loaded = crate::config_load::load_absolute_platform_config(&config).unwrap();
+    let (tx, _rx) = watch::channel(false);
+    active.insert(id, tx);
+    assert_eq!(
+        spawn_runtime(
+            loaded,
+            Some(id),
+            &opts,
+            &mut tasks,
+            &mut active,
+            &mut shutdowns,
+            Some(&api),
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    active.remove(&id);
+
+    // refresh_stopped_instance rejects manifest drift (autostart changed in memory vs disk).
+    plan.records[0].autostart = !record.autostart;
+    assert_eq!(
+        refresh_stopped_instance(&mut plan, &id, None, &opts, &api)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    plan.records[0].autostart = record.autostart;
+}

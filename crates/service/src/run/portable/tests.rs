@@ -755,3 +755,6 @@ fn preflight_root_accepts_fresh_root_under_symlinked_parent() {
         .join("fresh-root");
     assert_eq!(resolved, expected);
 }
+
+#[path = "tests_coverage.rs"]
+mod coverage;

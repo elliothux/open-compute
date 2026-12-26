@@ -956,3 +956,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "local_extensions_tests.rs"]
+mod coverage_tests;

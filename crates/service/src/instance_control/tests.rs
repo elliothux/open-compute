@@ -422,3 +422,162 @@ fn control_clients_reject_failed_incomplete_and_malformed_responses() {
         let _ = fs::remove_dir_all(runtime);
     }
 }
+
+#[test]
+fn socket_path_limits_reject_oversized_paths_across_control_ops() {
+    let dir = scratch();
+    let runtime = dir.join("a".repeat(60)).join("b".repeat(60));
+    fs::create_dir_all(&runtime).unwrap();
+    let socket = runtime.join("control.sock");
+    fs::write(&socket, b"").unwrap();
+    assert!(!unix_socket_path_is_valid(&socket));
+
+    assert_eq!(
+        probe_status(&runtime).unwrap_err().code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    assert_eq!(
+        request_shutdown(&runtime).unwrap_err().code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    assert_eq!(
+        request_login_code(&runtime).unwrap_err().code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn probe_status_rejects_stale_non_socket_file() {
+    let runtime = socket_dir("oc-stale");
+    let _ = fs::remove_dir_all(&runtime);
+    fs::create_dir_all(&runtime).unwrap();
+    fs::write(runtime.join("control.sock"), b"stale").unwrap();
+    assert_eq!(
+        probe_status(&runtime).unwrap_err().code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    let _ = fs::remove_dir_all(&runtime);
+}
+
+#[test]
+fn read_descriptor_rejects_non_dir_runtime_and_directory_descriptor() {
+    let dir = scratch();
+    let not_a_dir = dir.join("file-root");
+    fs::write(&not_a_dir, b"x").unwrap();
+    assert_eq!(
+        read_descriptor(&not_a_dir).unwrap_err().code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+
+    let runtime = dir.join("rt");
+    fs::create_dir_all(runtime.join("descriptor.json")).unwrap();
+    assert_eq!(
+        read_descriptor(&runtime).unwrap_err().code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn publish_fails_closed_for_blocked_runtime_root_and_descriptor() {
+    let dir = scratch();
+    let config = dir.join("c.toml");
+    fs::write(&config, "x=1\n").unwrap();
+    let canonical = config.canonicalize().unwrap();
+    let id = InstanceId::generate();
+    let descriptor = build_descriptor(
+        &id,
+        &canonical,
+        StartupId::generate(),
+        "0.1.1",
+        ServiceScope::User,
+        None,
+        None,
+        "ready",
+        SystemTime::UNIX_EPOCH,
+    )
+    .unwrap();
+    let auth = Arc::new(DashboardAuth::new(StartupId::generate()));
+
+    // Parent path is a regular file -> create_dir_all fails.
+    let file_parent = dir.join("parent-file");
+    fs::write(&file_parent, b"x").unwrap();
+    let (tx, _rx) = tokio::sync::watch::channel(false);
+    assert_eq!(
+        InstanceControl::publish(
+            &file_parent.join("child"),
+            descriptor.clone(),
+            tx,
+            auth.clone(),
+            false,
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+
+    // Runtime root itself is a regular file -> ensure_dir_secure fails.
+    let (tx, _rx) = tokio::sync::watch::channel(false);
+    assert_eq!(
+        InstanceControl::publish(&file_parent, descriptor.clone(), tx, auth.clone(), false)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+
+    // descriptor.json is a directory -> atomic_write fails.
+    let desc_dir_rt = socket_dir("oc-desc");
+    let _ = fs::remove_dir_all(&desc_dir_rt);
+    fs::create_dir_all(desc_dir_rt.join("descriptor.json")).unwrap();
+    let (tx, _rx) = tokio::sync::watch::channel(false);
+    assert_eq!(
+        InstanceControl::publish(&desc_dir_rt, descriptor.clone(), tx, auth.clone(), false)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    let _ = fs::remove_dir_all(&desc_dir_rt);
+
+    // control.sock is a non-empty directory -> UnixListener::bind fails.
+    let sock_dir_rt = socket_dir("oc-sock");
+    let _ = fs::remove_dir_all(&sock_dir_rt);
+    fs::create_dir_all(sock_dir_rt.join("control.sock/nested")).unwrap();
+    let (tx, _rx) = tokio::sync::watch::channel(false);
+    assert_eq!(
+        InstanceControl::publish(&sock_dir_rt, descriptor, tx, auth, false)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    let _ = fs::remove_dir_all(&sock_dir_rt);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn control_round_trip_and_probe_handle_eof_and_early_close() {
+    let runtime = socket_dir("oc-eof");
+    let _ = fs::remove_dir_all(&runtime);
+    fs::create_dir_all(&runtime).unwrap();
+    let listener = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    let server = std::thread::spawn(move || {
+        // Close immediately on first connection (EOF for request_login_code).
+        let (stream, _) = listener.accept().unwrap();
+        drop(stream);
+        // Oversized response > 64 KiB without newline for probe_status.
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut req = [0_u8; 64];
+        let _ = stream.read(&mut req);
+        let _ = stream.write_all(&vec![b'x'; 65 * 1024]);
+    });
+    assert_eq!(
+        request_login_code(&runtime).unwrap_err().code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    assert_eq!(
+        probe_status(&runtime).unwrap_err().code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    server.join().unwrap();
+    let _ = fs::remove_dir_all(&runtime);
+}

@@ -40,7 +40,7 @@ fn upgrade_preflight_rejects_unsupported_loader_schema_without_mutation() {
         .unwrap();
     let path = root.join("control.sqlite");
     crate::control_db::ControlDb::preflight_migrations(&path, 5_000, &SystemClock).unwrap();
-    let previous_release_schema = 2;
+    let previous_release_schema = 3;
     storage
         .db()
         .with_connection_mut(|connection| {

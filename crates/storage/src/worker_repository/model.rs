@@ -2,8 +2,8 @@ use super::*;
 
 pub use super::version_create::NewVersionProducts;
 
-/// Immutable loader descriptor schema for the R27 system Worker manifest.
-pub const LOADER_SCHEMA_VERSION: i64 = 3;
+/// Immutable loader descriptor schema for the R28 system Worker manifest.
+pub const LOADER_SCHEMA_VERSION: i64 = 4;
 
 /// Persisted tenant Worker ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

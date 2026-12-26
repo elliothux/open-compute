@@ -598,6 +598,427 @@ async fn service_invocation_boundary_rejects_unknown_and_malformed_requests() {
     )
     .await;
     assert_eq!(oversized.status(), StatusCode::BAD_REQUEST);
+
+    for path in [
+        "/internal/services/v1/resolve",
+        "/internal/services/v1/retain",
+        "/internal/services/v1/complete",
+        "/internal/services/v1/release",
+        "/internal/services/v1/root/complete",
+        "/internal/services/v1/connect/finalize",
+    ] {
+        let response = handle_service_invocation(
+            &registry,
+            Some(&metrics),
+            Request::builder().uri(path).body(Body::from("{}")).unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn unavailable_optional_products_and_malformed_alarm_variants_fail_closed() {
+    use open_compute_storage::bindings::NewVersionBinding;
+    use open_compute_storage::durable_objects::DO_NAMESPACE_SCHEMA_VERSION;
+    use open_compute_storage::resources::{
+        ReserveResourceCreate, ResourceCreateReservation, ResourceRepository,
+    };
+    use open_compute_storage::worker_repository::{
+        EffectiveResourceLimits, NewVersion, NewVersionProducts, VersionContentKind,
+        WorkerRepository,
+    };
+    use std::collections::BTreeMap;
+
+    let (temp, storage) = storage();
+    let instance_id = storage.identity().instance_id;
+    let workers = WorkerRepository::new(storage.db());
+    let (worker, _) = workers
+        .create_worker(instance_id, "alarm-worker", RequestId::generate(), 1, 100)
+        .unwrap();
+    let resources = ResourceRepository::new(storage.db());
+    let ns = ResourceId::generate();
+    let ResourceCreateReservation::Reserved(ns_resource) = resources
+        .reserve_create(
+            &ReserveResourceCreate {
+                instance_id,
+                kind: BindingKind::DoNamespace,
+                name: "alarm-ns",
+                idempotency_key: "alarm-ns-key",
+                fingerprint_key_id: storage.crypto().fingerprint_key_id(),
+                request_fingerprint: &[9; 32],
+                resource_id: ns,
+                driver_schema_version: DO_NAMESPACE_SCHEMA_VERSION,
+                request_id: RequestId::generate(),
+                now_ms: 1,
+                expires_at_ms: i64::MAX,
+            },
+            100,
+        )
+        .unwrap()
+    else {
+        panic!("expected DO namespace reservation");
+    };
+    let do_repo = DurableObjectRepository::new(&storage);
+    do_repo
+        .ensure_namespace(&ns_resource, worker.id, "AlarmObject")
+        .unwrap();
+    resources.mark_ready(ns, 2).unwrap();
+
+    let version_id = VersionId::generate();
+    let do_binding_id = BindingId::generate();
+    let do_desc = [0x44; 32];
+    workers
+        .insert_staging_version(
+            &NewVersion {
+                id: version_id,
+                instance_id,
+                worker_id: worker.id,
+                content_kind: VersionContentKind::Worker,
+                artifact_sha256: Some([1; 32]),
+                artifact_size: Some(1),
+                artifact_schema_version: Some(1),
+                main_module: Some("index.js".to_owned()),
+                worker_code_sha256: [2; 32],
+                compatibility_date: "2026-09-08".to_owned(),
+                compatibility_flags: Vec::new(),
+                resource_limits: EffectiveResourceLimits::standard_defaults(),
+                vars: BTreeMap::new(),
+                secrets: BTreeMap::new(),
+                request_id: RequestId::generate(),
+                now_ms: 3,
+            },
+            &NewVersionProducts {
+                bindings: &[NewVersionBinding {
+                    id: do_binding_id,
+                    name: "ALARM_DO".to_owned(),
+                    kind: BindingKind::DoNamespace,
+                    resource_id: ns,
+                    resource_spec_generation: 1,
+                    capability_version: 1,
+                    permissions_json: serde_json::to_vec(&CanonicalPermissions::default()).unwrap(),
+                    config_json: serde_json::to_vec(&CanonicalBindingConfig::default()).unwrap(),
+                    descriptor_sha256: do_desc,
+                }],
+                ..Default::default()
+            },
+            100,
+        )
+        .unwrap();
+    workers.begin_validation(version_id).unwrap();
+    workers.mark_ready(version_id, 4).unwrap();
+    workers
+        .promote(
+            instance_id,
+            worker.id,
+            version_id,
+            None,
+            RequestId::generate(),
+            5,
+        )
+        .unwrap();
+
+    let mut obj_bytes = [5_u8; 32];
+    obj_bytes[..8].copy_from_slice(&open_compute_core::durable_object_namespace_prefix(ns));
+    let obj = DurableObjectId::for_namespace(obj_bytes, ns).unwrap();
+    let dispatch = do_repo
+        .authorize_dispatch(do_binding_id, version_id, &do_desc, obj, 6, true)
+        .unwrap();
+    do_repo
+        .finish_object_create(ns, obj, dispatch.object_generation, 7)
+        .unwrap();
+    let scheduler = SchedulerStore::open(
+        &temp.path().join("scheduler.sqlite"),
+        5_000,
+        10,
+        instance_id,
+    )
+    .unwrap();
+
+    let state = BackendState {
+        storage,
+        pins: ResourcePins::new(),
+        executor: Arc::new(UnavailableKvBindingExecutor),
+        metrics: None,
+        stream_budget: StreamBudget::new(2, 1),
+        r2: None,
+        d1: None,
+        do_config: DurableObjectsConfig::default(),
+        scheduler: Some(Arc::new(scheduler)),
+        queue: None,
+        workflow: None,
+        assets: None,
+        services: None,
+        cache: None,
+        images: None,
+        document_parser: None,
+        ai_search: None,
+        artifacts: None,
+        browser: None,
+    };
+
+    for path in [
+        "/internal/services/v1/private-http",
+        "/internal/browser-actions/v1/click",
+        "/internal/browser/v1/session",
+        "/internal/bindings/v1/artifacts/list",
+    ] {
+        let response = handle(
+            State(state.clone()),
+            base_request(Method::POST, path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+
+    let valid_request_id = "550e8400-e29b-41d4-a716-446655440000";
+    let alarm_req = |op: &str, extra: serde_json::Value| {
+        let mut payload = serde_json::json!({
+            "namespaceResourceId": ns,
+            "objectId": obj,
+            "objectGeneration": dispatch.object_generation,
+        });
+        if let (Some(base), Some(add)) = (payload.as_object_mut(), extra.as_object()) {
+            for (k, v) in add {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+        base_request(Method::POST, &format!("/internal/alarms/v1/{op}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(REQUEST_HEADER, valid_request_id)
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    };
+
+    // Valid resolve returns 200 with authority JSON.
+    let resolved = handle(
+        State(state.clone()),
+        alarm_req("resolve", serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(resolved.status(), StatusCode::OK);
+
+    // Malformed payloads reach every alarm operation validation branch (handlers.rs:505-569).
+    for (op, extra) in [
+        ("resolve", serde_json::json!({"scheduledTimeMs": 100})),
+        ("begin", serde_json::json!({})),
+        (
+            "begin",
+            serde_json::json!({"rowToken": "r1", "retryCount": 1}),
+        ),
+        ("upsert", serde_json::json!({"rowToken": "r1"})),
+        ("delete", serde_json::json!({"retryCount": 1})),
+        ("delete", serde_json::json!({})),
+        ("clear", serde_json::json!({"rowToken": "r1"})),
+    ] {
+        let response = handle(State(state.clone()), alarm_req(op, extra)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "alarm {op}");
+    }
+}
+
+#[tokio::test]
+async fn kv_handle_rejects_wrong_binding_kind_and_read_only_write() {
+    use open_compute_storage::bindings::NewVersionBinding;
+    use open_compute_storage::resources::{
+        ReserveResourceCreate, ResourceCreateReservation, ResourceRepository,
+    };
+    use open_compute_storage::worker_repository::{
+        EffectiveResourceLimits, NewVersion, NewVersionProducts, VersionContentKind,
+        WorkerRepository,
+    };
+    use std::collections::BTreeMap;
+
+    let (_temp, storage) = storage();
+    let instance_id = storage.identity().instance_id;
+    let workers = WorkerRepository::new(storage.db());
+    let (worker, _) = workers
+        .create_worker(instance_id, "api", RequestId::generate(), 1, 100)
+        .unwrap();
+    let resources = ResourceRepository::new(storage.db());
+    let reserve = |id: ResourceId, kind: BindingKind, name: &str, key: &str| {
+        let ResourceCreateReservation::Reserved(_) = resources
+            .reserve_create(
+                &ReserveResourceCreate {
+                    instance_id,
+                    kind,
+                    name,
+                    idempotency_key: key,
+                    fingerprint_key_id: storage.crypto().fingerprint_key_id(),
+                    request_fingerprint: &[1; 32],
+                    resource_id: id,
+                    driver_schema_version: 1,
+                    request_id: RequestId::generate(),
+                    now_ms: 1,
+                    expires_at_ms: i64::MAX,
+                },
+                100,
+            )
+            .unwrap()
+        else {
+            panic!("expected resource reservation");
+        };
+        resources.mark_ready(id, 2).unwrap();
+    };
+    let r2_id = ResourceId::generate();
+    let kv_id = ResourceId::generate();
+    let do_id = ResourceId::generate();
+    reserve(r2_id, BindingKind::R2Bucket, "bucket", "r2-key");
+    reserve(kv_id, BindingKind::KvNamespace, "kv", "kv-key");
+    reserve(do_id, BindingKind::DoNamespace, "do-ns", "do-key");
+
+    let version_id = VersionId::generate();
+    let r2_binding_id = BindingId::generate();
+    let kv_binding_id = BindingId::generate();
+    let do_binding_id = BindingId::generate();
+    let r2_desc = [0x11; 32];
+    let kv_desc = [0x22; 32];
+    let do_desc = [0x33; 32];
+    let rw_perms = serde_json::to_vec(&CanonicalPermissions::default()).unwrap();
+    let ro_perms = serde_json::to_vec(&CanonicalPermissions {
+        read: true,
+        write: false,
+    })
+    .unwrap();
+    let cfg_json = serde_json::to_vec(&CanonicalBindingConfig::default()).unwrap();
+    workers
+        .insert_staging_version(
+            &NewVersion {
+                id: version_id,
+                instance_id,
+                worker_id: worker.id,
+                content_kind: VersionContentKind::Worker,
+                artifact_sha256: Some([1; 32]),
+                artifact_size: Some(1),
+                artifact_schema_version: Some(1),
+                main_module: Some("index.js".to_owned()),
+                worker_code_sha256: [2; 32],
+                compatibility_date: "2026-09-08".to_owned(),
+                compatibility_flags: Vec::new(),
+                resource_limits: EffectiveResourceLimits::standard_defaults(),
+                vars: BTreeMap::new(),
+                secrets: BTreeMap::new(),
+                request_id: RequestId::generate(),
+                now_ms: 3,
+            },
+            &NewVersionProducts {
+                bindings: &[
+                    NewVersionBinding {
+                        id: r2_binding_id,
+                        name: "BUCKET".to_owned(),
+                        kind: BindingKind::R2Bucket,
+                        resource_id: r2_id,
+                        resource_spec_generation: 1,
+                        capability_version: 1,
+                        permissions_json: rw_perms.clone(),
+                        config_json: cfg_json.clone(),
+                        descriptor_sha256: r2_desc,
+                    },
+                    NewVersionBinding {
+                        id: kv_binding_id,
+                        name: "KV_RO".to_owned(),
+                        kind: BindingKind::KvNamespace,
+                        resource_id: kv_id,
+                        resource_spec_generation: 1,
+                        capability_version: 1,
+                        permissions_json: ro_perms,
+                        config_json: cfg_json.clone(),
+                        descriptor_sha256: kv_desc,
+                    },
+                    NewVersionBinding {
+                        id: do_binding_id,
+                        name: "MY_DO".to_owned(),
+                        kind: BindingKind::DoNamespace,
+                        resource_id: do_id,
+                        resource_spec_generation: 1,
+                        capability_version: 1,
+                        permissions_json: rw_perms,
+                        config_json: cfg_json,
+                        descriptor_sha256: do_desc,
+                    },
+                ],
+                ..Default::default()
+            },
+            100,
+        )
+        .unwrap();
+    workers.begin_validation(version_id).unwrap();
+    workers.mark_ready(version_id, 4).unwrap();
+
+    let metrics = MetricsRegistry::new(&MetricsConfig::default(), "test", "workerd").unwrap();
+    let state = BackendState {
+        storage,
+        pins: ResourcePins::new(),
+        executor: Arc::new(UnavailableKvBindingExecutor),
+        metrics: Some(Arc::new(metrics)),
+        stream_budget: StreamBudget::new(2, 1),
+        r2: None,
+        d1: None,
+        do_config: DurableObjectsConfig::default(),
+        scheduler: None,
+        queue: None,
+        workflow: None,
+        assets: None,
+        services: None,
+        cache: None,
+        images: None,
+        document_parser: None,
+        ai_search: None,
+        artifacts: None,
+        browser: None,
+    };
+
+    let send_kv = |id: BindingId, op: &str, desc: [u8; 32]| {
+        authorized_request(&format!("/internal/bindings/v1/kv/{id}/{op}"), version_id)
+            .header(DESCRIPTOR_HEADER, hex::encode(desc))
+            .header(header::CONTENT_TYPE, FRAME_CONTENT_TYPE)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // Wrong binding kind (R2 binding hit on KV route) -> 422 BindingCapabilityUnsupported.
+    assert_eq!(
+        handle(State(state.clone()), send_kv(r2_binding_id, "get", r2_desc))
+            .await
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // Read-only KV binding hit with write op -> 403 BindingPermissionDenied.
+    assert_eq!(
+        handle(State(state.clone()), send_kv(kv_binding_id, "put", kv_desc))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // DO ready acknowledgement with mismatched namespace_resource_id -> 400 DoInternalProtocolError.
+    let other_ns = ResourceId::generate();
+    let mut obj_bytes = [6_u8; 32];
+    obj_bytes[..8].copy_from_slice(&open_compute_core::durable_object_namespace_prefix(
+        other_ns,
+    ));
+    let obj = DurableObjectId::for_namespace(obj_bytes, other_ns).unwrap();
+    let mismatch_ready = authorized_request(
+        &format!("/internal/bindings/v1/do/{do_binding_id}/ready"),
+        version_id,
+    )
+    .header(DESCRIPTOR_HEADER, hex::encode(do_desc))
+    .header(header::CONTENT_TYPE, "application/json")
+    .body(Body::from(
+        serde_json::json!({
+            "namespaceResourceId": other_ns,
+            "objectId": obj,
+            "objectGeneration": 1,
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(
+        handle(State(state), mismatch_ready).await.status(),
+        StatusCode::BAD_REQUEST
+    );
 }
 
 fn base_request(method: Method, path: &str) -> axum::http::request::Builder {

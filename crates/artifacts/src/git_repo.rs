@@ -770,3 +770,303 @@ fn unavailable() -> PlatformError {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn make_store(max_object_bytes: u64) -> (tempfile::TempDir, GitRepositoryStore, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("artifacts");
+        let quarantine = temp.path().join("quarantine");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&quarantine).unwrap();
+        set_private_permissions(&root, true).unwrap();
+        set_private_permissions(&quarantine, true).unwrap();
+        let store = GitRepositoryStore::open(root, quarantine.clone(), max_object_bytes).unwrap();
+        (temp, store, quarantine)
+    }
+
+    fn git_run(cwd: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", cwd)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn init_repo_with_nested_file(
+        temp: &Path,
+        store: &GitRepositoryStore,
+    ) -> (ArtifactRepoId, String, String) {
+        let id = ArtifactRepoId::generate();
+        store.initialize(id, "main").unwrap();
+        let work = temp.join(format!("work-{id}"));
+        git_run(
+            temp,
+            &[
+                "clone",
+                store.path(id).to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        git_run(&work, &["config", "user.name", "Open Compute Test"]);
+        git_run(&work, &["config", "user.email", "test@open-compute.dev"]);
+        std::fs::create_dir_all(work.join("subdir")).unwrap();
+        std::fs::write(work.join("subdir/README.md"), b"hello\n").unwrap();
+        git_run(&work, &["add", "subdir/README.md"]);
+        git_run(&work, &["commit", "-m", "initial"]);
+        git_run(&work, &["push", "origin", "main"]);
+        let blob_oid = git_run(&work, &["rev-parse", "HEAD:subdir/README.md"]);
+        let tree_oid = git_run(&work, &["rev-parse", "HEAD^{tree}"]);
+        (id, blob_oid, tree_oid)
+    }
+
+    #[test]
+    fn import_public_https_rejects_bad_remotes_branch_depth_and_existing_dest_offline() {
+        let (_temp, store, _quarantine) = make_store(1024 * 1024);
+
+        for remote in [
+            "ftp://example.com/repo.git",
+            "http://example.com/repo.git",
+            "https://127.0.0.1/repo.git",
+            "https://10.0.0.1/repo.git",
+            "https://[::1]/repo.git",
+        ] {
+            let err = store
+                .import_public_https(
+                    ArtifactRepoId::generate(),
+                    remote,
+                    None,
+                    None,
+                    1024 * 1024,
+                    Duration::from_secs(1),
+                )
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::PathInvalid, "{remote}");
+        }
+
+        // Numeric public IPv4 literals bypass DNS and fail before any network call.
+        for bad_branch in ["", "/main", "bad..branch"] {
+            let err = store
+                .import_public_https(
+                    ArtifactRepoId::generate(),
+                    "https://1.1.1.1/repo.git",
+                    Some(bad_branch),
+                    None,
+                    1024 * 1024,
+                    Duration::from_secs(1),
+                )
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::ConfigInvalid);
+        }
+
+        let err = store
+            .import_public_https(
+                ArtifactRepoId::generate(),
+                "https://1.1.1.1/repo.git",
+                Some("main"),
+                Some(0),
+                1024 * 1024,
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigInvalid);
+
+        let existing = ArtifactRepoId::generate();
+        store.initialize(existing, "main").unwrap();
+        let err = store
+            .import_public_https(
+                existing,
+                "https://1.1.1.1/repo.git",
+                Some("main"),
+                Some(1),
+                1024 * 1024,
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ResourceUnavailable);
+    }
+
+    #[test]
+    fn verify_fork_delete_and_quarantine_error_paths() {
+        let (temp, store, quarantine) = make_store(1024 * 1024);
+
+        let root_file = temp.path().join("not-a-dir");
+        std::fs::write(&root_file, b"file").unwrap();
+        assert_eq!(
+            GitRepositoryStore::open(root_file, quarantine.clone(), 1024)
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceUnavailable
+        );
+
+        let with_alternates = ArtifactRepoId::generate();
+        let alt_path = store.initialize(with_alternates, "main").unwrap();
+        std::fs::write(alt_path.join("objects/info/alternates"), b"/tmp/other\n").unwrap();
+        assert_eq!(
+            store.verify(with_alternates).unwrap_err().code(),
+            ErrorCode::ResourceUnavailable
+        );
+
+        let non_bare = ArtifactRepoId::generate();
+        let nb_path = store.initialize(non_bare, "main").unwrap();
+        std::fs::write(
+            nb_path.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        assert_eq!(
+            store.verify(non_bare).unwrap_err().code(),
+            ErrorCode::ResourceUnavailable
+        );
+
+        let source = ArtifactRepoId::generate();
+        let existing_dst = ArtifactRepoId::generate();
+        store.initialize(source, "main").unwrap();
+        store.initialize(existing_dst, "main").unwrap();
+        assert_eq!(
+            store
+                .fork(source, existing_dst, false, "main", 1024 * 1024)
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceUnavailable
+        );
+
+        let failed_dst = ArtifactRepoId::generate();
+        assert_eq!(
+            store
+                .fork(source, failed_dst, true, "bad..branch", 1024 * 1024)
+                .unwrap_err()
+                .code(),
+            ErrorCode::ConfigInvalid
+        );
+        assert!(!store.path(failed_dst).exists());
+
+        // Delete and quarantine_corrupt fail when the quarantine target already exists.
+        let blocked = ArtifactRepoId::generate();
+        store.initialize(blocked, "main").unwrap();
+        std::fs::write(quarantine.join(format!("{blocked}.git")), b"stale").unwrap();
+        assert_eq!(
+            store.delete(blocked).unwrap_err().code(),
+            ErrorCode::ResourceUnavailable
+        );
+        assert_eq!(
+            store.quarantine_corrupt(blocked).unwrap_err().code(),
+            ErrorCode::ResourceUnavailable
+        );
+
+        // Delete fails if only a non-directory entry remains in quarantine.
+        let stale_file_id = ArtifactRepoId::generate();
+        std::fs::write(quarantine.join(format!("{stale_file_id}.git")), b"file").unwrap();
+        assert_eq!(
+            store.delete(stale_file_id).unwrap_err().code(),
+            ErrorCode::ResourceUnavailable
+        );
+
+        assert_eq!(
+            retain_default_branch(&store.path(source), "bad..branch")
+                .unwrap_err()
+                .code(),
+            ErrorCode::ConfigInvalid
+        );
+    }
+
+    #[test]
+    fn read_file_commit_log_and_object_count_error_paths() {
+        let (temp, store, _quarantine) = make_store(1024 * 1024);
+        let (repo, blob_oid, tree_oid) = init_repo_with_nested_file(temp.path(), &store);
+
+        let missing_id = ArtifactRepoId::generate();
+        assert_eq!(
+            store.object_count(missing_id).unwrap_err().code(),
+            ErrorCode::ResourceUnavailable
+        );
+
+        for bad_path in ["", "/subdir/README.md", "../README.md"] {
+            assert_eq!(
+                store.read_file(repo, "main", bad_path).unwrap_err().code(),
+                ErrorCode::ConfigInvalid
+            );
+        }
+        assert_eq!(
+            store
+                .read_file(repo, "no-such-branch", "subdir/README.md")
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceNotFound
+        );
+        assert_eq!(
+            store
+                .read_file(repo, &blob_oid, "subdir/README.md")
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceNotFound
+        );
+        assert_eq!(
+            store
+                .read_file(repo, &tree_oid, "subdir/README.md")
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceNotFound
+        );
+        assert_eq!(
+            store
+                .read_file(repo, "main", "subdir/missing.md")
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceNotFound
+        );
+        assert_eq!(
+            store.read_file(repo, "main", "subdir").unwrap_err().code(),
+            ErrorCode::ResourceNotFound
+        );
+
+        assert_eq!(
+            store
+                .commit_log(repo, "no-such-branch", 0, 10)
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceNotFound
+        );
+        assert_eq!(
+            store.commit_log(repo, &blob_oid, 0, 10).unwrap_err().code(),
+            ErrorCode::ResourceNotFound
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_and_discard_handle_symlinks_without_following() {
+        let (temp, store, quarantine) = make_store(1024 * 1024);
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let sentinel = outside.join("keep.txt");
+        std::fs::write(&sentinel, b"keep").unwrap();
+
+        let sym_id = ArtifactRepoId::generate();
+        std::os::unix::fs::symlink(&outside, store.path(sym_id)).unwrap();
+        assert_eq!(
+            store.discard_unpublished(sym_id).unwrap_err().code(),
+            ErrorCode::ResourceUnavailable
+        );
+        store.quarantine_corrupt(sym_id).unwrap();
+        assert!(
+            std::fs::symlink_metadata(quarantine.join(format!("{sym_id}.git")))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        store.cleanup_quarantine().unwrap();
+        assert!(sentinel.exists());
+    }
+}
