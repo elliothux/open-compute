@@ -33,6 +33,13 @@ const INTERNAL_PATHS = new Set([
   "/internal/admin/kv/namespace/delete",
   "/internal/admin/kv/export",
   "/internal/admin/kv/import",
+  "/internal/admin/d1/query",
+  "/internal/admin/d1/raw",
+  "/internal/admin/d1/export",
+  "/internal/admin/d1/import",
+  "/internal/admin/d1/restore",
+  "/internal/admin/d1/stats",
+  "/internal/admin/d1/delete",
 ]);
 const DO_ADMIN_PATH = "/internal/do-delete";
 const DO_CONTROL_PATHS = new Set([

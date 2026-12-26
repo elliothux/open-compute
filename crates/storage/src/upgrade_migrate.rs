@@ -519,6 +519,7 @@ fn migrate_control_and_products(
         }));
     }
     crate::kv::cleanup_staged_workerd_kv_wal_sidecars(&request.staged_target_dir)?;
+    crate::d1::cleanup_staged_workerd_d1_wal_sidecars(&request.staged_target_dir)?;
 
     Ok(CopyMigrationVerification {
         instance_id: instance_id.to_string(),

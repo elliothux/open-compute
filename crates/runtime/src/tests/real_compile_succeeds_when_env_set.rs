@@ -52,8 +52,10 @@ async fn real_compile_succeeds_when_env_set() {
     );
     for name in [
         b"builtin-kv".as_slice(),
+        b"builtin-d1".as_slice(),
         b"kv-do-storage".as_slice(),
         b"kv-blobs".as_slice(),
+        b"d1-do-storage".as_slice(),
         b"assets-disk".as_slice(),
     ] {
         assert!(
@@ -87,6 +89,11 @@ async fn real_compile_succeeds_when_env_set() {
         !prepared_bytes
             .windows(b"kv-do-storage".len())
             .any(|window| window == b"kv-do-storage")
+    );
+    assert!(
+        !prepared_bytes
+            .windows(b"d1-do-storage".len())
+            .any(|window| window == b"d1-do-storage")
     );
     assert!(
         prepared_bytes

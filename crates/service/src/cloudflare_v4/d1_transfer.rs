@@ -4,7 +4,7 @@ use super::{
     HttpError, V4Error, V4Permission, V4RequestContext, error_response, request_context,
     success_response,
 };
-use crate::d1_backend::{D1TimeTravelTarget, D1TransferGrant};
+use crate::d1_coordinator::{D1Coordinator, D1TimeTravelTarget, D1TransferGrant};
 use crate::http::{HttpState, REQUEST_ID_HEADER};
 use axum::Router;
 use axum::body::to_bytes;
@@ -108,7 +108,7 @@ async fn export_database(
     let api = state.d1_api();
     let grant = if let Some(session) = body.current_bookmark {
         match api
-            .backend()
+            .coordinator()
             .export_transfer(account, database, session)
             .await
         {
@@ -121,7 +121,7 @@ async fn export_database(
             Err(error) => return error_response(error, context.request_id()),
         };
         match api
-            .backend()
+            .coordinator()
             .begin_export(
                 account,
                 database,
@@ -169,7 +169,11 @@ async fn import_database(
                 Ok(value) => value,
                 Err(error) => return error_response(error, context.request_id()),
             };
-            let grant = match api.backend().begin_import(account, database, etag).await {
+            let grant = match api
+                .coordinator()
+                .begin_import(account, database, etag)
+                .await
+            {
                 Ok(value) => value,
                 Err(error) => return platform_error(&error, context),
             };
@@ -177,7 +181,7 @@ async fn import_database(
                 grant.transfer.state,
                 D1TransferState::Uploaded | D1TransferState::Ingesting
             ) && let Err(error) = api
-                .backend()
+                .coordinator()
                 .ingest_import(account, database, grant.transfer.id.clone())
                 .await
             {
@@ -189,7 +193,7 @@ async fn import_database(
                 &account_id,
                 &database_id,
                 grant,
-                api.backend(),
+                api.coordinator(),
                 account,
                 database,
             )
@@ -200,13 +204,17 @@ async fn import_database(
                 Ok(value) => value,
                 Err(error) => return error_response(error, context.request_id()),
             };
-            let grant = match api.backend().begin_import(account, database, etag).await {
+            let grant = match api
+                .coordinator()
+                .begin_import(account, database, etag)
+                .await
+            {
                 Ok(value) if value.transfer.filename == filename => value,
                 Ok(_) => return error_response(V4Error::Conflict, context.request_id()),
                 Err(error) => return platform_error(&error, context),
             };
             if let Err(error) = api
-                .backend()
+                .coordinator()
                 .ingest_import(account, database, grant.transfer.id.clone())
                 .await
             {
@@ -218,7 +226,7 @@ async fn import_database(
                 &account_id,
                 &database_id,
                 grant,
-                api.backend(),
+                api.coordinator(),
                 account,
                 database,
             )
@@ -226,7 +234,7 @@ async fn import_database(
         }
         ImportRequest::Poll { current_bookmark } => {
             let transfer = match api
-                .backend()
+                .coordinator()
                 .transfer(account, database, current_bookmark)
                 .await
             {
@@ -243,7 +251,7 @@ async fn import_database(
                 &account_id,
                 &database_id,
                 grant,
-                api.backend(),
+                api.coordinator(),
                 account,
                 database,
             )
@@ -274,7 +282,7 @@ async fn time_travel_bookmark(
     };
     let api = state.d1_api();
     match api
-        .backend()
+        .coordinator()
         .time_travel_bookmark(account, database, timestamp)
         .await
     {
@@ -305,7 +313,7 @@ async fn time_travel_restore(
     };
     let api = state.d1_api();
     let previous = match api
-        .backend()
+        .coordinator()
         .time_travel_bookmark(account, database, None)
         .await
     {
@@ -313,7 +321,7 @@ async fn time_travel_restore(
         Err(error) => return platform_error(&error, context),
     };
     let bookmark = match api
-        .backend()
+        .coordinator()
         .time_travel_restore(account, database, query)
         .await
     {
@@ -416,7 +424,7 @@ async fn import_response(
     account_public: &str,
     database_public: &str,
     grant: D1TransferGrant,
-    backend: &crate::d1_backend::D1BindingService,
+    backend: &D1Coordinator,
     account: InstanceId,
     database: ResourceId,
 ) -> Response {

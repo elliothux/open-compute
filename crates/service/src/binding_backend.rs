@@ -1,6 +1,5 @@
 //! Unix socket private backend for typed resource-binding adapters.
 
-use crate::d1_backend::D1BindingService;
 use crate::metrics::{AlarmMutation, DoOperation, MetricsRegistry, ServiceMetricOperation};
 use crate::queue_backend::QueueBindingService;
 use crate::r2_backend::R2BindingService;
@@ -44,7 +43,6 @@ struct BackendState {
     pins: ResourcePins,
     metrics: Option<Arc<MetricsRegistry>>,
     r2: Option<Arc<R2BindingService>>,
-    d1: Option<Arc<D1BindingService>>,
     do_config: DurableObjectsConfig,
     scheduler: Option<Arc<SchedulerStore>>,
     queue: Option<Arc<QueueBindingService>>,

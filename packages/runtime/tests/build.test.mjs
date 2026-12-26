@@ -86,6 +86,9 @@ test("runtime assets are reproducible and stale or unexpected output fails close
     .sort();
   assert.ok(names.includes("kv/host.js"));
   assert.ok(names.includes("kv/admin.js"));
+  assert.ok(names.includes("d1/sql.js"));
+  assert.ok(names.includes("d1/host.js"));
+  assert.ok(names.includes("d1/admin.js"));
   assert.ok(names.includes("assets/host.js"));
   assert.ok(names.includes("loader/snapshot.js"));
   assert.match(

@@ -759,6 +759,7 @@ fn verify_staged_isolated_restart(
                 "staged target deployment history changed during isolated restart test",
             ));
         }
+        let _ = crate::workerd_d1::prepare_and_migrate_workerd_d1(&storage)?;
         drop(storage);
     }
     Ok(())

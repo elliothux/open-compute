@@ -12,6 +12,7 @@ pub(super) struct ComposedPlatform {
     pub(super) cache: Arc<ArtifactCache>,
     pub(super) workerd_cache_dir: std::path::PathBuf,
     pub(super) workerd_kv_dirs: crate::workerd_kv::WorkerdKvDirs,
+    pub(super) workerd_d1_dir: std::path::PathBuf,
     pub(super) workerd_assets_dir: std::path::PathBuf,
     pub(super) pending_cache_purges: Vec<(InstanceId, open_compute_core::WorkerId)>,
     pub(super) images: Arc<ImageBindingService>,
@@ -64,7 +65,6 @@ pub(super) struct ComposedPlatform {
     pub(super) bundle_limits: BundleLimits,
     pub(super) resource_pins: ResourcePins,
     pub(super) r2_backend: Arc<R2BindingService>,
-    pub(super) d1_backend: Arc<D1BindingService>,
     pub(super) maintenance_do_lifecycle: DurableObjectLifecycleService,
     pub(super) binding_ai_search: Arc<AiSearchBindingService>,
     pub(super) generation_startup_id: StartupId,
@@ -275,6 +275,7 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         cache,
         workerd_cache_dir,
         workerd_kv_dirs,
+        workerd_d1_dir,
         workerd_assets_dir,
         images,
         document_parser,
@@ -359,23 +360,16 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         &metrics,
     )
     .await?;
-    let d1_backend = Arc::new(
-        D1BindingService::new(
-            storage.clone(),
-            resource_pins.clone(),
-            loaded.config.d1.clone(),
-        )
-        .with_metrics(metrics.clone()),
-    );
     let d1_api = D1ApiState::new(
         storage.clone(),
         store.clone(),
         resource_pins.clone(),
-        d1_backend.clone(),
+        transport.clone(),
         loaded.config.d1.clone(),
         loaded.config.hardening.max_resources_per_kind,
         Duration::from_millis(loaded.config.workers.delete_drain_timeout_ms),
-    );
+    )
+    .with_metrics(metrics.clone());
     let do_lifecycle = DurableObjectLifecycleService::new(
         storage.clone(),
         transport.clone(),
@@ -514,6 +508,7 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         cache,
         workerd_cache_dir,
         workerd_kv_dirs,
+        workerd_d1_dir,
         workerd_assets_dir,
         pending_cache_purges,
         images,
@@ -547,7 +542,6 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         bundle_limits,
         resource_pins,
         r2_backend,
-        d1_backend,
         maintenance_do_lifecycle,
         binding_ai_search,
         generation_startup_id,

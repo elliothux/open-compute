@@ -341,7 +341,10 @@ impl D1Paths {
         instance: InstanceId,
         resource: ResourceId,
     ) -> Result<PathBuf, PlatformError> {
+        let _ = self.ensure_instance_dir(instance)?;
         let database = self.database_dir(instance, resource);
+        fs::create_dir_secure(&database).map_err(|_| identity_mismatch())?;
+        fs::validate_contained(&self.root, &database)?;
         fs::validate_owned_dir(&database).map_err(|_| identity_mismatch())?;
         let history = database.join(HISTORY_DIR);
         fs::create_dir_secure(&history)?;

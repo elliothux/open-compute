@@ -44,11 +44,13 @@ const config :Workerd.Config = (
     (name = "ingress", worker = .ingressWorker),
     (name = "loader-host", worker = .loaderHostWorker),
     (name = "builtin-kv", worker = .builtinKvWorker),
+    (name = "builtin-d1", worker = .builtinD1Worker),
     (name = "browser-actions", worker = .browserActionsWorker),
     (name = "do-router", worker = .doHostWorker),
     (name = "do-storage", disk = (writable = true, allowDotfiles = true)),
     (name = "kv-do-storage", disk = (writable = true)),
     (name = "kv-blobs", disk = (writable = true)),
+    (name = "d1-do-storage", disk = (writable = true)),
     (name = "cache-dir", cache = ()),
     (name = "assets-disk", disk = (writable = false)),
     # The address is deliberately omitted from the compiled config. ocd
@@ -77,6 +79,7 @@ const prepareConfig :Workerd.Config = (
     (name = "ingress", worker = .ingressWorker),
     (name = "loader-host", worker = .loaderHostWorker),
     (name = "builtin-kv", worker = .noKvWorker),
+    (name = "builtin-d1", worker = .noD1Worker),
     (name = "browser-actions", worker = .browserActionsWorker),
     (name = "cache-dir", worker = .noCacheWorker),
     (name = "kv-blobs", worker = .noCacheWorker),
@@ -118,6 +121,19 @@ const noKvWorker :Workerd.Worker = (
   durableObjectStorage = (inMemory = void),
 );
 
+const noD1Worker :Workerd.Worker = (
+  compatibilityDate = .systemCompatibilityDate,
+  compatibilityFlags = ["experimental", "rpc"],
+  modules = [
+    (name = "no-d1.js", esModule = "export class D1Database { fetch() { return new Response(null, { status: 503 }); } } export default { fetch() { return new Response(null, { status: 503 }); } };"),
+  ],
+  durableObjectNamespaces = [(
+    className = "D1Database",
+    uniqueKey = "open-compute-d1-prepare-v1",
+  )],
+  durableObjectStorage = (inMemory = void),
+);
+
 const builtinKvWorker :Workerd.Worker = (
   compatibilityDate = .systemCompatibilityDate,
   compatibilityFlags = ["experimental", "rpc"],
@@ -131,6 +147,21 @@ const builtinKvWorker :Workerd.Worker = (
   bindings = [
     (name = "SHARD", durableObjectNamespace = "KVNamespace"),
     (name = "BLOBS", service = "kv-blobs"),
+  ],
+);
+
+const builtinD1Worker :Workerd.Worker = (
+  compatibilityDate = .systemCompatibilityDate,
+  compatibilityFlags = ["experimental", "rpc"],
+  modules = [(name = "d1.js", bundled = "/workerd/d1.js")],
+  durableObjectNamespaces = [(
+    className = "D1Database",
+    uniqueKey = "open-compute-d1-v1",
+    enableSql = true,
+  )],
+  durableObjectStorage = (localDisk = "d1-do-storage"),
+  bindings = [
+    (name = "DATABASE", durableObjectNamespace = "D1Database"),
   ],
 );
 
@@ -205,9 +236,10 @@ const loaderHostWorker :Workerd.Worker = (
     (name = "r2/transport.js", esModule = embed "dist/r2/transport.js"),
     (name = "r2/native-adapter.js", esModule = embed "dist/r2/native-adapter.js"),
     (name = "r2/validation.js", esModule = embed "dist/r2/validation.js"),
-    (name = "d1/transport.js", esModule = embed "dist/d1/transport.js"),
-    (name = "d1/native-adapter.js", esModule = embed "dist/d1/native-adapter.js"),
-    (name = "d1/validation.js", esModule = embed "dist/d1/validation.js"),
+    (name = "builtin/d1.js", bundled = "/workerd/d1.js"),
+    (name = "d1/sql.js", esModule = embed "dist/d1/sql.js"),
+    (name = "d1/host.js", esModule = embed "dist/d1/host.js"),
+    (name = "d1/admin.js", esModule = embed "dist/d1/admin.js"),
     (name = "sockets/tunnel.js", esModule = embed "dist/sockets/tunnel.js"),
   ],
   bindings = [
@@ -221,6 +253,7 @@ const loaderHostWorker :Workerd.Worker = (
     (name = "CACHE_DIR", service = "cache-dir"),
     (name = "SHARD", durableObjectNamespace = (className = "KVNamespace", serviceName = "builtin-kv")),
     (name = "BLOBS", service = "kv-blobs"),
+    (name = "DATABASE", durableObjectNamespace = (className = "D1Database", serviceName = "builtin-d1")),
     (name = "ASSETS_DISK", service = "assets-disk"),
     (name = "DO_ROUTER", service = "do-router"),
     (name = "OUTBOUND_NETWORK", service = "outbound-network"),
@@ -298,9 +331,10 @@ const doHostWorker :Workerd.Worker = (
     (name = "r2/transport.js", esModule = embed "dist/r2/transport.js"),
     (name = "r2/native-adapter.js", esModule = embed "dist/r2/native-adapter.js"),
     (name = "r2/validation.js", esModule = embed "dist/r2/validation.js"),
-    (name = "d1/transport.js", esModule = embed "dist/d1/transport.js"),
-    (name = "d1/native-adapter.js", esModule = embed "dist/d1/native-adapter.js"),
-    (name = "d1/validation.js", esModule = embed "dist/d1/validation.js"),
+    (name = "builtin/d1.js", bundled = "/workerd/d1.js"),
+    (name = "d1/sql.js", esModule = embed "dist/d1/sql.js"),
+    (name = "d1/host.js", esModule = embed "dist/d1/host.js"),
+    (name = "d1/admin.js", esModule = embed "dist/d1/admin.js"),
     (name = "sockets/tunnel.js", esModule = embed "dist/sockets/tunnel.js"),
   ],
   bindings = [
@@ -314,6 +348,7 @@ const doHostWorker :Workerd.Worker = (
     (name = "CACHE_DIR", service = "cache-dir"),
     (name = "SHARD", durableObjectNamespace = (className = "KVNamespace", serviceName = "builtin-kv")),
     (name = "BLOBS", service = "kv-blobs"),
+    (name = "DATABASE", durableObjectNamespace = (className = "D1Database", serviceName = "builtin-d1")),
     (name = "ASSETS_DISK", service = "assets-disk"),
     (name = "DO_ROUTER", service = "do-router"),
     (name = "DO_HOST", durableObjectNamespace = "DoHost"),

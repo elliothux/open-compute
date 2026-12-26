@@ -167,3 +167,39 @@ fn kv_and_assets_directory_services_validate_and_render_directory_path_flags() {
         );
     }
 }
+
+#[test]
+fn d1_directory_service_validates_and_renders_directory_path_flag() {
+    let temp = tempfile::tempdir().unwrap();
+    let d1_do = temp.path().join("d1-workerd-do");
+
+    assert_eq!(
+        DirectoryServicePath::d1_do_storage(&d1_do)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ResourceUnavailable
+    );
+    assert_eq!(
+        DirectoryServicePath::d1_do_storage(Path::new("relative/d1-do"))
+            .unwrap_err()
+            .code(),
+        ErrorCode::ResourceUnavailable
+    );
+
+    create_dir_secure(&d1_do).unwrap();
+    let d1_do_canon = std::fs::canonicalize(&d1_do).unwrap();
+    let d1_do_svc = DirectoryServicePath::d1_do_storage(&d1_do).unwrap();
+    assert_eq!(d1_do_svc.name(), crate::D1_DO_STORAGE_SERVICE_NAME);
+
+    let lock_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/runtime/workerd.lock.json")
+        .canonicalize()
+        .unwrap();
+    let (lock, _) = crate::lock::load_runtime_lock(&lock_path).unwrap();
+    let argv = serve_argv_with_services(&lock, None, &[], &[d1_do_svc], true);
+    let expected = format!("--directory-path=d1-do-storage={}", d1_do_canon.display());
+    assert!(
+        argv.contains(&expected),
+        "missing directory flag {expected} in argv: {argv:?}"
+    );
+}

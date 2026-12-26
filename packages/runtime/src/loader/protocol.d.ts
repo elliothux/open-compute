@@ -1,3 +1,4 @@
+import type { D1DatabaseNamespace } from "../builtin/d1.js";
 import type { KvShardNamespace } from "../builtin/kv.js";
 import type { DoPolicyEnv, DoRouterRpc } from "../durable-objects/protocol.js";
 import type { QueueTransportEnv } from "../queues/protocol.js";
@@ -11,6 +12,7 @@ export interface LoaderEnv extends QueueTransportEnv, DoPolicyEnv {
   CACHE_DIR: Fetcher;
   SHARD: KvShardNamespace;
   BLOBS: Fetcher;
+  DATABASE: D1DatabaseNamespace;
   ASSETS_DISK: Fetcher;
   DO_ROUTER: DoRouterRpc;
   OUTBOUND_NETWORK: Fetcher;

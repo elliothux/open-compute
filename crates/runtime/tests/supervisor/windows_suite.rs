@@ -175,12 +175,14 @@ async fn real_workerd_mtls_control_probe_rotate_drain_reap() {
     let cache_dir = dir.path().join("cache-workerd");
     let kv_do_storage = dir.path().join("kv-workerd-do");
     let kv_blobs = dir.path().join("kv-workerd-blobs");
+    let d1_do_storage = dir.path().join("d1-workerd-do");
     let assets_disk = dir.path().join("assets-workerd");
     fs::create_dir(&data).unwrap();
     fs::create_dir(&do_storage).unwrap();
     fs::create_dir(&cache_dir).unwrap();
     fs::create_dir(&kv_do_storage).unwrap();
     fs::create_dir(&kv_blobs).unwrap();
+    fs::create_dir(&d1_do_storage).unwrap();
     fs::create_dir(&assets_disk).unwrap();
 
     let mtls = Arc::new(GenerationMtls::generate().unwrap());
@@ -216,6 +218,7 @@ async fn real_workerd_mtls_control_probe_rotate_drain_reap() {
             DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
             DirectoryServicePath::kv_do_storage(&kv_do_storage).unwrap(),
             DirectoryServicePath::kv_blobs(&kv_blobs).unwrap(),
+            DirectoryServicePath::d1_do_storage(&d1_do_storage).unwrap(),
             DirectoryServicePath::assets_disk(&assets_disk).unwrap(),
         ],
         Some(broker.clone()),
@@ -338,6 +341,7 @@ async fn real_workerd_python_preparation_mtls_lifecycle() {
     let cache_dir = dir.path().join("cache-workerd");
     let kv_do_storage = dir.path().join("kv-workerd-do");
     let kv_blobs = dir.path().join("kv-workerd-blobs");
+    let d1_do_storage = dir.path().join("d1-workerd-do");
     let assets_disk = dir.path().join("assets-workerd");
     fs::create_dir(&data).unwrap();
     fs::create_dir_all(&prep_dir).unwrap();
@@ -345,6 +349,7 @@ async fn real_workerd_python_preparation_mtls_lifecycle() {
     fs::create_dir(&cache_dir).unwrap();
     fs::create_dir(&kv_do_storage).unwrap();
     fs::create_dir(&kv_blobs).unwrap();
+    fs::create_dir(&d1_do_storage).unwrap();
     fs::create_dir(&assets_disk).unwrap();
 
     let main_mtls = Arc::new(GenerationMtls::generate().unwrap());
@@ -381,6 +386,7 @@ async fn real_workerd_python_preparation_mtls_lifecycle() {
             DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
             DirectoryServicePath::kv_do_storage(&kv_do_storage).unwrap(),
             DirectoryServicePath::kv_blobs(&kv_blobs).unwrap(),
+            DirectoryServicePath::d1_do_storage(&d1_do_storage).unwrap(),
             DirectoryServicePath::assets_disk(&assets_disk).unwrap(),
         ],
         Some(main_broker),
@@ -493,12 +499,14 @@ async fn real_workerd_drop_reaps_child() {
     let cache_dir = dir.path().join("cache-workerd");
     let kv_do_storage = dir.path().join("kv-workerd-do");
     let kv_blobs = dir.path().join("kv-workerd-blobs");
+    let d1_do_storage = dir.path().join("d1-workerd-do");
     let assets_disk = dir.path().join("assets-workerd");
     fs::create_dir(&data).unwrap();
     fs::create_dir(&do_storage).unwrap();
     fs::create_dir(&cache_dir).unwrap();
     fs::create_dir(&kv_do_storage).unwrap();
     fs::create_dir(&kv_blobs).unwrap();
+    fs::create_dir(&d1_do_storage).unwrap();
     fs::create_dir(&assets_disk).unwrap();
     let (src_addr, bind_addr, obs_addr, _listeners) = bind_callback_listeners().await;
     let compiler = StaticConfigCompiler::new(
@@ -530,6 +538,7 @@ async fn real_workerd_drop_reaps_child() {
             DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
             DirectoryServicePath::kv_do_storage(&kv_do_storage).unwrap(),
             DirectoryServicePath::kv_blobs(&kv_blobs).unwrap(),
+            DirectoryServicePath::d1_do_storage(&d1_do_storage).unwrap(),
             DirectoryServicePath::assets_disk(&assets_disk).unwrap(),
         ],
     );

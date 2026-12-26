@@ -1,7 +1,6 @@
 //! Search-product composition entry points for the private binding backend.
 
 use super::serve_binding_backend_inner;
-use crate::d1_backend::D1BindingService;
 use crate::metrics::MetricsRegistry;
 use crate::r2_backend::R2BindingService;
 use open_compute_core::{DurableObjectsConfig, PlatformError, QueuesConfig};
@@ -19,7 +18,6 @@ pub async fn serve_binding_backend_with_document_parser(
     pins: ResourcePins,
     metrics: Option<Arc<MetricsRegistry>>,
     r2: Option<Arc<R2BindingService>>,
-    d1: Option<Arc<D1BindingService>>,
     do_config: DurableObjectsConfig,
     queue_config: QueuesConfig,
     workflow_config: open_compute_core::WorkflowsConfig,
@@ -35,7 +33,6 @@ pub async fn serve_binding_backend_with_document_parser(
         pins,
         metrics,
         r2,
-        d1,
         do_config,
         queue_config,
         workflow_config,
@@ -62,7 +59,6 @@ pub async fn serve_binding_backend_with_ai_search(
     pins: ResourcePins,
     metrics: Option<Arc<MetricsRegistry>>,
     r2: Option<Arc<R2BindingService>>,
-    d1: Option<Arc<D1BindingService>>,
     do_config: DurableObjectsConfig,
     queue_config: QueuesConfig,
     workflow_config: open_compute_core::WorkflowsConfig,
@@ -96,7 +92,6 @@ pub async fn serve_binding_backend_with_ai_search(
         pins,
         metrics,
         r2,
-        d1,
         do_config,
         queue_config,
         workflow_config,
@@ -121,7 +116,6 @@ pub(crate) async fn serve_binding_backend_with_ai_search_and_snapshot_pins(
     pins: ResourcePins,
     metrics: Option<Arc<MetricsRegistry>>,
     r2: Option<Arc<R2BindingService>>,
-    d1: Option<Arc<D1BindingService>>,
     do_config: DurableObjectsConfig,
     queue_config: QueuesConfig,
     workflow_config: open_compute_core::WorkflowsConfig,
@@ -141,7 +135,6 @@ pub(crate) async fn serve_binding_backend_with_ai_search_and_snapshot_pins(
         pins,
         metrics,
         r2,
-        d1,
         do_config,
         queue_config,
         workflow_config,

@@ -8,6 +8,7 @@ mod hardening;
 mod history;
 mod paths;
 mod transfer;
+mod workerd_migrate;
 
 pub use catalog::{D1BackupRecord, D1BackupState, D1DatabaseRecord, D1DatabaseRepository};
 pub use engine::{
@@ -27,6 +28,16 @@ pub use history::{
 };
 pub use paths::D1Paths;
 pub use transfer::{D1ExportOptions, D1ImportResult};
+pub use workerd_migrate::{
+    D1_DO_STORAGE_SUBDIR, D1_DO_UNIQUE_KEY, D1DoDatabaseMigrationOutcome,
+    D1DoDatabaseMigrationRequest, D1DoMigrationSummary, migrate_instance_legacy_d1_to_workerd_do,
+    migrate_legacy_d1_database_to_workerd_do, migrate_storage_legacy_d1_to_workerd_do,
+    workerd_actor_id_hex, workerd_d1_actor_sqlite_path, workerd_d1_database_name,
+    workerd_d1_do_storage_root,
+};
+pub(crate) use workerd_migrate::{
+    cleanup_staged_workerd_d1_wal_sidecars, copy_workerd_d1_database_to_staging,
+};
 
 #[cfg(test)]
 mod tests;

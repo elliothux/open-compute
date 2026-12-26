@@ -31,7 +31,6 @@ fn start_backend(
             open_compute_workers::ResourcePins::new(),
             Some(metrics.clone()),
             None,
-            None,
             Default::default(),
             Default::default(),
             limits.clone(),

@@ -8,7 +8,6 @@ use crate::binding_backend::serve_binding_backend_with_ai_search_and_snapshot_pi
 use crate::cache_images_http::CacheImagesApiState;
 use crate::capabilities::{platform_capabilities, platform_release_metadata_from_release};
 use crate::config_load::LoadedConfig;
-use crate::d1_backend::D1BindingService;
 use crate::do_lifecycle::DurableObjectLifecycleService;
 use crate::document_parser_backend::DocumentParserBindingService;
 use crate::health::HealthCoordinator;

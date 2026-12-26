@@ -35,6 +35,7 @@ pub(super) struct PreparedPlatform {
     pub(super) cache: Arc<ArtifactCache>,
     pub(super) workerd_cache_dir: std::path::PathBuf,
     pub(super) workerd_kv_dirs: crate::workerd_kv::WorkerdKvDirs,
+    pub(super) workerd_d1_dir: std::path::PathBuf,
     pub(super) workerd_assets_dir: std::path::PathBuf,
     pub(super) images: Arc<ImageBindingService>,
     pub(super) document_parser: Arc<DocumentParserBindingService>,
@@ -526,6 +527,24 @@ async fn open_cache(base: ObjectPlatform) -> Result<PreparedCache, PlatformError
             .metrics
             .inc_start(StartResult::Failure, StartStage::Cache);
     })?;
+    let storage_for_d1 = base.base.base.storage.clone();
+    let (workerd_d1_dir, _d1_migration_summary) = tokio::task::spawn_blocking(move || {
+        crate::workerd_d1::prepare_and_migrate_workerd_d1(&storage_for_d1)
+    })
+    .await
+    .map_err(|_| {
+        PlatformError::new(
+            ErrorCode::ResourceUnavailable,
+            "D1 workerd storage migration task failed",
+        )
+    })
+    .and_then(|res| res)
+    .inspect_err(|_| {
+        base.base
+            .base
+            .metrics
+            .inc_start(StartResult::Failure, StartStage::Cache);
+    })?;
     let cache = ArtifactCache::open(
         base.base.base.storage.data_dir().artifact_cache_dir(),
         base.base.base.loaded.config.cache.clone(),
@@ -596,6 +615,7 @@ async fn open_cache(base: ObjectPlatform) -> Result<PreparedCache, PlatformError
         cache,
         workerd_cache_dir,
         workerd_kv_dirs,
+        workerd_d1_dir,
         workerd_assets_dir,
         images,
         document_parser,
@@ -607,6 +627,7 @@ struct PreparedCache {
     cache: Arc<ArtifactCache>,
     workerd_cache_dir: std::path::PathBuf,
     workerd_kv_dirs: crate::workerd_kv::WorkerdKvDirs,
+    workerd_d1_dir: std::path::PathBuf,
     workerd_assets_dir: std::path::PathBuf,
     images: Arc<ImageBindingService>,
     document_parser: Arc<DocumentParserBindingService>,
@@ -721,6 +742,7 @@ async fn bind_private_runtime(base: PreparedCache) -> Result<PreparedPlatform, P
         cache: base.cache,
         workerd_cache_dir: base.workerd_cache_dir,
         workerd_kv_dirs: base.workerd_kv_dirs,
+        workerd_d1_dir: base.workerd_d1_dir,
         workerd_assets_dir: base.workerd_assets_dir,
         images: base.images,
         document_parser: base.document_parser,

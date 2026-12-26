@@ -56,78 +56,43 @@ impl D1Engine {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|_| transfer_error())?;
-        let shadow_tables = shadow_tables(&connection)?;
-        let mut schema = connection
-            .prepare(
-                "SELECT type, name, tbl_name, sql FROM sqlite_schema
-                 WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
-                   AND name NOT LIKE '__open_compute_%'
-                   AND name != 'refinery_schema_history'
-                 ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1
-                          WHEN 'index' THEN 2 ELSE 3 END, name",
-            )
-            .map_err(|_| transfer_error())?;
-        let objects = schema
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(|_| transfer_error())?
-            .map(|row| row.map_err(|_| transfer_error()))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter(|(_, name, table, _)| {
-                !shadow_tables.contains(name)
-                    && (options.tables.is_empty() || options.tables.contains(table))
-            })
-            .collect::<Vec<_>>();
-        drop(schema);
+        export_connection_to_sql(&connection, options, max_bytes, true)
+    }
 
-        if !options.tables.is_empty() {
-            let selected = objects
-                .iter()
-                .filter(|(kind, _, _, _)| kind == "table")
-                .map(|(_, name, _, _)| name)
-                .collect::<BTreeSet<_>>();
-            if options.tables.iter().any(|table| !selected.contains(table)) {
-                return Err(sql_error());
-            }
+    /// Render an arbitrary verified offline SQLite file (e.g. a legacy D1 snapshot or backup)
+    /// as bounded SQL compatible with `workerd` D1 Durable Objects (omitting `__open_compute_*`,
+    /// `refinery_schema_history`, and `PRAGMA user_version`).
+    pub fn export_sqlite_to_sql(
+        sqlite_path: &Path,
+        options: &D1ExportOptions,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, PlatformError> {
+        if options.no_schema && options.no_data {
+            return Err(sql_error());
         }
-
-        let mut output = String::new();
-        if !options.no_schema {
-            for (_, _, _, sql) in objects.iter().filter(|(kind, _, _, _)| kind == "table") {
-                append_sql(&mut output, sql, max_bytes)?;
-            }
-        }
-        if !options.no_data {
-            for (_, table, _, _) in objects.iter().filter(|(kind, _, _, _)| kind == "table") {
-                append_table_rows(&connection, table, &mut output, max_bytes)?;
-            }
-        }
-        if !options.no_schema {
-            for (_, _, _, sql) in objects.iter().filter(|(kind, _, _, _)| kind != "table") {
-                append_sql(&mut output, sql, max_bytes)?;
-            }
-        }
-        let user_version: u32 = connection
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
+        crate::fs::validate_owned_file(sqlite_path).map_err(|_| transfer_error())?;
+        let open_path = crate::control_db::canonical_database_path(sqlite_path)
             .map_err(|_| transfer_error())?;
-        if !options.no_schema && user_version != 0 {
-            append_sql(
-                &mut output,
-                &format!("PRAGMA user_version = {user_version}"),
-                max_bytes,
-            )?;
+        let connection = Connection::open_with_flags(
+            open_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| transfer_error())?;
+        connection
+            .pragma_update(None, "trusted_schema", "OFF")
+            .map_err(|_| transfer_error())?;
+        let check: String = connection
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+            .map_err(|_| transfer_error())?;
+        if check != "ok" {
+            return Err(PlatformError::new(
+                ErrorCode::D1DatabaseCorrupt,
+                "D1 SQLite file failed integrity validation before SQL export",
+            ));
         }
-        if output.is_empty() {
-            output.push_str("SELECT 1;\n");
-        }
-        Ok(output.into_bytes())
+        export_connection_to_sql(&connection, options, max_bytes, false)
     }
 
     /// Apply SQL atomically, persisting external ingest evidence before commit.
@@ -196,6 +161,88 @@ impl D1Engine {
             Ok(result)
         })
     }
+}
+
+fn export_connection_to_sql(
+    connection: &Connection,
+    options: &D1ExportOptions,
+    max_bytes: usize,
+    include_user_version: bool,
+) -> Result<Vec<u8>, PlatformError> {
+    let shadow_tables = shadow_tables(connection)?;
+    let mut schema = connection
+        .prepare(
+            "SELECT type, name, tbl_name, sql FROM sqlite_schema
+             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+               AND name NOT LIKE '__open_compute_%'
+               AND name != 'refinery_schema_history'
+             ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1
+                      WHEN 'index' THEN 2 ELSE 3 END, name",
+        )
+        .map_err(|_| transfer_error())?;
+    let objects = schema
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|_| transfer_error())?
+        .map(|row| row.map_err(|_| transfer_error()))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|(_, name, table, _)| {
+            !shadow_tables.contains(name)
+                && (options.tables.is_empty() || options.tables.contains(table))
+        })
+        .collect::<Vec<_>>();
+    drop(schema);
+
+    if !options.tables.is_empty() {
+        let selected = objects
+            .iter()
+            .filter(|(kind, _, _, _)| kind == "table")
+            .map(|(_, name, _, _)| name)
+            .collect::<BTreeSet<_>>();
+        if options.tables.iter().any(|table| !selected.contains(table)) {
+            return Err(sql_error());
+        }
+    }
+
+    let mut output = String::new();
+    if !options.no_schema {
+        for (_, _, _, sql) in objects.iter().filter(|(kind, _, _, _)| kind == "table") {
+            append_sql(&mut output, sql, max_bytes)?;
+        }
+    }
+    if !options.no_data {
+        for (_, table, _, _) in objects.iter().filter(|(kind, _, _, _)| kind == "table") {
+            append_table_rows(connection, table, &mut output, max_bytes)?;
+        }
+    }
+    if !options.no_schema {
+        for (_, _, _, sql) in objects.iter().filter(|(kind, _, _, _)| kind != "table") {
+            append_sql(&mut output, sql, max_bytes)?;
+        }
+    }
+    if include_user_version && !options.no_schema {
+        let user_version: u32 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|_| transfer_error())?;
+        if user_version != 0 {
+            append_sql(
+                &mut output,
+                &format!("PRAGMA user_version = {user_version}"),
+                max_bytes,
+            )?;
+        }
+    }
+    if output.is_empty() {
+        output.push_str("SELECT 1;\n");
+    }
+    Ok(output.into_bytes())
 }
 
 fn shadow_tables(connection: &Connection) -> Result<BTreeSet<String>, PlatformError> {

@@ -74,7 +74,12 @@ function makeBinding(
     case "r2_bucket":
       return ctx.exports.R2Transport({ props });
     case "d1_database":
-      return ctx.exports.D1Transport({ props });
+      return ctx.exports.BuiltinD1Entrypoint({
+        props: Object.freeze({
+          database: `${instanceId}:${descriptor.resourceId}`,
+          permissions: props.permissions,
+        }),
+      });
     case "vectorize_index":
       return ctx.exports.VectorizeTransport({ props });
     case "ai_search_namespace":

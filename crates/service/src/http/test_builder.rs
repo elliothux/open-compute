@@ -2,7 +2,6 @@
 
 use super::state::{HttpProducts, ProductState};
 use super::*;
-use crate::d1_backend::D1BindingService;
 use crate::images_backend::ImageBindingService;
 use crate::runtime_bridge::WorkerdTransport;
 use crate::snapshot_pins::SnapshotPins;
@@ -110,16 +109,11 @@ pub(super) fn products_for_storage(
         R2Config::default(),
         Duration::from_secs(5),
     ));
-    let d1_backend = Arc::new(D1BindingService::new(
-        storage.clone(),
-        pins.clone(),
-        D1Config::default(),
-    ));
     let d1_api = Arc::new(D1ApiState::new(
         storage.clone(),
         store.clone(),
         pins.clone(),
-        d1_backend,
+        transport.clone(),
         D1Config::default(),
         100,
         Duration::from_secs(5),

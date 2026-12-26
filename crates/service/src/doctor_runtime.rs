@@ -225,17 +225,20 @@ pub(super) async fn run_full_extras(
     let doctor_cache_dir = root.root.join("cache-workerd");
     let doctor_kv_do_dir = root.root.join("kv-workerd-do");
     let doctor_kv_blobs_dir = root.root.join("kv-workerd-blobs");
+    let doctor_d1_do_dir = root.root.join("d1-workerd-do");
     let doctor_assets_dir = root.root.join("assets-workerd");
     let extra_directories = match (|| -> Result<Vec<DirectoryServicePath>, PlatformError> {
         open_compute_storage::fs::ensure_dir_secure(&doctor_cache_dir)?;
         open_compute_storage::fs::ensure_dir_secure(&doctor_kv_do_dir)?;
         open_compute_storage::fs::ensure_dir_secure(&doctor_kv_blobs_dir)?;
+        open_compute_storage::fs::ensure_dir_secure(&doctor_d1_do_dir)?;
         open_compute_storage::fs::ensure_dir_secure(&doctor_assets_dir)?;
         Ok(vec![
             directory,
             DirectoryServicePath::cache_dir(&doctor_cache_dir)?,
             DirectoryServicePath::kv_do_storage(&doctor_kv_do_dir)?,
             DirectoryServicePath::kv_blobs(&doctor_kv_blobs_dir)?,
+            DirectoryServicePath::d1_do_storage(&doctor_d1_do_dir)?,
             DirectoryServicePath::assets_disk(&doctor_assets_dir)?,
         ])
     })() {

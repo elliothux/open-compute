@@ -509,7 +509,7 @@ mod tests {
             first
                 .matches("compatibilityDate = .systemCompatibilityDate")
                 .count(),
-            7
+            9
         );
         assert_eq!(
             first

@@ -277,6 +277,7 @@ impl super::MetricsRegistry {
         self.lock().d1_open_databases = count;
     }
 
+    #[cfg(test)]
     pub(crate) fn observe_d1_wal_bytes(&self, bytes: u64) {
         let bounds = [1 << 20, 4 << 20, 16 << 20, 64 << 20, u64::MAX];
         let mut guard = self.lock();

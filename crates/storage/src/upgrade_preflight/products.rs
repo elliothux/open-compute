@@ -679,6 +679,19 @@ pub(super) fn check_product_databases(
         {
             continue;
         }
+        if kind == "d1_database"
+            && check_workerd_d1_database_if_present(
+                root,
+                instance,
+                resource_id,
+                busy_timeout_ms,
+                budget,
+                databases,
+                findings,
+            )
+        {
+            continue;
+        }
         let (product_dir, db_kind, refinery_kind) = match kind.as_str() {
             "kv_namespace" => ("kv", PreflightDatabaseKind::Kv, DatabaseKind::Kv),
             "d1_database" => ("d1", PreflightDatabaseKind::D1, DatabaseKind::D1),
@@ -910,6 +923,109 @@ fn check_workerd_kv_namespace_if_present(
 
     databases.push(PreflightDatabaseSummary {
         kind: PreflightDatabaseKind::Kv,
+        logical_id: resource_id.to_string(),
+        current_version: Some(1),
+        target_version: Some(1),
+        status: "ok".to_owned(),
+    });
+    true
+}
+
+/// Validate a Hybrid `workerd` D1 DO database when present (or lazy-empty under `d1/workerd-do`).
+/// Returns `true` if handled as Hybrid D1, or `false` to fall back to legacy D1 SQLite preflight.
+fn check_workerd_d1_database_if_present(
+    root: &Path,
+    instance: InstanceId,
+    resource_id: ResourceId,
+    busy_timeout_ms: u64,
+    budget: &mut PreflightBudget,
+    databases: &mut Vec<PreflightDatabaseSummary>,
+    findings: &mut Vec<PreflightFinding>,
+) -> bool {
+    let database_name = crate::d1::workerd_d1_database_name(instance, resource_id);
+    let actor_hex = crate::d1::workerd_actor_id_hex(crate::d1::D1_DO_UNIQUE_KEY, &database_name);
+    let do_root = crate::d1::workerd_d1_do_storage_root(root);
+    let do_db_path = crate::d1::workerd_d1_actor_sqlite_path(&do_root, &actor_hex);
+    let legacy_db_path = root
+        .join("d1")
+        .join(instance.to_string())
+        .join(resource_id.to_string())
+        .join("data.sqlite");
+
+    if std::fs::symlink_metadata(&do_db_path).is_err() {
+        if std::fs::symlink_metadata(&legacy_db_path).is_ok() {
+            return false;
+        }
+        if do_root.is_dir() {
+            databases.push(PreflightDatabaseSummary {
+                kind: PreflightDatabaseKind::D1,
+                logical_id: resource_id.to_string(),
+                current_version: Some(1),
+                target_version: Some(1),
+                status: "ok".to_owned(),
+            });
+            return true;
+        }
+        return false;
+    }
+
+    if crate::fs::validate_contained(root, &do_db_path).is_err() {
+        let mut finding = PreflightFinding::new(
+            PreflightFindingCategory::MissingDatabase,
+            PreflightDatabaseKind::D1,
+            "product_verify",
+            "cataloged workerd D1 Durable Object path escaped the data root",
+            "verify data directory layout before retrying upgrade",
+        );
+        finding.logical_id = Some(resource_id.to_string());
+        finding.affected_resources = 1;
+        findings.push(finding);
+        return true;
+    }
+
+    let snapshot = match snapshot_sqlite_in_memory(
+        &do_db_path,
+        busy_timeout_ms,
+        PreflightDatabaseKind::D1,
+        Some(&resource_id.to_string()),
+        budget,
+    ) {
+        Ok(conn) => conn,
+        Err(err) => {
+            let (status, mut finding) = snapshot_error_to_finding(
+                err,
+                PreflightDatabaseKind::D1,
+                Some(&resource_id.to_string()),
+            );
+            finding.affected_resources = 1;
+            databases.push(PreflightDatabaseSummary {
+                kind: PreflightDatabaseKind::D1,
+                logical_id: resource_id.to_string(),
+                current_version: None,
+                target_version: Some(1),
+                status,
+            });
+            findings.push(finding);
+            return true;
+        }
+    };
+
+    if let Err((status, finding)) =
+        check_d1_compound_select_for_preflight(&snapshot, &resource_id.to_string(), 1, 1)
+    {
+        databases.push(PreflightDatabaseSummary {
+            kind: PreflightDatabaseKind::D1,
+            logical_id: resource_id.to_string(),
+            current_version: Some(1),
+            target_version: Some(1),
+            status,
+        });
+        findings.push(*finding);
+        return true;
+    }
+
+    databases.push(PreflightDatabaseSummary {
+        kind: PreflightDatabaseKind::D1,
         logical_id: resource_id.to_string(),
         current_version: Some(1),
         target_version: Some(1),

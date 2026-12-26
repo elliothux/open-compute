@@ -110,11 +110,11 @@ async fn execute(
     let api = state.d1_api();
     let result = match migrations {
         Some(values) => {
-            api.backend()
+            api.coordinator()
                 .apply_migrations(account, database, values, open_compute_core::wall_time_ms())
                 .await
         }
-        None => api.backend().migrations(account, database).await,
+        None => api.coordinator().migrations(account, database).await,
     };
     match result {
         Ok(records) => success_response(

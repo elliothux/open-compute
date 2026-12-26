@@ -102,7 +102,6 @@ fn start_backend(
                 ResourcePins::new(),
                 None,
                 None,
-                None,
                 Default::default(),
                 Default::default(),
                 config,

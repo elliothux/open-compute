@@ -98,6 +98,9 @@ pub const KV_BLOBS_SERVICE_NAME: &str = "kv-blobs";
 /// Cap'n Proto service name of workerd's read-only materialized static-asset blob directory.
 pub const ASSETS_DISK_SERVICE_NAME: &str = "assets-disk";
 
+/// Cap'n Proto service name of workerd's persistent D1 Durable Object storage directory.
+pub const D1_DO_STORAGE_SERVICE_NAME: &str = "d1-do-storage";
+
 /// Absolute local directory mapped to one named workerd disk or cache service.
 #[derive(Clone, Eq, PartialEq)]
 pub struct DirectoryServicePath {
@@ -137,6 +140,11 @@ impl DirectoryServicePath {
     /// Validate the per-instance read-only local directory backing materialized static assets.
     pub fn assets_disk(path: &Path) -> Result<Self, PlatformError> {
         Self::validated(ASSETS_DISK_SERVICE_NAME, path, assets_directory_invalid)
+    }
+
+    /// Validate the per-instance local directory backing workerd's built-in D1 DO SQLite storage.
+    pub fn d1_do_storage(path: &Path) -> Result<Self, PlatformError> {
+        Self::validated(D1_DO_STORAGE_SERVICE_NAME, path, d1_directory_invalid)
     }
 
     /// Service name in the workerd configuration.
@@ -281,6 +289,13 @@ fn assets_directory_invalid() -> PlatformError {
     PlatformError::new(
         ErrorCode::AssetStorageUnavailable,
         "workerd static-asset directory mapping is invalid",
+    )
+}
+
+fn d1_directory_invalid() -> PlatformError {
+    PlatformError::new(
+        ErrorCode::ResourceUnavailable,
+        "workerd D1 directory mapping is invalid",
     )
 }
 

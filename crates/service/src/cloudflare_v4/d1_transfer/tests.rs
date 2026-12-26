@@ -387,21 +387,19 @@ fn local_uri(absolute: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn vendor_migrations_apply_list_and_reject_drift() {
     let (_temp, mock, state, account, storage) =
         crate::tests::initialized_worker_http_fixture().await;
     let database = create_database(&storage, account, "vendor-migrations-http", 10);
-    let backend = Arc::new(crate::D1BindingService::new(
-        storage.clone(),
-        ResourcePins::new(),
-        D1Config::default(),
-    ));
+    let (_mock_dir, transport) =
+        crate::runtime_bridge::d1_test_mock::spawn_mock_d1_admin_transport().await;
     let api = crate::D1ApiState::new(
         storage.clone(),
         artifact_store(&mock),
         ResourcePins::new(),
-        backend,
+        transport,
         D1Config::default(),
         100,
         Duration::from_millis(10),
@@ -469,17 +467,25 @@ async fn vendor_migrations_apply_list_and_reject_drift() {
     assert_eq!(rejected.status(), StatusCode::CONFLICT);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn transfer_routes_round_trip_export_import_and_time_travel() {
     let (_temp, mock, state, account, storage) =
         crate::tests::initialized_worker_http_fixture().await;
     let source = create_database(&storage, account, "transfer-source-http", 10);
     let destination = create_database(&storage, account, "transfer-destination-http", 11);
-    let backend = Arc::new(crate::D1BindingService::new(
+    let (_mock_dir, transport) =
+        crate::runtime_bridge::d1_test_mock::spawn_mock_d1_admin_transport().await;
+    let api = crate::D1ApiState::new(
         storage.clone(),
+        artifact_store(&mock),
         ResourcePins::new(),
+        transport,
         D1Config::default(),
-    ));
+        100,
+        Duration::from_millis(10),
+    );
+    let backend = api.coordinator().clone();
     let sql = "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL);\
                INSERT INTO notes VALUES (1, 'before')";
     backend
@@ -496,16 +502,6 @@ async fn transfer_routes_round_trip_export_import_and_time_travel() {
         )
         .await
         .unwrap();
-    backend.user_version(account, destination).await.unwrap();
-    let api = crate::D1ApiState::new(
-        storage.clone(),
-        artifact_store(&mock),
-        ResourcePins::new(),
-        backend.clone(),
-        D1Config::default(),
-        100,
-        Duration::from_millis(10),
-    );
     let authority = super::super::accounts::V4InstanceContext::new(account, 1);
     let public_account = authority.public_id().to_owned();
     let public_source = authority.public_resource_id(V4ResourceKind::D1Database, source);

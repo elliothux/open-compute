@@ -1,12 +1,15 @@
-//! Durable D1 backup and restore workflows shared by the active management API.
+//! Durable D1 backup and restore workflows routed through `WorkerdTransport`.
 
 use crate::D1ApiState;
+use crate::d1_coordinator::ensure_d1_storage_headroom;
+use crate::runtime_bridge::d1_admin_database_name;
 use open_compute_core::{
     BindingKind, ErrorCode, InstanceId, PlatformError, RequestId, ResourceId, ResourceState,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::d1::{
-    D1_DATABASE_SCHEMA_VERSION, D1BackupState, D1DatabaseRepository, D1Engine, D1Paths,
+    D1_DATABASE_SCHEMA_VERSION, D1_MAX_TRANSFER_SQL_BYTES, D1BackupState, D1DatabaseRepository,
+    D1Engine, D1ExportOptions, D1Paths,
 };
 use open_compute_storage::resources::{
     ReserveResourceCreate, ResourceCreateReservation, ResourceRepository,
@@ -17,10 +20,12 @@ use sha2::Digest as _;
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
 use std::sync::Arc;
 
 const D1_BACKUP_MANIFEST_SCHEMA: u32 = 1;
 const IDEMPOTENCY_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+const HYBRID_SQLITE_USER_VERSION: u32 = 0;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -35,7 +40,7 @@ struct D1BackupManifest {
     created_at_ms: i64,
 }
 
-/// Create or replay one immutable D1 database backup.
+/// Create or replay one immutable D1 database backup without opening `workerd`'s DO SQLite files.
 pub(crate) async fn create_backup(
     api: &D1ApiState,
     instance_id: InstanceId,
@@ -46,7 +51,6 @@ pub(crate) async fn create_backup(
     let _admission = api
         .storage
         .reserve_mutation(api.config.database_quota_bytes)?;
-    let user_version = api.backend.user_version(instance_id, resource_id).await?;
     let mut canonical = b"open-compute/d1-backup/v1\0".to_vec();
     canonical.extend_from_slice(instance_id.as_uuid().as_bytes());
     canonical.extend_from_slice(resource_id.as_uuid().as_bytes());
@@ -59,7 +63,7 @@ pub(crate) async fn create_backup(
             resource_id,
             &candidate,
             database.schema_version,
-            user_version,
+            HYBRID_SQLITE_USER_VERSION,
             &key,
             &fingerprint,
             now_ms,
@@ -80,6 +84,7 @@ pub(crate) async fn create_backup(
             "D1 backup cannot resume from its current state",
         ));
     }
+
     let backup_id = backup.id.clone();
     let stage = api
         .storage
@@ -87,34 +92,40 @@ pub(crate) async fn create_backup(
         .backup_staging_dir()
         .join(format!("{backup_id}.d1.sqlite"));
     crate::sqlite_staging::remove_sqlite_staging(&stage);
-    match api
-        .backend
-        .online_backup(instance_id, resource_id, stage.clone())
+
+    let exported = match api
+        .coordinator()
+        .export_live_sql(instance_id, resource_id, &D1ExportOptions::default())
         .await
     {
-        Ok(value) if value == backup.sqlite_user_version => {}
-        Ok(_) => {
-            let error = PlatformError::new(
-                ErrorCode::D1MigrationDrift,
-                "D1 schema changed while backup was reserved",
-            );
-            fail_backup(&api.storage, &backup.id, error.code(), now_ms).await;
-            crate::sqlite_staging::remove_sqlite_staging(&stage);
-            return Err(error);
-        }
+        Ok(exported) => exported,
         Err(error) => {
             fail_backup(&api.storage, &backup.id, error.code(), now_ms).await;
             crate::sqlite_staging::remove_sqlite_staging(&stage);
             return Err(error);
         }
-    }
+    };
+
     let prepared = tokio::task::spawn_blocking({
         let stage = stage.clone();
-        move || hash_file(&stage)
+        let config = api.config.clone();
+        let quota_bytes = database.quota_bytes;
+        move || {
+            materialize_backup_sqlite(
+                &stage,
+                instance_id,
+                resource_id,
+                now_ms,
+                quota_bytes,
+                &config,
+                &exported.sql,
+            )
+        }
     })
     .await
     .map_err(|_| internal())
     .and_then(|result| result);
+
     let (digest, size) = match prepared {
         Ok(value) => value,
         Err(error) => {
@@ -123,6 +134,7 @@ pub(crate) async fn create_backup(
             return Err(error);
         }
     };
+
     let base = format!("backups/d1/{resource_id}/{backup_id}");
     let relative = format!("{base}/data.sqlite");
     let response = match api
@@ -186,7 +198,7 @@ pub(crate) async fn create_backup(
     }
 }
 
-/// Restore a ready D1 backup as a new database and return its immutable ID.
+/// Restore a ready D1 backup (new or legacy SQLite) as a new Hybrid D1 database.
 pub(crate) async fn restore_backup(
     api: &D1ApiState,
     instance_id: InstanceId,
@@ -237,7 +249,7 @@ pub(crate) async fn restore_backup(
             ));
         }
     }
-    crate::d1_backend::ensure_d1_storage_headroom(&api.storage)?;
+    ensure_d1_storage_headroom(&api.storage)?;
     let stage = api
         .storage
         .data_dir()
@@ -296,13 +308,7 @@ pub(crate) async fn restore_backup(
         quota_bytes: api.config.database_quota_bytes,
         max_resources_per_instance: api.max_resources_per_instance,
     };
-    let storage = api.storage.clone();
-    let stage_for_restore = stage.clone();
-    let restored = tokio::task::spawn_blocking(move || {
-        restore_downloaded_database(&storage, &stage_for_restore, &operation)
-    })
-    .await
-    .map_err(|_| internal())?;
+    let restored = restore_downloaded_database(api, &stage, &operation).await;
     crate::sqlite_staging::remove_sqlite_staging(&stage);
     match restored? {
         CreateResourceOutcome::Applied(result) => Ok(result.resource_id),
@@ -325,11 +331,23 @@ struct RestoreOperation {
     max_resources_per_instance: u32,
 }
 
-fn restore_downloaded_database(
-    storage: &PlatformStorage,
-    source: &std::path::Path,
+async fn restore_downloaded_database(
+    api: &D1ApiState,
+    source: &Path,
     operation: &RestoreOperation,
 ) -> Result<CreateResourceOutcome, PlatformError> {
+    // Validate the downloaded SQLite backup offline and export its SQL BEFORE creating any resource.
+    let source_path = source.to_path_buf();
+    let sql_bytes = tokio::task::spawn_blocking(move || {
+        D1Engine::export_sqlite_to_sql(
+            &source_path,
+            &D1ExportOptions::default(),
+            D1_MAX_TRANSFER_SQL_BYTES,
+        )
+    })
+    .await
+    .map_err(|_| internal())??;
+
     let operation_now = operation.now_ms;
     let mut canonical = b"open-compute/d1-restore/v1\0".to_vec();
     canonical.extend_from_slice(operation.instance_id.as_uuid().as_bytes());
@@ -337,120 +355,159 @@ fn restore_downloaded_database(
     canonical.push(0);
     canonical.extend_from_slice(operation.new_name.as_bytes());
     canonical.extend_from_slice(&operation.quota_bytes.to_be_bytes());
-    let fingerprint = storage.crypto().fingerprint_request(&canonical);
-    let repository = ResourceRepository::new(storage.db());
-    let reservation = repository.reserve_create(
-        &ReserveResourceCreate {
-            instance_id: operation.instance_id,
-            kind: BindingKind::D1Database,
-            name: &operation.new_name,
-            idempotency_key: &operation.idempotency_key,
-            fingerprint_key_id: storage.crypto().fingerprint_key_id(),
-            request_fingerprint: &fingerprint,
-            resource_id: ResourceId::generate(),
-            driver_schema_version: D1_DATABASE_SCHEMA_VERSION,
-            request_id: operation.request_id,
-            now_ms: operation_now,
-            expires_at_ms: operation_now.saturating_add(IDEMPOTENCY_TTL_MS),
-        },
-        operation.max_resources_per_instance,
-    )?;
-    let resource = match reservation {
-        ResourceCreateReservation::Complete(response) => {
-            return Ok(CreateResourceOutcome::Replay(response));
-        }
-        ResourceCreateReservation::Reserved(resource)
-        | ResourceCreateReservation::Continue(resource) => resource,
-    };
-    let catalog = D1DatabaseRepository::new(storage.db());
-    let storage_key = D1Paths::storage_key(resource.instance_id, resource.id);
-    let record = if resource.state == ResourceState::Creating {
-        catalog.ensure_restoring_database(
-            &resource,
-            &storage_key,
-            D1_DATABASE_SCHEMA_VERSION,
-            operation.quota_bytes,
-            &operation.backup_id,
-        )?
-    } else {
-        catalog.get(resource.instance_id, resource.id)?
-    };
-    if record.restore_backup_id.as_deref() != Some(operation.backup_id.as_str()) {
-        return Err(PlatformError::new(
-            ErrorCode::ResourceInvariantViolation,
-            "D1 restore intent does not match durable authority",
-        ));
-    }
-    let paths = D1Paths::open(storage.data_dir().root())?;
-    let live = paths.resolve_storage_key(&storage_key, resource.instance_id, resource.id)?;
-    if live.exists() {
-        D1Engine::from_record(live, &record)?.quick_check()?;
-    } else {
-        let candidates = paths.staging_candidates(resource.id)?;
-        if candidates.len() > 1 {
+    let fingerprint = api.storage.crypto().fingerprint_request(&canonical);
+
+    let storage = api.storage.clone();
+    let instance_id = operation.instance_id;
+    let new_name = operation.new_name.clone();
+    let idempotency_key = operation.idempotency_key.clone();
+    let backup_id = operation.backup_id.clone();
+    let request_id = operation.request_id;
+    let quota_bytes = operation.quota_bytes;
+    let max_resources = operation.max_resources_per_instance;
+    let reserved = tokio::task::spawn_blocking(move || {
+        let repository = ResourceRepository::new(storage.db());
+        let reservation = repository.reserve_create(
+            &ReserveResourceCreate {
+                instance_id,
+                kind: BindingKind::D1Database,
+                name: &new_name,
+                idempotency_key: &idempotency_key,
+                fingerprint_key_id: storage.crypto().fingerprint_key_id(),
+                request_fingerprint: &fingerprint,
+                resource_id: ResourceId::generate(),
+                driver_schema_version: D1_DATABASE_SCHEMA_VERSION,
+                request_id,
+                now_ms: operation_now,
+                expires_at_ms: operation_now.saturating_add(IDEMPOTENCY_TTL_MS),
+            },
+            max_resources,
+        )?;
+        let resource = match reservation {
+            ResourceCreateReservation::Complete(response) => {
+                return Ok::<_, PlatformError>(Err(CreateResourceOutcome::Replay(response)));
+            }
+            ResourceCreateReservation::Reserved(resource)
+            | ResourceCreateReservation::Continue(resource) => resource,
+        };
+        let catalog = D1DatabaseRepository::new(storage.db());
+        let storage_key = D1Paths::storage_key(resource.instance_id, resource.id);
+        let record = if resource.state == ResourceState::Creating {
+            catalog.ensure_restoring_database(
+                &resource,
+                &storage_key,
+                D1_DATABASE_SCHEMA_VERSION,
+                quota_bytes,
+                &backup_id,
+            )?
+        } else {
+            catalog.get(resource.instance_id, resource.id)?
+        };
+        if record.restore_backup_id.as_deref() != Some(backup_id.as_str()) {
             return Err(PlatformError::new(
                 ErrorCode::ResourceInvariantViolation,
-                "D1 restore has multiple physical candidates",
+                "D1 restore intent does not match durable authority",
             ));
         }
-        let staging = if let Some(staging) = candidates.first() {
-            if D1Engine::from_record(staging.join("data.sqlite"), &record)
-                .and_then(|engine| engine.quick_check())
-                .is_ok()
-            {
-                staging.clone()
-            } else {
-                paths.remove_operation_dir(staging)?;
-                create_restored_staging(source, operation, &resource, &paths)?
-            }
-        } else {
-            create_restored_staging(source, operation, &resource, &paths)?
-        };
-        paths.publish_staging(&staging, resource.instance_id, resource.id)?;
-    }
-    if resource.state == ResourceState::Creating {
-        repository.mark_ready(resource.id, operation.now_ms)?;
-    } else if resource.state != ResourceState::Ready {
+        Ok(Ok(resource))
+    })
+    .await
+    .map_err(|_| internal())??;
+
+    let resource = match reserved {
+        Ok(resource) => resource,
+        Err(replay) => return Ok(replay),
+    };
+
+    if resource.state != ResourceState::Creating && resource.state != ResourceState::Ready {
         return Err(PlatformError::new(
             ErrorCode::ResourceNotReady,
             "D1 restore cannot resume from this resource state",
         ));
     }
-    let result = CreateResourceResult {
-        resource_id: resource.id,
-        state: ResourceState::Ready,
-    };
-    let response = serde_json::to_vec(&result).map_err(|_| internal())?;
-    repository.complete_create(
-        resource.instance_id,
-        &operation.idempotency_key,
-        &fingerprint,
-        resource.id,
-        &response,
-    )?;
-    Ok(CreateResourceOutcome::Applied(result))
+
+    let db_name = d1_admin_database_name(resource.instance_id, resource.id);
+    api.transport().d1_restore(&db_name, sql_bytes).await?;
+
+    let storage = api.storage.clone();
+    let idempotency_key = operation.idempotency_key.clone();
+    tokio::task::spawn_blocking(move || {
+        let repository = ResourceRepository::new(storage.db());
+        if resource.state == ResourceState::Creating {
+            repository.mark_ready(resource.id, operation_now)?;
+        }
+        let result = CreateResourceResult {
+            resource_id: resource.id,
+            state: ResourceState::Ready,
+        };
+        let response = serde_json::to_vec(&result).map_err(|_| internal())?;
+        repository.complete_create(
+            resource.instance_id,
+            &idempotency_key,
+            &fingerprint,
+            resource.id,
+            &response,
+        )?;
+        Ok(CreateResourceOutcome::Applied(result))
+    })
+    .await
+    .map_err(|_| internal())?
 }
 
-fn create_restored_staging(
-    source: &std::path::Path,
-    operation: &RestoreOperation,
-    resource: &open_compute_storage::resources::ResourceRecord,
-    paths: &D1Paths,
-) -> Result<std::path::PathBuf, PlatformError> {
-    let staging = paths.create_database_staging(resource.id)?;
-    let result = D1Engine::restore_as_new(
-        source,
-        &staging.join("data.sqlite"),
-        resource.instance_id,
-        resource.id,
-        resource.created_at_ms,
-        operation.quota_bytes,
-    );
-    if let Err(error) = result {
-        let _ = paths.remove_operation_dir(&staging);
-        return Err(error);
+fn materialize_backup_sqlite(
+    stage: &Path,
+    instance_id: InstanceId,
+    resource_id: ResourceId,
+    now_ms: i64,
+    quota_bytes: u64,
+    config: &open_compute_core::D1Config,
+    sql_bytes: &[u8],
+) -> Result<([u8; 32], u64), PlatformError> {
+    let sql = std::str::from_utf8(sql_bytes).map_err(|_| {
+        PlatformError::new(
+            ErrorCode::D1DatabaseCorrupt,
+            "D1 backup export was not valid UTF-8 SQL",
+        )
+    })?;
+    let filtered = strip_backup_sql_wrappers(sql);
+    let work_stage = stage.with_extension("work.sqlite");
+    crate::sqlite_staging::remove_sqlite_staging(&work_stage);
+    let build = (|| -> Result<(), PlatformError> {
+        let engine = D1Engine::create(&work_stage, instance_id, resource_id, now_ms, quota_bytes)?;
+        if !filtered.trim().is_empty() {
+            let limits = open_compute_storage::d1::D1QueryLimits::batch(config)?;
+            engine.import_sql(&filtered, limits, |_| Ok(()))?;
+        }
+        engine.quick_check()?;
+        engine.online_backup(stage)?;
+        Ok(())
+    })();
+    crate::sqlite_staging::remove_sqlite_staging(&work_stage);
+    build?;
+    hash_file(stage)
+}
+
+fn strip_backup_sql_wrappers(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    for line in sql.lines() {
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.is_empty()
+            || trimmed.starts_with("--")
+            || upper.starts_with("PRAGMA DEFER_FOREIGN_KEYS")
+            || upper == "BEGIN;"
+            || upper == "BEGIN TRANSACTION;"
+            || upper == "COMMIT;"
+            || upper == "COMMIT TRANSACTION;"
+            || upper.contains("__OPEN_COMPUTE_")
+            || upper.contains("REFINERY_SCHEMA_HISTORY")
+        {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
     }
-    Ok(staging)
+    out
 }
 
 async fn fail_backup(
@@ -497,7 +554,7 @@ fn d1_error_code(value: &str) -> ErrorCode {
     .unwrap_or(ErrorCode::Internal)
 }
 
-fn hash_file(path: &std::path::Path) -> Result<([u8; 32], u64), PlatformError> {
+fn hash_file(path: &Path) -> Result<([u8; 32], u64), PlatformError> {
     let mut file = std::fs::File::open(path).map_err(|_| internal())?;
     let mut hasher = sha2::Sha256::new();
     let mut total = 0_u64;

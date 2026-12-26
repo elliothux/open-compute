@@ -108,7 +108,6 @@ async fn p3_assets_real_runtime_routing_binding_immutability_and_lifecycle() {
                 ResourcePins::new(),
                 None,
                 None,
-                None,
                 open_compute_core::DurableObjectsConfig::default(),
                 open_compute_core::QueuesConfig::default(),
                 open_compute_core::WorkflowsConfig::default(),
@@ -151,6 +150,9 @@ async fn p3_assets_real_runtime_routing_binding_immutability_and_lifecycle() {
     let kv_dirs =
         open_compute_service::workerd_kv::prepare_workerd_kv_dirs(storage.data_dir().root())
             .unwrap();
+    let d1_dir =
+        open_compute_service::workerd_d1::prepare_workerd_d1_dir(storage.data_dir().root())
+            .unwrap();
     let assets_dir =
         open_compute_service::workerd_assets::prepare_workerd_assets_dir(storage.data_dir().root())
             .unwrap();
@@ -159,6 +161,7 @@ async fn p3_assets_real_runtime_routing_binding_immutability_and_lifecycle() {
         DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
         DirectoryServicePath::kv_do_storage(&kv_dirs.do_storage).unwrap(),
         DirectoryServicePath::kv_blobs(&kv_dirs.blobs).unwrap(),
+        DirectoryServicePath::d1_do_storage(&d1_dir).unwrap(),
         DirectoryServicePath::assets_disk(&assets_dir).unwrap(),
     ];
     #[cfg(unix)]

@@ -1,4 +1,5 @@
 import { handleCacheAdminPurge, handleCacheAdminStats } from "../cache/host.js";
+import { D1_ADMIN_PATHS, handleD1Admin } from "../d1/admin.js";
 import { handleKvAdmin, KV_ADMIN_PATHS } from "../kv/admin.js";
 import { handleWorkflow } from "../workflows/host.js";
 import {
@@ -11,6 +12,7 @@ import { revokeWorkerLoaders } from "./namespaces.js";
 import type { LoaderEnv } from "./protocol.js";
 import { preparePython } from "./python-prepare.js";
 
+export { BuiltinD1Entrypoint } from "../d1/host.js";
 export { BuiltinKvEntrypoint } from "../kv/host.js";
 
 export { modulesFor } from "./modules.js";
@@ -18,7 +20,6 @@ export {
   AlarmIndex,
   ArtifactsTransport,
   AssetTransport,
-  D1Transport,
   DoTransport,
   ObservabilityTail,
   QueueTransport,
@@ -71,6 +72,9 @@ export default {
     }
     if (request.method === "POST" && KV_ADMIN_PATHS.has(path)) {
       return handleKvAdmin(request, env);
+    }
+    if (request.method === "POST" && D1_ADMIN_PATHS.has(path)) {
+      return handleD1Admin(request, env);
     }
     if (
       request.method === "POST" &&

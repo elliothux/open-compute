@@ -166,16 +166,6 @@ pub(super) fn handle(
                 None => StatusCode::NOT_FOUND.into_response(),
             };
         }
-        if request
-            .uri()
-            .path()
-            .starts_with("/internal/bindings/v1/d1/")
-        {
-            return match &state.d1 {
-                Some(d1) => d1.handle(request).await,
-                None => StatusCode::NOT_FOUND.into_response(),
-            };
-        }
         if let Some(metrics) = &state.metrics {
             metrics.inc_binding_protocol_error();
         }

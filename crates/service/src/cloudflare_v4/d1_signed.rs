@@ -32,7 +32,7 @@ async fn upload_import(
     };
     let api = state.d1_api();
     if let Err(error) = api
-        .backend()
+        .coordinator()
         .authorize_import_upload(account, database, session_id.clone(), token.clone())
         .await
     {
@@ -48,7 +48,7 @@ async fn upload_import(
         _ => return raw_error(StatusCode::PAYLOAD_TOO_LARGE, request_id),
     };
     match api
-        .backend()
+        .coordinator()
         .upload_import(account, database, session_id, token, bytes.into())
         .await
     {
@@ -84,7 +84,7 @@ async fn download_export(
     };
     let api = state.d1_api();
     match api
-        .backend()
+        .coordinator()
         .download_export(account, database, session_id, token)
         .await
     {

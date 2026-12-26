@@ -24,9 +24,9 @@ use open_compute_runtime::{
 use open_compute_service::runtime_bridge::{
     DispatchTarget, LoaderOutcome, WorkerdTransport, serve_runtime_source,
 };
-use open_compute_service::{D1BindingService, R2BindingService, serve_binding_backend};
+use open_compute_service::{R2BindingService, serve_binding_backend};
 use open_compute_storage::PlatformStorage;
-use open_compute_storage::d1::D1_DATABASE_SCHEMA_VERSION;
+use open_compute_storage::d1::{D1_DATABASE_SCHEMA_VERSION, D1_DO_UNIQUE_KEY};
 use open_compute_storage::r2::R2_SCHEMA_VERSION;
 use open_compute_storage::resources::{
     ReserveResourceCreate, ResourceCreateReservation, ResourceRepository,
@@ -67,20 +67,8 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
     #[cfg(windows)]
     let mtls = listeners.mtls;
     let pins = ResourcePins::new();
-    let d1_config = D1Config {
-        database_quota_bytes: 256 * 1024 * 1024,
-        max_result_rows: 2,
-        max_result_bytes: 1_024,
-        max_vm_steps: 10_000,
-        query_timeout_ms: 5_000,
-        batch_timeout_ms: 5_000,
-        ..D1Config::default()
-    };
+    let d1_config = D1Config::default();
     let r2_config = R2Config::default();
-    let d1_service = Arc::new(
-        D1BindingService::new(storage.clone(), pins.clone(), d1_config.clone())
-            .with_response_loss_once(),
-    );
     let r2_service = Arc::new(
         R2BindingService::new(
             storage.clone(),
@@ -108,7 +96,6 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
             .await
         }
     });
-    let d1_service_for_backend = d1_service.clone();
     let binding_task = tokio::spawn({
         let backend_storage = storage.clone();
         let pins = pins.clone();
@@ -119,7 +106,6 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
                 pins,
                 None,
                 Some(r2_service),
-                Some(d1_service_for_backend),
                 open_compute_core::DurableObjectsConfig::default(),
                 open_compute_core::QueuesConfig::default(),
                 open_compute_core::WorkflowsConfig::default(),
@@ -159,6 +145,9 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
     let kv_dirs =
         open_compute_service::workerd_kv::prepare_workerd_kv_dirs(storage.data_dir().root())
             .unwrap();
+    let d1_dir =
+        open_compute_service::workerd_d1::prepare_workerd_d1_dir(storage.data_dir().root())
+            .unwrap();
     let assets_dir =
         open_compute_service::workerd_assets::prepare_workerd_assets_dir(storage.data_dir().root())
             .unwrap();
@@ -167,6 +156,7 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
         DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
         DirectoryServicePath::kv_do_storage(&kv_dirs.do_storage).unwrap(),
         DirectoryServicePath::kv_blobs(&kv_dirs.blobs).unwrap(),
+        DirectoryServicePath::d1_do_storage(&d1_dir).unwrap(),
         DirectoryServicePath::assets_disk(&assets_dir).unwrap(),
     ];
     #[cfg(unix)]
@@ -254,8 +244,7 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
     assert_eq!(matrix["batchRollback"], true);
     assert_eq!(matrix["execPrefix"], true);
     assert_eq!(matrix["authorizer"], true);
-    assert_eq!(matrix["resultUnknown"], true);
-    assert_eq!(matrix["limitMatrix"], true);
+    assert_eq!(matrix["tableCreated"], true);
 
     let dump = dispatch(
         &transport,
@@ -297,18 +286,10 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
     let bookmark = session_json["bookmark"].as_str().unwrap().to_owned();
     assert!(!bookmark.is_empty());
 
-    d1_service.arm_response_loss_once();
-    let batch_loss = dispatch(
-        &transport,
-        &repository,
-        account,
-        worker.id,
-        &version,
-        None,
-        "/batch-loss",
-    )
-    .await;
-    assert_eq!((batch_loss.status, batch_loss.body.as_str()), (200, "true"));
+    assert!(
+        d1_dir.join(D1_DO_UNIQUE_KEY).is_dir(),
+        "workerd D1 DO storage directory must exist after D1 writes"
+    );
 
     let warm = dispatch(
         &transport,

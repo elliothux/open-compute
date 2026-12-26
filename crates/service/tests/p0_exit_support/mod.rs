@@ -27,7 +27,7 @@ use open_compute_service::runtime_bridge::{
 };
 use open_compute_service::scheduler::SchedulerService;
 use open_compute_service::{
-    D1ApiState, D1BindingService, HealthCoordinator, KvApiState, MetricsRegistry, R2ApiState,
+    D1ApiState, D1Coordinator, HealthCoordinator, KvApiState, MetricsRegistry, R2ApiState,
     R2BindingService, serve_binding_backend,
 };
 use open_compute_storage::PlatformStorage;
@@ -175,7 +175,7 @@ pub(super) struct GateStack {
     pub(super) transport: WorkerdTransport,
     pub(super) supervisor: Arc<WorkerdSupervisor>,
     pub(super) scheduler: Arc<SchedulerService>,
-    pub(super) d1: Arc<D1BindingService>,
+    pub(super) d1: Arc<D1Coordinator>,
     _sockets: tempfile::TempDir,
     shutdown: tokio::sync::watch::Sender<bool>,
     source_task: JoinHandle<Result<(), open_compute_core::PlatformError>>,
@@ -207,11 +207,6 @@ impl GateStack {
         let external_services = listeners.external_services;
         #[cfg(windows)]
         let mtls = listeners.mtls;
-        let d1 = Arc::new(D1BindingService::new(
-            storage.clone(),
-            pins.clone(),
-            d1_config(),
-        ));
         let r2 = Arc::new(
             R2BindingService::new(storage.clone(), pins.clone(), objects, r2_config()).unwrap(),
         );
@@ -236,7 +231,6 @@ impl GateStack {
         let binding_task = tokio::spawn({
             let backend_storage = storage.clone();
             let backend_pins = pins.clone();
-            let d1 = d1.clone();
             let scheduler_store = scheduler_store.clone();
             async move {
                 serve_binding_backend(
@@ -245,7 +239,6 @@ impl GateStack {
                     backend_pins,
                     None,
                     Some(r2),
-                    Some(d1),
                     durable_objects_config(),
                     open_compute_core::QueuesConfig::default(),
                     open_compute_core::WorkflowsConfig::default(),
@@ -272,6 +265,12 @@ impl GateStack {
         let supervisor_slot = Arc::new(Mutex::new(None));
         let transport = WorkerdTransport::new(supervisor_slot.clone())
             .with_test_request_body_limit(32 * 1024 * 1024);
+        let d1 = Arc::new(D1Coordinator::new(
+            storage.clone(),
+            pins.clone(),
+            transport.clone(),
+            d1_config(),
+        ));
         let do_storage = storage
             .data_dir()
             .prepare_durable_object_storage(
@@ -286,6 +285,9 @@ impl GateStack {
         let kv_dirs =
             open_compute_service::workerd_kv::prepare_workerd_kv_dirs(storage.data_dir().root())
                 .unwrap();
+        let d1_dir =
+            open_compute_service::workerd_d1::prepare_workerd_d1_dir(storage.data_dir().root())
+                .unwrap();
         let assets_dir = open_compute_service::workerd_assets::prepare_workerd_assets_dir(
             storage.data_dir().root(),
         )
@@ -295,6 +297,7 @@ impl GateStack {
             DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
             DirectoryServicePath::kv_do_storage(&kv_dirs.do_storage).unwrap(),
             DirectoryServicePath::kv_blobs(&kv_dirs.blobs).unwrap(),
+            DirectoryServicePath::d1_do_storage(&d1_dir).unwrap(),
             DirectoryServicePath::assets_disk(&assets_dir).unwrap(),
         ];
         #[cfg(unix)]
@@ -407,7 +410,7 @@ pub(super) fn admin_router(
         storage.clone(),
         artifacts,
         pins.clone(),
-        stack.d1.clone(),
+        stack.transport.clone(),
         d1_config(),
         1_000,
         Duration::from_secs(2),

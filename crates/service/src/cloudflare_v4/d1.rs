@@ -66,6 +66,10 @@ struct Database {
     version: &'static str,
     jurisdiction: Option<String>,
     read_replication: Replication,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    num_tables: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_size: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -85,6 +89,8 @@ impl Database {
             version: "production",
             jurisdiction: None,
             read_replication: Replication { mode: "disabled" },
+            num_tables: None,
+            file_size: None,
         })
     }
 }
@@ -227,8 +233,19 @@ async fn get_database(
     let fields =
         database_fields(req.into_query()).map_err(|error| ApiError::new(error, request_id))?;
     let record = resolve_database(&state, account_id, &database_id, request_id)?;
-    let database = Database::from_record(state.v4_instance_context(), &record)
-        .and_then(|database| filtered_database(database, fields.as_deref()))
+    let mut database = Database::from_record(state.v4_instance_context(), &record)
+        .map_err(|error| ApiError::new(error, request_id))?;
+    if state.d1_api().transport().is_runtime_attached()
+        && let Ok(stats) = state
+            .d1_api()
+            .coordinator()
+            .stats(account_id, record.resource.id)
+            .await
+    {
+        database.num_tables = Some(stats.num_tables);
+        database.file_size = Some(stats.file_size);
+    }
+    let database = filtered_database(database, fields.as_deref())
         .map_err(|error| ApiError::new(error, request_id))?;
     Ok(success_response(context, database))
 }
@@ -288,6 +305,17 @@ async fn delete_database(
         )
         .await
         .map_err(|error| req.platform_err(&error))?;
+    if let Err(error) = api
+        .coordinator()
+        .delete_database_data(req.account_id(), record.resource.id)
+        .await
+    {
+        tracing::warn!(
+            code = error.code().as_str(),
+            resource_id = %record.resource.id,
+            "Failed to wipe deleted D1 database in workerd DO"
+        );
+    }
     Ok(success_response(req.context(), ()))
 }
 
@@ -357,8 +385,8 @@ async fn run_query(
     let body = json_body::<QueryBody>(request, req.request_id()).await?;
     let results = state
         .d1_api()
-        .backend()
-        .cloudflare_v4_query(req.account_id(), record.resource.id, body.statements())
+        .coordinator()
+        .cloudflare_v4_query(req.account_id(), record.resource.id, body.statements(), raw)
         .await
         .map_err(|error| req.platform_err(&error))?;
     if raw {

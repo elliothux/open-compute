@@ -9,10 +9,10 @@ import {
 // Unrelated entrypoints are not invoked by cancellation; only module loading is stubbed.
 const unused = moduleUrl(`
 export const DoHost=class {}, FacetManager=class {}, AiSearchTransport=class {}, AiTransport=class {}, ScopedCacheTransport=class {},
-ImageTransport=class {}, BuiltinKvEntrypoint=class {}, ExtensionCacheTransport=class {},
+BuiltinD1Entrypoint=class {}, ImageTransport=class {}, BuiltinKvEntrypoint=class {}, ExtensionCacheTransport=class {},
 PrivateHttpTransport=class {}, ServiceBackgroundSignal=class {}, ServiceFetchCompletion=class {}, DynamicServiceDispatcher=class {}, VectorizeTransport=class {},
 WorkflowBindingTransport=class {}, AlarmIndex=class {}, ArtifactsTransport=class {}, AssetTransport=class {},
-D1Transport=class {}, DoTransport=class {}, QueueTransport=class {}, R2Transport=class {}, BrowserTransport=class {};
+DoTransport=class {}, QueueTransport=class {}, R2Transport=class {}, BrowserTransport=class {};
 `);
 const imports = {
   "cloudflare:workers": moduleUrl(
@@ -41,6 +41,7 @@ for (const path of [
   "../ai/host.js",
   "../browser/host.js",
   "../cache/host.js",
+  "../d1/host.js",
   "../images/host.js",
   "../kv/host.js",
   "../services/transport.js",

@@ -1,6 +1,5 @@
 import { RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
 import type { BindingEnv, ResourceBindingProps } from "../bindings/protocol.js";
-import { makeD1TransportBase } from "../d1/transport.js";
 import {
   encodeObjectIdentity,
   identityFromHeaders,
@@ -85,10 +84,6 @@ async function waitForDoConnect(
 const R2TransportBase = makeR2TransportBase(bindingError);
 
 export class R2Transport extends R2TransportBase {}
-
-const D1TransportBase = makeD1TransportBase(bindingError);
-
-export class D1Transport extends D1TransportBase {}
 
 function doTransportProps(
   props: ResourceBindingProps | undefined,

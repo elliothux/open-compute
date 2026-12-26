@@ -25,12 +25,14 @@ pub(super) async fn run() {
     let cache_dir = dir.path().join("cache-workerd");
     let kv_do_storage = dir.path().join("kv-workerd-do");
     let kv_blobs = dir.path().join("kv-workerd-blobs");
+    let d1_do_storage = dir.path().join("d1-workerd-do");
     let assets_disk = dir.path().join("assets-workerd");
     fs::create_dir(&data).unwrap();
     fs::create_dir(&do_storage).unwrap();
     fs::create_dir(&cache_dir).unwrap();
     fs::create_dir(&kv_do_storage).unwrap();
     fs::create_dir(&kv_blobs).unwrap();
+    fs::create_dir(&d1_do_storage).unwrap();
     fs::create_dir(&assets_disk).unwrap();
     let compiler = open_compute_runtime::StaticConfigCompiler::new(
         runtime.clone(),
@@ -73,6 +75,7 @@ pub(super) async fn run() {
             DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
             DirectoryServicePath::kv_do_storage(&kv_do_storage).unwrap(),
             DirectoryServicePath::kv_blobs(&kv_blobs).unwrap(),
+            DirectoryServicePath::d1_do_storage(&d1_do_storage).unwrap(),
             DirectoryServicePath::assets_disk(&assets_disk).unwrap(),
         ],
     );

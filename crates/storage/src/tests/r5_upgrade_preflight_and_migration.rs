@@ -583,13 +583,28 @@ fn v18_loader_v2_with_active_inactive_workers_kv_d1_converts_and_preserves_histo
             converted_at_ms: 700,
         }
     );
-    let d1_conn =
-        Connection::open(staged_root.join(format!("d1/{instance_id}/{d1_id}/data.sqlite")))
-            .unwrap();
+    let d1_database_name = crate::d1::workerd_d1_database_name(instance_id, d1_id);
+    let d1_actor_hex =
+        crate::d1::workerd_actor_id_hex(crate::d1::D1_DO_UNIQUE_KEY, &d1_database_name);
+    let d1_do_path = crate::d1::workerd_d1_actor_sqlite_path(
+        &crate::d1::workerd_d1_do_storage_root(&staged_root),
+        &d1_actor_hex,
+    );
+    let d1_conn = Connection::open(&d1_do_path).unwrap();
     let count: i64 = d1_conn
         .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 2);
+    let legacy_tables: i64 = d1_conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table'
+               AND name IN ('__open_compute_meta', '__open_compute_migrations', 'refinery_schema_history')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_tables, 0);
     let kv_namespace_name = crate::kv::workerd_kv_namespace_name(instance_id, kv_id);
     let kv_actor_hex =
         crate::kv::workerd_actor_id_hex(crate::kv::KV_DO_UNIQUE_KEY, &kv_namespace_name);

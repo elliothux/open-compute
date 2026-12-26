@@ -69,7 +69,6 @@ pub(super) async fn run() {
                 pins,
                 None,
                 None,
-                None,
                 durable_objects_config(),
                 open_compute_core::QueuesConfig::default(),
                 open_compute_core::WorkflowsConfig::default(),

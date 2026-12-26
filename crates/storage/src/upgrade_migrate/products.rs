@@ -4,7 +4,6 @@ use crate::schema_migrations::{self, DatabaseKind};
 use open_compute_core::{ErrorCode, InstanceId, PlatformError, ResourceId};
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -162,8 +161,18 @@ pub(super) fn copy_and_verify_product_databases(
             )?;
             continue;
         }
+        if kind == "d1_database" {
+            migrate_or_copy_d1_database(
+                source_root,
+                staged_root,
+                instance_id,
+                resource_id,
+                busy_timeout_ms,
+                totals,
+            )?;
+            continue;
+        }
         let (product_dir, db_kind) = match kind.as_str() {
-            "d1_database" => ("d1", DatabaseKind::D1),
             "vectorize_index" => ("vectorize", DatabaseKind::Vectorize),
             "ai_search_instance" => ("ai-search", DatabaseKind::AiSearch),
             _ => continue,
@@ -200,19 +209,7 @@ pub(super) fn copy_and_verify_product_databases(
             return Err(migration_err("staged product database is corrupt"));
         }
 
-        let src_path = crate::control_db::canonical_database_path(&source)?;
-        let src_conn = Connection::open_with_flags(
-            src_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|_| migration_err("failed to open source product database for parity check"))?;
         match db_kind {
-            DatabaseKind::D1 => {
-                let (tables, row_count) = verify_d1_parity(&src_conn, &dst_conn)?;
-                totals.d1_databases += 1;
-                totals.d1_tables += tables;
-                totals.d1_rows += row_count;
-            }
             DatabaseKind::Vectorize => {
                 totals.vectorize_indexes += 1;
             }
@@ -285,48 +282,78 @@ fn migrate_or_copy_kv_namespace(
     Ok(())
 }
 
-fn verify_d1_parity(source: &Connection, target: &Connection) -> Result<(u64, u64), PlatformError> {
-    let src_tables = d1_tenant_table_counts(source)?;
-    let dst_tables = d1_tenant_table_counts(target)?;
-    if src_tables != dst_tables {
+fn migrate_or_copy_d1_database(
+    source_root: &Path,
+    staged_root: &Path,
+    instance_id: InstanceId,
+    resource_id: ResourceId,
+    busy_timeout_ms: u64,
+    totals: &mut ProductMigrationTotals,
+) -> Result<(), PlatformError> {
+    let database_name = crate::d1::workerd_d1_database_name(instance_id, resource_id);
+    let actor_hex = crate::d1::workerd_actor_id_hex(crate::d1::D1_DO_UNIQUE_KEY, &database_name);
+    let src_do_root = crate::d1::workerd_d1_do_storage_root(source_root);
+    let src_do_db = crate::d1::workerd_d1_actor_sqlite_path(&src_do_root, &actor_hex);
+    let src_db_dir = source_root
+        .join("d1")
+        .join(instance_id.to_string())
+        .join(resource_id.to_string());
+    let src_legacy = src_db_dir.join("data.sqlite");
+    crate::fs::validate_contained(source_root, &src_do_db)?;
+    crate::fs::validate_contained(source_root, &src_legacy)?;
+
+    let dst_do_root = crate::d1::workerd_d1_do_storage_root(staged_root);
+
+    if std::fs::symlink_metadata(&src_do_db).is_ok() {
+        let (tables, rows) = crate::d1::copy_workerd_d1_database_to_staging(
+            source_root,
+            staged_root,
+            instance_id,
+            resource_id,
+            busy_timeout_ms,
+        )?;
+        totals.d1_databases += 1;
+        totals.d1_tables += tables;
+        totals.d1_rows += rows;
+    } else if std::fs::symlink_metadata(&src_legacy).is_ok() {
+        let outcome = crate::d1::migrate_legacy_d1_database_to_workerd_do(
+            &crate::d1::D1DoDatabaseMigrationRequest {
+                legacy_db_path: &src_legacy,
+                d1_do_storage_root: &dst_do_root,
+                instance_id,
+                resource_id,
+                busy_timeout_ms,
+            },
+        )?;
+        totals.d1_databases += 1;
+        totals.d1_tables += outcome.migrated_tables;
+        totals.d1_rows += outcome.migrated_rows;
+    } else if src_do_root.is_dir() {
+        ensure_dir_tree_secure(&dst_do_root)?;
+        ensure_dir_tree_secure(&dst_do_root.join(crate::d1::D1_DO_UNIQUE_KEY))?;
+        totals.d1_databases += 1;
+    } else {
         return Err(migration_err(
-            "migrated D1 database table or row parity check failed",
+            "cataloged ready product database is missing from source root",
         ));
     }
-    let table_count = u64::try_from(dst_tables.len()).unwrap_or(0);
-    let row_count: u64 = dst_tables.values().copied().sum();
-    Ok((table_count, row_count))
-}
 
-fn d1_tenant_table_counts(conn: &Connection) -> Result<BTreeMap<String, u64>, PlatformError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT name FROM sqlite_master
-             WHERE type = 'table'
-               AND name NOT LIKE 'sqlite_%'
-               AND name NOT LIKE '__open_compute_%'
-               AND name != 'refinery_schema_history'
-             ORDER BY name",
-        )
-        .map_err(|_| migration_err("failed to list D1 tenant tables"))?;
-    let names = stmt
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|_| migration_err("failed to read D1 tenant table names"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| migration_err("failed to collect D1 tenant table names"))?;
-    let mut counts = BTreeMap::new();
-    for name in names {
-        let escaped = name.replace('"', "\"\"");
-        let sql = format!("SELECT COUNT(*) FROM \"{escaped}\"");
-        let rows: i64 = conn
-            .query_row(&sql, [], |row| row.get(0))
-            .map_err(|_| migration_err("failed to count D1 tenant rows"))?;
-        counts.insert(
-            name,
-            u64::try_from(rows).map_err(|_| migration_err("invalid D1 row count"))?,
-        );
+    // Preserve Time Travel snapshot files (`d1/<instance>/<resource>/history/*`) alongside
+    // `d1_snapshots` metadata copied in `control.sqlite`.
+    let src_history = src_db_dir.join("history");
+    crate::fs::validate_contained(source_root, &src_history)?;
+    if std::fs::symlink_metadata(&src_history).is_ok() {
+        let dst_db_dir = staged_root
+            .join("d1")
+            .join(instance_id.to_string())
+            .join(resource_id.to_string());
+        let dst_history = dst_db_dir.join("history");
+        crate::fs::validate_contained(staged_root, &dst_history)?;
+        ensure_dir_tree_secure(&dst_db_dir)?;
+        let _ = copy_tree_verified(&src_history, &dst_history, 0o600)?;
     }
-    Ok(counts)
+
+    Ok(())
 }
 
 pub(super) fn copy_and_verify_durable_objects(

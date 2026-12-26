@@ -124,6 +124,13 @@ test("delegated DO HTTP keeps identity and streams without credentials", async (
       "/internal/admin/kv/namespace/delete",
       "/internal/admin/kv/export",
       "/internal/admin/kv/import",
+      "/internal/admin/d1/query",
+      "/internal/admin/d1/raw",
+      "/internal/admin/d1/export",
+      "/internal/admin/d1/import",
+      "/internal/admin/d1/restore",
+      "/internal/admin/d1/stats",
+      "/internal/admin/d1/delete",
     ]) {
       assert.equal(
         await (await gateway.fetch(request(path, "POST", {}, "{}"))).text(),
@@ -137,6 +144,8 @@ test("delegated DO HTTP keeps identity and streams without credentials", async (
       request("/internal/container-start?extra=1", "POST", {}, "{}"),
       request("/internal/admin/kv/keys", "GET"),
       request("/internal/admin/kv/keys?extra=1", "POST", {}, "{}"),
+      request("/internal/admin/d1/query", "GET"),
+      request("/internal/admin/d1/query?extra=1", "POST", {}, "{}"),
     ]) {
       const count = forwarded.length;
       assert.equal((await gateway.fetch(req)).status, 404);

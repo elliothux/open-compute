@@ -48,7 +48,7 @@ fn replayed_backup_failure_maps_stored_error_code() {
         sha256: None,
         size_bytes: None,
         d1_schema_version: 1,
-        sqlite_user_version: 1,
+        sqlite_user_version: 0,
         created_at_ms: 1,
         completed_at_ms: Some(2),
         error_code: Some(ErrorCode::D1DatabaseCorrupt.as_str().to_owned()),
@@ -62,21 +62,19 @@ fn replayed_backup_failure_maps_stored_error_code() {
     assert_eq!(replayed_backup_failure(&backup).code(), ErrorCode::Internal);
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
+async fn logical_restore_rejects_bad_backup_and_restores_legacy_and_hybrid_backups() {
     use open_compute_artifacts::{ArtifactStore, ObjectBackend};
     use open_compute_core::config::DataConfig;
     use open_compute_core::{LocalObjectStorageConfig, SystemClock};
+    use open_compute_storage::d1::{D1Statement, D1Value};
     use open_compute_workers::ResourcePins;
     use open_compute_workers::{CreateResourceRequest, D1ResourceDriver, ResourceController};
     use std::time::Duration;
 
     let temp = tempfile::tempdir().unwrap();
-    let root = if cfg!(unix) {
-        temp.path().canonicalize().unwrap().join("data")
-    } else {
-        temp.path().join("data")
-    };
+    let root = temp.path().canonicalize().unwrap().join("data");
     let storage = Arc::new(
         PlatformStorage::bootstrap(
             &DataConfig {
@@ -116,10 +114,13 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
     let catalog = D1DatabaseRepository::new(storage.db());
     let paths = D1Paths::open(&root).unwrap();
     let source_path = paths.database_path(instance, source_id);
-    let snapshot = temp.path().join("backup.sqlite");
-    rusqlite::Connection::open(&source_path).unwrap().execute_batch(
-        "CREATE TABLE tenant_data(value TEXT); INSERT INTO tenant_data VALUES ('kept'); PRAGMA user_version=7",
-    ).unwrap();
+    let snapshot = temp.path().join("legacy-backup.sqlite");
+    rusqlite::Connection::open(&source_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE tenant_data(value TEXT); INSERT INTO tenant_data VALUES ('kept'); PRAGMA user_version=7",
+        )
+        .unwrap();
     D1Engine::from_record(source_path, &catalog.get(instance, source_id).unwrap())
         .unwrap()
         .online_backup(&snapshot)
@@ -136,16 +137,13 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
         )
         .unwrap(),
     );
-    let backend = Arc::new(crate::d1_backend::D1BindingService::new(
-        storage.clone(),
-        pins.clone(),
-        config.clone(),
-    ));
+    let (_mock_dir, transport) =
+        crate::runtime_bridge::d1_test_mock::spawn_mock_d1_admin_transport().await;
     let api = D1ApiState::new(
         storage.clone(),
         artifacts.clone(),
         pins,
-        backend,
+        transport.clone(),
         config,
         32,
         Duration::from_secs(1),
@@ -227,14 +225,11 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
             0
         );
         assert_eq!(artifacts.get_d1_backup_manifest(&key).await.unwrap(), bytes);
-        assert_eq!(
-            catalog.get_backup(instance, &backup_id).unwrap().sha256,
-            Some(digest)
-        );
     }
 
+    // Corrupt SQLite backup fails closed before creating any database resource.
     let (backup_id, prefix) = ready_backup("direct-backup");
-    let key = artifacts
+    artifacts
         .put_d1_backup_file(
             &format!("{prefix}/data.sqlite"),
             &snapshot,
@@ -243,19 +238,10 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        catalog
-            .get_backup(instance, &backup_id)
-            .unwrap()
-            .object_key
-            .as_deref(),
-        Some(key.as_str())
-    );
     let operation = RestoreOperation {
         instance_id: instance,
-
-        backup_id,
-        new_name: "restored".into(),
+        backup_id: backup_id.clone(),
+        new_name: "restored-legacy".into(),
         idempotency_key: "restore-backup-test".into(),
         request_id: RequestId::generate(),
         now_ms: 3,
@@ -263,83 +249,47 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
         max_resources_per_instance: 32,
     };
     let invalid = temp.path().join("invalid.sqlite");
-    std::fs::copy(&snapshot, &invalid).unwrap();
-    rusqlite::Connection::open(&invalid)
-        .unwrap()
-        .execute(
-            "DELETE FROM __open_compute_meta WHERE key='resource_id'",
-            [],
-        )
-        .unwrap();
-    assert_eq!(
-        restore_downloaded_database(&storage, &invalid, &operation)
-            .err()
-            .unwrap()
-            .code(),
-        ErrorCode::D1IdentityMismatch,
+    std::fs::write(&invalid, b"not-a-sqlite-file").unwrap();
+    assert!(
+        restore_downloaded_database(&api, &invalid, &operation)
+            .await
+            .is_err()
     );
-    let pending = catalog
-        .list(instance)
-        .unwrap()
-        .into_iter()
-        .find(|record| record.resource.name == operation.new_name)
-        .unwrap();
-    let id = pending.resource.id;
-    let live = paths.database_path(instance, id);
-    let assert_creating = || {
-        assert_eq!(
-            catalog.get(instance, id).unwrap().resource.state,
-            ResourceState::Creating
-        );
-    };
-    assert_creating();
-    assert!(!live.exists());
-    assert!(paths.staging_candidates(id).unwrap().is_empty());
+    assert_eq!(catalog.list(instance).unwrap().len(), 1);
 
-    let stale = paths.create_database_staging(id).unwrap();
-    std::fs::copy(&invalid, stale.join("data.sqlite")).unwrap();
-    let other = paths.create_database_staging(id).unwrap();
-    let error = restore_downloaded_database(&storage, &snapshot, &operation)
-        .err()
-        .unwrap();
-    assert_eq!(
-        error.message(),
-        "D1 restore has multiple physical candidates"
-    );
-    assert_creating();
-    assert!(!live.exists());
-    assert_eq!(paths.staging_candidates(id).unwrap().len(), 2);
-    paths.remove_operation_dir(&other).unwrap();
-
-    std::fs::create_dir(live.parent().unwrap()).unwrap();
-    std::fs::copy(&snapshot, &live).unwrap();
-    let occupied_bytes = hash_file(&live).unwrap();
-    let error = restore_downloaded_database(&storage, &snapshot, &operation)
-        .err()
-        .unwrap();
-    assert_eq!(error.code(), ErrorCode::D1IdentityMismatch);
-    assert_eq!(hash_file(&live).unwrap(), occupied_bytes);
-    assert_creating();
-    assert_eq!(
-        hash_file(&stale.join("data.sqlite")).unwrap(),
-        hash_file(&invalid).unwrap()
-    );
-    std::fs::remove_dir_all(live.parent().unwrap()).unwrap();
-
+    // Valid legacy SQLite backup restores cleanly into a new Hybrid D1 DO database.
     let CreateResourceOutcome::Applied(result) =
-        restore_downloaded_database(&storage, &snapshot, &operation).unwrap()
+        restore_downloaded_database(&api, &snapshot, &operation)
+            .await
+            .unwrap()
     else {
         panic!("unpublished restore replayed")
     };
-    assert_eq!(result.resource_id, id);
-    assert!(paths.staging_candidates(id).unwrap().is_empty());
+    let restored_id = result.resource_id;
     assert_eq!(
-        catalog.get(instance, id).unwrap().resource.state,
+        catalog.get(instance, restored_id).unwrap().resource.state,
         ResourceState::Ready
     );
-    let live_before = hash_file(&live).unwrap();
+    let rows = api
+        .coordinator()
+        .cloudflare_v4_query(
+            instance,
+            restored_id,
+            vec![D1Statement {
+                sql: "SELECT value FROM tenant_data".to_owned(),
+                params: vec![],
+            }],
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0].rows, vec![vec![D1Value::Text("kept".to_owned())]]);
+
+    // Idempotent replay returns the same resource_id without mutating live DO data.
     let CreateResourceOutcome::Replay(bytes) =
-        restore_downloaded_database(&storage, &invalid, &operation).unwrap()
+        restore_downloaded_database(&api, &snapshot, &operation)
+            .await
+            .unwrap()
     else {
         panic!("completed restore applied again")
     };
@@ -347,15 +297,55 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
         serde_json::from_slice::<CreateResourceResult>(&bytes)
             .unwrap()
             .resource_id,
-        id
+        restored_id
     );
-    assert_eq!(hash_file(&live).unwrap(), live_before);
-    assert_eq!(hash_file(&snapshot).unwrap(), (digest, size));
-    let restored =
-        rusqlite::Connection::open_with_flags(&live, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
-    let value: String = restored
-        .query_row("SELECT value FROM tenant_data", [], |row| row.get(0))
+
+    // Hybrid create_backup -> restore_backup round-trip through WorkerdTransport.
+    api.coordinator()
+        .cloudflare_v4_query(
+            instance,
+            restored_id,
+            vec![D1Statement {
+                sql: "INSERT INTO tenant_data VALUES ('hybrid-row')".to_owned(),
+                params: vec![],
+            }],
+            false,
+        )
+        .await
         .unwrap();
-    assert_eq!(value, "kept");
+    let hybrid_backup = create_backup(&api, instance, restored_id, "hybrid-bk".into(), 10)
+        .await
+        .unwrap();
+    assert_eq!(hybrid_backup.state, D1BackupState::Ready);
+    let cloned_id = restore_backup(
+        &api,
+        instance,
+        hybrid_backup.id,
+        "cloned-hybrid".into(),
+        "hybrid-restore".into(),
+        RequestId::generate(),
+        11,
+    )
+    .await
+    .unwrap();
+    let cloned_rows = api
+        .coordinator()
+        .cloudflare_v4_query(
+            instance,
+            cloned_id,
+            vec![D1Statement {
+                sql: "SELECT value FROM tenant_data ORDER BY value".to_owned(),
+                params: vec![],
+            }],
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cloned_rows[0].rows,
+        vec![
+            vec![D1Value::Text("hybrid-row".to_owned())],
+            vec![D1Value::Text("kept".to_owned())],
+        ]
+    );
 }

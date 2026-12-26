@@ -51,12 +51,12 @@ pub use process::{clear_signal_log, set_reap_probe_fail, take_signal_log};
 pub use supervisor::FnCompiler;
 pub use supervisor::{
     ASSETS_DISK_SERVICE_NAME, ActiveWorkGuard, CACHE_DIR_SERVICE_NAME, ConfigCompiler,
-    DirectoryServicePath, ExternalServiceAddress, HostExtensionBrokerRegistry, IngressEndpoint,
-    JitterRng, KV_BLOBS_SERVICE_NAME, KV_DO_STORAGE_SERVICE_NAME, LIVE_PATH, OsJitter,
-    ProcessDiagnostics, PythonPreparationOptions, PythonPreparationProcess, READY_PATH,
-    RuntimeFailureEvidence, StaticConfigCompiler, SupervisorSnapshot, SupervisorState,
-    WatchdogConfig, WorkerdSupervisor, WorkerdSupervisorOptions, probe_ready, probe_ready_endpoint,
-    serve_argv,
+    D1_DO_STORAGE_SERVICE_NAME, DirectoryServicePath, ExternalServiceAddress,
+    HostExtensionBrokerRegistry, IngressEndpoint, JitterRng, KV_BLOBS_SERVICE_NAME,
+    KV_DO_STORAGE_SERVICE_NAME, LIVE_PATH, OsJitter, ProcessDiagnostics, PythonPreparationOptions,
+    PythonPreparationProcess, READY_PATH, RuntimeFailureEvidence, StaticConfigCompiler,
+    SupervisorSnapshot, SupervisorState, WatchdogConfig, WorkerdSupervisor,
+    WorkerdSupervisorOptions, probe_ready, probe_ready_endpoint, serve_argv,
 };
 pub use verify::VerifiedRuntime;
 #[cfg(any(test, feature = "test-support"))]
