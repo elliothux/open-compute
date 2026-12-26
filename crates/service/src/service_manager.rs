@@ -563,7 +563,7 @@ impl ServiceManager for LaunchdManager {
 impl LaunchdManager {
     /// Fixed daemon log file in the scope's OCD root.
     fn log_path(&self, scope: ServiceScope) -> Result<PathBuf, PlatformError> {
-        let name = "ocd.log";
+        let name = crate::operator_log::OPERATOR_LOG_FILE_NAME;
         if let Some(root) = &self.plist_root {
             return Ok(root.join(name));
         }
@@ -640,34 +640,9 @@ fn exec_failed(_command: &mut Command, message: &'static str) -> PlatformError {
     PlatformError::new(ErrorCode::PlatformUnavailable, message)
 }
 
-/// Read the last lines of a daemon log file from a bounded tail window.
+/// Read the last lines of a daemon log file from a bounded tail window without following links.
 fn last_log_lines(path: &Path) -> Result<String, PlatformError> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let unreadable = || {
-        PlatformError::new(
-            ErrorCode::PlatformUnavailable,
-            "failed to read the daemon log",
-        )
-    };
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
-        Err(_) => return Err(unreadable()),
-    };
-    let size = file.metadata().map_err(|_| unreadable())?.len();
-    let start = size.saturating_sub(MAX_LOG_TAIL_BYTES);
-    file.seek(SeekFrom::Start(start))
-        .map_err(|_| unreadable())?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|_| unreadable())?;
-    let text = String::from_utf8_lossy(&bytes);
-    // A window that starts mid-file drops its first, possibly partial, line.
-    let lines: Vec<&str> = text.lines().skip(usize::from(start > 0)).collect();
-    let mut tail = lines[lines.len().saturating_sub(LOG_LINES)..].join("\n");
-    if !tail.is_empty() {
-        tail.push('\n');
-    }
-    Ok(tail)
+    crate::operator_log::read_recent_log_lines(path, LOG_LINES, MAX_LOG_TAIL_BYTES)
 }
 
 fn systemctl(scope: ServiceScope, args: &[&str]) -> Result<(), PlatformError> {

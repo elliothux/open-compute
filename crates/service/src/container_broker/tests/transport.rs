@@ -80,6 +80,9 @@ struct MockEngine {
     sidecar_auth_rejections: AtomicU64,
     sidecar_callback_auth_status: AtomicU16,
     sidecar_profile_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    container_logs: Mutex<BTreeMap<String, Vec<u8>>>,
+    probe_create_dir: Mutex<Option<PathBuf>>,
+    probe_journal_present_on_create: Mutex<Vec<(String, bool)>>,
 }
 
 fn image_config() -> Value {
@@ -345,6 +348,18 @@ async fn engine(State(state): State<Arc<MockEngine>>, mut request: Request) -> R
         (200, json!(entries))
     } else if path == "/containers/create" {
         let name = query.get("name").unwrap().clone();
+        if let (Some(dir), Some(probe_id)) = (
+            state.probe_create_dir.lock().await.as_ref(),
+            body.pointer("/Labels/dev.open-compute.qualification.probe")
+                .and_then(Value::as_str),
+        ) {
+            let exists = dir.join(format!("probe-pending-{probe_id}")).is_file();
+            state
+                .probe_journal_present_on_create
+                .lock()
+                .await
+                .push((name.clone(), exists));
+        }
         let mut containers = state.containers.lock().await;
         let mut host = body["HostConfig"].clone();
         if let Some(sidecar_name) = host
@@ -496,6 +511,19 @@ async fn engine(State(state): State<Arc<MockEngine>>, mut request: Request) -> R
                 }),
             );
             (201, json!({"Id":id}))
+        } else if parts.get(3) == Some(&"logs") {
+            let log_bytes = state
+                .container_logs
+                .lock()
+                .await
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
+            return Response::builder()
+                .status(200)
+                .header("Content-Type", "application/vnd.docker.raw-stream")
+                .body(Body::from(log_bytes))
+                .unwrap();
         } else {
             (204, Value::Null)
         }

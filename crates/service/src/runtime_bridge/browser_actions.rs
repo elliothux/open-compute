@@ -8,7 +8,7 @@ impl WorkerdTransport {
         body: serde_json::Value,
         maximum: usize,
     ) -> Result<Response, PlatformError> {
-        let endpoint = self.endpoint()?;
+        let endpoint = self.ensure_endpoint().await?;
         let request = hyper::Request::builder()
             .method(Method::POST)
             .uri("http://runtime/internal/browser-action")

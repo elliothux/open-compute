@@ -6,7 +6,9 @@ use crate::backup_cli::{
     write_result,
 };
 use crate::capabilities::{platform_capabilities, write_capabilities};
-use crate::config_load::{LoadedConfig, load_platform_config, load_platform_config_from};
+#[cfg(all(test, unix))]
+use crate::config_load::load_platform_config_from;
+use crate::config_load::{LoadedConfig, load_platform_config};
 use crate::doctor::{DoctorMode, doctor_report};
 use crate::exit::{ExitClass, emit_failure, exit_class_for};
 use crate::instance_registry::{InstanceRegistry, ServiceScope};
@@ -97,10 +99,14 @@ pub fn execute<'a>(
                 lifetime_stdin,
             } = cli.command
             {
-                if cli.system || cli.instance.is_some() || cli.config.is_some() {
+                if cli.system
+                    || cli.instance.is_some()
+                    || cli.config.is_some()
+                    || cli.env_file.is_some()
+                {
                     return Err(PlatformError::new(
                         ErrorCode::ConfigInvalid,
-                        "`ocd portable` does not accept --system, --instance, or --config",
+                        "`ocd portable` does not accept --system, --instance, --config, or --env-file",
                     ));
                 }
                 Box::pin(crate::run::portable::run_portable(
@@ -496,7 +502,7 @@ async fn run_remaining(
         return Ok(ExitCode::from(ExitClass::Ok.code()));
     }
     if let Command::Caddy { command } = &cli.command {
-        if cli.config.is_some() || cli.instance.is_some() {
+        if cli.config.is_some() || cli.instance.is_some() || cli.env_file.is_some() {
             return Err(PlatformError::new(
                 ErrorCode::ConfigPathInvalid,
                 "`ocd caddy` selects only the user or explicit system OCD scope",
@@ -534,6 +540,12 @@ async fn run_remaining(
                 return Err(PlatformError::new(
                     ErrorCode::ConfigPathInvalid,
                     "`ocd setup` does not accept --config or --instance; use `ocd instance setup` for a chosen instance path",
+                ));
+            }
+            if cli.env_file.is_some() {
+                return Err(PlatformError::new(
+                    ErrorCode::ConfigPathInvalid,
+                    "`ocd setup` does not accept --env-file",
                 ));
             }
             validate_setup_scope(current_user_is_elevated()?, cli.system)?;
@@ -582,6 +594,7 @@ async fn run_remaining(
         Command::Capabilities { json } => {
             let loaded = resolve_loaded_config(
                 cli.config.as_deref(),
+                cli.env_file.as_deref(),
                 cli.instance.as_ref(),
                 startup_cwd,
                 deps.map(|deps| &deps.registry),
@@ -607,13 +620,25 @@ async fn run_remaining(
                 ServiceScope::User
             };
             let deps = require_operator_deps(deps)?;
-            Box::pin(run_platform(scope, deps.registry.clone())).await?;
+            if let Some(env_path) = cli.env_file.as_deref() {
+                let daemon_env = crate::config_load::load_instance_env_file(env_path, startup_cwd)?;
+                crate::operator_log::register_instance_env(&daemon_env);
+                Box::pin(crate::run::run_platform_with_env(
+                    scope,
+                    deps.registry.clone(),
+                    daemon_env,
+                ))
+                .await?;
+            } else {
+                Box::pin(run_platform(scope, deps.registry.clone())).await?;
+            }
             return Ok(ExitCode::SUCCESS);
         }
         _ => {}
     }
     let loaded = resolve_loaded_config(
         cli.config.as_deref(),
+        cli.env_file.as_deref(),
         cli.instance.as_ref(),
         startup_cwd,
         deps.map(|deps| &deps.registry),

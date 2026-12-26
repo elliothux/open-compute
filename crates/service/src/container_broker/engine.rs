@@ -238,6 +238,7 @@ impl Engine {
     pub(super) async fn qualify(
         &self,
         config: &BrokerConfig,
+        journal: &super::journal::Journal,
     ) -> Result<ProviderContract, PlatformError> {
         let (status, info) = self.json(Method::GET, "/info", Value::Null).await?;
         if status != 200 {
@@ -277,8 +278,8 @@ impl Engine {
             && supports_stop_signal(&api);
         let (qualified, snapshots) = if eligible && config.sidecar_image.is_some() {
             self.verify_helper_volume(config).await?;
-            let (resources, snapshots) = self.probe_resources(config).await?;
-            let qualified = resources && self.probe_sidecar(config).await?;
+            let (resources, snapshots) = self.probe_resources(config, journal).await?;
+            let qualified = resources && self.probe_sidecar(config, journal).await?;
             (qualified, qualified && snapshots)
         } else {
             (false, false)

@@ -1,4 +1,4 @@
-﻿use open_compute_core::config::RuntimeConfig;
+use open_compute_core::config::RuntimeConfig;
 use open_compute_core::error::{ErrorCode, ReadinessReason};
 use open_compute_core::ids::StartupId;
 use open_compute_core::{DeterministicClock, Redactor};
@@ -138,6 +138,7 @@ fn small_cfg() -> RuntimeConfig {
         restart_window_ms: 60_000,
         restart_backoff_initial_ms: 5,
         restart_backoff_max_ms: 20,
+        ..RuntimeConfig::default()
     }
 }
 
@@ -351,4 +352,21 @@ async fn isolated_python_preparation_owner_lifecycle() {
 #[tokio::test]
 async fn isolated_python_preparation_owner_rejection_matrix() {
     python_preparation_owner::rejection_matrix().await;
+}
+
+mod lazy_startup;
+
+#[tokio::test]
+async fn dormant_coalesces_concurrent_first_requests() {
+    lazy_startup::dormant_coalesces_concurrent_first_requests().await;
+}
+
+#[tokio::test]
+async fn lazy_idle_shutdown_respects_active_work_and_wakes_again() {
+    lazy_startup::lazy_idle_shutdown_respects_active_work_and_wakes_again().await;
+}
+
+#[tokio::test]
+async fn lazy_first_request_failure_returns_unavailable_and_preserves_budget() {
+    lazy_startup::lazy_first_request_failure_returns_unavailable_and_preserves_budget().await;
 }

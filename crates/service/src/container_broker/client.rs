@@ -273,6 +273,44 @@ impl QualifiedContainerProvider {
         serde_json::from_value(value).map_err(|_| invalid())
     }
 
+    /// Collect bounded demultiplexed stdout/stderr logs for a lease with observability logs enabled.
+    pub async fn container_logs(
+        &self,
+        lease_key: &str,
+        query: &super::contract::BrokerLogsQuery,
+    ) -> Result<super::contract::BrokerContainerLogs, PlatformError> {
+        if !super::contract::opaque(lease_key) {
+            return Err(invalid());
+        }
+        query.validate()?;
+        let encoded = {
+            let mut params = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(since) = query.since {
+                params.append_pair("since", &since.to_string());
+            }
+            if let Some(tail) = query.tail {
+                params.append_pair("tail", &tail.to_string());
+            }
+            if let Some(max_bytes) = query.max_bytes {
+                params.append_pair("max_bytes", &max_bytes.to_string());
+            }
+            if let Some(max_lines) = query.max_lines {
+                params.append_pair("max_lines", &max_lines.to_string());
+            }
+            params.finish()
+        };
+        let path = if encoded.is_empty() {
+            format!("/open-compute/v1/leases/{lease_key}/logs")
+        } else {
+            format!("/open-compute/v1/leases/{lease_key}/logs?{encoded}")
+        };
+        let (status, value) = self.engine.json(Method::GET, &path, Value::Null).await?;
+        if status != 200 {
+            return Err(invalid());
+        }
+        serde_json::from_value(value).map_err(|_| invalid())
+    }
+
     /// Return the actual engine image size after verifying the admitted configuration and ordered rootfs.
     /// Only an explicit engine absence permits a later offline import.
     pub async fn image_size(

@@ -1,8 +1,9 @@
 //! Composition of the configured object-byte authority.
 
+use crate::config_load::InstanceEnv;
 use open_compute_artifacts::{
     ObjectBackend, R2_MAX_MULTIPART_OBJECT_BYTES, S3Credentials, SnapshotObjectStore,
-    resolve_s3_credentials, verify_object_authority,
+    resolve_s3_credentials_with, verify_object_authority,
 };
 use open_compute_core::{
     ErrorCode, InstanceId, ObjectStorageConfig, ObjectStorageKind, PlatformConfig, PlatformError,
@@ -19,6 +20,14 @@ pub(crate) async fn discover_snapshot_backend(
     config: &PlatformConfig,
     snapshot_id: &str,
 ) -> Result<(ObjectBackend, InstanceId), PlatformError> {
+    discover_snapshot_backend_with_env(config, snapshot_id, &InstanceEnv::empty()).await
+}
+
+pub(crate) async fn discover_snapshot_backend_with_env(
+    config: &PlatformConfig,
+    snapshot_id: &str,
+    env: &InstanceEnv,
+) -> Result<(ObjectBackend, InstanceId), PlatformError> {
     match &config.object_storage {
         ObjectStorageConfig::Local(local) => {
             let (backend, instance_id) =
@@ -27,7 +36,7 @@ pub(crate) async fn discover_snapshot_backend(
             Ok((backend, instance_id))
         }
         ObjectStorageConfig::S3(s3) => {
-            let credentials = resolve_s3_credentials(s3)?;
+            let credentials = resolve_s3_credentials_with(s3, env)?;
             let temporary =
                 ObjectBackend::connect_s3(s3, &credentials, R2_MAX_MULTIPART_OBJECT_BYTES)?;
             let discovered = SnapshotObjectStore::discover(temporary, snapshot_id).await?;
@@ -43,6 +52,14 @@ pub(crate) async fn discover_snapshot_backend(
 pub(crate) fn connect_object_backend(
     config: &PlatformConfig,
     identity: &StableIdentity,
+) -> Result<ConnectedObjectBackend, PlatformError> {
+    connect_object_backend_with_env(config, identity, &InstanceEnv::empty())
+}
+
+pub(crate) fn connect_object_backend_with_env(
+    config: &PlatformConfig,
+    identity: &StableIdentity,
+    env: &InstanceEnv,
 ) -> Result<ConnectedObjectBackend, PlatformError> {
     let expected = match (
         identity.object_backend_kind,
@@ -77,7 +94,7 @@ pub(crate) fn connect_object_backend(
             })
         }
         ObjectStorageConfig::S3(s3) => {
-            let credentials = resolve_s3_credentials(s3)?;
+            let credentials = resolve_s3_credentials_with(s3, env)?;
             let backend =
                 ObjectBackend::connect_s3(s3, &credentials, R2_MAX_MULTIPART_OBJECT_BYTES)?;
             if expected.is_some_and(|(kind, authority)| {

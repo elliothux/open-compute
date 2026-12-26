@@ -171,12 +171,35 @@ pub(crate) fn validate_registered_tokens(
     records: &[InstanceRecord],
     server: &DaemonServerConfig,
 ) -> Result<Vec<daemon_control::RegisteredTokens>, PlatformError> {
-    let admin = crate::auth::resolve_admin_auth(&server.admin_auth)?;
+    validate_registered_tokens_with_env(records, server, &InstanceEnv::empty())
+}
+
+pub(crate) fn validate_registered_tokens_with_env(
+    records: &[InstanceRecord],
+    server: &DaemonServerConfig,
+    daemon_env: &InstanceEnv,
+) -> Result<Vec<daemon_control::RegisteredTokens>, PlatformError> {
+    let admin = crate::auth::resolve_admin_auth_with_env(&server.admin_auth, daemon_env)?;
+    crate::operator_log::register_secret(&admin);
     let mut credentials: Vec<daemon_control::RegisteredTokens> = Vec::with_capacity(records.len());
     for record in records {
         let loaded = crate::config_load::load_absolute_platform_config(record.config_path())?;
-        let deployer = crate::auth::resolve_bearer_auth(&loaded.config.auth.deployer_auth)?;
-        let read_only = crate::auth::resolve_bearer_auth(&loaded.config.auth.read_only_auth)?;
+        let effective_env = if loaded.env.is_empty() {
+            daemon_env
+        } else {
+            &loaded.env
+        };
+        crate::operator_log::register_instance_env(effective_env);
+        let deployer = crate::auth::resolve_bearer_auth_with_env(
+            &loaded.config.auth.deployer_auth,
+            effective_env,
+        )?;
+        let read_only = crate::auth::resolve_bearer_auth_with_env(
+            &loaded.config.auth.read_only_auth,
+            effective_env,
+        )?;
+        crate::operator_log::register_secret(&deployer);
+        crate::operator_log::register_secret(&read_only);
         let conflict = deployer.expose() == read_only.expose()
             || [deployer.expose(), read_only.expose()]
                 .into_iter()

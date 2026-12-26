@@ -1,4 +1,5 @@
 use super::*;
+use crate::object_storage::connect_object_backend;
 
 struct RejectWrites;
 
@@ -56,6 +57,7 @@ fn workflow_doctor_fails_closed_when_authority_is_unavailable() {
     let loaded = LoadedConfig {
         path: root.path().join("open-compute.toml"),
         config: open_compute_core::PlatformConfig::local_test_config(),
+        env: crate::config_load::InstanceEnv::empty(),
     };
     let check = workflow::inspect(&loaded, &root.path().join("missing"));
     assert_eq!(check.name, "workflow_authority");
@@ -109,6 +111,7 @@ async fn full_runtime_checks_require_exclusive_authority_and_skip_missing_remote
     let loaded = LoadedConfig {
         path: temporary.path().join("open-compute.toml"),
         config,
+        env: crate::config_load::InstanceEnv::empty(),
     };
 
     let busy = inspect_data_root(&loaded.config.data).unwrap();
@@ -172,6 +175,7 @@ fn bootstrapped_loaded(
     let loaded = LoadedConfig {
         path: temporary.path().join("open-compute.toml"),
         config,
+        env: crate::config_load::InstanceEnv::empty(),
     };
     (loaded, storage)
 }
@@ -207,6 +211,7 @@ async fn doctor_report_missing_data_dir_skips_authority_checks() {
     let loaded = LoadedConfig {
         path: temporary.path().join("open-compute.toml"),
         config,
+        env: crate::config_load::InstanceEnv::empty(),
     };
     let report = doctor_report(&loaded, DoctorMode::Basic, ServiceScope::User, None).await;
     assert!(report.failed());

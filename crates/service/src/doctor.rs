@@ -1,11 +1,10 @@
 //! Doctor: default is strictly read-only; `--full` authorizes canary and a temporary runtime.
 
+use crate::ai_tokenizer::AiTokenizerRegistry;
 use crate::capabilities::platform_release_metadata;
 use crate::config_load::LoadedConfig;
 use crate::instance_registry::ServiceScope;
 use crate::metrics::MetricsRegistry;
-use crate::object_storage::connect_object_backend;
-use crate::{ai_tokenizer::AiTokenizerRegistry, auth::resolve_admin_auth_for_scope};
 #[path = "doctor_runtime.rs"]
 mod runtime;
 #[path = "doctor_workflow.rs"]
@@ -124,15 +123,24 @@ mod report;
 
 pub use report::doctor_report;
 
+#[cfg(test)]
 fn inspect_ai_provider_config(
     config: &AiConfig,
     scope: ServiceScope,
+) -> Result<String, PlatformError> {
+    inspect_ai_provider_config_with_env(config, scope, &crate::config_load::InstanceEnv::empty())
+}
+
+fn inspect_ai_provider_config_with_env(
+    config: &AiConfig,
+    scope: ServiceScope,
+    env: &crate::config_load::InstanceEnv,
 ) -> Result<String, PlatformError> {
     config.validate()?;
     for backend in config.backends.values() {
         match &backend.auth {
             AiAuthConfig::Bearer { secret } | AiAuthConfig::Header { secret, .. } => {
-                let _ = resolve_admin_auth_for_scope(secret, scope)?;
+                let _ = crate::auth::resolve_admin_auth_for_scope_with_env(secret, scope, env)?;
             }
             AiAuthConfig::None => {}
         }

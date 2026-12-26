@@ -230,6 +230,7 @@ async fn compose_containers(
     storage: &Arc<PlatformStorage>,
     store: &ArtifactStore,
     cache: &Arc<ArtifactCache>,
+    observability: &Arc<ObservabilityService>,
 ) -> Option<(
     Arc<crate::ContainerService>,
     open_compute_runtime::ContainerProviderConfig,
@@ -253,12 +254,15 @@ async fn compose_containers(
     .await;
     match qualified {
         Ok((provider, native_config)) => Some((
-            Arc::new(crate::ContainerService::new(
-                storage.clone(),
-                store.clone(),
-                cache.clone(),
-                provider,
-            )),
+            Arc::new(
+                crate::ContainerService::new(
+                    storage.clone(),
+                    store.clone(),
+                    cache.clone(),
+                    provider,
+                )
+                .with_observability(observability.clone(), redactor.clone()),
+            ),
             native_config,
         )),
         Err(error) => {
@@ -405,6 +409,7 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         &storage,
         &store,
         &cache,
+        &observability,
     )
     .await
     {
@@ -481,13 +486,15 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
             .with_ai_search(binding_ai_search.clone()),
         ),
     };
-    let state = HttpState::new(
+    let state = HttpState::new_with_env(
         health.clone(),
         metrics.clone(),
         loaded.config.metrics.enabled,
         loaded.config.dashboard.enabled,
         &opts.daemon_server,
         &loaded.config.auth,
+        &opts.daemon_env,
+        &loaded.env,
         products,
     )?
     .with_capability_limits(capability_limits)

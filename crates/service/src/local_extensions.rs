@@ -109,9 +109,22 @@ impl LocalExtensionRegistry {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn load(
         configs: &BTreeMap<String, LocalExtensionConfig>,
         private_services: &BTreeMap<String, PrivateHttpServiceConfig>,
+    ) -> Result<Self, PlatformError> {
+        Self::load_with_env(
+            configs,
+            private_services,
+            &crate::config_load::InstanceEnv::empty(),
+        )
+    }
+
+    pub(crate) fn load_with_env(
+        configs: &BTreeMap<String, LocalExtensionConfig>,
+        private_services: &BTreeMap<String, PrivateHttpServiceConfig>,
+        env: &crate::config_load::InstanceEnv,
     ) -> Result<Self, PlatformError> {
         let entries = configs
             .iter()
@@ -119,7 +132,9 @@ impl LocalExtensionRegistry {
             .collect::<Result<_, _>>()?;
         let private_services = private_services
             .iter()
-            .map(|(name, config)| load_private_http(config).map(|target| (name.clone(), target)))
+            .map(|(name, config)| {
+                load_private_http(config, env).map(|target| (name.clone(), target))
+            })
             .collect::<Result<_, _>>()?;
         Ok(Self {
             entries,
@@ -200,6 +215,7 @@ impl LocalExtensionRegistry {
 
 fn load_private_http(
     config: &PrivateHttpServiceConfig,
+    env: &crate::config_load::InstanceEnv,
 ) -> Result<PrivateHttpTarget, PlatformError> {
     let address = (config.host.as_str(), config.port)
         .to_socket_addrs()
@@ -216,7 +232,8 @@ fn load_private_http(
         (Some(name), Some(value)) => {
             let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| invalid_private_http())?;
-            let secret = crate::auth::resolve_admin_auth(value)?;
+            let secret = crate::auth::resolve_admin_auth_with_env(value, env)?;
+            crate::operator_log::register_secret(&secret);
             let mut value = reqwest::header::HeaderValue::from_str(secret.expose())
                 .map_err(|_| invalid_private_http())?;
             value.set_sensitive(true);
@@ -843,16 +860,17 @@ mod tests {
         assert!(private_address("fc00::1".parse().unwrap()));
         assert!(private_address("fe80::1".parse().unwrap()));
 
+        let empty_env = crate::config_load::InstanceEnv::empty();
         let mut invalid = config.clone();
         invalid.host = "203.0.113.10".to_owned();
         assert_eq!(
-            load_private_http(&invalid).unwrap_err().code(),
+            load_private_http(&invalid, &empty_env).unwrap_err().code(),
             ErrorCode::ConfigInvalid
         );
         invalid = config;
         invalid.credential_header = Some("x-api-key".to_owned());
         assert_eq!(
-            load_private_http(&invalid).unwrap_err().code(),
+            load_private_http(&invalid, &empty_env).unwrap_err().code(),
             ErrorCode::ConfigInvalid
         );
         let temporary = tempfile::tempdir().unwrap();
@@ -866,7 +884,10 @@ mod tests {
             env: None,
             file: Some(secret),
         });
-        let credential = load_private_http(&invalid).unwrap().credential.unwrap();
+        let credential = load_private_http(&invalid, &empty_env)
+            .unwrap()
+            .credential
+            .unwrap();
         assert_eq!(credential.0, "x-api-key");
         assert!(credential.1.is_sensitive());
     }

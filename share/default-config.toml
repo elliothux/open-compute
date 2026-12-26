@@ -1,4 +1,7 @@
 # Example operator config. Secrets are referenced, never inlined.
+# Optional explicit instance .env input (0600, no symlinks, never auto-discovered):
+# [instance]
+# env_file = "/etc/open-compute/instance.env"
 
 [auth]
 deployer_auth = { env = "OPEN_COMPUTE_DEPLOYER_TOKEN" }
@@ -37,6 +40,8 @@ partial_grace_ms = 3600000
 [runtime]
 startup_timeout_ms = 20000
 shutdown_grace_ms = 10000
+startup_mode = "eager"
+# idle_shutdown_ms = 300000
 
 [cache]
 max_bytes = 10737418240
@@ -149,6 +154,12 @@ query_timeout_ms = 15000
 [metrics]
 enabled = true
 max_label_value_bytes = 64
+
+[logging]
+level = "info"
+format = "json"
+max_file_bytes = 10485760
+max_rotated_files = 5
 
 [observability]
 retention_ms = 604800000

@@ -46,9 +46,14 @@ async fn sidecar_qualification_reports_rejection_timeout_and_cleanup_without_sec
                 .with_subscriber(dispatch.clone())
                 .await
                 .unwrap();
+        let journal = crate::container_broker::journal::Journal::open(
+            &broker.config.state_dir,
+            broker.config.max_leases,
+        )
+        .unwrap();
         let began = std::time::Instant::now();
         let result = engine
-            .qualify(&broker.config)
+            .qualify(&broker.config, &journal)
             .with_subscriber(dispatch)
             .await
             .map(|contract| contract.qualified);
@@ -64,6 +69,7 @@ async fn sidecar_qualification_reports_rejection_timeout_and_cleanup_without_sec
             assert!(began.elapsed() >= std::time::Duration::from_secs(30));
         }
         assert!(broker.state.containers.lock().await.is_empty());
+        assert!(journal.probe_entries().unwrap().is_empty());
         let requests = broker.state.requests.lock().await;
         let removed = requests
             .iter()
@@ -111,9 +117,15 @@ async fn sidecar_qualification_checks_all_denials_within_the_original_deadline()
         crate::container_broker::engine::Engine::new(&broker.config.engine_socket, "/_ping")
             .await
             .unwrap();
+    let journal = crate::container_broker::journal::Journal::open(
+        &broker.config.state_dir,
+        broker.config.max_leases,
+    )
+    .unwrap();
     let began = std::time::Instant::now();
-    let result = engine.qualify(&broker.config).await;
+    let result = engine.qualify(&broker.config, &journal).await;
     assert!(broker.state.containers.lock().await.is_empty());
+    assert!(journal.probe_entries().unwrap().is_empty());
     assert!(result.unwrap().qualified);
     assert!(began.elapsed() < std::time::Duration::from_secs(30));
     assert_eq!(
@@ -134,6 +146,18 @@ async fn sidecar_qualification_rejects_one_successful_unauthorized_method() {
         crate::container_broker::engine::Engine::new(&broker.config.engine_socket, "/_ping")
             .await
             .unwrap();
-    assert!(!engine.qualify(&broker.config).await.unwrap().qualified);
+    let journal = crate::container_broker::journal::Journal::open(
+        &broker.config.state_dir,
+        broker.config.max_leases,
+    )
+    .unwrap();
+    assert!(
+        !engine
+            .qualify(&broker.config, &journal)
+            .await
+            .unwrap()
+            .qualified
+    );
     assert!(broker.state.containers.lock().await.is_empty());
+    assert!(journal.probe_entries().unwrap().is_empty());
 }

@@ -166,7 +166,10 @@ impl WorkerdTransport {
         Req: Serialize,
         Resp: for<'de> Deserialize<'de>,
     {
-        let endpoint = self.endpoint().map_err(|_| cache_unavailable())?;
+        let endpoint = self
+            .ensure_endpoint()
+            .await
+            .map_err(|_| cache_unavailable())?;
         let mut evidence = None;
         let result = async {
             let body = serde_json::to_vec(payload).map_err(|_| cache_unavailable())?;

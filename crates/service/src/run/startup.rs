@@ -87,6 +87,7 @@ struct InitialPlatform {
 }
 
 fn initialize(loaded: LoadedConfig, opts: RunInner) -> Result<InitialPlatform, PlatformError> {
+    crate::operator_log::register_instance_env(&loaded.env);
     let metrics = Arc::new(MetricsRegistry::new(
         &loaded.config.metrics,
         env!("CARGO_PKG_VERSION"),
@@ -169,9 +170,10 @@ async fn open_storage(initial: InitialPlatform) -> Result<StoredPlatform, Platfo
         );
     }
     let observability = open_observability(&initial, &storage)?;
-    let local_extensions = Arc::new(LocalExtensionRegistry::load(
+    let local_extensions = Arc::new(LocalExtensionRegistry::load_with_env(
         &initial.loaded.config.extensions,
         &initial.loaded.config.private_services,
+        &initial.loaded.env,
     )?);
     let workers = WorkerRepository::new(storage.db());
     for name in local_extensions.names() {
@@ -291,7 +293,8 @@ fn mark_storage_healthy(health: &HealthCoordinator) -> Result<(), PlatformError>
     reason = "test-only package materialization returns a value"
 )]
 async fn verify_runtime(base: StoredPlatform) -> Result<RuntimePlatform, PlatformError> {
-    let redactor = Redactor::new();
+    let mut redactor = Redactor::new();
+    base.loaded.env.register_with_redactor(&mut redactor);
     let runtime_lease_path = base.storage.data_dir().runtime_dir().join("child.lease");
     let package = match base.opts.shared_package.clone() {
         Some(package) => package,
@@ -366,13 +369,19 @@ async fn verify_runtime(base: StoredPlatform) -> Result<RuntimePlatform, Platfor
 }
 
 async fn connect_objects(mut base: RuntimePlatform) -> Result<ObjectPlatform, PlatformError> {
-    let connected = connect_object_backend(&base.base.loaded.config, base.base.storage.identity())
-        .map_err(|error| object_failure(&base.base.metrics, error))?;
+    let connected = crate::object_storage::connect_object_backend_with_env(
+        &base.base.loaded.config,
+        base.base.storage.identity(),
+        &base.base.loaded.env,
+    )
+    .map_err(|error| object_failure(&base.base.metrics, error))?;
     if let Some(credentials) = &connected.credentials {
         base.redactor
             .register_secret_string(credentials.access_key_id());
         base.redactor
             .register_secret_string(credentials.secret_access_key());
+        crate::operator_log::register_secret(credentials.access_key_id());
+        crate::operator_log::register_secret(credentials.secret_access_key());
     }
     let backend = connected.backend;
     preflight_objects(&base, &backend).await?;

@@ -169,6 +169,20 @@ impl WorkerdTransport {
             .is_some()
     }
 
+    /// Whether a workerd child generation is currently running (returns false when dormant).
+    #[must_use]
+    pub fn is_runtime_running(&self) -> bool {
+        #[cfg(all(test, unix))]
+        if self.test_endpoint.is_some() {
+            return true;
+        }
+        self.supervisor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|supervisor| supervisor.snapshot().state == SupervisorState::Running)
+    }
+
     /// Rotate the single supervised runtime generation and wait for readiness.
     pub async fn rotate_generation(&self, timeout: Duration) -> Result<(), PlatformError> {
         let supervisor = self
@@ -194,7 +208,7 @@ impl WorkerdTransport {
         &self,
         authority: &AuthorizedDurableObjectDelete,
     ) -> Result<(), PlatformError> {
-        let endpoint = self.endpoint()?;
+        let endpoint = self.ensure_endpoint().await?;
         let body = serde_json::to_vec(authority).map_err(|_| runtime_unavailable())?;
         let request = hyper::Request::builder()
             .method(Method::POST)
@@ -344,7 +358,7 @@ impl WorkerdTransport {
         path: &str,
         body: &impl Serialize,
     ) -> Result<T, PlatformError> {
-        let endpoint = self.endpoint()?;
+        let endpoint = self.ensure_endpoint().await?;
         let bytes = serde_json::to_vec(body).map_err(|_| alarm_protocol_error())?;
         let request = hyper::Request::builder()
             .method(Method::POST)
@@ -449,6 +463,37 @@ impl WorkerdTransport {
                 "real runtime validation returned an unexpected status",
             )),
         }
+    }
+
+    /// Acquire the active workerd endpoint, transparently waking a dormant
+    /// supervisor via single-flight `ensure_started`.
+    pub(super) async fn ensure_endpoint(&self) -> Result<EndpointSnapshot, PlatformError> {
+        #[cfg(all(test, unix))]
+        if let Some(socket_path) = &self.test_endpoint {
+            return Ok(EndpointSnapshot {
+                socket_path: socket_path.clone(),
+                ingress: open_compute_runtime::IngressEndpoint::Unix(socket_path.clone()),
+                startup_id: self.test_generation,
+                work_guard: None,
+            });
+        }
+        let supervisor = self
+            .supervisor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(runtime_unavailable)?;
+        let timeout = supervisor
+            .startup_timeout()
+            .saturating_add(Duration::from_millis(500));
+        let endpoint = supervisor.ensure_started(timeout).await?;
+        Ok(EndpointSnapshot {
+            #[cfg(unix)]
+            socket_path: endpoint.socket_path,
+            ingress: endpoint.ingress,
+            startup_id: endpoint.startup_id,
+            work_guard: Some(endpoint.work_guard),
+        })
     }
 
     pub(super) fn endpoint(&self) -> Result<EndpointSnapshot, PlatformError> {
@@ -733,7 +778,13 @@ impl RuntimeValidator for WorkerdTransport {
         Box<dyn Future<Output = Result<open_compute_core::StartupId, PlatformError>> + Send + '_>,
     > {
         Box::pin(async move {
-            let before = self.current_generation().ok_or_else(|| {
+            let endpoint = self.ensure_endpoint().await.map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::RuntimeUnavailable,
+                    "runtime generation is unavailable before deployment admission",
+                )
+            })?;
+            let before = endpoint.startup_id.ok_or_else(|| {
                 PlatformError::new(
                     ErrorCode::RuntimeUnavailable,
                     "runtime generation is unavailable before deployment admission",
@@ -860,3 +911,129 @@ struct ContainerStartResult {
 #[cfg(all(test, unix))]
 #[path = "container_transport_tests.rs"]
 mod container_transport_tests;
+
+#[cfg(test)]
+mod lazy_runtime_tests {
+    use super::*;
+    use crate::health::HealthCoordinator;
+    use crate::runtime_generation::RuntimeGenerationResources;
+    use open_compute_core::{ComponentName, ComponentState, ReadinessReason, VersionId};
+    use open_compute_runtime::SupervisorSnapshot;
+    use std::time::SystemTime;
+
+    fn snapshot_with(
+        state: SupervisorState,
+        reason: ReadinessReason,
+        pid: Option<i32>,
+    ) -> SupervisorSnapshot {
+        SupervisorSnapshot {
+            state,
+            reason,
+            last_transition_at: SystemTime::UNIX_EPOCH,
+            attempt: 1,
+            last_exit: None,
+            last_exit_startup_id: None,
+            next_retry_at: None,
+            pid,
+            pgid: pid,
+            binary_digest: "a".repeat(64),
+            config_digest: String::new(),
+            startup_id: pid.map(|_| open_compute_core::StartupId::generate()),
+            last_suspicion: None,
+            ingress_socket: None,
+            ingress_endpoint: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn dormant_health_and_generation_cleanup_and_503_mapping_hold() {
+        let health = HealthCoordinator::new();
+        for component in [
+            ComponentName::Process,
+            ComponentName::DataDir,
+            ComponentName::ControlDb,
+            ComponentName::MasterKey,
+            ComponentName::ObjectStorage,
+            ComponentName::Cache,
+            ComponentName::Scheduler,
+            ComponentName::Operations,
+            ComponentName::VectorizeStorage,
+            ComponentName::VectorizeMutations,
+            ComponentName::AiSearchStorage,
+            ComponentName::AiSearchIndexing,
+            ComponentName::AiModels,
+        ] {
+            health
+                .set_component(
+                    component,
+                    ComponentState::Healthy,
+                    Some(ReadinessReason::Ready),
+                )
+                .unwrap();
+        }
+
+        // Dormant marks Runtime Healthy -> overall readiness Ready.
+        health
+            .apply_supervisor(&snapshot_with(
+                SupervisorState::Dormant,
+                ReadinessReason::Ready,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(health.readiness(), ReadinessReason::Ready);
+
+        // Waking Dormant -> Starting -> Running -> idle Dormant succeeds cleanly.
+        health
+            .apply_supervisor(&snapshot_with(
+                SupervisorState::Starting,
+                ReadinessReason::RuntimeStarting,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(health.readiness(), ReadinessReason::Starting);
+
+        let running = snapshot_with(SupervisorState::Running, ReadinessReason::Ready, Some(4242));
+        health.apply_supervisor(&running).unwrap();
+        assert_eq!(health.readiness(), ReadinessReason::Ready);
+
+        let dormant_again = snapshot_with(SupervisorState::Dormant, ReadinessReason::Ready, None);
+        health.apply_supervisor(&dormant_again).unwrap();
+        assert_eq!(health.readiness(), ReadinessReason::Ready);
+
+        // Idle shutdown to Dormant clears generation-local resources.
+        let temp = tempfile::tempdir().unwrap();
+        let data_cfg = open_compute_core::DataConfig {
+            path: temp.path().join("data"),
+            master_key_file: temp.path().join("data/keys/master.key"),
+            ..open_compute_core::DataConfig::default()
+        };
+        let storage = Arc::new(
+            open_compute_storage::PlatformStorage::bootstrap(
+                &data_cfg,
+                &open_compute_core::SystemClock,
+            )
+            .unwrap(),
+        );
+        let pins = VersionPins::new();
+        let services =
+            crate::service_invocations::ServiceInvocationRegistry::new(storage, pins.clone());
+        let version_id = VersionId::generate();
+        pins.retain_until_restart(version_id).unwrap();
+        let mut resources = RuntimeGenerationResources::new(services, pins.clone());
+        let first = resources.observe(&running);
+        assert!(!first.resources_cleared);
+        assert_eq!(pins.count(version_id), 1);
+
+        let idle_exit = resources.observe(&dormant_again);
+        assert!(idle_exit.resources_cleared);
+        assert_eq!(pins.count(version_id), 0);
+
+        // First-request spawn failure error maps to HTTP 503 RUNTIME_UNAVAILABLE.
+        let err = runtime_unavailable();
+        let response = crate::http::platform_error_response(&err, RequestId::generate());
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["error"]["code"], "RUNTIME_UNAVAILABLE");
+    }
+}

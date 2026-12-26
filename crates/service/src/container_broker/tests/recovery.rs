@@ -16,6 +16,10 @@ pub(in crate::container_broker::tests) mod helper_input;
 
 #[path = "exec_transport.rs"]
 mod exec_transport;
+#[path = "logs.rs"]
+mod logs;
+#[path = "probe_recovery.rs"]
+mod probe_recovery;
 #[path = "sidecar_qualification.rs"]
 mod sidecar_qualification;
 #[path = "snapshot.rs"]

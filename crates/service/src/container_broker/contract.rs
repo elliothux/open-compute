@@ -217,6 +217,91 @@ pub struct BrokerLease {
     pub application_id: open_compute_core::ResourceId,
     /// Current application capacity ceiling, checked again at Broker admission.
     pub max_instances: u32,
+    /// Whether bounded rotating app container stdout/stderr log collection is enabled.
+    #[serde(default)]
+    pub observability_logs: bool,
+}
+
+/// Demultiplexed Docker container log stream channel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrokerLogStream {
+    /// Application main-process standard output (Docker stream type 1).
+    Stdout,
+    /// Application main-process standard error (Docker stream type 2).
+    Stderr,
+}
+
+impl BrokerLogStream {
+    /// Stable lowercase stream name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+/// One demultiplexed line from an application container's main-process stdout/stderr.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BrokerContainerLogEntry {
+    /// Multiplexed source stream (`stdout` or `stderr`).
+    pub stream: BrokerLogStream,
+    /// Parsed RFC 3339 Docker timestamp in Unix milliseconds, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<i64>,
+    /// Sub-millisecond nanoseconds (`0..1_000_000`) for exact watermark deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_sub_ms_ns: Option<u32>,
+    /// Raw decoded log line without trailing newline.
+    pub message: String,
+    /// Whether this line was truncated at the Broker per-line byte bound.
+    pub truncated: bool,
+}
+
+/// Bounded response returned by the private Broker container logs endpoint.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BrokerContainerLogs {
+    /// Ordered demultiplexed stdout/stderr lines.
+    pub entries: Vec<BrokerContainerLogEntry>,
+    /// Whether output was truncated by byte, line, or per-line bounds.
+    pub truncated: bool,
+}
+
+/// Bounded query parameters for reading an application container's logs from the Broker.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BrokerLogsQuery {
+    /// Optional Unix timestamp in seconds (`>= 0`) to fetch logs since.
+    pub since: Option<i64>,
+    /// Optional maximum trailing lines (`1..=1024`).
+    pub tail: Option<u32>,
+    /// Optional raw response byte cap (`1..=524288`).
+    pub max_bytes: Option<usize>,
+    /// Optional decoded line cap (`1..=1024`).
+    pub max_lines: Option<usize>,
+}
+
+impl BrokerLogsQuery {
+    /// Validate bounded query limits before Broker or engine I/O.
+    pub fn validate(&self) -> Result<(), PlatformError> {
+        if self.since.is_some_and(|value| value < 0)
+            || self
+                .tail
+                .is_some_and(|value| value == 0 || value as usize > super::logs::MAX_LOG_LINES)
+            || self
+                .max_bytes
+                .is_some_and(|value| value == 0 || value > super::logs::MAX_LOG_BYTES)
+            || self
+                .max_lines
+                .is_some_and(|value| value == 0 || value > super::logs::MAX_LOG_LINES)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
 }
 
 impl BrokerLease {

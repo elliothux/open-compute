@@ -2,7 +2,7 @@
 
 use crate::D1ApiState;
 use crate::artifact_api::ArtifactApiState;
-use crate::auth::{bearer_matches, resolve_admin_auth, resolve_bearer_auth};
+use crate::auth::bearer_matches;
 use crate::cache_images_http::CacheImagesApiState;
 use crate::cloudflare_v4::accounts::V4InstanceContext;
 use crate::dashboard_auth::DashboardAuth;

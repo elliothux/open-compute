@@ -1,17 +1,21 @@
 //! Reference-counted in-flight work tracker for bounded graceful draining.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
-/// Tracks active work items so graceful shutdown returns immediately when idle.
+const SEALED_BIT: usize = 1usize << (usize::BITS - 1);
+const COUNT_MASK: usize = !SEALED_BIT;
+
+/// Tracks active work items so graceful shutdown and lazy idle shutdown stay race-free.
 #[derive(Debug, Default)]
 pub(crate) struct DrainTracker {
     active: AtomicUsize,
+    activity_seq: AtomicU64,
     idle: Notify,
 }
 
-/// RAII guard keeping graceful drain open until the work item finishes or drops.
+/// RAII guard keeping graceful drain and lazy idle shutdown open until dropped.
 #[derive(Debug)]
 pub struct ActiveWorkGuard {
     tracker: Arc<DrainTracker>,
@@ -24,35 +28,81 @@ impl DrainTracker {
 
     pub(crate) fn enter(self: &Arc<Self>) -> ActiveWorkGuard {
         self.active.fetch_add(1, Ordering::AcqRel);
+        self.activity_seq.fetch_add(1, Ordering::Release);
         ActiveWorkGuard {
             tracker: Arc::clone(self),
         }
     }
 
+    /// Acquire a guard only if the tracker is not sealed for idle teardown.
+    pub(crate) fn try_enter(self: &Arc<Self>) -> Option<ActiveWorkGuard> {
+        let mut current = self.active.load(Ordering::Acquire);
+        loop {
+            if (current & SEALED_BIT) != 0 {
+                return None;
+            }
+            let next = current.checked_add(1)?;
+            if (next & SEALED_BIT) != 0 {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.activity_seq.fetch_add(1, Ordering::Release);
+                    return Some(ActiveWorkGuard {
+                        tracker: Arc::clone(self),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// Atomically seal fast-path entries only when zero work guards are active.
+    pub(crate) fn try_seal_if_idle(&self) -> bool {
+        self.active
+            .compare_exchange(0, SEALED_BIT, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Re-open fast-path entries after idle teardown completes or aborts.
+    pub(crate) fn unseal(&self) {
+        self.active.fetch_and(!SEALED_BIT, Ordering::AcqRel);
+    }
+
+    pub(crate) fn activity_seq(&self) -> u64 {
+        self.activity_seq.load(Ordering::Acquire)
+    }
+
     pub(crate) async fn wait_idle(&self) {
         loop {
-            if self.active.load(Ordering::Acquire) == 0 {
+            if (self.active.load(Ordering::Acquire) & COUNT_MASK) == 0 {
                 return;
             }
             let notified = self.idle.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.active.load(Ordering::Acquire) == 0 {
+            if (self.active.load(Ordering::Acquire) & COUNT_MASK) == 0 {
                 return;
             }
             notified.await;
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn active_count(&self) -> usize {
-        self.active.load(Ordering::Acquire)
+        self.active.load(Ordering::Acquire) & COUNT_MASK
     }
 }
 
 impl Drop for ActiveWorkGuard {
     fn drop(&mut self) {
-        if self.tracker.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+        self.tracker.activity_seq.fetch_add(1, Ordering::Release);
+        let prev = self.tracker.active.fetch_sub(1, Ordering::AcqRel);
+        if (prev & COUNT_MASK) == 1 {
             self.tracker.idle.notify_waiters();
         }
     }
@@ -137,5 +187,33 @@ mod tests {
             .await
             .expect("wait_idle must wake once last guard drops")
             .expect("waiter task panicked");
+    }
+
+    #[test]
+    fn seal_if_idle_blocks_fast_path_only_when_empty_and_bumps_activity_seq() {
+        let tracker = DrainTracker::new();
+        assert_eq!(tracker.activity_seq(), 0);
+
+        let guard = tracker.try_enter().expect("unsealed tracker admits guard");
+        assert!(tracker.activity_seq() >= 1);
+        assert!(
+            !tracker.try_seal_if_idle(),
+            "active guard must block idle seal"
+        );
+
+        let before_drop = tracker.activity_seq();
+        drop(guard);
+        assert!(tracker.activity_seq() > before_drop);
+
+        assert!(tracker.try_seal_if_idle(), "idle tracker must seal");
+        assert!(
+            tracker.try_enter().is_none(),
+            "sealed tracker must reject fast-path entries"
+        );
+        tracker.unseal();
+        let reopened = tracker
+            .try_enter()
+            .expect("unsealed tracker must accept entries again");
+        drop(reopened);
     }
 }

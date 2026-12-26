@@ -624,4 +624,311 @@ impl ObservabilityService {
         }
         Ok(Arc::new(values))
     }
+
+    /// Scrub, fan out to Live/Script Tail, and enqueue persisted container stdout/stderr logs.
+    pub(crate) fn ingest_container_logs(
+        &self,
+        metadata: &ContainerLogBatchMetadata<'_>,
+        entries: &[ContainerLogInput],
+        redactor: &open_compute_core::Redactor,
+    ) -> Result<usize, PlatformError> {
+        use open_compute_storage::observability::{NewObservabilityEvent, ObservabilityField};
+        use serde_json::{Map, json};
+        use sha2::Digest as _;
+        use std::collections::BTreeMap;
+
+        if entries.is_empty()
+            || metadata.application_name.is_empty()
+            || metadata.application_name.len() > 256
+            || metadata.container_instance_id.is_empty()
+            || metadata.container_instance_id.len() > 256
+            || metadata.batch_id.is_empty()
+            || metadata.batch_id.len() > 128
+        {
+            return Err(invalid());
+        }
+        let repo = WorkerRepository::new(self.storage.db());
+        let worker = repo.get_worker(metadata.instance_id, metadata.worker_id)?;
+        let version = repo.get_worker_version(
+            metadata.instance_id,
+            metadata.worker_id,
+            metadata.version_id,
+        )?;
+        let settings = repo.get_observability_settings(metadata.instance_id, metadata.worker_id)?;
+        if worker.deleted_at_ms.is_some() || version.deleted_at_ms.is_some() {
+            return Err(stale());
+        }
+        let secret_values = self.secret_values(
+            repo,
+            metadata.instance_id,
+            metadata.worker_id,
+            metadata.version_id,
+        )?;
+        let mut effective_redactor = redactor.clone();
+        for secret in secret_values.iter() {
+            effective_redactor.register_secret_string(secret);
+        }
+        if let Some(active_version_id) = worker.active_version_id
+            && active_version_id != metadata.version_id
+            && let Ok(active_secrets) = self.secret_values(
+                repo,
+                metadata.instance_id,
+                metadata.worker_id,
+                active_version_id,
+            )
+        {
+            for secret in active_secrets.iter() {
+                effective_redactor.register_secret_string(secret);
+            }
+        }
+        let deployment_id = if worker.active_version_id == Some(metadata.version_id) {
+            worker.active_deployment_id.map(|value| value.to_string())
+        } else {
+            None
+        };
+        let identity = EffectiveIdentity {
+            instance_id: metadata.instance_id,
+            worker,
+            version_id: metadata.version_id,
+            deployment_id,
+            settings,
+            secret_values,
+        };
+        let received_at_ms = now_ms();
+        let min_ts = received_at_ms.saturating_sub(30 * 24 * 60 * 60 * 1_000);
+        let max_ts = received_at_ms.saturating_add(24 * 60 * 60 * 1_000);
+        let mut total_ingested = 0_usize;
+
+        for (chunk_idx, chunk) in entries.chunks(MAX_BATCH_ITEMS).enumerate() {
+            let mut hasher = Sha256::new();
+            for part in [
+                "container-log-v1",
+                metadata.batch_id,
+                &chunk_idx.to_string(),
+                &identity.worker.id.to_string(),
+                &identity.version_id.to_string(),
+                &metadata.application_id.to_string(),
+                metadata.container_instance_id,
+            ] {
+                hasher.update(part.as_bytes());
+                hasher.update([0]);
+            }
+            let invocation_id = hex::encode(hasher.finalize());
+            let mut truncated = false;
+            let mut trace_logs = Vec::with_capacity(chunk.len());
+            let mut events = Vec::with_capacity(chunk.len());
+            let mut first_timestamp_ms = None;
+
+            for (sequence, entry) in chunk.iter().enumerate() {
+                let ts = entry
+                    .timestamp_ms
+                    .filter(|value| *value >= min_ts && *value <= max_ts)
+                    .unwrap_or(received_at_ms);
+                if first_timestamp_ms.is_none() {
+                    first_timestamp_ms = Some(ts);
+                }
+                let scrubbed = effective_redactor.redact(&entry.message);
+                let level = if entry.stream == "stderr" {
+                    "error"
+                } else {
+                    "log"
+                };
+                truncated |= entry.truncated;
+                trace_logs.push(json!({
+                    "level": level,
+                    "message": [scrubbed],
+                    "timestamp": ts,
+                    "stream": entry.stream,
+                }));
+                let seq_u32 = u32::try_from(sequence).map_err(|_| invalid())?;
+                let event_id = format!("{invocation_id}:{seq_u32}");
+                let source = json!({
+                    "message": scrubbed,
+                    "stream": entry.stream,
+                    "container": {
+                        "applicationId": metadata.application_id.to_string(),
+                        "applicationName": metadata.application_name,
+                        "instanceId": metadata.container_instance_id,
+                    }
+                });
+                let mut event_meta = Map::new();
+                event_meta.insert("id".to_owned(), Value::String(event_id.clone()));
+                event_meta.insert("type".to_owned(), Value::String("cf-worker-log".to_owned()));
+                event_meta.insert(
+                    "cloudService".to_owned(),
+                    Value::String("containers".to_owned()),
+                );
+                event_meta.insert(
+                    "service".to_owned(),
+                    Value::String(identity.worker.name.clone()),
+                );
+                event_meta.insert("requestId".to_owned(), Value::String(invocation_id.clone()));
+                event_meta.insert("origin".to_owned(), Value::String("container".to_owned()));
+                event_meta.insert("outcome".to_owned(), Value::String("ok".to_owned()));
+                event_meta.insert("cpuTimeMs".to_owned(), json!(0.0));
+                event_meta.insert("wallTimeMs".to_owned(), json!(0.0));
+                event_meta.insert("level".to_owned(), Value::String(level.to_owned()));
+                event_meta.insert("message".to_owned(), Value::String(scrubbed.clone()));
+                event_meta.insert("stream".to_owned(), Value::String(entry.stream.to_owned()));
+                event_meta.insert(
+                    "containerApplicationId".to_owned(),
+                    Value::String(metadata.application_id.to_string()),
+                );
+                event_meta.insert(
+                    "containerApplicationName".to_owned(),
+                    Value::String(metadata.application_name.to_owned()),
+                );
+                event_meta.insert(
+                    "containerInstanceId".to_owned(),
+                    Value::String(metadata.container_instance_id.to_owned()),
+                );
+                let metadata_value = Value::Object(event_meta);
+
+                let mut fields = BTreeMap::new();
+                flatten_container_scalars("$metadata", &metadata_value, &mut fields, 0);
+                fields.insert(
+                    "$workers.scriptName".to_owned(),
+                    Value::String(identity.worker.name.clone()),
+                );
+                fields.insert(
+                    "$workers.scriptVersion.id".to_owned(),
+                    Value::String(identity.version_id.to_string()),
+                );
+                fields.insert(
+                    "$workers.eventType".to_owned(),
+                    Value::String("container".to_owned()),
+                );
+                flatten_container_scalars("source", &source, &mut fields, 0);
+
+                events.push(NewObservabilityEvent {
+                    event_id,
+                    sequence: seq_u32,
+                    timestamp_ms: ts,
+                    metadata_type: "cf-worker-log".to_owned(),
+                    level: Some(level.to_owned()),
+                    source,
+                    metadata: metadata_value,
+                    fields: fields
+                        .into_iter()
+                        .take(256)
+                        .map(|(key, value)| ObservabilityField { key, value })
+                        .collect(),
+                });
+            }
+
+            let event_timestamp_ms = first_timestamp_ms.unwrap_or(received_at_ms);
+            let trace_item = json!({
+                "outcome": "ok",
+                "scriptName": identity.worker.name,
+                "scriptVersion": { "id": identity.version_id.to_string() },
+                "eventTimestamp": event_timestamp_ms,
+                "event": {
+                    "type": "container",
+                    "container": {
+                        "applicationId": metadata.application_id.to_string(),
+                        "applicationName": metadata.application_name,
+                        "instanceId": metadata.container_instance_id,
+                    }
+                },
+                "logs": trace_logs,
+                "exceptions": [],
+                "truncated": truncated,
+            });
+            let invocation = NewObservabilityInvocation {
+                invocation_id,
+                instance_id: identity.instance_id,
+                script_name: identity.worker.name.clone(),
+                version_id: identity.version_id.to_string(),
+                deployment_id: identity.deployment_id.clone(),
+                event_timestamp_ms,
+                received_at_ms,
+                event_type: "container".to_owned(),
+                outcome: "ok".to_owned(),
+                cpu_time_ms: 0.0,
+                wall_time_ms: 0.0,
+                truncated,
+                event: trace_item,
+                events,
+            };
+            if invocation.truncated {
+                self.metrics.inc_observability_truncated(true);
+            }
+            for event in &invocation.events {
+                let kind = if event.level.as_deref() == Some("error") {
+                    2
+                } else {
+                    1
+                };
+                self.metrics.observe_observability_event(kind, true);
+            }
+            self.fan_out(&identity, &invocation);
+            if self.store.is_some() && !invocation.events.is_empty() {
+                if self.persistence.try_send(invocation).is_err() {
+                    self.metrics.observe_observability_event(0, false);
+                }
+                self.metrics.set_observability_ingest_queue_depth(
+                    self.persistence
+                        .max_capacity()
+                        .saturating_sub(self.persistence.capacity()),
+                );
+            }
+            total_ingested = total_ingested.saturating_add(chunk.len());
+        }
+        Ok(total_ingested)
+    }
+}
+
+/// Metadata identifying the container application and owning Worker for one log batch.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ContainerLogBatchMetadata<'a> {
+    pub(crate) instance_id: InstanceId,
+    pub(crate) worker_id: WorkerId,
+    pub(crate) version_id: VersionId,
+    pub(crate) application_id: open_compute_core::ResourceId,
+    pub(crate) application_name: &'a str,
+    pub(crate) container_instance_id: &'a str,
+    pub(crate) batch_id: &'a str,
+}
+
+/// One demultiplexed container main-process stdout/stderr line awaiting redaction and ingestion.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ContainerLogInput {
+    pub(crate) stream: &'static str,
+    pub(crate) timestamp_ms: Option<i64>,
+    pub(crate) message: String,
+    pub(crate) truncated: bool,
+}
+
+fn flatten_container_scalars(
+    prefix: &str,
+    value: &Value,
+    output: &mut std::collections::BTreeMap<String, Value>,
+    depth: u8,
+) {
+    if output.len() >= 256 || depth >= 32 {
+        return;
+    }
+    match value {
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            if !prefix.is_empty() && prefix.len() <= 512 {
+                output
+                    .entry(prefix.to_owned())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        Value::Null | Value::Array(_) => {}
+        Value::Object(object) => {
+            for (key, value) in object {
+                if output.len() >= 256 {
+                    break;
+                }
+                let next = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                flatten_container_scalars(&next, value, output, depth + 1);
+            }
+        }
+    }
 }

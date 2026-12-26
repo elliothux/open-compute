@@ -12,29 +12,35 @@ use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-trait CredentialEnv: Send + Sync {
-    fn get(&self, name: &str) -> Option<String>;
+/// Environment lookup surface for S3 credential resolution.
+///
+/// Production callers pass an instance-scoped environment (such as `InstanceEnv`) or
+/// [`MapEnv`] so multiple instances resolve distinct credentials without mutating
+/// the shared process environment.
+pub trait CredentialEnv: Send + Sync {
+    /// Look up one environment variable by exact name.
+    fn get(&self, name: &str) -> Option<SecretString>;
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ProcessEnv;
 
 impl CredentialEnv for ProcessEnv {
-    fn get(&self, name: &str) -> Option<String> {
-        std::env::var(name).ok()
+    fn get(&self, name: &str) -> Option<SecretString> {
+        std::env::var(name).ok().map(SecretString::new)
     }
 }
 
-/// Test-only overlay that never reads the process environment.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Clone, Debug, Default)]
+/// Explicit in-memory environment map that never reads or mutates the process environment.
+///
+/// Values are stored in [`SecretString`] (zeroized on drop) and omitted from `Debug`.
+#[derive(Clone, Default)]
 pub struct MapEnv {
-    values: std::collections::HashMap<String, String>,
+    values: std::collections::HashMap<String, SecretString>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
 impl MapEnv {
-    /// Create an empty overlay.
+    /// Create an empty environment map.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -43,14 +49,26 @@ impl MapEnv {
     /// Insert a name/value pair.
     #[must_use]
     pub fn with(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.values.insert(name.into(), value.into());
+        self.values.insert(name.into(), SecretString::new(value));
         self
+    }
+
+    /// Insert a pre-wrapped [`SecretString`] entry.
+    pub fn insert_secret(&mut self, name: impl Into<String>, value: SecretString) {
+        self.values.insert(name.into(), value);
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+impl Debug for MapEnv {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MapEnv")
+            .field("len", &self.values.len())
+            .finish()
+    }
+}
+
 impl CredentialEnv for MapEnv {
-    fn get(&self, name: &str) -> Option<String> {
+    fn get(&self, name: &str) -> Option<SecretString> {
         self.values.get(name).cloned()
     }
 }
@@ -95,11 +113,10 @@ pub fn resolve_s3_credentials(config: &S3Config) -> Result<S3Credentials, Platfo
     resolve_s3_credentials_using(config, &ProcessEnv)
 }
 
-/// Resolve credentials using an injected environment lookup.
-#[cfg(any(test, feature = "test-support"))]
+/// Resolve credentials using an explicit [`CredentialEnv`] lookup and configured files.
 pub fn resolve_s3_credentials_with(
     config: &S3Config,
-    env: &MapEnv,
+    env: &dyn CredentialEnv,
 ) -> Result<S3Credentials, PlatformError> {
     resolve_s3_credentials_using(config, env)
 }
@@ -131,7 +148,7 @@ fn resolve_pair(
 ) -> Result<SecretString, PlatformError> {
     let from_env = match env_name {
         Some(name) => match env.get(name) {
-            Some(value) if !value.is_empty() => Some(value),
+            Some(value) if !value.expose().is_empty() => Some(value),
             Some(_) => {
                 return Err(PlatformError::new(
                     ErrorCode::SecretRefInvalid,
@@ -149,16 +166,16 @@ fn resolve_pair(
         None => None,
     };
     let from_file = match file {
-        Some(path) => Some(read_credential_file(path)?),
+        Some(path) => Some(SecretString::new(read_credential_file(path)?)),
         None => None,
     };
     match (from_env, from_file) {
-        (Some(a), Some(b)) if a == b => Ok(SecretString::new(a)),
+        (Some(a), Some(b)) if a.expose() == b.expose() => Ok(a),
         (Some(_), Some(_)) => Err(PlatformError::new(
             ErrorCode::SecretRefInvalid,
             "s3 credential env and file values do not match",
         )),
-        (Some(a), None) | (None, Some(a)) => Ok(SecretString::new(a)),
+        (Some(a), None) | (None, Some(a)) => Ok(a),
         (None, None) => Err(PlatformError::new(
             ErrorCode::SecretRefInvalid,
             "s3 credential reference is missing",

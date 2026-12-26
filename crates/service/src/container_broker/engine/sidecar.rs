@@ -1,11 +1,23 @@
 //! Active interceptor startup and CA protocol qualification.
 
 use super::*;
-use crate::container_broker::{contract::BrokerLease, policy, relay};
+use crate::container_broker::{
+    contract::BrokerLease,
+    journal::{
+        Journal, PROBE_LABEL_BROKER, PROBE_LABEL_ID, PROBE_LABEL_ROLE, ProbeJournalEntry,
+        QualificationProbeRole,
+    },
+    policy, relay,
+    server::recovery::reconcile_qualification_probe,
+};
 use sha2::{Digest as _, Sha256};
 
 impl Engine {
-    pub(super) async fn probe_sidecar(&self, config: &BrokerConfig) -> Result<bool, PlatformError> {
+    pub(super) async fn probe_sidecar(
+        &self,
+        config: &BrokerConfig,
+        journal: &Journal,
+    ) -> Result<bool, PlatformError> {
         let image = config.sidecar_image.as_deref().ok_or_else(invalid)?;
         let (status, info) = self
             .json(Method::GET, &format!("/images/{image}/json"), Value::Null)
@@ -29,6 +41,7 @@ impl Engine {
         }
         let port = 39_001_u16;
         let key = hex::encode(Sha256::digest(uuid::Uuid::new_v4().as_bytes()));
+        let probe_id = hex::encode(Sha256::digest(uuid::Uuid::new_v4().as_bytes()));
         let lease = BrokerLease {
             directory_snapshots: Vec::new(),
             scheduling_policy: open_compute_storage::containers::ContainerSchedulingPolicy::Default,
@@ -41,7 +54,9 @@ impl Engine {
                 entrypoint: None,
                 environment_variables: Vec::new(),
                 labels: Vec::new(),
+                observability_logs: false,
             },
+            observability_logs: false,
             image: image.into(),
             diff_ids: Vec::new(),
             provider_contract_sha256: key,
@@ -50,6 +65,16 @@ impl Engine {
             max_instances: 1,
         };
         let name = format!("{}-proxy", lease.lease_key);
+        let entry = ProbeJournalEntry {
+            version: 1,
+            probe_id: probe_id.clone(),
+            broker_id: journal.broker_id().to_owned(),
+            role: QualificationProbeRole::Sidecar,
+            container_name: name.clone(),
+            image: image.to_owned(),
+            resources: config.resources,
+            helper_volume: None,
+        };
         let request = json!({"Image":image,"Cmd":["--http-egress-port",port.to_string(),"--http-ingress-address","0.0.0.0:39001","--docker-gateway-cidr",subnet,"--dns-enabled","--tls-intercept","--control-auth-file",crate::container_broker::credentials::AUTH_PATH],
             "ExposedPorts":{"39001/tcp":{}},"HostConfig":{"NetworkMode":"bridge","PublishAllPorts":true,"Dns":["1.1.1.1","8.8.8.8"],"ExtraHosts":["host.docker.internal:host-gateway"],"CapAdd":["NET_ADMIN"]}});
         let body = policy::prepare_create(
@@ -60,6 +85,19 @@ impl Engine {
             &[],
             &config.exec_helper_volume,
         )?;
+        let mut prepared: Value = serde_json::from_slice(&body).map_err(|_| invalid())?;
+        let labels = prepared
+            .get_mut("Labels")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(invalid)?;
+        labels.insert(PROBE_LABEL_ID.to_owned(), json!(probe_id));
+        labels.insert(
+            PROBE_LABEL_ROLE.to_owned(),
+            json!(QualificationProbeRole::Sidecar.as_str()),
+        );
+        labels.insert(PROBE_LABEL_BROKER.to_owned(), json!(journal.broker_id()));
+        let body = serde_json::to_vec(&prepared).map_err(|_| invalid())?;
+        journal.begin_probe(&entry)?;
         let created = self
             .send(
                 Method::POST,
@@ -67,8 +105,19 @@ impl Engine {
                 body,
                 false,
             )
-            .await?;
+            .await;
+        let Ok(created) = created else {
+            tracing::warn!(
+                phase = "create",
+                timeout = false,
+                "Container sidecar qualification failed"
+            );
+            reconcile_qualification_probe(self, journal, &entry).await?;
+            return Err(invalid());
+        };
         if created.status().as_u16() != 201 {
+            drop(created);
+            reconcile_qualification_probe(self, journal, &entry).await?;
             return Ok(false);
         }
         drop(created);
@@ -229,26 +278,7 @@ impl Engine {
                 "Container sidecar qualification failed"
             );
         }
-        let (status, _) = self
-            .json(
-                Method::DELETE,
-                &format!("/containers/{name}?force=true"),
-                Value::Null,
-            )
-            .await?;
-        if !matches!(status, 204 | 404) {
-            return Err(invalid());
-        }
-        let (status, _) = self
-            .json(
-                Method::GET,
-                &format!("/containers/{name}/json"),
-                Value::Null,
-            )
-            .await?;
-        if status != 404 {
-            return Err(invalid());
-        }
+        reconcile_qualification_probe(self, journal, &entry).await?;
         result
     }
 }

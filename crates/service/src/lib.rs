@@ -63,6 +63,7 @@ mod observability;
 mod observability_backend;
 mod observability_filter;
 mod operator_http;
+pub mod operator_log;
 pub mod operator_session;
 mod queue_api;
 pub mod queue_backend;

@@ -56,6 +56,7 @@ fn runtime_cfg() -> RuntimeConfig {
         restart_window_ms: 60_000,
         restart_backoff_initial_ms: 5,
         restart_backoff_max_ms: 20,
+        ..RuntimeConfig::default()
     }
 }
 

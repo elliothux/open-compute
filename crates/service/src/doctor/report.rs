@@ -153,6 +153,7 @@ mod tests {
         let loaded = LoadedConfig {
             path: temp.path().join("open-compute.toml"),
             config,
+            env: crate::config_load::InstanceEnv::empty(),
         };
         let mut checks = Vec::new();
         let gateway = open_compute_core::PublicGatewayConfig::resolve(&domain, &shared);

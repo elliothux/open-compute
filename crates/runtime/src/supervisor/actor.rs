@@ -33,6 +33,12 @@ pub(super) struct Actor {
     pub(super) probe_failures: u32,
     /// Next periodic liveness probe due time; set only while Running.
     pub(super) next_periodic_probe_at: Option<std::time::SystemTime>,
+    /// Single-flight callers waiting for the current or newly triggered start attempt.
+    pub(super) pending_ensure_started: Vec<oneshot::Sender<Result<WorkerdEndpoint, PlatformError>>>,
+    /// Wall-clock instant when the Running generation was first observed idle.
+    pub(super) idle_since: Option<std::time::SystemTime>,
+    /// Last observed drain activity sequence number while Running.
+    pub(super) last_activity_seq: u64,
     #[cfg(windows)]
     pub(super) active_mtls: Arc<std::sync::Mutex<Option<Arc<crate::mtls::GenerationMtls>>>>,
     #[cfg(windows)]
@@ -112,6 +118,7 @@ impl Actor {
 
     async fn on_tick(&mut self) {
         self.poll_running().await;
+        self.maybe_idle_shutdown().await;
         if self.snap.state == SupervisorState::Running
             && self.probe_flight.is_none()
             && let Some(at) = self.next_periodic_probe_at
@@ -133,8 +140,14 @@ impl Actor {
 
     fn ack_pending_shutdowns(&mut self) {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
-            if let Command::Shutdown { ack: Some(ack) } = cmd {
-                let _ = ack.send(());
+            match cmd {
+                Command::Shutdown { ack: Some(ack) } => {
+                    let _ = ack.send(());
+                }
+                Command::EnsureStarted { reply } => {
+                    let _ = reply.send(Err(runtime_unavailable()));
+                }
+                _ => {}
             }
         }
     }
@@ -147,13 +160,56 @@ impl Actor {
                 }
                 if matches!(
                     self.snap.state,
-                    SupervisorState::Stopped | SupervisorState::Failed
+                    SupervisorState::Stopped | SupervisorState::Dormant | SupervisorState::Failed
                 ) && !self.shutting_down
                     && self.in_flight.is_none()
                 {
                     self.budget = RestartBudget::new();
                     self.consecutive_failures = 0;
                     self.begin_attempt();
+                }
+            }
+            Command::EnterDormant => {
+                if self.recovery_failed || self.shutting_down {
+                    return;
+                }
+                if self.snap.state == SupervisorState::Stopped
+                    && self.in_flight.is_none()
+                    && self.child.is_none()
+                {
+                    self.idle_since = None;
+                    self.transition(SupervisorState::Dormant, ReadinessReason::Ready, None, None);
+                }
+            }
+            Command::EnsureStarted { reply } => {
+                if self.shutting_down || self.recovery_failed {
+                    let _ = reply.send(Err(runtime_unavailable()));
+                    return;
+                }
+                match self.snap.state {
+                    SupervisorState::Running => {
+                        let work_guard = self.drain.enter();
+                        self.idle_since = None;
+                        self.last_activity_seq = self.drain.activity_seq();
+                        let response = endpoint_from_snapshot(&self.snap, work_guard)
+                            .ok_or_else(runtime_unavailable);
+                        let _ = reply.send(response);
+                    }
+                    SupervisorState::Starting => {
+                        self.pending_ensure_started.push(reply);
+                    }
+                    SupervisorState::Dormant | SupervisorState::Stopped => {
+                        self.pending_ensure_started.push(reply);
+                        if self.in_flight.is_none() {
+                            self.begin_attempt();
+                        }
+                    }
+                    SupervisorState::BackingOff
+                    | SupervisorState::Failed
+                    | SupervisorState::Draining
+                    | SupervisorState::Stopping => {
+                        let _ = reply.send(Err(runtime_unavailable()));
+                    }
                 }
             }
             Command::SuspectUnhealthy {
@@ -187,6 +243,7 @@ impl Actor {
             }
             Command::BeginDrain => {
                 self.shutting_down = true;
+                self.fail_pending_ensure_started();
                 if self.cancel_attempt().await.is_err() {
                     self.fail_closed_after_teardown();
                 } else {
@@ -195,6 +252,7 @@ impl Actor {
             }
             Command::Shutdown { ack } => {
                 self.shutting_down = true;
+                self.fail_pending_ensure_started();
                 if let Some(ack) = ack {
                     self.pending_shutdown_acks.push(ack);
                 }
@@ -209,6 +267,7 @@ impl Actor {
 
     pub(super) fn begin_attempt(&mut self) {
         self.last_report = None;
+        self.idle_since = None;
         self.transition(
             SupervisorState::Starting,
             ReadinessReason::RuntimeStarting,
@@ -313,6 +372,7 @@ impl Actor {
         match outcome {
             AttemptOutcome::Ready(live) => {
                 if self.shutting_down {
+                    self.fail_pending_ensure_started();
                     self.child = Some(*live);
                     if self.teardown_child().await.is_err() {
                         self.fail_closed_after_teardown();
@@ -340,14 +400,19 @@ impl Actor {
                     self.fail_closed_after_teardown();
                     return;
                 }
+                self.drain.unseal();
+                self.idle_since = None;
+                self.last_activity_seq = self.drain.activity_seq();
                 self.transition(
                     SupervisorState::Running,
                     ReadinessReason::Ready,
                     Some(pid),
                     Some(pgid),
                 );
+                self.resolve_pending_ensure_started();
             }
             AttemptOutcome::Failed(fail) => {
+                self.fail_pending_ensure_started();
                 let report = fail.completion.clone();
                 if let Some(report) = fail.completion {
                     self.record_completion(report);
@@ -376,6 +441,7 @@ impl Actor {
                     .await;
             }
             AttemptOutcome::Cancelled => {
+                self.fail_pending_ensure_started();
                 if self.shutting_down {
                     self.transition(
                         SupervisorState::Stopped,
@@ -384,6 +450,88 @@ impl Actor {
                         None,
                     );
                 }
+            }
+        }
+    }
+
+    fn resolve_pending_ensure_started(&mut self) {
+        if self.pending_ensure_started.is_empty() {
+            return;
+        }
+        let mut any_served = false;
+        for reply in self.pending_ensure_started.drain(..) {
+            if reply.is_closed() {
+                continue;
+            }
+            let work_guard = self.drain.enter();
+            let response =
+                endpoint_from_snapshot(&self.snap, work_guard).ok_or_else(runtime_unavailable);
+            if reply.send(response).is_ok() {
+                any_served = true;
+            }
+        }
+        if any_served {
+            self.idle_since = None;
+        }
+        self.last_activity_seq = self.drain.activity_seq();
+    }
+
+    fn fail_pending_ensure_started(&mut self) {
+        for reply in self.pending_ensure_started.drain(..) {
+            let _ = reply.send(Err(runtime_unavailable()));
+        }
+    }
+
+    async fn maybe_idle_shutdown(&mut self) {
+        if self.shutting_down
+            || self.snap.state != SupervisorState::Running
+            || self.config.startup_mode != WorkerStartupMode::Lazy
+        {
+            self.idle_since = None;
+            return;
+        }
+        let Some(idle_shutdown_ms) = self.config.idle_shutdown_ms else {
+            self.idle_since = None;
+            return;
+        };
+        let seq = self.drain.activity_seq();
+        if self.drain.active_count() > 0
+            || seq != self.last_activity_seq
+            || !self.pending_ensure_started.is_empty()
+            || self.probe_flight.is_some()
+        {
+            self.last_activity_seq = seq;
+            self.idle_since = None;
+            return;
+        }
+        let now = self.clock.now();
+        let Some(since) = self.idle_since else {
+            self.idle_since = Some(now);
+            return;
+        };
+        if now.duration_since(since).unwrap_or_default() < Duration::from_millis(idle_shutdown_ms) {
+            return;
+        }
+        if !self.drain.try_seal_if_idle() {
+            self.last_activity_seq = self.drain.activity_seq();
+            self.idle_since = None;
+            return;
+        }
+        if self.drain.activity_seq() != seq {
+            self.drain.unseal();
+            self.last_activity_seq = self.drain.activity_seq();
+            self.idle_since = None;
+            return;
+        }
+        self.idle_since = None;
+        match self.teardown_child().await {
+            Ok(_) => {
+                self.transition(SupervisorState::Dormant, ReadinessReason::Ready, None, None);
+                self.drain.unseal();
+            }
+            Err(_) => {
+                self.drain.unseal();
+                self.fail_closed_after_teardown();
             }
         }
     }
@@ -493,6 +641,8 @@ impl Actor {
         consume_budget: bool,
         report: Option<&OwnerCompletion>,
     ) {
+        self.fail_pending_ensure_started();
+        self.idle_since = None;
         let now = self.clock.now();
         let window = Duration::from_millis(self.config.restart_window_ms);
         if consume_budget {
@@ -533,6 +683,8 @@ impl Actor {
     }
 
     fn permanent_fail(&mut self, code: ErrorCode) {
+        self.fail_pending_ensure_started();
+        self.idle_since = None;
         let reason = match code {
             ErrorCode::ConfigCompileFailed | ErrorCode::ConfigInvalid => {
                 ReadinessReason::ConfigInvalid
@@ -546,6 +698,8 @@ impl Actor {
     }
 
     async fn graceful_stop(&mut self) {
+        self.fail_pending_ensure_started();
+        self.idle_since = None;
         if self.snap.state == SupervisorState::Stopped {
             return;
         }
@@ -649,6 +803,8 @@ impl Actor {
     }
 
     async fn force_stop(&mut self) {
+        self.fail_pending_ensure_started();
+        self.idle_since = None;
         if self.recovery_failed {
             return;
         }
@@ -776,6 +932,9 @@ mod tests {
             probe_flight: None,
             probe_failures: 0,
             next_periodic_probe_at: None,
+            pending_ensure_started: Vec::new(),
+            idle_since: None,
+            last_activity_seq: 0,
             #[cfg(windows)]
             active_mtls: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(windows)]

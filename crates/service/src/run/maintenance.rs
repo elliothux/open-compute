@@ -96,7 +96,7 @@ pub(super) async fn run_worker_maintenance(
             "Worker cache eviction pass failed"
         );
     }
-    if transport.is_runtime_attached() {
+    if transport.is_runtime_running() {
         match transport.cache_stats(None, None).await {
             Ok(stats) => {
                 metrics.set_response_cache_stats(open_compute_storage::cache::CacheStats {

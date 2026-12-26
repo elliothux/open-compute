@@ -205,7 +205,7 @@ impl WorkerdTransport {
         database: &str,
         options: &D1ExportOptions,
     ) -> Result<D1AdminExportResponse, PlatformError> {
-        let endpoint = self.endpoint().map_err(|_| d1_unavailable())?;
+        let endpoint = self.ensure_endpoint().await.map_err(|_| d1_unavailable())?;
         let body = serde_json::to_vec(&ExportBody {
             database,
             no_schema: options.no_schema,
@@ -290,7 +290,7 @@ impl WorkerdTransport {
         database: &str,
         sql: Vec<u8>,
     ) -> Result<Resp, PlatformError> {
-        let endpoint = self.endpoint().map_err(|_| d1_unavailable())?;
+        let endpoint = self.ensure_endpoint().await.map_err(|_| d1_unavailable())?;
         let db_header = HeaderValue::from_str(database).map_err(|_| d1_unavailable())?;
         let request = hyper::Request::builder()
             .method(Method::POST)
@@ -326,7 +326,7 @@ impl WorkerdTransport {
         max_response_bytes: usize,
         timeout: Duration,
     ) -> Result<Resp, PlatformError> {
-        let endpoint = self.endpoint().map_err(|_| d1_unavailable())?;
+        let endpoint = self.ensure_endpoint().await.map_err(|_| d1_unavailable())?;
         let body = serde_json::to_vec(payload).map_err(|_| d1_unavailable())?;
         let request = hyper::Request::builder()
             .method(Method::POST)

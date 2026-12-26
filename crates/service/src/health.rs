@@ -241,8 +241,10 @@ fn apply_bridged(
 pub fn map_supervisor(snap: &SupervisorSnapshot) -> (ComponentState, ReadinessReason) {
     match snap.state {
         SupervisorState::Stopped => (ComponentState::Starting, ReadinessReason::Starting),
+        SupervisorState::Dormant | SupervisorState::Running => {
+            (ComponentState::Healthy, ReadinessReason::Ready)
+        }
         SupervisorState::Starting => (ComponentState::Starting, ReadinessReason::RuntimeStarting),
-        SupervisorState::Running => (ComponentState::Healthy, ReadinessReason::Ready),
         SupervisorState::BackingOff => (
             ComponentState::Failed,
             ReadinessReason::RuntimeRestartBackoff,

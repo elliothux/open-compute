@@ -13,6 +13,7 @@ pub(super) fn require_operator_deps(
 
 pub(super) fn resolve_loaded_config(
     config: Option<&Path>,
+    env_file: Option<&Path>,
     instance: Option<&InstanceSelector>,
     startup_cwd: &Path,
     registry: Option<&InstanceRegistry>,
@@ -37,13 +38,21 @@ pub(super) fn resolve_loaded_config(
     })?;
     let loaded = if let Some(selector) = instance {
         let record = registry.get_scope(scope, selector)?;
-        load_platform_config_from(record.config_path(), startup_cwd)
+        crate::config_load::load_platform_config_with_env_from(
+            record.config_path(),
+            env_file,
+            startup_cwd,
+        )
     } else if let Some(path) = config {
-        load_platform_config_from(path, startup_cwd)
+        crate::config_load::load_platform_config_with_env_from(path, env_file, startup_cwd)
     } else {
         let records = registry.list_scope(scope)?;
         match records.as_slice() {
-            [only] => load_platform_config_from(only.config_path(), startup_cwd),
+            [only] => crate::config_load::load_platform_config_with_env_from(
+                only.config_path(),
+                env_file,
+                startup_cwd,
+            ),
             [] => Err(PlatformError::new(
                 ErrorCode::InstanceNotFound,
                 "no instance is registered in this OCD scope",

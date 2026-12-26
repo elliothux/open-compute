@@ -1,5 +1,6 @@
 //! Admin Bearer authentication using constant-time comparison.
 
+use crate::config_load::InstanceEnv;
 use crate::instance_registry::ServiceScope;
 use open_compute_core::config::SecretReference;
 use open_compute_core::{ErrorCode, PlatformError, SecretString};
@@ -20,25 +21,51 @@ pub fn resolve_admin_auth(reference: &SecretReference) -> Result<SecretString, P
     resolve_bearer_auth(reference)
 }
 
-/// Resolve `server.admin_auth` for an explicit operator service scope.
-pub(crate) fn resolve_admin_auth_for_scope(
+/// Resolve `server.admin_auth` preferring an explicit [`InstanceEnv`] over process env.
+pub fn resolve_admin_auth_with_env(
+    reference: &SecretReference,
+    env: &InstanceEnv,
+) -> Result<SecretString, PlatformError> {
+    resolve_bearer_auth_with_env(reference, env)
+}
+
+/// Resolve `server.admin_auth` for an explicit operator service scope and [`InstanceEnv`].
+pub(crate) fn resolve_admin_auth_for_scope_with_env(
     reference: &SecretReference,
     scope: ServiceScope,
+    env: &InstanceEnv,
 ) -> Result<SecretString, PlatformError> {
-    resolve_bearer_auth_for_scope(reference, scope)
+    resolve_bearer_auth_for_scope_with_env(reference, scope, env)
 }
 
 /// Resolve one Bearer token using the same bounded env/file authority.
 pub(crate) fn resolve_bearer_auth(
     reference: &SecretReference,
 ) -> Result<SecretString, PlatformError> {
-    resolve_bearer_auth_inner(reference, None)
+    resolve_bearer_auth_inner(reference, None, None)
 }
 
-/// Resolve one Bearer token for an explicit operator service scope.
-pub(crate) fn resolve_bearer_auth_for_scope(
+/// Resolve one Bearer token preferring an explicit [`InstanceEnv`] over process env.
+pub(crate) fn resolve_bearer_auth_with_env(
+    reference: &SecretReference,
+    env: &InstanceEnv,
+) -> Result<SecretString, PlatformError> {
+    resolve_bearer_auth_inner(reference, None, Some(env))
+}
+
+/// Resolve one Bearer token for an explicit operator service scope and [`InstanceEnv`].
+pub(crate) fn resolve_bearer_auth_for_scope_with_env(
     reference: &SecretReference,
     scope: ServiceScope,
+    env: &InstanceEnv,
+) -> Result<SecretString, PlatformError> {
+    resolve_bearer_auth_for_scope_inner(reference, scope, Some(env))
+}
+
+fn resolve_bearer_auth_for_scope_inner(
+    reference: &SecretReference,
+    scope: ServiceScope,
+    env: Option<&InstanceEnv>,
 ) -> Result<SecretString, PlatformError> {
     #[cfg(windows)]
     let service_account = if scope == ServiceScope::System {
@@ -53,49 +80,60 @@ pub(crate) fn resolve_bearer_auth_for_scope(
         let _ = scope;
         None
     };
-    resolve_bearer_auth_inner(reference, service_account.as_deref())
+    resolve_bearer_auth_inner(reference, service_account.as_deref(), env)
 }
 
 fn resolve_bearer_auth_inner(
     reference: &SecretReference,
     service_account: Option<&str>,
+    env: Option<&InstanceEnv>,
 ) -> Result<SecretString, PlatformError> {
     let from_env = match &reference.env {
-        Some(name) => match std::env::var(name) {
-            Ok(value) if !value.is_empty() && value.len() <= MAX_SECRET_BYTES => Some(value),
-            Ok(value) if value.len() > MAX_SECRET_BYTES => {
-                return Err(PlatformError::new(
-                    ErrorCode::SecretRefInvalid,
-                    "Bearer auth secret exceeds the bounded size",
-                ));
+        Some(name) => {
+            let value = match env {
+                Some(instance_env) => instance_env.get_or_process(name),
+                None => std::env::var(name).ok().map(SecretString::new),
+            };
+            match value {
+                Some(secret)
+                    if !secret.expose().is_empty() && secret.expose().len() <= MAX_SECRET_BYTES =>
+                {
+                    Some(secret)
+                }
+                Some(secret) if secret.expose().len() > MAX_SECRET_BYTES => {
+                    return Err(PlatformError::new(
+                        ErrorCode::SecretRefInvalid,
+                        "Bearer auth secret exceeds the bounded size",
+                    ));
+                }
+                Some(_) => {
+                    return Err(PlatformError::new(
+                        ErrorCode::SecretRefInvalid,
+                        "Bearer auth environment value is empty",
+                    ));
+                }
+                None if reference.file.is_none() => {
+                    return Err(PlatformError::new(
+                        ErrorCode::SecretRefInvalid,
+                        "Bearer auth environment variable is missing",
+                    ));
+                }
+                None => None,
             }
-            Ok(_) => {
-                return Err(PlatformError::new(
-                    ErrorCode::SecretRefInvalid,
-                    "Bearer auth environment value is empty",
-                ));
-            }
-            Err(_) if reference.file.is_none() => {
-                return Err(PlatformError::new(
-                    ErrorCode::SecretRefInvalid,
-                    "Bearer auth environment variable is missing",
-                ));
-            }
-            Err(_) => None,
-        },
+        }
         None => None,
     };
     let from_file = match &reference.file {
-        Some(path) => Some(read_secret_file(path, service_account)?),
+        Some(path) => Some(SecretString::new(read_secret_file(path, service_account)?)),
         None => None,
     };
     match (from_env, from_file) {
-        (Some(a), Some(b)) if a == b => Ok(SecretString::new(a)),
+        (Some(a), Some(b)) if a.expose() == b.expose() => Ok(a),
         (Some(_), Some(_)) => Err(PlatformError::new(
             ErrorCode::SecretRefInvalid,
             "Bearer auth env and file values do not match",
         )),
-        (Some(a), None) | (None, Some(a)) => Ok(SecretString::new(a)),
+        (Some(a), None) | (None, Some(a)) => Ok(a),
         (None, None) => Err(PlatformError::new(
             ErrorCode::SecretRefInvalid,
             "Bearer auth reference is missing",
@@ -274,6 +312,60 @@ mod tests {
         let exposed_meta = std::fs::metadata(&exposed_path).unwrap();
         assert_eq!(
             validate_secret_file_permissions(&exposed_path, &exposed_meta, None)
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecretRefInvalid
+        );
+    }
+
+    #[test]
+    fn resolve_bearer_auth_with_env_uses_explicit_instance_env_and_validates_file_match() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let env_path = dir.path().join("instance.env");
+        let token_file = dir.path().join("token.secret");
+        std::fs::write(
+            &env_path,
+            b"TEST_TOKEN=from-instance-env-secret\nEMPTY_TOKEN=\n",
+        )
+        .unwrap();
+        std::fs::write(&token_file, b"from-instance-env-secret\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            open_compute_host::set_private_file_permissions(&env_path).unwrap();
+            open_compute_host::set_private_file_permissions(&token_file).unwrap();
+        }
+        let env = crate::config_load::load_instance_env_file(&env_path, dir.path()).unwrap();
+
+        let matched = SecretReference {
+            env: Some("TEST_TOKEN".to_owned()),
+            file: Some(token_file.clone()),
+        };
+        assert_eq!(
+            resolve_bearer_auth_with_env(&matched, &env)
+                .unwrap()
+                .expose(),
+            "from-instance-env-secret"
+        );
+
+        let empty_ref = SecretReference {
+            env: Some("EMPTY_TOKEN".to_owned()),
+            file: None,
+        };
+        assert_eq!(
+            resolve_bearer_auth_with_env(&empty_ref, &env)
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecretRefInvalid
+        );
+
+        std::fs::write(&token_file, b"different-secret\n").unwrap();
+        assert_eq!(
+            resolve_bearer_auth_with_env(&matched, &env)
                 .unwrap_err()
                 .code(),
             ErrorCode::SecretRefInvalid

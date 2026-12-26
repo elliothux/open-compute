@@ -14,7 +14,7 @@ pub(super) fn run_scope_command(
     };
     match &cli.command {
         Command::Start | Command::Stop | Command::Restart | Command::Logs { .. } => {
-            if cli.config.is_some() || cli.instance.is_some() {
+            if cli.config.is_some() || cli.instance.is_some() || cli.env_file.is_some() {
                 return Err(PlatformError::new(
                     ErrorCode::ConfigPathInvalid,
                     "daemon service commands select only the user or explicit system OCD scope",
@@ -65,7 +65,7 @@ pub(super) fn run_scope_command(
             Ok(true)
         }
         Command::Status { json } => {
-            if cli.config.is_some() || cli.instance.is_some() {
+            if cli.config.is_some() || cli.instance.is_some() || cli.env_file.is_some() {
                 return Err(PlatformError::new(
                     ErrorCode::ConfigPathInvalid,
                     "`ocd status` selects only the user or explicit system OCD scope",
@@ -76,7 +76,7 @@ pub(super) fn run_scope_command(
             Ok(true)
         }
         Command::Instances { json } => {
-            if cli.config.is_some() || cli.instance.is_some() {
+            if cli.config.is_some() || cli.instance.is_some() || cli.env_file.is_some() {
                 return Err(PlatformError::new(
                     ErrorCode::ConfigPathInvalid,
                     "`ocd instances` selects only the user or explicit system OCD scope",

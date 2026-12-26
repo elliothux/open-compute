@@ -207,9 +207,12 @@ async fn shared_readiness_tracks_registered_instance_admission() {
             .body(Body::empty())
             .unwrap()
     };
+    let initial = router.clone().oneshot(ready()).await.unwrap();
+    assert_eq!(initial.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let initial_body = to_bytes(initial.into_body(), 4096).await.unwrap();
     assert_eq!(
-        router.clone().oneshot(ready()).await.unwrap().status(),
-        StatusCode::OK
+        serde_json::from_slice::<serde_json::Value>(&initial_body).unwrap(),
+        serde_json::json!({ "code": "STARTING" })
     );
     let id = InstanceId::generate();
     let instance_state = state("deployer");
@@ -250,6 +253,90 @@ async fn shared_readiness_tracks_registered_instance_admission() {
         StatusCode::OK
     );
     lease.withdraw();
+    assert_eq!(
+        router.oneshot(ready()).await.unwrap().status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn shared_ready_returns_503_while_daemon_instance_is_starting_and_200_once_ready() {
+    let id = InstanceId::generate();
+    let record = InstanceRecord {
+        instance_id: id.to_string(),
+        name: Some("starting-instance".to_owned()),
+        canonical_config_path: "/unused/starting.toml".to_owned(),
+        data_path: "/unused/starting".to_owned(),
+        object_authority: RegisteredObjectAuthority::Local,
+        public_base_domain: None,
+        external_hostnames: Vec::new(),
+        service_scope: ServiceScope::User,
+        created_at: 0,
+        autostart: true,
+    };
+    let (daemon, _receiver) = DaemonApi::channel(
+        &[record],
+        vec![RegisteredTokens {
+            instance_id: id,
+            deployer: SecretString::new("deployer"),
+            read_only: SecretString::new("deployer-read"),
+        }],
+        SecretString::new("global-admin"),
+    )
+    .unwrap();
+    daemon.mark(&id, "starting", None).unwrap();
+    let routes = SharedRoutes::new(Some(daemon.clone()), 1024);
+    let router = routes.router(true, 9100);
+    let ready = || {
+        Request::builder()
+            .uri("/health/ready")
+            .header(header::HOST, "localhost:9100")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // Entries are still empty while the registered instance is in starting state -> 503.
+    let response = router.clone().oneshot(ready()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({ "code": "STARTING" })
+    );
+
+    // Once the instance registers routes and becomes healthy -> 200.
+    let instance_state = state("deployer");
+    let health = instance_state.platform.health.clone();
+    let _lease = routes.insert(id, instance_state, None).unwrap();
+    assert_eq!(
+        router.clone().oneshot(ready()).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    for component in [
+        ComponentName::Process,
+        ComponentName::DataDir,
+        ComponentName::ControlDb,
+        ComponentName::MasterKey,
+        ComponentName::ObjectStorage,
+        ComponentName::Cache,
+        ComponentName::Runtime,
+        ComponentName::Scheduler,
+        ComponentName::Operations,
+        ComponentName::VectorizeStorage,
+        ComponentName::VectorizeMutations,
+        ComponentName::AiSearchStorage,
+        ComponentName::AiSearchIndexing,
+        ComponentName::AiModels,
+    ] {
+        health
+            .set_component(
+                component,
+                ComponentState::Healthy,
+                Some(ReadinessReason::Ready),
+            )
+            .unwrap();
+    }
+    daemon.mark(&id, "running", None).unwrap();
     assert_eq!(
         router.oneshot(ready()).await.unwrap().status(),
         StatusCode::OK

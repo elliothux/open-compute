@@ -633,6 +633,7 @@ fn resolve_loaded_config_rejects_mutual_exclusive() {
     let selector: InstanceSelector = TEST_INSTANCE_ID.parse().unwrap();
     let err = resolve_loaded_config(
         Some(Path::new("/tmp/x.toml")),
+        None,
         Some(&selector),
         temp.path(),
         Some(&deps.registry),
@@ -650,6 +651,7 @@ fn default_config_selection_uses_only_registered_instances() {
     let error = resolve_loaded_config(
         None,
         None,
+        None,
         temp.path(),
         Some(&deps.registry),
         ServiceScope::User,
@@ -662,6 +664,7 @@ fn default_config_selection_uses_only_registered_instances() {
         .unwrap();
     assert_eq!(
         resolve_loaded_config(
+            None,
             None,
             None,
             temp.path(),
@@ -686,6 +689,7 @@ async fn offline_restore_checks_the_same_ocd_data_boundary_as_registration() {
         resolve_loaded_config(
             Some(&allowed),
             None,
+            None,
             temp.path(),
             Some(&deps.registry),
             ServiceScope::User,
@@ -699,6 +703,7 @@ async fn offline_restore_checks_the_same_ocd_data_boundary_as_registration() {
     assert_eq!(
         resolve_loaded_config(
             Some(&denied),
+            None,
             None,
             temp.path(),
             Some(&deps.registry),

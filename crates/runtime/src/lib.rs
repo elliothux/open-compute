@@ -55,7 +55,7 @@ pub use supervisor::{
     HostExtensionBrokerRegistry, IngressEndpoint, JitterRng, KV_BLOBS_SERVICE_NAME,
     KV_DO_STORAGE_SERVICE_NAME, LIVE_PATH, OsJitter, ProcessDiagnostics, PythonPreparationOptions,
     PythonPreparationProcess, READY_PATH, RuntimeFailureEvidence, StaticConfigCompiler,
-    SupervisorSnapshot, SupervisorState, WatchdogConfig, WorkerdSupervisor,
+    SupervisorSnapshot, SupervisorState, WatchdogConfig, WorkerdEndpoint, WorkerdSupervisor,
     WorkerdSupervisorOptions, probe_ready, probe_ready_endpoint, serve_argv,
 };
 pub use verify::VerifiedRuntime;

@@ -284,7 +284,7 @@ const LOG_FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(100);
 fn daemon_log_path(scope: ServiceScope) -> Result<PathBuf, PlatformError> {
     Ok(InstanceRegistry::production()?
         .root_for(scope)
-        .join("ocd.log"))
+        .join(crate::operator_log::OPERATOR_LOG_FILE_NAME))
 }
 
 struct FollowedLog {

@@ -11,6 +11,7 @@ mod directory_helper;
 mod engine;
 mod helper;
 mod journal;
+mod logs;
 mod policy;
 mod relay;
 mod server;
@@ -20,7 +21,8 @@ mod startup;
 
 pub use client::QualifiedContainerProvider;
 pub use contract::{
-    BrokerConfig, BrokerDirectoryArchive, BrokerDirectoryRestore, BrokerLease, ProviderContract,
+    BrokerConfig, BrokerContainerLogEntry, BrokerContainerLogs, BrokerDirectoryArchive,
+    BrokerDirectoryRestore, BrokerLease, BrokerLogStream, BrokerLogsQuery, ProviderContract,
     ProviderLeaseObservation,
 };
 pub use credentials::BrokerControlCredentials;

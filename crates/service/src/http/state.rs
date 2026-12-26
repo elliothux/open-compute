@@ -145,18 +145,20 @@ impl HttpState {
         }
     }
 
-    /// Build fully composed production state. Resolves admin, deployer, and read-only auth.
-    pub(crate) fn new(
+    /// Build fully composed production state with explicit daemon and instance `.env` overlays.
+    pub(crate) fn new_with_env(
         health: HealthCoordinator,
         metrics: Arc<MetricsRegistry>,
         metrics_enabled: bool,
         dashboard_enabled: bool,
         server: &DaemonServerConfig,
         auth: &InstanceAuthConfig,
+        daemon_env: &crate::config_load::InstanceEnv,
+        instance_env: &crate::config_load::InstanceEnv,
         products: HttpProducts,
     ) -> Result<Self, PlatformError> {
         let (admin_secret, deployer_secret, read_only_secret) =
-            resolve_distinct_auth(server, auth)?;
+            resolve_distinct_auth(server, auth, daemon_env, instance_env)?;
         Ok(Self {
             platform: PlatformState {
                 health,
@@ -239,8 +241,9 @@ impl HttpState {
         server: &DaemonServerConfig,
         auth: &InstanceAuthConfig,
     ) -> Result<Self, PlatformError> {
+        let empty = crate::config_load::InstanceEnv::empty();
         let (admin_secret, deployer_secret, read_only_secret) =
-            resolve_distinct_auth(server, auth)?;
+            resolve_distinct_auth(server, auth, &empty, &empty)?;
         let (products, temp) = test_builder::default_test_products(&metrics);
         Ok(Self {
             platform: PlatformState {
@@ -627,10 +630,24 @@ impl HttpState {
 fn resolve_distinct_auth(
     server: &DaemonServerConfig,
     auth: &InstanceAuthConfig,
+    daemon_env: &crate::config_load::InstanceEnv,
+    instance_env: &crate::config_load::InstanceEnv,
 ) -> Result<(Arc<SecretString>, Arc<SecretString>, Arc<SecretString>), PlatformError> {
-    let admin_secret = Arc::new(resolve_admin_auth(&server.admin_auth)?);
-    let deployer_secret = Arc::new(resolve_bearer_auth(&auth.deployer_auth)?);
-    let read_only_secret = Arc::new(resolve_bearer_auth(&auth.read_only_auth)?);
+    let admin_secret = Arc::new(crate::auth::resolve_admin_auth_with_env(
+        &server.admin_auth,
+        daemon_env,
+    )?);
+    let deployer_secret = Arc::new(crate::auth::resolve_bearer_auth_with_env(
+        &auth.deployer_auth,
+        instance_env,
+    )?);
+    let read_only_secret = Arc::new(crate::auth::resolve_bearer_auth_with_env(
+        &auth.read_only_auth,
+        instance_env,
+    )?);
+    crate::operator_log::register_secret(&admin_secret);
+    crate::operator_log::register_secret(&deployer_secret);
+    crate::operator_log::register_secret(&read_only_secret);
     if admin_secret.expose() == deployer_secret.expose()
         || admin_secret.expose() == read_only_secret.expose()
         || deployer_secret.expose() == read_only_secret.expose()

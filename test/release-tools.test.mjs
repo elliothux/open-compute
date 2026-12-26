@@ -408,7 +408,9 @@ test("release qualification and local Docker diagnostic keep their exact boundar
     '[env]\nTESSERACT_RS_CACHE_DIR = { value = "share/xberg-tesseract-cache", relative = true, force = true }\n' +
       "# SQLite's default memory statistics take a process-wide mutex on every\n" +
       "# allocation; parallel connections parsing the control schema serialize on it.\n" +
-      'LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"\n',
+      'LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"\n\n' +
+      "[target.x86_64-pc-windows-msvc]\n" +
+      'rustflags = ["-C", "target-feature=+crt-static"]\n',
   );
   assert.match(
     workflow,

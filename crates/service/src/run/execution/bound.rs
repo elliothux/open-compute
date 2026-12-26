@@ -193,6 +193,7 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
     )?;
     let binding_health = health.clone();
     let binding_browser = browser.clone();
+    let scheduler_store_for_startup = scheduler_store.clone();
     let binding_backend_task = tokio::spawn(async move {
         serve_binding_backend_with_ai_search_and_snapshot_pins(
             binding_backend_listener,
@@ -290,7 +291,19 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         )
     })?;
     if !*daemon_shutdown.borrow() {
-        supervisor.start();
+        let should_boot_eagerly = match loaded.config.runtime.startup_mode {
+            open_compute_core::config::WorkerStartupMode::Eager => true,
+            open_compute_core::config::WorkerStartupMode::Lazy => has_immediate_runtime_work(
+                &storage,
+                &scheduler_store_for_startup,
+                &pending_cache_purges,
+            )?,
+        };
+        if should_boot_eagerly {
+            supervisor.start();
+        } else {
+            supervisor.mark_dormant();
+        }
     }
     record(&opts, "supervisor");
     metrics.inc_start(StartResult::Success, StartStage::Supervisor);
@@ -489,7 +502,7 @@ fn spawn_supervisor_watch(mut watch: SupervisorWatch) -> tokio::task::JoinHandle
             }
             if let Some((api, id)) = &watch.daemon_status {
                 match snapshot.state {
-                    SupervisorState::Running => {
+                    SupervisorState::Dormant | SupervisorState::Running => {
                         let _ = api.mark(id, "running", None);
                     }
                     SupervisorState::Failed => {
@@ -501,7 +514,7 @@ fn spawn_supervisor_watch(mut watch: SupervisorWatch) -> tokio::task::JoinHandle
             if let (Some(base), Some(tx)) = (&watch.descriptor, &watch.control_update_tx) {
                 let mut descriptor = base.clone();
                 descriptor.readiness = match snapshot.state {
-                    SupervisorState::Running => "ready",
+                    SupervisorState::Dormant | SupervisorState::Running => "ready",
                     SupervisorState::BackingOff => "degraded",
                     SupervisorState::Failed => "failed",
                     _ => "starting",
@@ -527,6 +540,37 @@ fn spawn_supervisor_watch(mut watch: SupervisorWatch) -> tokio::task::JoinHandle
             }
         }
     })
+}
+
+fn has_immediate_runtime_work(
+    storage: &PlatformStorage,
+    scheduler_store: &open_compute_storage::scheduler::SchedulerStore,
+    pending_cache_purges: &[(InstanceId, open_compute_core::WorkerId)],
+) -> Result<bool, PlatformError> {
+    if !pending_cache_purges.is_empty() {
+        return Ok(true);
+    }
+    if !DurableObjectRepository::new(storage)
+        .pending_alarm_repairs(None, 1)?
+        .is_empty()
+    {
+        return Ok(true);
+    }
+    let now_ms = open_compute_core::wall_time_ms();
+    let alarm = scheduler_store.workload_summary(now_ms)?;
+    if alarm.ready > 0 || alarm.claimed > 0 {
+        return Ok(true);
+    }
+    let queue_consumer = scheduler_store.queue_consumer_workload_summary(now_ms)?;
+    if queue_consumer.ready > 0 || queue_consumer.claimed > 0 {
+        return Ok(true);
+    }
+    let cron = scheduler_store.cron_workload_summary(now_ms)?;
+    if cron.ready > 0 || cron.claimed > 0 {
+        return Ok(true);
+    }
+    let workflow = scheduler_store.workflow_workload_summary(now_ms)?;
+    Ok(workflow.ready > 0 || workflow.claimed > 0)
 }
 
 fn artifact_api(

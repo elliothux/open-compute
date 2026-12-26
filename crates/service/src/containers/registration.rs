@@ -49,6 +49,8 @@ impl ContainerService {
                 })
             })
             .collect::<Result<Vec<_>, PlatformError>>()?;
+        let startup = self.start_options(lease)?;
+        let observability_logs = startup.observability_logs;
         Ok(BrokerLease {
             directory_snapshots: directories,
             application_id: app.id,
@@ -66,7 +68,8 @@ impl ContainerService {
                 .collect(),
             provider_contract_sha256: self.provider.contract_sha256().into(),
             resources: lease.effective_resources,
-            startup: self.start_options(lease)?,
+            startup,
+            observability_logs,
         })
     }
 
@@ -78,16 +81,22 @@ impl ContainerService {
         if lease.stop_requested_at_ms.is_none() {
             return Err(unavailable());
         }
-        self.provider
-            .adopt_for_cleanup(&self.registration(lease)?)
-            .await?;
-        match grace_millis {
+        let registration = self.registration(lease)?;
+        self.provider.adopt_for_cleanup(&registration).await?;
+        if registration.observability_logs {
+            let _ = self.collect_lease_logs(lease).await;
+        }
+        let result = match grace_millis {
             Some(grace) => {
                 self.provider
                     .terminate_gracefully(&lease.opaque_engine_key, grace)
                     .await
             }
             None => self.provider.terminate(&lease.opaque_engine_key).await,
+        };
+        if result.is_ok() {
+            self.drop_log_cursor(&lease.opaque_engine_key).await;
         }
+        result
     }
 }

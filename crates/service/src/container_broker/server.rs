@@ -31,8 +31,9 @@ mod directory_archive;
 mod directory_start;
 mod exec;
 mod helper;
+mod logs;
 mod native;
-mod recovery;
+pub(super) mod recovery;
 mod registration;
 mod snapshot;
 
@@ -82,7 +83,8 @@ pub(super) async fn run(
     #[cfg(windows)]
     let mut socket = BrokerSocket::bind(config.socket.clone())?;
     let engine = Engine::new(&config.engine_socket, "/_ping").await?;
-    let contract = engine.qualify(&config).await?;
+    recovery::reconcile_qualification_probes(&engine, &journal).await?;
+    let contract = engine.qualify(&config, &journal).await?;
     let mut unknown = inventory(&engine, config.max_leases).await?;
     unknown.extend(journal.keys()?);
     if unknown.len() > config.max_leases as usize {

@@ -364,6 +364,7 @@ request_timeout_ms = 3000
                     restart_window_ms: 60000,
                     restart_backoff_initial_ms: 10,
                     restart_backoff_max_ms: 100,
+                    ..RuntimeConfig::default()
                 },
                 clock: Arc::new(SystemClock),
                 jitter: Arc::new(OsJitter),
@@ -386,6 +387,7 @@ request_timeout_ms = 3000
                     restart_window_ms: 60000,
                     restart_backoff_initial_ms: 10,
                     restart_backoff_max_ms: 100,
+                    ..RuntimeConfig::default()
                 },
                 clock: Arc::new(SystemClock),
                 jitter: Arc::new(OsJitter),

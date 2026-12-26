@@ -7,6 +7,9 @@ pub struct Cli {
     /// Exact configuration path; relative values use the startup working directory.
     #[arg(long, global = true, conflicts_with = "instance")]
     pub config: Option<PathBuf>,
+    /// Explicit `.env` file supplying instance configuration values; never auto-discovered.
+    #[arg(long = "env-file", global = true)]
+    pub env_file: Option<PathBuf>,
     /// Exact registered instance ID.
     #[arg(long, global = true, conflicts_with = "config")]
     pub instance: Option<InstanceSelector>,
@@ -27,7 +30,7 @@ pub enum Command {
     /// Run the independently operated restricted Container engine Broker.
     ContainerBroker {
         /// Broker TOML configuration; separate from an instance configuration.
-        #[arg(long, conflicts_with_all = ["config", "instance", "system"])]
+        #[arg(long, conflicts_with_all = ["config", "env_file", "instance", "system"])]
         broker_config: PathBuf,
     },
     /// Start the platform process in the foreground.
@@ -35,7 +38,7 @@ pub enum Command {
     /// Run one standalone foreground instance backed by an isolated private root.
     Portable {
         /// Absolute path to the private instance root directory.
-        #[arg(long, conflicts_with_all = ["config", "instance", "system"])]
+        #[arg(long, conflicts_with_all = ["config", "env_file", "instance", "system"])]
         data_dir: PathBuf,
         /// Loopback bind address (`127.0.0.1:<port>` or `[::1]:<port>`).
         #[arg(long, default_value = "127.0.0.1:0")]

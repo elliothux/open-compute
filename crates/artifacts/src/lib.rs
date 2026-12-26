@@ -35,7 +35,9 @@ pub use container_image::{
     verify_container_image_archive, write_container_directory_archive,
     write_container_docker_archive, write_container_image_archive, write_container_snapshot_image,
 };
-pub use credentials::{S3Credentials, resolve_s3_credentials};
+pub use credentials::{
+    CredentialEnv, MapEnv, S3Credentials, resolve_s3_credentials, resolve_s3_credentials_with,
+};
 pub use git_repo::{
     CheckedOutSubtree, CheckoutLimits, GitObject, GitObjectKind, GitRepositoryStore,
     checkout_pinned_subtree, resolve_commit_oid, validate_safe_remote_url,
@@ -56,9 +58,6 @@ pub use r2_model::{
 pub use r2_preflight::{R2PreflightOutcome, preflight_r2};
 pub use snapshot::{CommittedSnapshot, IncompleteSnapshotCleanup, SnapshotObjectStore};
 pub use store::{ArtifactCandidate, ArtifactGcFence, ArtifactStore, ArtifactVersionReservation};
-
-#[cfg(any(test, feature = "test-support"))]
-pub use credentials::{MapEnv, resolve_s3_credentials_with};
 
 #[cfg(any(test, feature = "test-support"))]
 mod mock_s3;

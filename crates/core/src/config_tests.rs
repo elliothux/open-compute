@@ -1387,3 +1387,115 @@ backend = "local"
         ErrorCode::PathInvalid
     );
 }
+
+#[test]
+fn instance_env_file_validates_strict_explicit_paths_without_ambient_discovery() {
+    let default_cfg = parse_ok("");
+    assert!(default_cfg.instance.env_file.is_none());
+
+    let explicit = parse_ok(&format!(
+        "[instance]\nenv_file = {:?}\n",
+        fixtures::TMP_SECRET
+    ));
+    assert_eq!(
+        explicit.instance.env_file.as_deref(),
+        Some(Path::new(fixtures::TMP_SECRET))
+    );
+
+    let resolved = PlatformConfig::from_toml_str_at(
+        &complete_config("[instance]\nenv_file = \"./secrets/instance.env\"\n"),
+        Path::new(fixtures::SRV_CONFIG_NESTED),
+    )
+    .expect("config-relative instance.env_file resolves against config base");
+    assert_eq!(
+        resolved.instance.env_file,
+        Some(Path::new(fixtures::SRV_CONFIG_NESTED).join("secrets/instance.env"))
+    );
+
+    for bad in [
+        "",
+        "relative.env",
+        "~",
+        "~/.env",
+        "~\\.env",
+        "$HOME/.env",
+        "${HOME}/.env",
+        "%USERPROFILE%\\.env",
+    ] {
+        assert_eq!(
+            parse_err(&format!("[instance]\nenv_file = {bad:?}\n")).code(),
+            ErrorCode::PathInvalid,
+            "expected PathInvalid for {bad:?}"
+        );
+    }
+
+    for ambient in ["~", "~/.env", "$HOME/.env", "${HOME}/.env", ""] {
+        assert_eq!(
+            PlatformConfig::from_toml_str_at(
+                &complete_config(&format!("[instance]\nenv_file = {ambient:?}\n")),
+                Path::new(fixtures::SRV_CONFIG_NESTED),
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::PathInvalid,
+            "expected from_toml_str_at rejection for {ambient:?}"
+        );
+        assert_eq!(
+            validate_bootstrap_env_file_path(Path::new(ambient))
+                .unwrap_err()
+                .code(),
+            ErrorCode::ConfigPathInvalid,
+            "expected ConfigPathInvalid for --env-file {ambient:?}"
+        );
+    }
+    validate_bootstrap_env_file_path(Path::new(fixtures::TMP_SECRET)).unwrap();
+}
+
+#[test]
+fn logging_config_defaults_and_bounds_validate() {
+    let default_cfg = parse_ok("");
+    assert_eq!(default_cfg.logging.level, LogLevel::Info);
+    assert_eq!(default_cfg.logging.format, LogFormat::Json);
+    assert_eq!(default_cfg.logging.max_file_bytes, DEFAULT_LOG_FILE_BYTES);
+    assert_eq!(
+        default_cfg.logging.max_rotated_files,
+        DEFAULT_LOG_ROTATED_FILES
+    );
+
+    let custom = parse_ok(
+        "[logging]\nlevel = \"debug\"\nformat = \"text\"\nmax_file_bytes = 4096\nmax_rotated_files = 0\n",
+    );
+    assert_eq!(custom.logging.level, LogLevel::Debug);
+    assert_eq!(custom.logging.format, LogFormat::Text);
+    assert_eq!(custom.logging.max_file_bytes, 4096);
+    assert_eq!(custom.logging.max_rotated_files, 0);
+
+    assert_eq!(
+        parse_err("[logging]\nlevel = \"verbose\"\n").code(),
+        ErrorCode::ConfigParseFailed
+    );
+    assert_eq!(
+        parse_err("[logging]\nformat = \"yaml\"\n").code(),
+        ErrorCode::ConfigParseFailed
+    );
+    assert_eq!(
+        parse_err("[logging]\nmax_file_bytes = 0\n").code(),
+        ErrorCode::LimitInvalid
+    );
+    assert_eq!(
+        parse_err("[logging]\nmax_file_bytes = 512\n").code(),
+        ErrorCode::LimitInvalid
+    );
+    assert_eq!(
+        parse_err("[logging]\nmax_file_bytes = 536870912\n").code(),
+        ErrorCode::LimitInvalid
+    );
+    assert_eq!(
+        parse_err("[logging]\nmax_rotated_files = 51\n").code(),
+        ErrorCode::LimitInvalid
+    );
+    assert_eq!(
+        parse_err("[logging]\nunknown = true\n").code(),
+        ErrorCode::ConfigParseFailed
+    );
+}

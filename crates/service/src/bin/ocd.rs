@@ -2,8 +2,10 @@
 
 use clap::Parser;
 use open_compute_service::cli::{Cli, execute};
+use open_compute_service::instance_registry::{InstanceRegistry, ServiceScope};
+use open_compute_service::operator_log::{OPERATOR_LOG_FILE_NAME, init_operator_logging};
 use std::ffi::OsStr;
-use std::io::{self, IsTerminal};
+use std::io;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -44,23 +46,19 @@ async fn run_cli() -> ExitCode {
             return ExitCode::from(open_compute_service::exit::ExitClass::Cli.code());
         }
     };
-    #[cfg(windows)]
     let log_scope = match &cli.command {
         open_compute_service::cli::Command::Run
             if cli.config.is_none() && cli.instance.is_none() =>
         {
             Some(if cli.system {
-                open_compute_service::instance_registry::ServiceScope::System
+                ServiceScope::System
             } else {
-                open_compute_service::instance_registry::ServiceScope::User
+                ServiceScope::User
             })
         }
         _ => None,
     };
-    #[cfg(windows)]
-    init_tracing(log_scope);
-    #[cfg(not(windows))]
-    init_tracing();
+    init_operator_tracing(log_scope);
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     execute(cli, &mut stdout, &mut stderr).await
@@ -178,7 +176,7 @@ mod windows_service_entry {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, OnceLock};
 
-        super::init_tracing(Some(ServiceScope::System));
+        super::init_operator_tracing(Some(ServiceScope::System));
         tracing::info!(scope = "system", "Windows service starting");
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let status_handle_slot =
@@ -292,112 +290,19 @@ mod windows_service_entry {
     }
 }
 
-#[cfg(not(windows))]
-fn init_tracing() {
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_writer(io::stderr)
-        .with_ansi(io::stderr().is_terminal())
-        .with_current_span(false)
-        .with_span_list(false)
-        .finish();
-    let _ = tracing::subscriber::set_global_default(subscriber);
-}
-
-#[cfg(windows)]
-fn init_tracing(log_scope: Option<open_compute_service::instance_registry::ServiceScope>) {
-    if let Some(scope) = log_scope
-        && let Some(file) = open_windows_daemon_log(scope)
-    {
-        let writer = DaemonLogMakeWriter(std::sync::Arc::new(std::sync::Mutex::new(file)));
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .with_writer(writer)
-            .with_ansi(false)
-            .with_current_span(false)
-            .with_span_list(false)
-            .finish();
-        let _ = tracing::subscriber::set_global_default(subscriber);
+fn init_operator_tracing(log_scope: Option<ServiceScope>) {
+    let Some(scope) = log_scope else {
+        init_operator_logging(&open_compute_core::LoggingConfig::default(), None);
         return;
-    }
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_writer(io::stderr)
-        .with_ansi(io::stderr().is_terminal())
-        .with_current_span(false)
-        .with_span_list(false)
-        .finish();
-    let _ = tracing::subscriber::set_global_default(subscriber);
-}
-
-#[cfg(windows)]
-fn open_windows_daemon_log(
-    scope: open_compute_service::instance_registry::ServiceScope,
-) -> Option<std::fs::File> {
-    use std::io::{Seek as _, SeekFrom};
-
-    let root = open_compute_service::instance_registry::InstanceRegistry::production()
-        .ok()?
-        .root_for(scope)
-        .to_path_buf();
-    if !root.is_dir() {
-        return None;
-    }
-    let log_path = root.join("ocd.log");
-    let mut file = open_compute_host::open_regular_nofollow(&log_path, true, true, false).ok()?;
-    let _ = open_compute_host::set_private_file_permissions(&log_path);
-    let _ = file.seek(SeekFrom::End(0));
-    Some(file)
-}
-
-#[cfg(windows)]
-struct DaemonLogMakeWriter(std::sync::Arc<std::sync::Mutex<std::fs::File>>);
-
-#[cfg(windows)]
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DaemonLogMakeWriter {
-    type Writer = DaemonLogTeeWriter;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        DaemonLogTeeWriter {
-            file: std::sync::Arc::clone(&self.0),
-            stderr: io::stderr(),
+    };
+    let (logging, log_path) = match InstanceRegistry::production() {
+        Ok(registry) => {
+            let logging = registry.logging_config(scope).unwrap_or_default();
+            let root = registry.root_for(scope);
+            let path = root.is_dir().then(|| root.join(OPERATOR_LOG_FILE_NAME));
+            (logging, path)
         }
-    }
-}
-
-#[cfg(windows)]
-struct DaemonLogTeeWriter {
-    file: std::sync::Arc<std::sync::Mutex<std::fs::File>>,
-    stderr: io::Stderr,
-}
-
-#[cfg(windows)]
-impl io::Write for DaemonLogTeeWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        use std::io::{Seek as _, SeekFrom};
-
-        let stderr_result = self.stderr.write(buf);
-        let file_result = {
-            let mut file = self
-                .file
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            file.seek(SeekFrom::End(0))
-                .and_then(|_| file.write_all(buf))
-        };
-        match (file_result, stderr_result) {
-            (Ok(()), _) => Ok(buf.len()),
-            (Err(err), _) => Err(err),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        let stderr_result = self.stderr.flush();
-        let file_result = self
-            .file
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .flush();
-        file_result.and(stderr_result.or(Ok(())))
-    }
+        Err(_) => (open_compute_core::LoggingConfig::default(), None),
+    };
+    init_operator_logging(&logging, log_path.as_deref());
 }

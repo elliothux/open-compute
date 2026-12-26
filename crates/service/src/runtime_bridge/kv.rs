@@ -266,7 +266,7 @@ impl WorkerdTransport {
         namespace: &str,
         key: &str,
     ) -> Result<Option<KvAdminValueResponse>, PlatformError> {
-        let endpoint = self.endpoint().map_err(|_| kv_unavailable())?;
+        let endpoint = self.ensure_endpoint().await.map_err(|_| kv_unavailable())?;
         let payload = serde_json::to_vec(&NamespaceKeyBody { namespace, key })
             .map_err(|_| kv_unavailable())?;
         let request = hyper::Request::builder()
@@ -322,7 +322,7 @@ impl WorkerdTransport {
         namespace: &str,
         key: &str,
     ) -> Result<Option<serde_json::Value>, PlatformError> {
-        let endpoint = self.endpoint().map_err(|_| kv_unavailable())?;
+        let endpoint = self.ensure_endpoint().await.map_err(|_| kv_unavailable())?;
         let payload = serde_json::to_vec(&NamespaceKeyBody { namespace, key })
             .map_err(|_| kv_unavailable())?;
         let request = hyper::Request::builder()
@@ -361,7 +361,7 @@ impl WorkerdTransport {
         &self,
         input: KvAdminPutValueRequest<'_>,
     ) -> Result<(), PlatformError> {
-        let endpoint = self.endpoint().map_err(|_| kv_unavailable())?;
+        let endpoint = self.ensure_endpoint().await.map_err(|_| kv_unavailable())?;
         let key_b64 = base64::engine::general_purpose::STANDARD.encode(input.key.as_bytes());
         let mut builder = hyper::Request::builder()
             .method(Method::POST)
@@ -534,7 +534,7 @@ impl WorkerdTransport {
         Req: Serialize,
         Resp: for<'de> Deserialize<'de>,
     {
-        let endpoint = self.endpoint().map_err(|_| kv_unavailable())?;
+        let endpoint = self.ensure_endpoint().await.map_err(|_| kv_unavailable())?;
         let body = serde_json::to_vec(payload).map_err(|_| kv_unavailable())?;
         let request = hyper::Request::builder()
             .method(Method::POST)

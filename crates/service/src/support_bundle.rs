@@ -1,12 +1,11 @@
 //! Allowlisted, secret-scanned local P1 support bundle generation.
 
-use crate::auth::resolve_admin_auth_for_scope;
 use crate::capabilities::platform_release_metadata;
 use crate::config_load::LoadedConfig;
 use crate::doctor::{DoctorMode, doctor_report};
 use crate::metrics::MetricsRegistry;
 use base64::Engine as _;
-use open_compute_artifacts::{ObjectBackend, resolve_s3_credentials};
+use open_compute_artifacts::ObjectBackend;
 use open_compute_core::{
     AiAuthConfig, BindingKind, ErrorCode, ObjectStorageConfig, PlatformError, PlatformStatus,
     ResourceAvailability,
@@ -507,13 +506,16 @@ fn secret_needles(
             .encode(key.bytes().expose())
             .into_bytes(),
     ];
+    for (_, secret) in loaded.env.iter() {
+        values.push(secret.expose().as_bytes().to_vec());
+    }
     if let ObjectStorageConfig::S3(s3) = &loaded.config.object_storage {
-        let credentials = resolve_s3_credentials(s3)?;
+        let credentials = open_compute_artifacts::resolve_s3_credentials_with(s3, &loaded.env)?;
         values.push(credentials.access_key_id().expose().as_bytes().to_vec());
         values.push(credentials.secret_access_key().expose().as_bytes().to_vec());
     }
     values.push(
-        resolve_admin_auth_for_scope(&server.admin_auth, scope)?
+        crate::auth::resolve_admin_auth_for_scope_with_env(&server.admin_auth, scope, &loaded.env)?
             .expose()
             .as_bytes()
             .to_vec(),
@@ -522,7 +524,7 @@ fn secret_needles(
         match &backend.auth {
             AiAuthConfig::Bearer { secret } | AiAuthConfig::Header { secret, .. } => {
                 values.push(
-                    resolve_admin_auth_for_scope(secret, scope)?
+                    crate::auth::resolve_admin_auth_for_scope_with_env(secret, scope, &loaded.env)?
                         .expose()
                         .as_bytes()
                         .to_vec(),
@@ -533,10 +535,14 @@ fn secret_needles(
     }
     for provider in loaded.config.ai.source_providers.values() {
         values.push(
-            resolve_admin_auth_for_scope(&provider.credential, scope)?
-                .expose()
-                .as_bytes()
-                .to_vec(),
+            crate::auth::resolve_admin_auth_for_scope_with_env(
+                &provider.credential,
+                scope,
+                &loaded.env,
+            )?
+            .expose()
+            .as_bytes()
+            .to_vec(),
         );
     }
     values.retain(|value| value.len() >= 4);

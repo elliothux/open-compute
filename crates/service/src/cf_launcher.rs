@@ -1,6 +1,5 @@
 //! Thin project-local Cf process launcher.
 
-use crate::auth::resolve_bearer_auth_for_scope;
 use crate::config_load::load_platform_config_from;
 use crate::instance_control::{
     CONTROL_SCHEMA_VERSION, GenerationDescriptor, probe_status, runtime_dir_for,
@@ -280,8 +279,11 @@ fn local_execution(
     })?;
     validate_descriptor(&descriptor, &record)?;
     let loaded = load_platform_config_from(record.config_path(), startup_cwd)?;
-    let token =
-        resolve_bearer_auth_for_scope(&loaded.config.auth.deployer_auth, record.service_scope)?;
+    let token = crate::auth::resolve_bearer_auth_for_scope_with_env(
+        &loaded.config.auth.deployer_auth,
+        record.service_scope,
+        &loaded.env,
+    )?;
     let server = registry.server_config(record.service_scope)?;
     Ok(ExecutionTarget {
         api_base_url: instance_api_base_url(&descriptor, server.admin_bind.is_some())?,

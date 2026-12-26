@@ -20,6 +20,7 @@ use std::sync::Arc;
 mod control;
 mod credentials;
 mod directories;
+mod logs;
 mod registration;
 mod rollouts;
 mod snapshots;
@@ -33,6 +34,9 @@ pub struct ContainerService {
     pub(crate) artifacts: ArtifactStore,
     pub(crate) cache: Arc<ArtifactCache>,
     pub(crate) provider: QualifiedContainerProvider,
+    observability: Option<Arc<crate::observability::ObservabilityService>>,
+    redactor: open_compute_core::Redactor,
+    log_cursors: tokio::sync::Mutex<std::collections::HashMap<String, logs::LogCursor>>,
     credential_rotation: tokio::sync::Mutex<std::collections::HashSet<String>>,
     snapshot_captures: std::sync::Mutex<std::collections::HashSet<ResourceId>>,
 }
@@ -59,9 +63,23 @@ impl ContainerService {
             artifacts,
             cache,
             provider,
+            observability: None,
+            redactor: open_compute_core::Redactor::new(),
+            log_cursors: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             credential_rotation: tokio::sync::Mutex::new(std::collections::HashSet::new()),
             snapshot_captures: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// Attach Workers Observability and platform secret redaction for container log collection.
+    pub(crate) fn with_observability(
+        mut self,
+        observability: Arc<crate::observability::ObservabilityService>,
+        redactor: open_compute_core::Redactor,
+    ) -> Self {
+        self.observability = Some(observability);
+        self.redactor = redactor;
+        self
     }
 
     /// Check the already qualified live Broker without repeating resource qualification.

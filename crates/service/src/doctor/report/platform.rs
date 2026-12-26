@@ -35,7 +35,7 @@ pub(super) fn inspect_platform(
             None,
         );
     }
-    match inspect_ai_provider_config(&loaded.config.ai, scope) {
+    match inspect_ai_provider_config_with_env(&loaded.config.ai, scope, &loaded.env) {
         Ok(value) => checks.push(ok(
             "ai_provider_config",
             "AI provider, model, credential, and offline tokenizer contracts are ready",

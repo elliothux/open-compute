@@ -256,7 +256,12 @@ async fn helper_input_qualification_proves_image_and_volume_bytes_without_mutati
             crate::container_broker::engine::Engine::new(&broker.config.engine_socket, "/_ping")
                 .await
                 .unwrap();
-        let result = engine.qualify(&broker.config).await;
+        let journal = crate::container_broker::journal::Journal::open(
+            &broker.config.state_dir,
+            broker.config.max_leases,
+        )
+        .unwrap();
+        let result = engine.qualify(&broker.config, &journal).await;
         match failure {
             "none" => {
                 let contract = result.unwrap();

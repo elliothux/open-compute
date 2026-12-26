@@ -153,6 +153,9 @@ pub struct PlatformConfig {
     /// Bounded metrics export.
     #[serde(default)]
     pub metrics: MetricsConfig,
+    /// Operator-facing structured logger level, format, and bounded rotation.
+    #[serde(default)]
+    pub logging: LoggingConfig,
     /// Workers Logs persistence, query, and realtime-tail capacity.
     #[serde(default)]
     pub observability: ObservabilityConfig,
@@ -288,6 +291,7 @@ impl PlatformConfig {
 
     /// Static validation. Does not touch the filesystem or environment.
     pub fn validate(&self) -> Result<(), PlatformError> {
+        self.instance.validate()?;
         self.auth.validate()?;
         self.data.validate()?;
         self.object_storage.validate()?;
@@ -307,6 +311,7 @@ impl PlatformConfig {
             containers.validate()?;
         }
         self.metrics.validate()?;
+        self.logging.validate()?;
         self.observability.validate()?;
         self.hardening.validate()?;
         if self.hardening.emergency_reserve_bytes >= self.data.free_space_hard_bytes {
@@ -366,6 +371,10 @@ impl PlatformConfig {
     }
 
     fn resolve_paths(&mut self, base: &Path, derive_master_key: bool) -> Result<(), PlatformError> {
+        if let Some(env_file) = &mut self.instance.env_file {
+            reject_ambient_env_file_syntax(env_file)?;
+            *env_file = resolve_host_path(base, env_file)?;
+        }
         self.data.path = resolve_host_path(base, &self.data.path)?;
         if derive_master_key {
             self.data.master_key_file = self.data.path.join("keys").join("master.key");
@@ -415,6 +424,7 @@ impl PlatformConfig {
             browser: None,
             containers: None,
             metrics: MetricsConfig::default(),
+            logging: LoggingConfig::default(),
             observability: ObservabilityConfig::default(),
             hardening: HardeningConfig::default(),
             workers: WorkersConfig::default(),
@@ -435,12 +445,128 @@ impl PlatformConfig {
     }
 }
 
-/// Display metadata for one instance; storage identity remains independent.
+/// Display metadata and explicit `.env` input for one instance; storage identity remains independent.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct InstanceMetadataConfig {
     /// Optional mutable name for CLI selection.
     pub name: Option<InstanceName>,
+    /// Optional explicit path to an instance `.env` file.
+    ///
+    /// Relative paths resolve against the configuration file directory; `ocd` never
+    /// discovers `.env` files from the current working directory or `$HOME`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_file: Option<PathBuf>,
+}
+
+impl InstanceMetadataConfig {
+    fn validate(&self) -> Result<(), PlatformError> {
+        if let Some(env_file) = &self.env_file {
+            reject_ambient_env_file_syntax(env_file)?;
+            require_absolute(env_file, "instance.env_file")?;
+        }
+        Ok(())
+    }
+}
+
+/// Minimum bytes allowed for [`LoggingConfig::max_file_bytes`].
+pub const MIN_LOG_FILE_BYTES: u64 = 1024;
+/// Default active operator log file size before atomic rotation (10 MiB).
+pub const DEFAULT_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum bytes allowed for [`LoggingConfig::max_file_bytes`] (256 MiB).
+pub const MAX_LOG_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Default count of rotated operator log backups retained on disk.
+pub const DEFAULT_LOG_ROTATED_FILES: u32 = 5;
+/// Maximum count of rotated operator log backups retained on disk.
+pub const MAX_LOG_ROTATED_FILES: u32 = 50;
+
+/// Operator log verbosity level.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    /// Unrecoverable errors and operator-actionable failures only.
+    Error,
+    /// Warnings and errors.
+    Warn,
+    /// Standard operator lifecycle events (default).
+    #[default]
+    Info,
+    /// Detailed diagnostic events.
+    Debug,
+    /// Verbose trace diagnostics.
+    Trace,
+}
+
+impl LogLevel {
+    /// Canonical lowercase level name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+}
+
+/// Operator log wire encoding.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    /// Structured single-line JSON (default).
+    #[default]
+    Json,
+    /// Compact human-readable plain text.
+    Text,
+}
+
+/// Operator-facing logger contract: level, format, and bounded file rotation.
+///
+/// Operator logs record process, daemon, and instance lifecycle events only;
+/// tenant request payloads and Worker console output belong to `[observability]`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct LoggingConfig {
+    /// Minimum operator log severity emitted (`error`, `warn`, `info`, `debug`, `trace`).
+    pub level: LogLevel,
+    /// Structured output encoding (`json` or `text`).
+    pub format: LogFormat,
+    /// Maximum bytes written to active `ocd.log` before atomic rotation.
+    pub max_file_bytes: u64,
+    /// Maximum rotated backup files (`ocd.log.1`..`ocd.log.<N>`) retained on disk.
+    pub max_rotated_files: u32,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: LogLevel::Info,
+            format: LogFormat::Json,
+            max_file_bytes: DEFAULT_LOG_FILE_BYTES,
+            max_rotated_files: DEFAULT_LOG_ROTATED_FILES,
+        }
+    }
+}
+
+impl LoggingConfig {
+    /// Validate operator logger bounds.
+    pub fn validate(&self) -> Result<(), PlatformError> {
+        if self.max_file_bytes < MIN_LOG_FILE_BYTES || self.max_file_bytes > MAX_LOG_FILE_BYTES {
+            return Err(PlatformError::new(
+                ErrorCode::LimitInvalid,
+                "logging.max_file_bytes must be between 1024 and 268435456 bytes",
+            ));
+        }
+        if self.max_rotated_files > MAX_LOG_ROTATED_FILES {
+            return Err(PlatformError::new(
+                ErrorCode::LimitInvalid,
+                "logging.max_rotated_files must be <= 50",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// P1 platform-wide limits that protect a single-node host.
@@ -533,6 +659,47 @@ pub fn validate_bootstrap_config_path(path: &Path) -> Result<(), PlatformError> 
             ErrorCode::ConfigPathInvalid,
             "bootstrap --config path must not be empty",
         ));
+    }
+    Ok(())
+}
+
+/// Validate an operator-supplied `--env-file` path before resolution.
+pub fn validate_bootstrap_env_file_path(path: &Path) -> Result<(), PlatformError> {
+    if path.as_os_str().is_empty() {
+        return Err(PlatformError::new(
+            ErrorCode::ConfigPathInvalid,
+            "explicit --env-file path must not be empty",
+        ));
+    }
+    reject_ambient_env_file_syntax(path).map_err(|_| {
+        PlatformError::new(
+            ErrorCode::ConfigPathInvalid,
+            "explicit --env-file path must not use home-directory shorthands or NUL bytes",
+        )
+    })
+}
+
+fn reject_ambient_env_file_syntax(path: &Path) -> Result<(), PlatformError> {
+    let invalid = || {
+        PlatformError::new(
+            ErrorCode::PathInvalid,
+            "instance.env_file must be an explicit path without home-directory shorthands",
+        )
+    };
+    if path.as_os_str().is_empty() {
+        return Err(invalid());
+    }
+    if let Some(raw) = path.to_str()
+        && (raw.contains('\0')
+            || raw == "~"
+            || raw.starts_with("~/")
+            || raw.starts_with("~\\")
+            || raw.contains("$HOME")
+            || raw.contains("${HOME}")
+            || raw.to_ascii_uppercase().contains("%USERPROFILE%")
+            || raw.to_ascii_uppercase().contains("%HOME%"))
+    {
+        return Err(invalid());
     }
     Ok(())
 }

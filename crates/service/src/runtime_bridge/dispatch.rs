@@ -11,7 +11,7 @@ impl WorkerdTransport {
         durable_object_class: bool,
         probe: bool,
     ) -> Result<Response, PlatformError> {
-        let mut endpoint = self.endpoint()?;
+        let mut endpoint = self.ensure_endpoint().await?;
         let mut work_guard = endpoint.work_guard.take();
         let websocket = match websocket::WebSocketHandshake::capture(&mut request) {
             Ok(value) => value,

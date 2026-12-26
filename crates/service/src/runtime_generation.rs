@@ -59,7 +59,10 @@ impl RuntimeGenerationResources {
             && snapshot.pid.is_none()
             && matches!(
                 snapshot.state,
-                SupervisorState::Stopped | SupervisorState::BackingOff | SupervisorState::Failed
+                SupervisorState::Stopped
+                    | SupervisorState::Dormant
+                    | SupervisorState::BackingOff
+                    | SupervisorState::Failed
             );
         if confirmed_exit {
             self.clear();
