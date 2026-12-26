@@ -1139,3 +1139,7 @@ fn io_failed() -> PlatformError {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "release_upgrade_tests.rs"]
+mod coverage_tests;

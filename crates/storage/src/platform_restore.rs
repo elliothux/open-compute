@@ -654,3 +654,7 @@ fn restore_invalid() -> PlatformError {
 fn restore_stage(error: &PlatformError, message: &'static str) -> PlatformError {
     PlatformError::new(error.code(), message)
 }
+
+#[cfg(test)]
+#[path = "platform_restore_tests.rs"]
+mod coverage_tests;

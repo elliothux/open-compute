@@ -1823,3 +1823,138 @@ fn instance_remove_accepts_selector_or_config_and_rejects_both_or_neither() {
         assert!(parse_from(args.clone()).is_err(), "{args:?}");
     }
 }
+
+#[tokio::test]
+async fn execute_with_deps_covers_system_scope_purge_setup_and_preflight_write_error() {
+    struct FailWrite;
+    impl Write for FailWrite {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("broken pipe"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let temp = TempDir::new().unwrap();
+    let deps = test_deps(&temp);
+    let config = write_loadable_config(temp.path());
+    initialize_config(&config);
+    let config_str = config.to_str().unwrap();
+
+    // System-scoped capabilities.
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = execute_with_deps(
+        parse_from([
+            "ocd",
+            "--no-update-check",
+            "--system",
+            "--config",
+            config_str,
+            "capabilities",
+            "--json",
+        ])
+        .unwrap(),
+        &mut out,
+        &mut err,
+        temp.path(),
+        &deps,
+    )
+    .await;
+    assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+
+    // User-scoped purge dry-run against explicit config.
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let _ = execute_with_deps(
+        parse_from([
+            "ocd",
+            "--no-update-check",
+            "--config",
+            config_str,
+            "purge",
+            "--dry-run",
+        ])
+        .unwrap(),
+        &mut out,
+        &mut err,
+        temp.path(),
+        &deps,
+    )
+    .await;
+
+    // System-scoped dashboard with --no-open --json (uses injected registry).
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let _ = execute_with_deps(
+        parse_from([
+            "ocd",
+            "--no-update-check",
+            "--system",
+            "--config",
+            config_str,
+            "dashboard",
+            "--no-open",
+            "--json",
+        ])
+        .unwrap(),
+        &mut out,
+        &mut err,
+        temp.path(),
+        &deps,
+    )
+    .await;
+
+    // Non-root `ocd setup --system` rejects elevation mismatch before touching host roots.
+    if !rustix::process::getuid().is_root() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = execute_with_deps(
+            parse_from(["ocd", "--no-update-check", "--system", "setup", "--yes"]).unwrap(),
+            &mut out,
+            &mut err,
+            temp.path(),
+            &deps,
+        )
+        .await;
+        assert_ne!(code, ExitCode::SUCCESS);
+    }
+
+    // Upgrade preflight stdout write failure maps to INTERNAL.
+    let mut err = Vec::new();
+    let code = execute_with_deps(
+        parse_from([
+            "ocd",
+            "--no-update-check",
+            "--config",
+            config_str,
+            "__upgrade_preflight",
+        ])
+        .unwrap(),
+        &mut FailWrite,
+        &mut err,
+        temp.path(),
+        &deps,
+    )
+    .await;
+    assert_ne!(code, ExitCode::SUCCESS);
+    assert!(String::from_utf8_lossy(&err).contains("INTERNAL"));
+
+    // User-scoped `ocd cf` hits prepare_cf_launch scope resolution and fails on unknown instance.
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = execute_with_deps(
+        parse_from([
+            "ocd",
+            "--no-update-check",
+            "--instance",
+            TEST_INSTANCE_ID,
+            "cf",
+            "--",
+            "--version",
+        ])
+        .unwrap(),
+        &mut out,
+        &mut err,
+        temp.path(),
+        &deps,
+    )
+    .await;
+    assert_ne!(code, ExitCode::SUCCESS);
+}

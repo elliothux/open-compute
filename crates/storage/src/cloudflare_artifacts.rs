@@ -768,4 +768,7 @@ fn invariant() -> PlatformError {
 }
 
 #[cfg(test)]
+#[path = "cloudflare_artifacts/coverage_tests.rs"]
+mod coverage_tests;
+#[cfg(test)]
 mod tests;

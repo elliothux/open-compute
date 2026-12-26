@@ -742,3 +742,7 @@ fn snapshot_invalid() -> PlatformError {
 fn snapshot_stage(error: &PlatformError, message: &'static str) -> PlatformError {
     PlatformError::new(error.code(), message)
 }
+
+#[cfg(test)]
+#[path = "platform_snapshot_tests.rs"]
+mod coverage_tests;

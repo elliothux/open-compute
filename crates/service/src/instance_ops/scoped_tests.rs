@@ -2,6 +2,7 @@ use super::*;
 use crate::run::daemon_control::{ControlRequest, DaemonApi, DaemonSocket, RegisteredTokens};
 use crate::service_manager::SystemdManager;
 use open_compute_core::{InstanceSelector, SecretString};
+use std::os::unix::fs::PermissionsExt;
 use std::time::SystemTime;
 use tokio::sync::watch;
 
@@ -741,4 +742,261 @@ fn stale_unregister_command_quotes_paths_with_spaces_or_metacharacters() {
         stale_unregister_command(ServiceScope::System, spaced),
         "ocd --system --config '/tmp/my app'\\''s dir/compute.toml' instance remove"
     );
+}
+
+#[test]
+fn resolve_exact_config_path_and_diagnosis_reject_invalid_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    assert_eq!(
+        resolve_exact_config_path(temp.path(), Path::new("/"))
+            .unwrap_err()
+            .code(),
+        ErrorCode::ConfigPathInvalid
+    );
+    assert_eq!(
+        resolve_exact_config_path(temp.path(), &temp.path().join("no-such-dir/compute.toml"))
+            .unwrap_err()
+            .code(),
+        ErrorCode::ConfigPathInvalid
+    );
+    let mut out = Vec::new();
+    let err = write_missing_data_diagnosis(
+        ServiceScope::User,
+        Path::new("/tmp/bad\nconfig/compute.toml"),
+        Path::new("/tmp/data"),
+        &mut out,
+    );
+    assert_eq!(err.code(), ErrorCode::PathInvalid);
+    assert!(out.is_empty());
+
+    // Non-directory root causes symlink_metadata(root/ocd.lock) to fail with ENOTDIR.
+    let file_root = temp.path().join("not-a-dir");
+    std::fs::write(&file_root, b"x").unwrap();
+    assert_eq!(
+        offline_if_unlocked::<()>(&file_root).unwrap_err().code(),
+        ErrorCode::PathInvalid
+    );
+}
+
+fn spawn_raw_daemon_responder(
+    root: &Path,
+    responses: Vec<&'static str>,
+) -> std::thread::JoinHandle<()> {
+    let run = root.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = run.join("control.sock");
+    let _ = std::fs::remove_file(&sock);
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        for body in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+            let _ = writeln!(stream, "{body}");
+            let _ = stream.flush();
+        }
+    })
+}
+
+#[test]
+fn send_and_read_daemon_map_error_codes_and_rejections() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path().join("ocd");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let server = spawn_raw_daemon_responder(
+        &root,
+        vec![
+            r#"{"ok":false,"error":"INSTANCE_NOT_FOUND"}"#,
+            r#"{"ok":false,"error":"CONFIG_PATH_INVALID"}"#,
+            r#"{"ok":false,"error":"CONFIG_INVALID"}"#,
+            r#"{"ok":false,"error":"PATH_INVALID"}"#,
+            r#"{"ok":false,"error":"MIGRATION_FAILED"}"#,
+            r#"{"ok":false,"error":"SOMETHING_ELSE"}"#,
+            r#"{"ok":false,"error":"RUNTIME_UNAVAILABLE"}"#,
+            r#"{"ok":false,"error":"RUNTIME_UNAVAILABLE"}"#,
+        ],
+    );
+    let expected = [
+        ErrorCode::InstanceNotFound,
+        ErrorCode::ConfigPathInvalid,
+        ErrorCode::ConfigInvalid,
+        ErrorCode::PathInvalid,
+        ErrorCode::MigrationFailed,
+        ErrorCode::RuntimeUnavailable,
+    ];
+    for code in expected {
+        assert_eq!(send(&root, &ControlRequest::List).unwrap_err().code(), code);
+    }
+    assert_eq!(
+        read_daemon(&root).err().unwrap().code(),
+        ErrorCode::RuntimeUnavailable
+    );
+    assert_eq!(
+        read_daemon_registrations(&root).err().unwrap().code(),
+        ErrorCode::RuntimeUnavailable
+    );
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn remove_registered_instance_reports_invalid_ambiguous_and_duplicate_missing_entries() {
+    // 1. Ambiguous healthy + missing-data entries sharing the same name.
+    let temp = tempfile::Builder::new()
+        .prefix("scoped-amb-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = temp.path().join("ocd");
+    let registry = InstanceRegistry::with_roots(temp.path().join("system"), root.clone());
+    let cfg_a = temp.path().join("a.toml");
+    let data_a = temp.path().join("a-data");
+    let cfg_b = temp.path().join("b.toml");
+    let data_b = temp.path().join("b-data");
+    let name_a = "shared".parse().unwrap();
+    let name_b = "other".parse().unwrap();
+    crate::setup::create_instance(&root, ServiceScope::User, &cfg_a, &data_a, Some(&name_a))
+        .unwrap();
+    crate::setup::create_instance(&root, ServiceScope::User, &cfg_b, &data_b, Some(&name_b))
+        .unwrap();
+    registry
+        .register(&cfg_a, ServiceScope::User, SystemTime::now())
+        .unwrap();
+    registry
+        .register(&cfg_b, ServiceScope::User, SystemTime::now())
+        .unwrap();
+    let b_text = std::fs::read_to_string(&cfg_b)
+        .unwrap()
+        .replace("name = \"other\"", "name = \"shared\"");
+    std::fs::write(&cfg_b, b_text).unwrap();
+    std::fs::remove_file(data_b.join("control.sqlite")).unwrap();
+
+    assert_eq!(
+        remove_registered_instance(
+            &registry,
+            ServiceScope::User,
+            &"shared".parse().unwrap(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+
+    // 2. Two missing-data entries sharing the same name.
+    std::fs::remove_file(data_a.join("control.sqlite")).unwrap();
+    assert_eq!(
+        remove_registered_instance(
+            &registry,
+            ServiceScope::User,
+            &"shared".parse().unwrap(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+
+    // 3. Invalid (corrupt TOML) entry surfaces its error when no healthy/missing match exists.
+    std::fs::write(&cfg_a, "not valid toml = [\n").unwrap();
+    std::fs::write(&cfg_b, "not valid toml = [\n").unwrap();
+    assert!(
+        remove_registered_instance(
+            &registry,
+            ServiceScope::User,
+            &"nonexistent".parse().unwrap(),
+            &mut Vec::new(),
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn remove_by_config_rejects_control_chars_and_duplicate_daemon_registrations() {
+    let temp = tempfile::Builder::new()
+        .prefix("scoped-dup-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = temp.path().join("ocd");
+    let registry = InstanceRegistry::with_roots(temp.path().join("system"), root.clone());
+    let manager = crate::service_manager::FakeServiceManager::default();
+    assert_eq!(
+        remove_registered_instance_by_config(
+            &registry,
+            &manager,
+            ServiceScope::User,
+            &temp.path().join("bad\nname.toml"),
+            temp.path(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        ErrorCode::PathInvalid
+    );
+
+    let cfg = temp.path().join("app.toml");
+    let data = temp.path().join("app-data");
+    crate::setup::create_instance(&root, ServiceScope::User, &cfg, &data, None).unwrap();
+    let record = registry
+        .register(&cfg, ServiceScope::User, SystemTime::now())
+        .unwrap();
+    let id_a = open_compute_core::InstanceId::generate();
+    let id_b = open_compute_core::InstanceId::generate();
+    let dup_payload = serde_json::json!({
+        "ok": true,
+        "registrations": [
+            {"instance_id": id_a.as_str(), "config_path": record.config_path(), "state": "running"},
+            {"instance_id": id_b.as_str(), "config_path": record.config_path(), "state": "running"}
+        ]
+    })
+    .to_string();
+    let dup_static: &'static str = Box::leak(dup_payload.into_boxed_str());
+    let server = spawn_raw_daemon_responder(&root, vec![dup_static]);
+    assert_eq!(
+        remove_registered_instance_by_config(
+            &registry,
+            &manager,
+            ServiceScope::User,
+            &cfg,
+            temp.path(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn stop_and_remove_runtime_propagates_non_registry_stop_error_for_failed_state() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path().join("ocd");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let id = open_compute_core::InstanceId::generate();
+    let server = spawn_raw_daemon_responder(
+        &root,
+        vec![
+            r#"{"ok":false,"error":"INSTANCE_NOT_FOUND"}"#,
+            r#"{"ok":false,"error":"INSTANCE_REGISTRY_INVALID"}"#,
+            r#"{"ok":true}"#,
+        ],
+    );
+    assert_eq!(
+        stop_and_remove_runtime(&root, id, "failed")
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InstanceNotFound
+    );
+    stop_and_remove_runtime(&root, id, "failed").await.unwrap();
+    server.join().unwrap();
 }

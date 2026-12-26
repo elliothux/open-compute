@@ -664,3 +664,7 @@ fn bundle_invalid() -> PlatformError {
         "support bundle operation failed validation",
     )
 }
+
+#[cfg(test)]
+#[path = "support_bundle_tests.rs"]
+mod tests;

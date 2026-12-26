@@ -248,3 +248,7 @@ fn map_binding_offset(
         created_at_ms: row.get(offset + 7)?,
     })
 }
+
+#[cfg(test)]
+#[path = "queues/coverage_tests.rs"]
+mod coverage_tests;

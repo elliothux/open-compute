@@ -279,3 +279,171 @@ async fn api_admission_tokens_fork_and_lease_drain_are_fenced() {
         .unwrap();
     api.delete_repository(account, "apps", "fork", 11).unwrap();
 }
+
+#[test]
+fn startup_reconciles_corrupt_ready_importing_forking_and_failed_repositories() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = storage(&temp);
+    let account = storage.identity().instance_id;
+    let catalog = CloudflareArtifactsRepository::new(storage.db());
+    let namespace = catalog.ensure_namespace(account, "apps", None, 1).unwrap();
+    let reserve = |name: &str, initial_state: ArtifactRepositoryState, now_ms: i64| {
+        catalog
+            .reserve_repository(
+                &namespace,
+                NewArtifactRepository {
+                    name,
+                    description: "",
+                    default_branch: "main",
+                    read_only: false,
+                    source: None,
+                    initial_state,
+                    now_ms,
+                },
+            )
+            .unwrap()
+    };
+
+    let ready_corrupt = reserve("ready-corrupt", ArtifactRepositoryState::Creating, 2);
+    catalog
+        .finish_repository_create(ready_corrupt.id, true, 3)
+        .unwrap();
+    let importing_ok = reserve("importing-ok", ArtifactRepositoryState::Importing, 4);
+    let importing_corrupt = reserve("importing-corrupt", ArtifactRepositoryState::Importing, 5);
+    let forking_ok = reserve("forking-ok", ArtifactRepositoryState::Forking, 6);
+    let forking_corrupt = reserve("forking-corrupt", ArtifactRepositoryState::Forking, 7);
+    let failed_corrupt = reserve("failed-corrupt", ArtifactRepositoryState::Creating, 8);
+    catalog
+        .fail_repository(failed_corrupt.id, ArtifactRepositoryState::Creating, 9)
+        .unwrap();
+
+    let git = GitRepositoryStore::open(
+        storage.data_dir().artifact_git_dir(),
+        storage.data_dir().artifact_quarantine_dir(),
+        1024 * 1024,
+    )
+    .unwrap();
+    git.initialize(importing_ok.id, "main").unwrap();
+    git.initialize(forking_ok.id, "main").unwrap();
+
+    ArtifactApiState::new(
+        Arc::clone(&storage),
+        ArtifactsConfig::default(),
+        Arc::new(Semaphore::new(16)),
+    )
+    .unwrap();
+
+    let records = catalog.list_live_repositories().unwrap();
+    let state_of =
+        |id: ArtifactRepoId| records.iter().find(|record| record.id == id).unwrap().state;
+    assert_eq!(state_of(ready_corrupt.id), ArtifactRepositoryState::Failed);
+    assert_eq!(state_of(importing_ok.id), ArtifactRepositoryState::Ready);
+    assert_eq!(
+        state_of(importing_corrupt.id),
+        ArtifactRepositoryState::Failed
+    );
+    assert_eq!(state_of(forking_ok.id), ArtifactRepositoryState::Ready);
+    assert_eq!(
+        state_of(forking_corrupt.id),
+        ArtifactRepositoryState::Failed
+    );
+    assert_eq!(state_of(failed_corrupt.id), ArtifactRepositoryState::Failed);
+}
+
+#[tokio::test]
+async fn import_abandon_token_expiry_and_plaintext_revoke_cover_error_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = storage(&temp);
+    let account = storage.identity().instance_id;
+    let api = ArtifactApiState::new(
+        storage,
+        ArtifactsConfig::default(),
+        Arc::new(Semaphore::new(4)),
+    )
+    .unwrap();
+    api.create_namespace(account, "apps", 1).unwrap();
+    let repo = api
+        .create_repository(
+            account,
+            "apps",
+            CreateRepositoryRequest {
+                name: "demo",
+                description: "",
+                default_branch: "main",
+                read_only: false,
+            },
+            2,
+        )
+        .unwrap();
+
+    // Non-numeric ?expires= rejected by token_secret.
+    assert!(
+        token_secret("art_v1_0123456789abcdef0123456789abcdef01234567?expires=not-a-number")
+            .is_err()
+    );
+    assert_eq!(
+        require_ready(&ArtifactRepositoryRecord {
+            state: ArtifactRepositoryState::Creating,
+            ..repo.clone()
+        })
+        .unwrap_err()
+        .code(),
+        ErrorCode::ResourceNotReady
+    );
+    assert_eq!(invariant().code(), ErrorCode::ResourceInvariantViolation);
+
+    // Overflowing expiry rejected before token issuance.
+    assert_eq!(
+        api.issue_token(
+            account,
+            "apps",
+            "demo",
+            ArtifactTokenScope::Read,
+            Some(60),
+            i64::MAX,
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::LimitInvalid
+    );
+
+    // Revoke by plaintext token exercises authenticate_git path.
+    let issued = api.issue_initial_token(account, "apps", "demo", 3).unwrap();
+    assert!(
+        api.revoke_token_value(account, "apps", "demo", &issued.plaintext, 4)
+            .unwrap()
+    );
+
+    // Missing namespace fails import_repository_blocking before any network request.
+    assert_eq!(
+        api.import_repository(ImportRepositoryRequest {
+            instance_id: account,
+            namespace: "missing".to_owned(),
+            name: "repo".to_owned(),
+            remote: "https://example.com/org/repo.git".to_owned(),
+            branch: None,
+            depth: None,
+            description: String::new(),
+            read_only: false,
+            now_ms: 5,
+        })
+        .await
+        .unwrap_err()
+        .code(),
+        ErrorCode::ResourceNotFound
+    );
+
+    // abandon_created_repository returns cause when delete succeeds, cleanup error otherwise.
+    let cause = PlatformError::new(ErrorCode::LimitInvalid, "initial failure");
+    assert_eq!(
+        api.abandon_created_repository(account, "apps", "demo", 6, cause)
+            .code(),
+        ErrorCode::LimitInvalid
+    );
+    let second_cause = PlatformError::new(ErrorCode::LimitInvalid, "second");
+    assert_eq!(
+        api.abandon_created_repository(account, "apps", "demo", 7, second_cause)
+            .code(),
+        ErrorCode::ResourceNotFound
+    );
+}

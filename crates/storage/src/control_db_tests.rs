@@ -110,3 +110,36 @@ fn readonly_unmigrated_and_closed_transaction_failures_are_typed() {
         ErrorCode::MigrationFailed
     );
 }
+
+#[test]
+fn preflight_and_file_name_guards_fail_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    assert_eq!(
+        canonical_database_path(Path::new("parent/.."))
+            .unwrap_err()
+            .code(),
+        ErrorCode::PathInvalid
+    );
+
+    let corrupt = temp.path().join("corrupt.sqlite");
+    std::fs::write(&corrupt, b"not a valid sqlite database").unwrap();
+    let clock = open_compute_core::clock::SystemClock;
+    assert_eq!(
+        ControlDb::preflight_migrations(&corrupt, 100, &clock)
+            .unwrap_err()
+            .code(),
+        ErrorCode::MigrationFailed
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let unreadable = temp.path().join("unreadable.sqlite");
+        std::fs::write(&unreadable, b"").unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if let Err(err) = ControlDb::preflight_migrations(&unreadable, 100, &clock) {
+            assert_eq!(err.code(), ErrorCode::MigrationFailed);
+        }
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}

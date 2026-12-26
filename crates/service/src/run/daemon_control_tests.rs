@@ -290,3 +290,137 @@ async fn global_cache_clean_socket_preserves_online_update_cache() {
     stop.send(true).unwrap();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn request_shutdown_daemon_handles_missing_accepted_and_rejected_responses() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path().join("ocd");
+    fs::create_dir(&root).unwrap();
+    assert_eq!(
+        request_shutdown_daemon(&root).unwrap_err().code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+
+    let (api, mut commands) = DaemonApi::channel(&[], vec![], SecretString::new("admin")).unwrap();
+    let socket = DaemonSocket::bind(&root).unwrap();
+    let (stop, stopped) = watch::channel(false);
+    let server = tokio::spawn(socket.serve(api, stopped));
+    let handler = tokio::spawn(async move {
+        let first = commands.recv().await.unwrap();
+        assert!(matches!(first.request, ControlRequest::ShutdownDaemon));
+        first.reply.send(Ok(None)).unwrap();
+
+        let second = commands.recv().await.unwrap();
+        assert!(matches!(second.request, ControlRequest::ShutdownDaemon));
+        second
+            .reply
+            .send(Err(PlatformError::new(
+                ErrorCode::RuntimeUnavailable,
+                "shutting down",
+            )))
+            .unwrap();
+    });
+
+    let root_ok = root.clone();
+    tokio::task::spawn_blocking(move || request_shutdown_daemon(&root_ok))
+        .await
+        .unwrap()
+        .unwrap();
+    let root_err = root.clone();
+    let err = tokio::task::spawn_blocking(move || request_shutdown_daemon(&root_err))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InstanceRegistryInvalid);
+    handler.await.unwrap();
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn daemon_socket_rejects_oversized_paths_and_request_lines() {
+    let long_temp = tempfile::tempdir_in("/tmp").unwrap();
+    let long_root = long_temp.path().join("a".repeat(60)).join("b".repeat(60));
+    fs::create_dir_all(&long_root).unwrap();
+    assert_eq!(
+        DaemonSocket::bind(&long_root).err().unwrap().code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+    assert_eq!(
+        exchange(&long_root, &ControlRequest::List)
+            .err()
+            .unwrap()
+            .code(),
+        ErrorCode::InstanceRegistryInvalid
+    );
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path().join("ocd");
+    fs::create_dir(&root).unwrap();
+    let (api, _commands) = DaemonApi::channel(&[], vec![], SecretString::new("admin")).unwrap();
+    assert_eq!(
+        api.mark(&InstanceId::generate(), "running", None)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InstanceNotFound
+    );
+    let socket = DaemonSocket::bind(&root).unwrap();
+    let (stop, stopped) = watch::channel(false);
+    let server = tokio::spawn(socket.serve(api, stopped));
+    let sock_path = root.join("run/control.sock");
+    tokio::task::spawn_blocking(move || {
+        let mut stream = UnixStream::connect(sock_path).unwrap();
+        let _ = stream.write_all(&vec![b'x'; 16 * 1024 + 1]);
+        let mut out = Vec::new();
+        let _ = stream.read_to_end(&mut out);
+        assert!(out.is_empty());
+    })
+    .await
+    .unwrap();
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn daemon_socket_dispatches_caddy_validate_with_configured_gateway() {
+    use std::sync::atomic::AtomicI32;
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path().join("ocd");
+    let gateway_dir = root.join("gateway");
+    fs::create_dir_all(&gateway_dir).unwrap();
+    let gateway = Arc::new(crate::gateway_control::GatewayControl::new(
+        open_compute_core::DaemonGatewayConfig {
+            ingress_ipv4: Vec::new(),
+            ingress_ipv6: Vec::new(),
+            https_listen: "127.0.0.1:8443".parse().unwrap(),
+            challenge_dns_listen: "127.0.0.1:8053".parse().unwrap(),
+            proxy_protocol_from: Vec::new(),
+            caddy: Vec::new(),
+        },
+        Vec::new(),
+        gateway_dir.clone(),
+        gateway_dir.join("admin.sock"),
+        gateway_dir.join("upstream.sock"),
+        gateway_dir.join("provider.sock"),
+        Arc::new(AtomicI32::new(0)),
+        Arc::new(AtomicI32::new(0)),
+    ));
+    let (api, _commands) = DaemonApi::channel(&[], vec![], SecretString::new("admin")).unwrap();
+    api.set_gateway(gateway).unwrap();
+    let socket = DaemonSocket::bind(&root).unwrap();
+    let (stop, stopped) = watch::channel(false);
+    let server = tokio::spawn(socket.serve(api, stopped));
+    let root_for_client = root.clone();
+    tokio::task::spawn_blocking(move || {
+        let status = exchange(&root_for_client, &ControlRequest::CaddyStatus).unwrap();
+        assert!(status.ok);
+        let validated = exchange(&root_for_client, &ControlRequest::CaddyValidate).unwrap();
+        // Either ok or typed gateway error — exercises the CaddyValidate dispatch branch.
+        assert!(validated.ok || validated.error.is_some());
+    })
+    .await
+    .unwrap();
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
