@@ -1,59 +1,74 @@
 # R8.1 热点修复与控制面清理
 
-**待实施。** 本阶段不改数据目录、公开资源 ID 和进程模型。`ocd` 直接消除热路径上的重复开库、冗余全局写锁、全表哈希扫描和重复摘要计算，并让录制契约测试成为默认门禁。每项改动应单独提交、单独测量收益。
+**已在 `dev` 完成（`101c6f3`，2026-12-26）。** 本阶段保持既有数据目录、公开资源 ID 和进程模型不变，消除了 D1 重复开库、DO 就绪写锁、公开 ID 全表扫描、`HttpState` 假可选字段、随机 `request_id` 假幂等与重复哈希，并让录制契约测试脱离 `test-support` 门控成为默认检查。
 
 ## 1. D1 单次操作复用连接与函数参数上限对齐
 
-当前 [d1_coordinator.rs](../crates/service/src/d1_coordinator.rs) 的 `execute_blocking_inner` 执行一次普通查询会打开同一 SQLite 文件 5 次。调用链依次经过 `D1Engine::from_record`（含 `migrate` 与 `verify_identity`）、前后两次 `session_version` 与 [execution.rs](../crates/storage/src/d1/execution.rs) 的 `query`。每次打开都在 [engine.rs](../crates/storage/src/d1/engine.rs) 与 [hardening.rs](../crates/storage/src/d1/hardening.rs) 中重复设置限制与 PRAGMA。
+此前 [d1_coordinator.rs](../crates/service/src/d1_coordinator.rs) 的 `execute_blocking_inner` 执行一次普通查询会打开同一 SQLite 文件 5 次，在 [engine.rs](../crates/storage/src/d1/engine.rs) 与 [hardening.rs](../crates/storage/src/d1/hardening.rs) 中重复设置限制与 PRAGMA。已在 `101c6f3` 完成两项改动：
 
-按以下边界拆分改动：
+1. **单次操作内复用连接**：`D1Engine::from_record` 在单次打开并加固 SQLite 连接后完成 `migrate` 与 `verify_identity_metadata`，通过 `with_connection` 在同一连接上复用前后 `session_version`、[execution.rs](../crates/storage/src/d1/execution.rs) 查询/批处理/迁移、导入、快照检查点与在线备份；`restore_in_place` 与崩溃恢复 `complete_ingest` 在替换文件前关闭并重置缓存连接。已覆盖查询、回滚、配额超限与恢复回归测试。
+2. **放宽函数参数上限**：已将 [hardening.rs](../crates/storage/src/d1/hardening.rs) 中的 `SQLITE_LIMIT_FUNCTION_ARG` 从 `32` 提高至 `127`，对齐 [Cloudflare D1 官方限制](https://developers.cloudflare.com/d1/platform/limits/) 与上游 `workerd/util/sqlite.c++`，并补齐 33/127/128 参数回归用例。
 
-1. **单次操作内复用连接**：在 `execute_blocking_inner` 内只打开一次连接。在同一连接上完成身份校验、恢复与导入对账、前后 `session_version` 读取、语句执行与快照检查点。验证数据库恢复、文件替换、事务回滚、配额超限和历史快照与改动前一致。
-2. **独立放宽函数参数上限**：将 [hardening.rs](../crates/storage/src/d1/hardening.rs) 第 130 行的 `SQLITE_LIMIT_FUNCTION_ARG` 从 `32` 改为 `127`，对齐 [Cloudflare D1 官方限制](https://developers.cloudflare.com/d1/platform/limits/) 与上游 `workerd/util/sqlite.c++`。补 33 参数 SQL 函数回归用例。
-
-**警告：** 不要在 R8.1 中直接把 `SQLITE_LIMIT_COMPOUND_SELECT` 从 `100` 改为 `5`。如果存量数据库含有 6 项 `UNION ALL` 视图，在限制 `5` 下冷启动解析 `sqlite_schema` 会返回 `SQLITE_CORRUPT`，导致同库无关普通表也无法读取。`d1_coordinator.rs` 第 623 行的 `persist_corruption` 还会将完好的数据库持久标为 `ResourceAvailability::Unavailable`（`D1_DATABASE_CORRUPT`）。该项收紧应随 [R8.3](r8-3-schema-and-data-migration.md) 的升级预检一起交付。
+**警告：** `SQLITE_LIMIT_COMPOUND_SELECT` 在 R8.1 中保持 `100`，未直接改为 `5`。如果存量数据库含有 6 项 `UNION ALL` 视图，在限制 `5` 下冷启动解析 `sqlite_schema` 会返回 `SQLITE_CORRUPT`，导致同库无关普通表也无法读取，并触发 `persist_corruption` 将完好数据库持久标为 `ResourceAvailability::Unavailable`（`D1_DATABASE_CORRUPT`）。该项收紧随 [R8.3](r8-3-schema-and-data-migration.md) 的升级预检一起交付。
 
 ## 2. 已就绪 Durable Object 改走只读快路径
 
-当前每次成功的 DO 请求在调用前后各访问一次控制库：调用前 [namespaces.rs](../crates/storage/src/durable_objects/namespaces.rs) 第 254 行 `authorize_dispatch` 进入 `with_immediate` 写事务；调用后 [objects.rs](../crates/storage/src/durable_objects/objects.rs) 第 12 行 `finish_object_create` 再次获取 `with_immediate` 写锁，读出 `current.state == DurableObjectState::Ready` 后无写入直接返回。同实例的所有 DO 调用因此串行争用同一把 SQLite 写锁。
+已在 `101c6f3` 消除已就绪 DO 每次调用前后的两次全局 SQLite 写锁争用：
 
-缩小写事务范围的步骤：
-
-1. 在 `authorize_dispatch` 中先用 `with_read` 查询对象当前代际与状态；若记录已存在且为当前有效代际的 `Ready` 状态，直接返回授权结果，不开启写事务。
-2. 在 `finish_object_create` 中先用 `with_read` 检查目标 `(namespace_id, object_id, generation)`；若状态已为 `Ready`，直接返回记录，仅当状态仍为 `Creating` 时才进入 `with_immediate` 执行条件更新。
-3. 保留首次并发创建同一对象、删除对象后同名重建及旧 `generation` 请求拒绝三组回归测试，确认代际围栏不退化。
+1. [namespaces.rs](../crates/storage/src/durable_objects/namespaces.rs) 的 `authorize_dispatch` 先用 `with_read` 查询对象当前代际与状态；若记录已存在且为当前有效代际的 `Ready` 状态，直接返回授权结果，不开启写事务。
+2. [objects.rs](../crates/storage/src/durable_objects/objects.rs) 的 `finish_object_create` 先用 `with_read` 检查目标 `(namespace_id, object_id, generation)`；若状态已为 `Ready`，直接返回记录，仅当状态仍为 `Creating` 时才进入 `with_immediate` 执行条件更新。
+3. 在 [durable_object_dispatch_tests.rs](../crates/storage/src/durable_object_dispatch_tests.rs) 中覆盖外部 `BEGIN IMMEDIATE` 写锁下就绪读快路径、首次并发创建、删除后同名重建与旧 `generation` 请求拒绝；同时修复 `durable_object_alarm_repair_tests.rs` 对 V27–V29 迁移回滚的兼容。
 
 ## 3. 公开资源 ID 原地回填与唯一索引
 
-当前 [accounts.rs](../crates/service/src/cloudflare_v4/accounts.rs) 第 83 行按实例、资源类型与内部 UUID 派生 32 位十六进制公开 ID。[storage.rs](../crates/service/src/cloudflare_v4/storage.rs) 第 34 行 `resolve_resource_id`、[kv.rs](../crates/service/src/cloudflare_v4/kv.rs) 第 484 行与 [d1.rs](../crates/service/src/cloudflare_v4/d1.rs) 第 680 行每次查询都会加载同类全部记录并逐条重算 SHA-256。
+已在 `101c6f3` 保持既有 32 位十六进制公开 ID（由实例、资源类型与内部 UUID 派生）与存储目录不变的前提下消除全表 SHA-256 扫描：
 
-在不改变既有公开 ID 与存储目录的前提下消除线性扫描：
-
-1. 追加控制库 SQL 迁移，在 `resources` 表新增 `public_id TEXT` 列。
-2. 迁移后按原派生函数一次性回填既有行的 `public_id`。新行在插入时直接写入 `public_id`，并建立作用域唯一索引。
-3. 将 `resolve_resource_id` 与各产品查询改为按唯一索引查单行，并用 `EXPLAIN QUERY PLAN` 单测验证命中索引。
+1. 追加控制库迁移 [V29__resource_public_id.sql](../crates/storage/refinery-migrations/control/V29__resource_public_id.sql)，在 `resources` 表新增 `public_id TEXT` 列及局部唯一索引 `resources_public_id(kind, public_id) WHERE public_id IS NOT NULL`（不新增触发器，不修改 V1–V28）。
+2. 在 [resources.rs](../crates/storage/src/resources.rs) 提供统一的 `public_resource_id` 与 `backfill_public_ids`，于 `migrations::apply`、`upgrade_preflight`、`upgrade_migrate` 一次性回填既有行，新行写入时直接落库。
+3. [accounts.rs](../crates/service/src/cloudflare_v4/accounts.rs) 复用存储层派生函数，[kv.rs](../crates/service/src/cloudflare_v4/kv.rs)、[d1.rs](../crates/service/src/cloudflare_v4/d1.rs)、`vendor` 与 `containers` 改为按 `get_by_public_id` / `get_namespace_by_public_id` 索引查询，删除旧线性扫描 `storage::resolve_resource_id`，并用 `EXPLAIN QUERY PLAN` 单测验证命中 `USING INDEX resources_public_id`。
 
 ## 4. HTTP 状态收紧、提取器试点与无效幂等清理
 
 ### 收紧必选组件类型
 
-[http/state.rs](../crates/service/src/http/state.rs) 第 108 行 `validate_composed` 已要求 `v4_instance_context`、`platform_storage`、`worker_api`、`kv_api`、`r2_api`、`d1_api`、`artifact_api`、`queue_api`、`workflow_api`、`scheduler`、`cache_images_api` 和 `search_api` 共 12 项全部存在，只有 Browser Run 与 Containers 属于可选能力。将这 12 项从 `Option<Arc<...>>` 改为直接持有 `Arc<...>`，提供统一的测试构造辅助函数，并删除管理端 Handler 中对应的 `Unavailable` 空分支。
+已在 `101c6f3` 将 [http/state.rs](../crates/service/src/http/state.rs) 中的 `v4_instance_context`、`platform_storage`、`worker_api`、`kv_api`、`r2_api`、`d1_api`、`artifact_api`、`queue_api`、`workflow_api`、`scheduler`、`cache_images_api` 与 `search_api` 共 12 项全部从 `Option<Arc<...>>` 收紧为直接持有 `Arc<...>`（仅 Browser Run 与 Containers 保持 `Option`），提供统一的测试构造辅助 [http/test_builder.rs](../crates/service/src/http/test_builder.rs)，并删除管理端 Handler 中对应的 `Unavailable` 空分支。
 
 ### 统一请求提取器与错误返回
 
-以一个 KV 管理接口为首批试点，用 Axum `FromRequestParts` 提取器集中完成鉴权、角色检查、严格查询参数校验与 Account 解析，让 Handler 直接返回 `Result<..., ApiError>` 并用 `?` 传播错误。对比试点前后的 HTTP 状态码、Cloudflare 错误码、请求标识与响应头完全一致后，再按模块逐步替换其余手写 `match` 展开。
+已在 [cloudflare_v4/extract.rs](../crates/service/src/cloudflare_v4/extract.rs) 落地 `ApiError`、`V4Auth<P>`、`V4Account<P>`、`V4AccountNoQuery<P>` 与 `json_body*` 提取器，并率先迁移 `kv.rs`、`kv/values.rs`、`kv/bulk.rs`、`d1.rs`、`accounts.rs` 与 `vectorize/indexes.rs` 改用 `?` 传播错误，通过单测验证 HTTP 状态码、Cloudflare 错误码、`x-open-compute-request-id` 与 `Retry-After` 头完全一致。
 
 ### 区分真实幂等与随机请求 ID
 
-[kv.rs](../crates/service/src/cloudflare_v4/kv.rs) 第 157 行、[d1.rs](../crates/service/src/cloudflare_v4/d1.rs) 第 168 行、[queues.rs](../crates/service/src/cloudflare_v4/queues.rs) 第 175 行、`vectorize/indexes.rs` 第 103 行与 `ai_search/namespaces.rs` 第 71 行把当次随机生成的 `request_id.to_string()` 传作 `idempotency_key`，跨请求重试永远无法命中。清理这类无效参数与永远不可达的 `Replay` 分支。
+已将 [kv.rs](../crates/service/src/cloudflare_v4/kv.rs)、[d1.rs](../crates/service/src/cloudflare_v4/d1.rs)、[queues.rs](../crates/service/src/cloudflare_v4/queues.rs)、[vectorize/indexes.rs](../crates/service/src/cloudflare_v4/vectorize/indexes.rs) 与 [ai_search/namespaces.rs](../crates/service/src/cloudflare_v4/ai_search/namespaces.rs) 迁至 `create_direct`，移除以随机 `request_id.to_string()` 充当 `idempotency_key` 的假幂等路径及不可达 `Replay` 分支。
 
-**注意：** 保留接收确定性幂等键的入口，不应将同键重试与同名冲突合并为 409。应保留的幂等路径包括：
+保留的确定性幂等路径：
 
-- [vendor/backups.rs](../crates/service/src/cloudflare_v4/vendor/backups.rs) 第 392 行从请求读取的显式幂等键；
-- [kv_backup.rs](../crates/service/src/kv_backup.rs) 第 243、322 行与 [d1_backup.rs](../crates/service/src/d1_backup.rs) 第 285、360 行的备份恢复重放；
-- [r2.rs](../crates/service/src/cloudflare_v4/r2.rs) 第 189 行按桶名 `PUT` 的 `put_idempotency_key`。
+- [vendor/backups.rs](../crates/service/src/cloudflare_v4/vendor/backups.rs) 从请求读取的显式幂等键；
+- [kv_backup.rs](../crates/service/src/kv_backup.rs) 与 [d1_backup.rs](../crates/service/src/d1_backup.rs) 的备份恢复重放；
+- [r2.rs](../crates/service/src/cloudflare_v4/r2.rs) 按桶名 `PUT` 的 `put_idempotency_key`。
 
 ## 5. 合入 R6 单次哈希与解耦录制契约门禁
 
-- **去重复哈希**：按 [R6](r6-hash-simplification.md) 交付 R2 普通 `PUT` 按需摘要计算、静态资源清单单次规范字节复用、Worker 上传包直传及部署身份与根目录 `bun.lock` 解耦。另核查 [run/startup.rs](../crates/service/src/run/startup.rs) 第 475 行 `ArtifactCache::open` 在本地对象后端下的实际调用者，确认 R2 走 `ObjectBackend` 时无多余缓存双写，静态缓存仅在需要的路径启用。
-- **解耦 `recorded_contracts`**：当前 [crates/service/Cargo.toml](../crates/service/Cargo.toml) 默认 `features = []`，而 [recorded_contracts.rs](../crates/service/tests/recorded_contracts.rs) 第 2 行带有 `#![cfg(feature = "test-support")]` 并引用 `open_compute_artifacts::MockS3`，导致直接运行 `cargo test` 会静默跳过全部 9 项真实 Cloudflare 录制契约。将 `MockS3` 移入测试专用支持包或 `dev-dependencies`，去掉 `recorded_contracts.rs` 上的 `test-support` 条件编译，并在测试结束时断言实际执行的录制夹具数量不低于基线（9 项）。
+- **去重复哈希与本地缓存核查**：[R6](implemented/r6-hash-simplification.md) 全量（§1 于 `81a0f7c`，§2–§4 于 `101c6f3`）已交付并归档，覆盖部署摘要解耦、R2 普通 `PUT` 按需摘要、静态资源清单单次规范字节复用、Worker 上传 `CanonicalBundle` 直传与周边模块清理。核查 [run/startup.rs](../crates/service/src/run/startup.rs) 确认 `R2ObjectStore` 直接走 `ObjectBackend`，无 `ArtifactCache` 双写；`ArtifactCache` 仅服务于 `CacheBindingService`、`AssetBindingService`、`RuntimeSource`、`ContainerImages`/`Containers` 与 `ocd cache clean`。
+- **解耦 `recorded_contracts`**：已从 [crates/service/Cargo.toml](../crates/service/Cargo.toml) 移除 `recorded_contracts` 的 `required-features = ["test-support"]`，移除 [recorded_contracts.rs](../crates/service/tests/recorded_contracts.rs) 的 `#![cfg(feature = "test-support")]` 与 `MockS3` 依赖，改为通过 `platform_process::spawn_portable` 启动生产模式 `ocd portable`，并在结束时断言全部至少 `9` 项真实 Cloudflare 录制夹具执行通过。
+
+## 6. Phase 2 实施前后实测对照
+
+以下数据采自同机脚本 `.temp/phase2-baseline/{baseline-81a0f7c,after-phase2}.json`，对比 Phase 1 基线（`7bd8132`，`81a0f7c` 之后）与 Phase 2 完成态（`101c6f3`）：
+
+| 指标                                               | Phase 1 基线（`7bd8132`）              | Phase 2 完成态（`101c6f3`）            | 变化                                         |
+| -------------------------------------------------- | -------------------------------------- | -------------------------------------- | -------------------------------------------- |
+| 跟踪文本文件数 / 总行数                            | `3,140` / `1,922,297`                  | `3,143` / `1,924,868`                  | `+3` 文件 / `+2,571` 行                      |
+| `crates/*` Rust 总行数（12 crates / 13 members）   | `484,670`                              | `487,234`                              | `+2,564` 行（含新增回归与契约测试）          |
+| `Cargo.lock` 包数                                  | `806`                                  | `806`                                  | `0`                                          |
+| Refinery 迁移总数 / 控制库迁移数                   | `39` / `28`                            | `40` / `29`                            | `+1`（`V29__resource_public_id.sql`）        |
+| 控制库内存重放对象（表 / 触发器 / 索引 / 视图）    | `110` / `310` / `75` / `1`             | `110` / `310` / `76` / `1`             | `+1` 索引（`resources_public_id`），0 触发器 |
+| 热缓存 `cargo check --workspace`                   | `2.249 s`（`rc=0`）                    | `2.528 s`（`rc=0`）                    | `+0.279 s`                                   |
+| 热缓存 `cargo test --no-run --lib`（4 核心 crate） | `0.942 s`（`rc=0`）                    | `0.915 s`（`rc=0`）                    | `-0.027 s`                                   |
+| `target/debug/ocd` 体积                            | `1,663.17 MiB`                         | `1,665.49 MiB`                         | `+2.32 MiB`                                  |
+| 默认 `recorded_contracts`（无 `test-support`）     | `0` 项（`rc=101`，受特性门控跳过）     | `1` 项（`rc=0`，9/9 录制夹具全部通过） | 默认契约门禁已启用                           |
+| `open-compute-artifacts` `r2::`                    | `13 passed`（`101.752 s`，含首次编译） | `15 passed`（`3.327 s`，热运行）       | 按需哈希 + 2 项新测试                        |
+| `open-compute-workers` `assets::`                  | `7 passed`（`41.809 s`，含首次编译）   | `8 passed`（`1.012 s`，热运行）        | 单次规范字节复用 + 1 项新测试                |
+| `open-compute-storage` `durable_objects::`         | `15 passed / 1 failed`（`42.817 s`）   | `18 passed / 0 failed`（`66.203 s`）   | 修复 V27+ 回滚失败 + 2 项快路径回归测试      |
+| `open-compute-storage` D1 CRUD+batch（2 项）       | `2 passed`（`0.733 s`）                | `2 passed`（`1.029 s`）                | 2/2 通过                                     |
+| `open-compute-storage` `catalog_page_tests::`      | `3 passed`（`0.421 s`）                | `3 passed`（`0.458 s`）                | 3/3 通过                                     |

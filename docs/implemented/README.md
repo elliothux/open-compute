@@ -42,6 +42,7 @@
 | R2 架构收敛                          | [r2-architecture-code-review.md](r2-architecture-code-review.md)                                                                                                                                                                                                                        |
 | R3 workerd compatibility             | [r3-workerd-compatibility-authority.md](r3-workerd-compatibility-authority.md)                                                                                                                                                                                                          |
 | R4 架构简化                          | [r4-architecture-simplification.md](r4-architecture-simplification.md)                                                                                                                                                                                                                  |
+| R6 简化哈希                          | [r6-hash-simplification.md](r6-hash-simplification.md)                                                                                                                                                                                                                                  |
 
 ## 工程与调查
 

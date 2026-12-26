@@ -1,6 +1,6 @@
 # R5 升级可靠性与同机数据迁移
 
-**第一批与第二批已在 `dev` 实现（`81a0f7c`）；发布前真实旧发行版二进制跨版演练留待正式发布前验收。** 已交付 `ocd upgrade plan|prepare|switch|recover`、CLI 与存储启动共用的 SQLite 在线备份预检、控制库 [V28](../crates/storage/refinery-migrations/control/V28__decoupled_worker_digests.sql) `version_legacy_digests` 与 `LOADER_SCHEMA_VERSION = 4`。[#159](https://github.com/elliothux/open-compute/issues/159) 要求在同一主机、同一用户下保留应用数据、已部署程序、版本 ID、绑定、流量分配和回滚历史，并只转换平台元数据或重建运行缓存（边界见 [R6](r6-hash-simplification.md)）。
+**第一批与第二批已在 `dev` 实现（`81a0f7c`）；发布前真实旧发行版二进制跨版演练留待正式发布前验收。** 已交付 `ocd upgrade plan|prepare|switch|recover`、CLI 与存储启动共用的 SQLite 在线备份预检、控制库 [V28](../crates/storage/refinery-migrations/control/V28__decoupled_worker_digests.sql) `version_legacy_digests` 与 `LOADER_SCHEMA_VERSION = 4`。[#159](https://github.com/elliothux/open-compute/issues/159) 要求在同一主机、同一用户下保留应用数据、已部署程序、版本 ID、绑定、流量分配和回滚历史，并只转换平台元数据或重建运行缓存（边界见 [R6](implemented/r6-hash-simplification.md)）。
 
 ## 1. 分清拒绝发生的位置
 
