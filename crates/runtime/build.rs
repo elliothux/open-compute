@@ -1,10 +1,15 @@
 //! Build the mandatory, target-specific offline runtime payload.
 
+#[path = "src/lock_schema.rs"]
+mod lock_schema;
+
 use flate2::read::GzDecoder;
+use lock_schema::{ParsedRuntimeLock, ParsedRuntimeTarget};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -21,8 +26,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("../..");
     let target = build_target()?;
     let lock_bytes = tracked(&root.join("packages/runtime/workerd.lock.json"))?;
-    let lock: serde_json::Value = serde_json::from_slice(&lock_bytes)?;
-    let selected = &lock["targets"][target];
+    let lock = lock_schema::parse_lock_bytes(&lock_bytes)?;
+    let selected = lock
+        .targets
+        .get(target)
+        .ok_or("workerd lock does not include the current build target")?;
     let caddy_lock_bytes = tracked(&root.join("packages/runtime/caddy.lock.json"))?;
     let caddy_lock: serde_json::Value = serde_json::from_slice(&caddy_lock_bytes)?;
     let (caddy, caddy_hash) = verified_caddy(&caddy_lock["targets"][target])?;
@@ -43,6 +51,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         pyodide_archive,
         caddy,
         &assets,
+        &lock,
         target,
         &payload_hash,
         &assets_hash,
@@ -81,7 +90,7 @@ fn build_target() -> Result<&'static str, Box<dyn Error>> {
     Ok(target)
 }
 
-fn verified_archive(selected: &serde_json::Value) -> Result<(Vec<u8>, String), Box<dyn Error>> {
+fn verified_archive(selected: &ParsedRuntimeTarget) -> Result<(Vec<u8>, String), Box<dyn Error>> {
     let archive_path = PathBuf::from(env::var_os("OPEN_COMPUTE_BUILD_WORKERD_ARCHIVE").ok_or(
         "OPEN_COMPUTE_BUILD_WORKERD_ARCHIVE must select an explicitly prepared release archive",
     )?);
@@ -97,7 +106,7 @@ fn verified_archive(selected: &serde_json::Value) -> Result<(Vec<u8>, String), B
     println!("cargo:rerun-if-changed={}", archive_path.display());
     let archive = read_bounded(&archive_path, MAX_ARCHIVE)?;
     let archive_hash = hex::encode(Sha256::digest(&archive));
-    if selected["archiveSha256"].as_str() != Some(&archive_hash) {
+    if selected.archive_sha256 != archive_hash {
         return Err("archive SHA-256 does not match the build target's formal pin".into());
     }
     verify_archive_binary(&archive, selected)?;
@@ -106,7 +115,7 @@ fn verified_archive(selected: &serde_json::Value) -> Result<(Vec<u8>, String), B
 
 fn verify_archive_binary(
     archive: &[u8],
-    selected: &serde_json::Value,
+    selected: &ParsedRuntimeTarget,
 ) -> Result<(), Box<dyn Error>> {
     let mut decoder = GzDecoder::new(archive).take(MAX_BINARY + 1);
     let mut hasher = Sha256::new();
@@ -120,9 +129,7 @@ fn verify_archive_binary(
         size += count as u64;
         hasher.update(&chunk[..count]);
     }
-    if size > MAX_BINARY
-        || selected["binarySha256"].as_str() != Some(&hex::encode(hasher.finalize()))
-    {
+    if size > MAX_BINARY || selected.binary_sha256 != hex::encode(hasher.finalize()) {
         return Err(
             "decompressed workerd exceeds its bound or does not match the formal pin".into(),
         );
@@ -133,27 +140,24 @@ fn verify_archive_binary(
 
 fn verified_pyodide_archive(
     root: &Path,
-    lock: &serde_json::Value,
+    lock: &ParsedRuntimeLock,
 ) -> Result<(Vec<u8>, String), Box<dyn Error>> {
-    let pin = &lock["pyodideBundle"];
-    let archive_name = pin["archiveName"]
-        .as_str()
-        .ok_or("missing Pyodide archive name")?;
-    let archive_path = root.join("share/pyodide").join(archive_name);
+    let pin = &lock.pyodide_bundle;
+    let archive_path = root.join("share/pyodide").join(&pin.archive_name);
     if !fs::symlink_metadata(&archive_path)?.is_file() {
         return Err("the pinned Pyodide archive must be a regular file".into());
     }
     println!("cargo:rerun-if-changed={}", archive_path.display());
     let archive = read_bounded(&archive_path, MAX_PYODIDE_ARCHIVE)?;
     let archive_hash = hex::encode(Sha256::digest(&archive));
-    if pin["archiveSha256"].as_str() != Some(&archive_hash) {
+    if pin.archive_sha256 != archive_hash {
         return Err("Pyodide archive SHA-256 does not match the formal pin".into());
     }
     let mut decoder = GzDecoder::new(archive.as_slice()).take(MAX_PYODIDE_BUNDLE + 1);
     let mut bundle = Vec::new();
     decoder.read_to_end(&mut bundle)?;
     if bundle.len() as u64 > MAX_PYODIDE_BUNDLE
-        || pin["bundleSha256"].as_str() != Some(&hex::encode(Sha256::digest(&bundle)))
+        || pin.bundle_sha256 != hex::encode(Sha256::digest(&bundle))
     {
         return Err(
             "decompressed Pyodide bundle exceeds its bound or does not match the formal pin".into(),
@@ -187,10 +191,10 @@ fn runtime_assets(
 
 fn verified_compatibility_catalog(
     root: &Path,
-    lock: &serde_json::Value,
+    lock: &ParsedRuntimeLock,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    let pin = &lock["compatibilityCatalog"];
-    let expected = pin["sha256"].as_str().ok_or("missing catalog digest")?;
+    let pin = &lock.compatibility_catalog;
+    let expected = pin.sha256.as_str();
     let path = root
         .join(".temp/workerd-build/compatibility-catalog")
         .join(expected)
@@ -202,9 +206,9 @@ fn verified_compatibility_catalog(
         return Err("compatibility catalog SHA-256 does not match the formal pin".into());
     }
     let catalog: serde_json::Value = serde_json::from_slice(&bytes)?;
-    if catalog["schemaVersion"] != pin["schemaVersion"]
+    if catalog["schemaVersion"] != serde_json::json!(pin.schema_version)
         || catalog["validation"] != "code_version"
-        || catalog["binaryMaximumDate"] != lock["binaryMaximumCompatibilityDate"]
+        || catalog["binaryMaximumDate"] != lock.binary_maximum_compatibility_date.as_str()
         || catalog["futureDatesAllowed"] != false
         || !catalog["features"].is_array()
     {
@@ -259,6 +263,7 @@ fn write_payload(
     pyodide_archive: Vec<u8>,
     caddy: Vec<u8>,
     assets: &BTreeMap<String, Vec<u8>>,
+    lock: &ParsedRuntimeLock,
     target: &str,
     payload_hash: &str,
     assets_hash: &str,
@@ -275,13 +280,82 @@ fn write_payload(
          pub(super) const TARGET: &str = {target:?};\n\
          pub(super) const PAYLOAD_SHA256: &str = {payload_hash:?};\n\
          pub(super) const ASSETS_SHA256: &str = {assets_hash:?};\n\
-         pub(super) static FILES: &[(&str, &[u8])] = &[\n"
+         pub(super) const LOCK_SCHEMA_VERSION: u32 = {schema_version};\n\
+         pub(super) const LOCK_RELEASE: &str = {release:?};\n\
+         pub(super) const LOCK_REVISION: &str = {revision:?};\n\
+         pub(super) const LOCK_SOURCE_REPOSITORY: &str = {source_repo:?};\n\
+         pub(super) const LOCK_SOURCE_UPSTREAM_BASE: &str = {upstream_base:?};\n\
+         pub(super) const LOCK_EXPECTED_VERSION_OUTPUT: &str = {expected_version:?};\n\
+         pub(super) const LOCK_SYSTEM_COMPATIBILITY_DATE: &str = {sys_date:?};\n\
+         pub(super) const LOCK_BINARY_MAXIMUM_COMPATIBILITY_DATE: &str = {max_date:?};\n\
+         pub(super) const LOCK_COMPAT_CATALOG_SCHEMA_VERSION: u32 = {cat_schema};\n\
+         pub(super) const LOCK_COMPAT_CATALOG_SHA256: &str = {cat_sha:?};\n\
+         pub(super) const LOCK_PYODIDE_VERSION: &str = {pyo_ver:?};\n\
+         pub(super) const LOCK_PYODIDE_FILE_NAME: &str = {pyo_file:?};\n\
+         pub(super) const LOCK_PYODIDE_ARCHIVE_NAME: &str = {pyo_arch:?};\n\
+         pub(super) const LOCK_PYODIDE_ARCHIVE_SHA256: &str = {pyo_arch_sha:?};\n\
+         pub(super) const LOCK_PYODIDE_BUNDLE_SHA256: &str = {pyo_bundle_sha:?};\n\
+         pub(super) const LOCK_WORKERS_TYPES_VERSION: &str = {wt_ver:?};\n\
+         pub(super) const LOCK_WORKERS_TYPES_GIT_HEAD: &str = {wt_head:?};\n\
+         pub(super) const LOCK_WORKERS_TYPES_PACKAGE_SHA256: &str = {wt_pkg_sha:?};\n\
+         pub(super) const LOCK_WORKERS_TYPES_AST_SHA256: &str = {wt_ast_sha:?};\n\
+         pub(super) const LOCK_WORKERS_SDK_REVISION: &str = {ws_rev:?};\n\
+         pub(super) const LOCK_WORKERS_SDK_CF_VERSION: &str = {ws_cf:?};\n\
+         pub(super) const LOCK_WORKERS_SDK_VITE_PLUGIN_VERSION: &str = {ws_vite:?};\n",
+        schema_version = lock.schema_version,
+        release = lock.release,
+        revision = lock.revision,
+        source_repo = lock.source.repository,
+        upstream_base = lock.source.upstream_base,
+        expected_version = lock.expected_version_output,
+        sys_date = lock.system_compatibility_date,
+        max_date = lock.binary_maximum_compatibility_date,
+        cat_schema = lock.compatibility_catalog.schema_version,
+        cat_sha = lock.compatibility_catalog.sha256,
+        pyo_ver = lock.pyodide_bundle.version,
+        pyo_file = lock.pyodide_bundle.file_name,
+        pyo_arch = lock.pyodide_bundle.archive_name,
+        pyo_arch_sha = lock.pyodide_bundle.archive_sha256,
+        pyo_bundle_sha = lock.pyodide_bundle.bundle_sha256,
+        wt_ver = lock.workers_types.version,
+        wt_head = lock.workers_types.git_head,
+        wt_pkg_sha = lock.workers_types.package_sha256,
+        wt_ast_sha = lock.workers_types.ast_sha256,
+        ws_rev = lock.workers_sdk.revision,
+        ws_cf = lock.workers_sdk.cf_version,
+        ws_vite = lock.workers_sdk.vite_plugin_version,
     );
+    source.push_str("pub(super) const LOCK_SYSTEM_COMPATIBILITY_FLAGS: &[&str] = &[\n");
+    for flag in &lock.system_compatibility_flags {
+        writeln!(&mut source, "    {flag:?},")?;
+    }
+    source.push_str("];\n");
+    source.push_str("pub(super) const LOCK_PROCESS_FLAGS: &[&str] = &[\n");
+    for flag in &lock.process_flags {
+        writeln!(&mut source, "    {flag:?},")?;
+    }
+    source.push_str("];\n");
+    source.push_str("pub(super) const LOCK_SOURCE_BUILD_INPUTS: &[(&str, &str)] = &[\n");
+    for (key, value) in &lock.source.build_inputs {
+        writeln!(&mut source, "    ({key:?}, {value:?}),")?;
+    }
+    source.push_str("];\n");
+    source.push_str("pub(super) const LOCK_TARGETS: &[(&str, &str, &str, &str, &str)] = &[\n");
+    for (name, item) in &lock.targets {
+        writeln!(
+            &mut source,
+            "    ({name:?}, {:?}, {:?}, {:?}, {:?}),",
+            item.archive_name, item.archive_url, item.archive_sha256, item.binary_sha256
+        )?;
+    }
+    source.push_str("];\n");
+    source.push_str("pub(super) static FILES: &[(&str, &[u8])] = &[\n");
     for (index, (name, bytes)) in assets.iter().enumerate() {
         fs::write(out.join(format!("asset-{index}")), bytes)?;
-        source.push_str(&format!(
-            "({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/asset-{index}\"))),\n"
-        ));
+        writeln!(
+            &mut source,
+            "    ({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/asset-{index}\"))),"
+        )?;
     }
     source.push_str("];\n");
     fs::write(out.join("embedded_payload.rs"), source)?;

@@ -59,18 +59,6 @@ impl D1SnapshotRepository<'_> {
         })
     }
 
-    /// Read the pending restore fence for a database.
-    pub fn pending_restore(
-        &self,
-        instance_id: InstanceId,
-        resource_id: ResourceId,
-    ) -> Result<Option<D1RestoreIntent>, PlatformError> {
-        self.db.with_read(|conn| {
-            ensure_instance_database(conn, instance_id, resource_id)?;
-            read_restore_optional(conn, resource_id)
-        })
-    }
-
     /// Release a restore fence only after its result snapshot is complete.
     pub fn complete_restore(
         &self,

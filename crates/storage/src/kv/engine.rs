@@ -3,7 +3,6 @@
 use super::KvNamespaceRecord;
 use crate::fs;
 use open_compute_core::{ErrorCode, InstanceId, PlatformError, ResourceId};
-use rusqlite::blob::Blob;
 use rusqlite::{Connection, Error as SqlError, ErrorCode as SqlErrorCode, MAIN_DB, OpenFlags};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -13,26 +12,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Static adapter and storage capability version.
-pub const KV_CAPABILITY_VERSION: u32 = 1;
-/// Maximum UTF-8 bytes in a key.
-pub const KV_MAX_KEY_BYTES: usize = 512;
-/// Maximum bytes in one value.
-pub const KV_MAX_VALUE_BYTES: usize = 25 * 1024 * 1024;
+const KV_MAX_KEY_BYTES: usize = 512;
+const KV_MAX_VALUE_BYTES: usize = 25 * 1024 * 1024;
 /// Maximum bytes in canonical metadata JSON.
 pub const KV_MAX_METADATA_BYTES: usize = 1024;
-/// Maximum keys in one multi-get.
-pub const KV_MAX_MULTI_GET_KEYS: usize = 100;
-/// Maximum bytes in one aggregate multi-get response.
-pub const KV_MAX_MULTI_GET_RESPONSE_BYTES: usize = 25 * 1024 * 1024;
-/// Default list page size.
-pub const KV_DEFAULT_LIST_LIMIT: u16 = 1000;
 /// Maximum list page size.
 pub const KV_MAX_LIST_LIMIT: u16 = 1000;
-/// Minimum relative expiration in seconds.
-pub const KV_MIN_EXPIRATION_TTL_SECONDS: u64 = 60;
-/// Minimum accepted compatibility-only cache TTL in seconds.
-pub const KV_MIN_CACHE_TTL_SECONDS: u64 = 30;
 /// Namespace SQLite schema version.
 pub const KV_SCHEMA_VERSION: u32 = 1;
 
@@ -53,17 +38,6 @@ pub struct KvPutOptions {
 pub struct KvEntry {
     /// Exact stored bytes.
     pub value: Vec<u8>,
-    /// Canonical JSON bytes when metadata was present.
-    pub metadata_json: Option<Vec<u8>>,
-    /// Absolute expiry in milliseconds.
-    pub expires_at_ms: Option<i64>,
-}
-
-/// Metadata announced before a streamed value body.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct KvEntryInfo {
-    /// Exact stored value length.
-    pub value_length: usize,
     /// Canonical JSON bytes when metadata was present.
     pub metadata_json: Option<Vec<u8>>,
     /// Absolute expiry in milliseconds.
@@ -271,35 +245,6 @@ fn ensure_within_quota(conn: &Connection, quota_bytes: u64) -> Result<(), Platfo
     Ok(())
 }
 
-fn copy_exact_bounded<R: Read>(
-    reader: &mut R,
-    blob: &mut Blob<'_>,
-    length: usize,
-) -> Result<(), PlatformError> {
-    let mut copied = 0_usize;
-    let mut buffer = [0_u8; 64 * 1024];
-    while copied < length {
-        let wanted = buffer.len().min(length - copied);
-        let count = reader
-            .read(&mut buffer[..wanted])
-            .map_err(|_| storage_unavailable())?;
-        if count == 0 {
-            return Err(PlatformError::new(
-                ErrorCode::KvInternalProtocolError,
-                "KV staged value ended before its declared length",
-            ));
-        }
-        blob.write_all(&buffer[..count])
-            .map_err(|_| storage_unavailable())?;
-        copied += count;
-    }
-    let mut extra = [0_u8; 1];
-    if reader.read(&mut extra).map_err(|_| storage_unavailable())? != 0 {
-        return Err(value_too_large());
-    }
-    Ok(())
-}
-
 fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut next = prefix.to_vec();
     for index in (0..next.len()).rev() {
@@ -340,13 +285,6 @@ fn value_too_large() -> PlatformError {
     PlatformError::new(
         ErrorCode::KvValueTooLarge,
         "KV value exceeds the 25 MiB limit",
-    )
-}
-
-fn response_too_large() -> PlatformError {
-    PlatformError::new(
-        ErrorCode::KvResponseTooLarge,
-        "KV aggregate response exceeds the fixed byte limit",
     )
 }
 

@@ -237,12 +237,13 @@ pub async fn verify_runtime_binary(
     deadline: Duration,
     redactor: &Redactor,
 ) -> Result<VerifiedRuntime, PlatformError> {
-    let (_, bytes) = crate::lock::load_runtime_lock(lock_path)?;
-    verify_runtime_binary_inner(&bytes, binary, deadline, redactor, None, None).await
+    let (lock, bytes) = crate::lock::load_runtime_lock(lock_path)?;
+    verify_runtime_binary_inner(lock, bytes, binary, deadline, redactor, None, None).await
 }
 
 pub(crate) async fn verify_runtime_binary_inner(
-    lock_bytes: &[u8],
+    lock: RuntimeLock,
+    lock_bytes: Vec<u8>,
     binary: &Path,
     deadline: Duration,
     redactor: &Redactor,
@@ -250,8 +251,8 @@ pub(crate) async fn verify_runtime_binary_inner(
     pyodide_bundle_cache_dir: Option<&Path>,
 ) -> Result<VerifiedRuntime, PlatformError> {
     require_absolute(binary)?;
-    let lock = RuntimeLock::parse(lock_bytes)?;
     let (target_name, target) = lock.current_target()?;
+    let target_name = target_name.to_owned();
 
     let file = open_file(binary, false, false).map_err(|_| {
         PlatformError::new(
@@ -383,12 +384,12 @@ pub(crate) async fn verify_runtime_binary_inner(
     }
 
     Ok(VerifiedRuntime {
-        target: target_name.to_owned(),
+        target: target_name,
         release: lock.release.clone(),
         binary_sha256,
         version_output: trimmed.to_owned(),
         lock,
-        lock_bytes: lock_bytes.to_vec(),
+        lock_bytes,
         file: Arc::new(file),
         #[cfg(windows)]
         executable_path: binary.to_owned(),

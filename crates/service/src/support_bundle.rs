@@ -114,11 +114,7 @@ pub(crate) async fn create_support_bundle_for_scope(
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     let max_bytes = usize::try_from(loaded.config.hardening.max_support_bundle_bytes)
         .map_err(|_| bundle_invalid())?;
-    let mut archive = Vec::new();
-    for (name, bytes) in &entries {
-        append_tar_entry(&mut archive, name, bytes, max_bytes)?;
-    }
-    append_bounded(&mut archive, &[0_u8; 1024], max_bytes)?;
+    let archive = build_tar_archive(&entries, max_bytes)?;
     let needles = secret_needles(loaded, server, scope)?;
     scan_secrets(&archive, &needles)?;
     let mut file = create_bundle_output_nofollow(output)?;
@@ -567,55 +563,69 @@ fn json_entry(name: &str, value: &impl Serialize) -> Result<(String, Vec<u8>), P
     ))
 }
 
-fn append_tar_entry(
-    archive: &mut Vec<u8>,
-    name: &str,
-    contents: &[u8],
+struct BoundedTarBuffer {
+    bytes: Vec<u8>,
     max_bytes: usize,
-) -> Result<(), PlatformError> {
-    if name.is_empty() || name.len() > 100 || name.starts_with('/') || name.contains("..") {
-        return Err(bundle_invalid());
-    }
-    let mut header = [0_u8; 512];
-    header[..name.len()].copy_from_slice(name.as_bytes());
-    write_octal(&mut header[100..108], 0o600)?;
-    write_octal(&mut header[108..116], 0)?;
-    write_octal(&mut header[116..124], 0)?;
-    write_octal(&mut header[124..136], contents.len() as u64)?;
-    write_octal(&mut header[136..148], 0)?;
-    header[148..156].fill(b' ');
-    header[156] = b'0';
-    header[257..263].copy_from_slice(b"ustar\0");
-    header[263..265].copy_from_slice(b"00");
-    let checksum: u64 = header.iter().map(|byte| u64::from(*byte)).sum();
-    let checksum_bytes = format!("{checksum:06o}\0 ");
-    header[148..156].copy_from_slice(checksum_bytes.as_bytes());
-    append_bounded(archive, &header, max_bytes)?;
-    append_bounded(archive, contents, max_bytes)?;
-    let padding = (512 - contents.len() % 512) % 512;
-    append_bounded(archive, &vec![0_u8; padding], max_bytes)
+    exceeded: bool,
 }
 
-fn write_octal(field: &mut [u8], value: u64) -> Result<(), PlatformError> {
-    let width = field.len().checked_sub(1).ok_or_else(bundle_invalid)?;
-    let value = format!("{value:0width$o}");
-    if value.len() != width {
-        return Err(bundle_invalid());
+impl std::io::Write for BoundedTarBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len().saturating_add(buf.len()) > self.max_bytes {
+            self.exceeded = true;
+            return Err(std::io::Error::other(
+                "support bundle exceeds the configured limit",
+            ));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
     }
-    field[..width].copy_from_slice(value.as_bytes());
-    field[width] = 0;
-    Ok(())
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
-fn append_bounded(output: &mut Vec<u8>, bytes: &[u8], max: usize) -> Result<(), PlatformError> {
-    if output.len().saturating_add(bytes.len()) > max {
-        return Err(PlatformError::new(
-            ErrorCode::SupportBundleInvalid,
-            "support bundle exceeds the configured limit",
-        ));
+fn build_tar_archive(
+    entries: &[(String, Vec<u8>)],
+    max_bytes: usize,
+) -> Result<Vec<u8>, PlatformError> {
+    let mut builder = tar::Builder::new(BoundedTarBuffer {
+        bytes: Vec::new(),
+        max_bytes,
+        exceeded: false,
+    });
+    for (name, contents) in entries {
+        if name.is_empty() || name.len() > 100 || name.starts_with('/') || name.contains("..") {
+            return Err(bundle_invalid());
+        }
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o600);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header.set_size(contents.len() as u64);
+        if builder
+            .append_data(&mut header, name, contents.as_slice())
+            .is_err()
+        {
+            return Err(if builder.get_ref().exceeded {
+                bundle_limit_exceeded()
+            } else {
+                bundle_invalid()
+            });
+        }
     }
-    output.extend_from_slice(bytes);
-    Ok(())
+    let buffer = builder.into_inner().map_err(|_| bundle_limit_exceeded())?;
+    Ok(buffer.bytes)
+}
+
+fn bundle_limit_exceeded() -> PlatformError {
+    PlatformError::new(
+        ErrorCode::SupportBundleInvalid,
+        "support bundle exceeds the configured limit",
+    )
 }
 
 fn validate_output(output: &Path) -> Result<(), PlatformError> {
@@ -663,4 +673,57 @@ fn bundle_invalid() -> PlatformError {
         ErrorCode::SupportBundleInvalid,
         "support bundle operation failed validation",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tar_archive_is_deterministic_ustar_and_enforces_bounds_and_paths() {
+        let entries = vec![
+            (
+                "receipts/last-snapshot.json".to_owned(),
+                b"{\"ok\":true}".to_vec(),
+            ),
+            ("release.json".to_owned(), b"{\"v\":1}".to_vec()),
+        ];
+        let first = build_tar_archive(&entries, 16 * 1024).unwrap();
+        let second = build_tar_archive(&entries, 16 * 1024).unwrap();
+        assert_eq!(first, second, "support bundle tar must be deterministic");
+        assert_eq!(first.len() % 512, 0);
+
+        let mut reader = tar::Archive::new(first.as_slice());
+        let mut unpacked = Vec::new();
+        for item in reader.entries().unwrap() {
+            let mut entry = item.unwrap();
+            let header = entry.header();
+            assert_eq!(header.entry_type(), tar::EntryType::Regular);
+            assert_eq!(header.mode().unwrap(), 0o600);
+            assert_eq!(header.uid().unwrap(), 0);
+            assert_eq!(header.gid().unwrap(), 0);
+            assert_eq!(header.mtime().unwrap(), 0);
+            let path = entry.path().unwrap().to_string_lossy().into_owned();
+            let mut body = Vec::new();
+            entry.read_to_end(&mut body).unwrap();
+            unpacked.push((path, body));
+        }
+        assert_eq!(unpacked, entries);
+
+        assert_eq!(
+            build_tar_archive(&entries, first.len() - 1)
+                .unwrap_err()
+                .code(),
+            ErrorCode::SupportBundleInvalid
+        );
+        for bad_name in ["", "/abs.json", "../escape.json", &"a".repeat(101)] {
+            assert_eq!(
+                build_tar_archive(&[(bad_name.to_owned(), b"{}".to_vec())], 16 * 1024)
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::SupportBundleInvalid,
+                "bad path must fail closed: {bad_name}"
+            );
+        }
+    }
 }

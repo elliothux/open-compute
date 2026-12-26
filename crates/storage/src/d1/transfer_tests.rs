@@ -1,40 +1,11 @@
 use super::*;
-use crate::resources::ResourceRecord;
-use open_compute_core::{
-    BindingKind, D1Config, InstanceId, ResourceAvailability, ResourceId, ResourceState,
-};
+use open_compute_core::{D1Config, InstanceId, ResourceId};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const QUOTA: u64 = 256 * 1024 * 1024;
 
 fn limits() -> D1QueryLimits {
     D1QueryLimits::batch(&D1Config::default()).unwrap()
-}
-
-fn record(account: InstanceId, resource: ResourceId) -> D1DatabaseRecord {
-    D1DatabaseRecord {
-        resource: ResourceRecord {
-            id: resource,
-            instance_id: account,
-            kind: BindingKind::D1Database,
-            name: "transfer-source".to_owned(),
-            state: ResourceState::Ready,
-            availability: ResourceAvailability::Healthy,
-            availability_code: None,
-            spec_generation: 1,
-            driver_schema_version: super::super::D1_DATABASE_SCHEMA_VERSION,
-            created_at_ms: 10,
-            updated_at_ms: 10,
-            deleted_at_ms: None,
-        },
-        storage_key: "private".to_owned(),
-        schema_version: super::super::D1_DATABASE_SCHEMA_VERSION,
-        quota_bytes: QUOTA,
-        last_opened_at_ms: None,
-        last_quick_check_ms: None,
-        last_backup_at_ms: None,
-        restore_backup_id: None,
-    }
 }
 
 #[test]
@@ -69,11 +40,8 @@ fn verified_sql_export_round_trips_through_fenced_import() {
         .unwrap();
     let snapshot = temp.path().join("snapshot.sqlite");
     source.online_backup(&snapshot).unwrap();
-    let version = source.session_version().unwrap();
-    let sql = D1Engine::export_sql(
+    let sql = D1Engine::export_sqlite_to_sql(
         &snapshot,
-        &record(source_account, source_resource),
-        version,
         &D1ExportOptions::default(),
         super::super::D1_MAX_TRANSFER_SQL_BYTES,
     )
@@ -82,10 +50,8 @@ fn verified_sql_export_round_trips_through_fenced_import() {
     assert!(!sql.contains("__open_compute_"));
 
     let schema_only = String::from_utf8(
-        D1Engine::export_sql(
+        D1Engine::export_sqlite_to_sql(
             &snapshot,
-            &record(source_account, source_resource),
-            version,
             &D1ExportOptions {
                 no_schema: false,
                 no_data: true,
@@ -99,10 +65,8 @@ fn verified_sql_export_round_trips_through_fenced_import() {
     assert!(schema_only.contains("CREATE TABLE items"));
     assert!(!schema_only.contains("INSERT INTO \"items\""));
     let data_only = String::from_utf8(
-        D1Engine::export_sql(
+        D1Engine::export_sqlite_to_sql(
             &snapshot,
-            &record(source_account, source_resource),
-            version,
             &D1ExportOptions {
                 no_schema: true,
                 no_data: false,
@@ -116,10 +80,8 @@ fn verified_sql_export_round_trips_through_fenced_import() {
     assert!(!data_only.contains("CREATE TABLE"));
     assert!(data_only.contains("INSERT INTO \"items\""));
     assert!(
-        D1Engine::export_sql(
+        D1Engine::export_sqlite_to_sql(
             &snapshot,
-            &record(source_account, source_resource),
-            version,
             &D1ExportOptions {
                 no_schema: false,
                 no_data: false,
@@ -151,7 +113,6 @@ fn verified_sql_export_round_trips_through_fenced_import() {
     assert_eq!(count.rows_read, 0);
     assert!(count.rows_written >= 2);
     assert!(count.size_after > 0);
-    assert_eq!(destination.session_version().unwrap(), 1);
     let connection = destination.open().unwrap();
     let row: (String, Vec<u8>, String) = connection
         .query_row("SELECT value, payload, derived FROM items", [], |row| {
@@ -197,7 +158,6 @@ fn import_rolls_back_before_and_after_the_external_fence() {
             .is_err()
     );
     assert_eq!(called.load(Ordering::Acquire), 0);
-    assert_eq!(engine.session_version().unwrap(), 0);
 
     let rejected = PlatformError::new(ErrorCode::ResourceInvariantViolation, "fence rejected");
     assert_eq!(
@@ -209,7 +169,6 @@ fn import_rolls_back_before_and_after_the_external_fence() {
             .code(),
         ErrorCode::ResourceInvariantViolation
     );
-    assert_eq!(engine.session_version().unwrap(), 0);
     let connection = engine.open().unwrap();
     let tables: i64 = connection
         .query_row(

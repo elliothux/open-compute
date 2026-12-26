@@ -12,10 +12,9 @@ mod workerd_migrate;
 
 pub use catalog::{D1BackupRecord, D1BackupState, D1DatabaseRecord, D1DatabaseRepository};
 pub use engine::{
-    D1_DATABASE_SCHEMA_VERSION, D1_MAX_BATCH_STATEMENTS, D1_MAX_BOUND_PARAMS, D1_MAX_COLUMNS,
-    D1_MAX_EXEC_STATEMENTS, D1_MAX_SQL_BYTES, D1_MAX_TRANSFER_SQL_BYTES, D1_MAX_VALUE_OR_ROW_BYTES,
-    D1Engine, D1ExecResult, D1Meta, D1Migration, D1MigrationRecord, D1QueryLimits, D1QueryTimings,
-    D1Statement, D1StatementResult, D1Value,
+    D1_DATABASE_SCHEMA_VERSION, D1_MAX_TRANSFER_SQL_BYTES, D1Engine, D1ExecResult, D1Meta,
+    D1Migration, D1MigrationRecord, D1QueryLimits, D1QueryTimings, D1Statement, D1StatementResult,
+    D1Value,
 };
 pub(crate) use hardening::check_d1_compound_select_snapshot;
 pub use hardening::{

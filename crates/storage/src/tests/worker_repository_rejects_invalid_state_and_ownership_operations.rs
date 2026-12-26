@@ -437,12 +437,8 @@ fn deleted_worker_revokes_asset_backend_reads_even_if_its_version_is_ready() {
         repo.authorize_runtime_version(account, worker.id, version)
             .is_ok()
     );
-    assert!(assets.authorize_ready(version, &descriptor).is_ok());
-    assert!(
-        assets
-            .authorize_blob(version, &descriptor, &blob, 4)
-            .is_ok()
-    );
+    assert!(assets.get(version).unwrap().is_some());
+    assert_eq!(assets.list_asset_blobs(version).unwrap(), vec![(blob, 4)]);
 
     repo.delete_worker(account, worker.id, &[version], request, 3)
         .unwrap();
@@ -452,20 +448,6 @@ fn deleted_worker_revokes_asset_backend_reads_even_if_its_version_is_ready() {
     );
     assert_eq!(
         repo.authorize_runtime_version(account, worker.id, version)
-            .unwrap_err()
-            .code(),
-        ErrorCode::VersionNotFound
-    );
-    assert_eq!(
-        assets
-            .authorize_ready(version, &descriptor)
-            .unwrap_err()
-            .code(),
-        ErrorCode::VersionNotFound
-    );
-    assert_eq!(
-        assets
-            .authorize_blob(version, &descriptor, &blob, 4)
             .unwrap_err()
             .code(),
         ErrorCode::VersionNotFound

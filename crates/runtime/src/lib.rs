@@ -38,9 +38,9 @@ pub use fsutil::open_host_directory;
 pub use lease::assert_no_live_orphan;
 #[cfg(any(test, feature = "test-support"))]
 pub use lease::{recover_orphan_for_test, set_lease_write_fail};
-pub use lock::{
-    CompatibilityCatalogPin, RuntimeLock, RuntimeSourcePin, RuntimeTarget, load_runtime_lock,
-};
+#[cfg(any(test, feature = "test-support"))]
+pub use lock::load_runtime_lock;
+pub use lock::{CompatibilityCatalogPin, RuntimeLock, RuntimeSourcePin, RuntimeTarget};
 pub use persistent_process::{
     PersistentHostProcess, PersistentHostProcessOutcome, PersistentHostProcessSpec,
 };

@@ -1,8 +1,7 @@
 use super::*;
 use crate::d1::{
     D1_DATABASE_SCHEMA_VERSION, D1CompoundSelectOffender, D1DatabaseRepository, D1Engine, D1Paths,
-    D1QueryLimits, D1SnapshotRepository, D1Statement, D1Value,
-    check_d1_compound_select_compatibility,
+    D1QueryLimits, D1SnapshotRepository, check_d1_compound_select_compatibility,
 };
 use crate::upgrade_preflight::{
     PreflightDatabaseKind, PreflightFindingCategory, PreflightLimits, PreflightStatus,
@@ -58,13 +57,6 @@ fn provision_d1_database(
     let engine = D1Engine::create(&db_path, instance_id, resource.id, now_ms, quota_bytes).unwrap();
     resources.mark_ready(resource.id, now_ms + 1).unwrap();
     (resource.id, db_path, engine)
-}
-
-fn stmt(sql: &str) -> D1Statement {
-    D1Statement {
-        sql: sql.to_owned(),
-        params: Vec::new(),
-    }
 }
 
 fn limits() -> D1QueryLimits {
@@ -230,17 +222,15 @@ fn d1_compound_select_six_term_view_and_trigger_block_upgrade_without_corrupting
     );
     assert_eq!(catalog_record.resource.availability_code, None);
 
-    let view_rows = engine
-        .query(&stmt("SELECT count(*) FROM six_term_view"), limits())
+    let conn = Connection::open(&db_path).unwrap();
+    let view_count: i64 = conn
+        .query_row("SELECT count(*) FROM six_term_view", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(view_rows.rows, vec![vec![D1Value::Integer(6)]]);
-    let table_rows = engine
-        .query(&stmt("SELECT label FROM items"), limits())
+    assert_eq!(view_count, 6);
+    let label: String = conn
+        .query_row("SELECT label FROM items", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(
-        table_rows.rows,
-        vec![vec![D1Value::Text("healthy-row".to_owned())]]
-    );
+    assert_eq!(label, "healthy-row");
 
     // Time Travel snapshots remain completely intact after preflight rejection.
     let latest = history

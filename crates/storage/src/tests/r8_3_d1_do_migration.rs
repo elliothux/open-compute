@@ -6,10 +6,9 @@ use crate::PlatformStorage;
 use crate::d1::{
     D1_DATABASE_SCHEMA_VERSION, D1_DO_STORAGE_SUBDIR, D1_DO_UNIQUE_KEY, D1_MAX_TRANSFER_SQL_BYTES,
     D1DatabaseRepository, D1DoDatabaseMigrationRequest, D1Engine, D1ExportOptions, D1Paths,
-    D1QueryLimits, D1SnapshotRepository, D1Statement, D1Value,
-    migrate_legacy_d1_database_to_workerd_do, migrate_storage_legacy_d1_to_workerd_do,
-    workerd_actor_id_hex, workerd_d1_actor_sqlite_path, workerd_d1_database_name,
-    workerd_d1_do_storage_root,
+    D1QueryLimits, D1SnapshotRepository, migrate_legacy_d1_database_to_workerd_do,
+    migrate_storage_legacy_d1_to_workerd_do, workerd_actor_id_hex, workerd_d1_actor_sqlite_path,
+    workerd_d1_database_name, workerd_d1_do_storage_root,
 };
 use crate::kv::KV_DO_UNIQUE_KEY;
 use crate::resources::{ReserveResourceCreate, ResourceCreateReservation, ResourceRepository};
@@ -431,19 +430,11 @@ fn offline_d1_migration_rejects_six_term_compound_select_without_mutating_source
         .unwrap();
     assert_eq!(record.resource.availability, ResourceAvailability::Healthy);
     assert_eq!(record.resource.availability_code, None);
-    let rows = engine
-        .query(
-            &D1Statement {
-                sql: "SELECT label FROM items".to_owned(),
-                params: Vec::new(),
-            },
-            limits(),
-        )
+    let legacy_conn = Connection::open(&legacy_path).unwrap();
+    let label: String = legacy_conn
+        .query_row("SELECT label FROM items", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(
-        rows.rows,
-        vec![vec![D1Value::Text("healthy-row".to_owned())]]
-    );
+    assert_eq!(label, "healthy-row");
 
     // Time Travel history metadata & snapshot file remain completely intact.
     assert_eq!(

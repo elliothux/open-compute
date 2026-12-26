@@ -1,9 +1,9 @@
 //! Verified SQL export and atomically fenced import primitives.
 
-use super::engine::{bump_session_version, limit_error};
+use super::engine::{D1_MAX_EXEC_STATEMENTS, bump_session_version, limit_error};
 use super::execution::execute_tail_batch;
 use super::hardening::{SqlAuthority, install_guard, remove_guard};
-use super::{D1DatabaseRecord, D1Engine, D1QueryLimits};
+use super::{D1Engine, D1QueryLimits};
 use open_compute_core::{ErrorCode, PlatformError};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
@@ -39,26 +39,6 @@ pub struct D1ImportResult {
 }
 
 impl D1Engine {
-    /// Render one verified completed snapshot as bounded, importable SQLite SQL.
-    pub fn export_sql(
-        snapshot: &Path,
-        record: &D1DatabaseRecord,
-        session_version: u64,
-        options: &D1ExportOptions,
-        max_bytes: usize,
-    ) -> Result<Vec<u8>, PlatformError> {
-        if options.no_schema && options.no_data {
-            return Err(sql_error());
-        }
-        Self::verify_completed_snapshot(snapshot, record, session_version)?;
-        let connection = Connection::open_with_flags(
-            snapshot,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|_| transfer_error())?;
-        export_connection_to_sql(&connection, options, max_bytes, true)
-    }
-
     /// Render an arbitrary verified offline SQLite file (e.g. a legacy D1 snapshot or backup)
     /// as bounded SQL compatible with `workerd` D1 Durable Objects (omitting `__open_compute_*`,
     /// `refinery_schema_history`, and `PRAGMA user_version`).
@@ -92,7 +72,7 @@ impl D1Engine {
                 "D1 SQLite file failed integrity validation before SQL export",
             ));
         }
-        export_connection_to_sql(&connection, options, max_bytes, false)
+        export_connection_to_sql(&connection, options, max_bytes)
     }
 
     /// Apply SQL atomically, persisting external ingest evidence before commit.
@@ -122,8 +102,7 @@ impl D1Engine {
                 return Err(transfer_error());
             }
             let control = install_guard(connection, limits, SqlAuthority::Migration);
-            let execution =
-                execute_tail_batch(connection, sql, super::D1_MAX_EXEC_STATEMENTS, &control);
+            let execution = execute_tail_batch(connection, sql, D1_MAX_EXEC_STATEMENTS, &control);
             remove_guard(connection);
             let (count, rows_read) = match execution {
                 Ok((count, _, rows_read)) if count != 0 => (count, rows_read),
@@ -167,7 +146,6 @@ fn export_connection_to_sql(
     connection: &Connection,
     options: &D1ExportOptions,
     max_bytes: usize,
-    include_user_version: bool,
 ) -> Result<Vec<u8>, PlatformError> {
     let shadow_tables = shadow_tables(connection)?;
     let mut schema = connection
@@ -225,18 +203,6 @@ fn export_connection_to_sql(
     if !options.no_schema {
         for (_, _, _, sql) in objects.iter().filter(|(kind, _, _, _)| kind != "table") {
             append_sql(&mut output, sql, max_bytes)?;
-        }
-    }
-    if include_user_version && !options.no_schema {
-        let user_version: u32 = connection
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(|_| transfer_error())?;
-        if user_version != 0 {
-            append_sql(
-                &mut output,
-                &format!("PRAGMA user_version = {user_version}"),
-                max_bytes,
-            )?;
         }
     }
     if output.is_empty() {

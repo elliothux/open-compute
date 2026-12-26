@@ -2,22 +2,6 @@ use super::*;
 use open_compute_core::{ErrorCode, InstanceId, ResourceId};
 use serde_json::json;
 
-struct PausingReader {
-    cursor: std::io::Cursor<Vec<u8>>,
-    started: Option<std::sync::mpsc::Sender<()>>,
-    resume: std::sync::mpsc::Receiver<()>,
-}
-
-impl Read for PausingReader {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(started) = self.started.take() {
-            started.send(()).unwrap();
-            self.resume.recv().unwrap();
-        }
-        self.cursor.read(buffer)
-    }
-}
-
 fn fixture() -> (tempfile::TempDir, KvEngine, InstanceId, ResourceId) {
     let dir = tempfile::tempdir().unwrap();
     fs::chmod(dir.path(), 0o700).unwrap();
@@ -107,7 +91,7 @@ fn key_metadata_and_option_boundaries_are_authoritative() {
 }
 
 #[test]
-fn crud_ttl_multi_get_and_list_are_snapshot_consistent() {
+fn crud_ttl_and_list_are_snapshot_consistent() {
     let (_dir, engine, _, _) = fixture();
     let metadata = canonical_metadata(&json!({"kind": "fixture"})).unwrap();
     let options = KvPutOptions {
@@ -130,13 +114,6 @@ fn crud_ttl_multi_get_and_list_are_snapshot_consistent() {
     assert_eq!(entry.metadata_json, Some(metadata));
     assert!(engine.get("a", 70_000).unwrap().is_none());
 
-    let keys = vec!["é".to_owned(), "missing".to_owned(), "é".to_owned()];
-    let many = engine.get_many(&keys, 1_000).unwrap();
-    assert_eq!(many.len(), 3);
-    assert_eq!(many[0].as_ref().unwrap().value, b"three");
-    assert!(many[1].is_none());
-    assert_eq!(many[2], many[0]);
-
     let first = engine.list("", None, 2, 1_000).unwrap();
     assert!(!first.complete);
     assert_eq!(first.rows.len(), 2);
@@ -148,27 +125,15 @@ fn crud_ttl_multi_get_and_list_are_snapshot_consistent() {
     assert!(second.rows.iter().all(|row| row.key > first.rows[1].key));
     let prefixed = engine.list("a", None, 1000, 1_000).unwrap();
     assert_eq!(prefixed.rows.len(), 2);
-
-    engine.delete("missing").unwrap();
-    engine.delete("é").unwrap();
-    assert!(engine.get("é", 1_000).unwrap().is_none());
-    assert_eq!(engine.gc_expired(70_000, 256).unwrap(), 1);
 }
 
 #[test]
-fn incremental_blob_is_atomic_and_backup_restores_as_new_identity() {
+fn backup_restores_as_new_identity() {
     let (dir, engine, account, resource) = fixture();
     let old = vec![7_u8; 128 * 1024];
     engine
         .put("blob", &old, &KvPutOptions::default(), 2_000)
         .unwrap();
-
-    let mut short = std::io::Cursor::new(vec![9_u8; 7]);
-    let error = engine
-        .put_reader("blob", &mut short, 8, &KvPutOptions::default(), 2_001)
-        .unwrap_err();
-    assert_eq!(error.code(), ErrorCode::KvInternalProtocolError);
-    assert_eq!(engine.get("blob", 2_002).unwrap().unwrap().value, old);
 
     let backup = dir.path().join("backup.sqlite");
     engine.online_backup(&backup).unwrap();
@@ -214,67 +179,7 @@ fn incremental_blob_is_atomic_and_backup_restores_as_new_identity() {
 }
 
 #[test]
-fn streamed_read_cancel_releases_snapshot_and_concurrent_put_is_atomic() {
-    let (_dir, engine, _, _) = fixture();
-    let old = vec![1_u8; 1024 * 1024];
-    let new = vec![2_u8; 1024 * 1024];
-    engine
-        .put("atomic", &old, &KvPutOptions::default(), 1_000)
-        .unwrap();
-
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-    let writer_engine = engine.clone();
-    let writer = std::thread::spawn(move || {
-        let mut reader = PausingReader {
-            cursor: std::io::Cursor::new(new),
-            started: Some(started_tx),
-            resume: resume_rx,
-        };
-        writer_engine
-            .put_reader(
-                "atomic",
-                &mut reader,
-                1024 * 1024,
-                &KvPutOptions::default(),
-                1_001,
-            )
-            .unwrap();
-    });
-    started_rx.recv().unwrap();
-    assert_eq!(engine.get("atomic", 1_001).unwrap().unwrap().value, old);
-    resume_tx.send(()).unwrap();
-    writer.join().unwrap();
-    let committed = engine.get("atomic", 1_002).unwrap().unwrap().value;
-    assert_eq!((committed.len(), committed[0]), (1024 * 1024, 2));
-
-    let mut announced = None;
-    let mut chunks = 0;
-    let error = engine
-        .stream_get(
-            "atomic",
-            1_003,
-            |entry| {
-                announced = entry;
-                Ok(())
-            },
-            |_| {
-                chunks += 1;
-                Err(PlatformError::new(
-                    ErrorCode::KvUnavailable,
-                    "test cancellation",
-                ))
-            },
-        )
-        .unwrap_err();
-    assert_eq!(error.code(), ErrorCode::KvUnavailable);
-    assert_eq!(announced.unwrap().value_length, 1024 * 1024);
-    assert_eq!(chunks, 1);
-    engine.delete("atomic").unwrap();
-}
-
-#[test]
-fn value_multi_and_list_limits_fail_without_mutating_old_value() {
+fn value_and_list_limits_fail_without_mutating_old_value() {
     let (_dir, engine, _, _) = fixture();
     engine
         .put("key", b"old", &KvPutOptions::default(), 1_000)
@@ -295,23 +200,12 @@ fn value_multi_and_list_limits_fail_without_mutating_old_value() {
         ErrorCode::KvValueTooLarge
     );
     assert_eq!(engine.get("key", 1_002).unwrap().unwrap().value, b"old");
-    let keys = vec!["key".to_owned(); KV_MAX_MULTI_GET_KEYS + 1];
-    assert_eq!(
-        engine.get_many(&keys, 1_000).unwrap_err().code(),
-        ErrorCode::KvTooManyKeys
-    );
     assert_eq!(
         engine.list("", None, 0, 1_000).unwrap_err().code(),
         ErrorCode::KvInvalidOptions
     );
-    assert_eq!(
-        engine.gc_expired(1_000, 0).unwrap_err().code(),
-        ErrorCode::KvInvalidOptions
-    );
-    assert!(engine.wal_bytes().is_ok());
     engine.checkpoint(false).unwrap();
     engine.checkpoint(true).unwrap();
-    assert_eq!(engine.wal_bytes().unwrap(), 0);
 }
 
 #[test]
@@ -386,7 +280,6 @@ fn private_validation_and_sqlite_error_classification_matrix_is_stable() {
     );
     assert_eq!(metadata_invalid().code(), ErrorCode::KvMetadataInvalid);
     assert_eq!(value_too_large().code(), ErrorCode::KvValueTooLarge);
-    assert_eq!(response_too_large().code(), ErrorCode::KvResponseTooLarge);
     assert_eq!(cursor_invalid().code(), ErrorCode::KvCursorInvalid);
     assert_eq!(corrupt().code(), ErrorCode::KvCorrupt);
     assert_eq!(storage_unavailable().code(), ErrorCode::KvUnavailable);
@@ -399,27 +292,12 @@ fn committed_kv_wal_survives_operation_close_and_backup_remains_standalone() {
     engine
         .put("key", b"committed", &KvPutOptions::default(), 1_000)
         .unwrap();
-    // Individual FULL-synchronous mutations must not checkpoint and recreate WAL.
-    assert!(engine.wal_bytes().unwrap() > 0);
     let reopened = engine.clone();
     drop(engine);
     assert_eq!(
         reopened.get("key", 1_001).unwrap().unwrap().value,
         b"committed"
     );
-    assert!(reopened.wal_bytes().unwrap() > 0);
-    for index in 0..1_500 {
-        reopened
-            .put(
-                &format!("bounded-{index}"),
-                b"value",
-                &KvPutOptions::default(),
-                1_002,
-            )
-            .unwrap();
-    }
-    // Reopening between writes must not reset checkpoint progress and grow WAL.
-    assert!(reopened.wal_bytes().unwrap() <= 8 * 1024 * 1024);
     let backup = dir.path().join("backup.sqlite");
     reopened.online_backup(&backup).unwrap();
     let conn = Connection::open(&backup).unwrap();
@@ -434,7 +312,6 @@ fn committed_kv_wal_survives_operation_close_and_backup_remains_standalone() {
     drop(conn);
     assert!(!dir.path().join("backup.sqlite-wal").exists());
     reopened.checkpoint(true).unwrap();
-    assert_eq!(reopened.wal_bytes().unwrap(), 0);
     reopened.quick_check().unwrap();
 }
 
@@ -467,7 +344,6 @@ fn shared_connection_limit_evicts_idle_namespaces_and_rejects_replaced_files() {
     other
         .put("key", b"other", &KvPutOptions::default(), 1_002)
         .unwrap();
-    assert_eq!(first.wal_bytes().unwrap(), 0);
     assert_eq!(first.get("key", 1_003).unwrap().unwrap().value, b"first");
     assert_eq!(other.get("key", 1_003).unwrap().unwrap().value, b"other");
     let last_wal = other.path.with_file_name("data.sqlite-wal");

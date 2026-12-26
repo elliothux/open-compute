@@ -219,7 +219,7 @@ impl KvEngine {
     }
 
     /// Verify secure path, embedded identity, schema, and quota.
-    pub fn verify(&self) -> Result<(), PlatformError> {
+    pub(super) fn verify(&self) -> Result<(), PlatformError> {
         self.with_connection(false, |conn| {
             crate::schema_migrations::inspect(conn, crate::schema_migrations::DatabaseKind::Kv)
                 .map_err(|_| corrupt())?;
@@ -289,146 +289,6 @@ impl KvEngine {
         })
     }
 
-    /// Stream one live entry from its read snapshot without buffering the value.
-    ///
-    /// `announce` runs exactly once before any value chunk. A missing entry is
-    /// announced as `None`. Returning an error from either callback cancels the
-    /// read and releases the SQLite blob, transaction, and connection.
-    pub fn stream_get(
-        &self,
-        key: &str,
-        now_ms: i64,
-        announce: impl FnOnce(Option<KvEntryInfo>) -> Result<(), PlatformError>,
-        mut emit: impl FnMut(&[u8]) -> Result<(), PlatformError>,
-    ) -> Result<(), PlatformError> {
-        let key = validate_key(key)?;
-        self.with_connection(false, |conn| {
-            let tx = conn.transaction().map_err(map_sql)?;
-            let row = tx
-                .query_row(
-                    "SELECT id, length(value), metadata_json, expires_at_ms
-                     FROM kv_entries WHERE key = ?1
-                       AND (expires_at_ms IS NULL OR expires_at_ms > ?2)",
-                    params![key, now_ms],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, Option<Vec<u8>>>(2)?,
-                            row.get::<_, Option<i64>>(3)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(map_sql)?;
-            let Some((row_id, length, metadata_json, expires_at_ms)) = row else {
-                announce(None)?;
-                tx.commit().map_err(map_sql)?;
-                return Ok(());
-            };
-            let length = usize::try_from(length).map_err(|_| corrupt())?;
-            if length > KV_MAX_VALUE_BYTES {
-                return Err(corrupt());
-            }
-            validate_stored_metadata(metadata_json.as_deref())?;
-            announce(Some(KvEntryInfo {
-                value_length: length,
-                metadata_json,
-                expires_at_ms,
-            }))?;
-            {
-                let mut blob = tx
-                    .blob_open(MAIN_DB, "kv_entries", "value", row_id, true)
-                    .map_err(map_sql)?;
-                if blob.len() != length {
-                    return Err(corrupt());
-                }
-                let mut remaining = length;
-                let mut buffer = [0_u8; 64 * 1024];
-                while remaining > 0 {
-                    let count = buffer.len().min(remaining);
-                    blob.read_exact(&mut buffer[..count])
-                        .map_err(|_| corrupt())?;
-                    emit(&buffer[..count])?;
-                    remaining -= count;
-                }
-            }
-            tx.commit().map_err(map_sql)
-        })
-    }
-
-    /// Read up to 100 keys in one snapshot with an aggregate response bound.
-    pub fn get_many(
-        &self,
-        keys: &[String],
-        now_ms: i64,
-    ) -> Result<Vec<Option<KvEntry>>, PlatformError> {
-        if keys.len() > KV_MAX_MULTI_GET_KEYS {
-            return Err(PlatformError::new(
-                ErrorCode::KvTooManyKeys,
-                "KV multi-get exceeds the fixed key count",
-            ));
-        }
-        let validated = keys
-            .iter()
-            .map(|key| validate_key(key))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.with_connection(false, |conn| {
-            let tx = conn.transaction().map_err(map_sql)?;
-            let mut statement = tx
-                .prepare(
-                    "SELECT id, length(value), metadata_json, expires_at_ms
-                     FROM kv_entries WHERE key = ?1
-                       AND (expires_at_ms IS NULL OR expires_at_ms > ?2)",
-                )
-                .map_err(map_sql)?;
-            let mut entries = Vec::with_capacity(keys.len());
-            let mut aggregate = 0_usize;
-            for key in validated {
-                let row = statement
-                    .query_row(params![key, now_ms], |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, Option<Vec<u8>>>(2)?,
-                            row.get::<_, Option<i64>>(3)?,
-                        ))
-                    })
-                    .optional()
-                    .map_err(map_sql)?;
-                let Some((row_id, length, metadata_json, expires_at_ms)) = row else {
-                    entries.push(None);
-                    continue;
-                };
-                let length = usize::try_from(length).map_err(|_| corrupt())?;
-                aggregate = aggregate
-                    .checked_add(length)
-                    .and_then(|value| value.checked_add(metadata_json.as_ref().map_or(0, Vec::len)))
-                    .and_then(|value| value.checked_add(32))
-                    .ok_or_else(response_too_large)?;
-                if aggregate > KV_MAX_MULTI_GET_RESPONSE_BYTES {
-                    return Err(response_too_large());
-                }
-                validate_stored_metadata(metadata_json.as_deref())?;
-                let mut value = vec![0_u8; length];
-                {
-                    let mut blob = tx
-                        .blob_open(MAIN_DB, "kv_entries", "value", row_id, true)
-                        .map_err(map_sql)?;
-                    blob.read_exact(&mut value).map_err(|_| corrupt())?;
-                }
-                entries.push(Some(KvEntry {
-                    value,
-                    metadata_json,
-                    expires_at_ms,
-                }));
-            }
-            drop(statement);
-            tx.commit().map_err(map_sql)?;
-            Ok(entries)
-        })
-    }
-
     /// Atomically replace one value using `zeroblob` plus incremental BLOB I/O.
     pub fn put(
         &self,
@@ -437,25 +297,8 @@ impl KvEngine {
         options: &KvPutOptions,
         now_ms: i64,
     ) -> Result<(), PlatformError> {
-        self.put_reader(
-            key,
-            &mut std::io::Cursor::new(value),
-            value.len(),
-            options,
-            now_ms,
-        )
-    }
-
-    /// Stream a known-size staged value into a single atomic transaction.
-    pub fn put_reader<R: Read>(
-        &self,
-        key: &str,
-        reader: &mut R,
-        length: usize,
-        options: &KvPutOptions,
-        now_ms: i64,
-    ) -> Result<(), PlatformError> {
         let key = validate_key(key)?;
+        let length = value.len();
         if length > KV_MAX_VALUE_BYTES {
             return Err(value_too_large());
         }
@@ -505,21 +348,8 @@ impl KvEngine {
                 let mut blob = tx
                     .blob_open(MAIN_DB, "kv_entries", "value", row_id, false)
                     .map_err(map_sql)?;
-                copy_exact_bounded(reader, &mut blob, length)?;
+                blob.write_all(value).map_err(|_| storage_unavailable())?;
             }
-            tx.commit().map_err(map_sql)
-        })
-    }
-
-    /// Idempotently delete one key in its own immediate transaction.
-    pub fn delete(&self, key: &str) -> Result<(), PlatformError> {
-        let key = validate_key(key)?;
-        self.with_connection(true, |conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(map_sql)?;
-            tx.execute("DELETE FROM kv_entries WHERE key = ?1", [key])
-                .map_err(map_sql)?;
             tx.commit().map_err(map_sql)
         })
     }
@@ -592,32 +422,6 @@ impl KvEngine {
         })
     }
 
-    /// Reclaim one bounded batch of logically expired rows.
-    pub fn gc_expired(&self, now_ms: i64, batch: u16) -> Result<u32, PlatformError> {
-        if batch == 0 || batch > 256 {
-            return Err(PlatformError::new(
-                ErrorCode::KvInvalidOptions,
-                "KV GC batch is outside the supported range",
-            ));
-        }
-        self.with_connection(true, |conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(map_sql)?;
-            let changed = tx
-                .execute(
-                    "DELETE FROM kv_entries WHERE id IN (
-                       SELECT id FROM kv_entries WHERE expires_at_ms IS NOT NULL
-                         AND expires_at_ms <= ?1 ORDER BY expires_at_ms, id LIMIT ?2
-                     )",
-                    params![now_ms, i64::from(batch)],
-                )
-                .map_err(map_sql)?;
-            tx.commit().map_err(map_sql)?;
-            u32::try_from(changed).map_err(|_| invariant())
-        })
-    }
-
     /// Run an explicit WAL checkpoint before eviction, deletion, or backup.
     pub fn checkpoint(&self, truncate: bool) -> Result<(), PlatformError> {
         self.with_connection(true, |conn| {
@@ -628,21 +432,6 @@ impl KvEngine {
             })
             .map_err(map_sql)
         })
-    }
-
-    /// Return the current WAL sidecar size without following an unexpected link.
-    pub fn wal_bytes(&self) -> Result<u64, PlatformError> {
-        let mut name = self.path.as_os_str().to_os_string();
-        name.push("-wal");
-        match std::fs::symlink_metadata(PathBuf::from(name)) {
-            Ok(metadata) if metadata.file_type().is_file() => Ok(metadata.len()),
-            Ok(_) => Err(invariant()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(_) => Err(PlatformError::new(
-                ErrorCode::KvUnavailable,
-                "KV WAL metadata is unavailable",
-            )),
-        }
     }
 
     /// Produce a consistent standalone SQLite backup using the online API.

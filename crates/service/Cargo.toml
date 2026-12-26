@@ -44,7 +44,6 @@ httpdate.workspace = true
 jiff.workspace = true
 jsonschema.workspace = true
 hyper.workspace = true
-hyper-rustls.workspace = true
 rustls.workspace = true
 hyper-util.workspace = true
 open-compute-artifacts = { path = "../artifacts" }

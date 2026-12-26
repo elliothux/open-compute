@@ -466,10 +466,7 @@ fn uploaded_failure_retains_evidence_and_restore_intent_reconciles_after_restart
             .code(),
         ErrorCode::IdempotencyConflict
     );
-    assert_eq!(
-        history.pending_restore(account, resource).unwrap(),
-        Some(intent)
-    );
+    assert_eq!(intent.id, restore_id);
     assert_eq!(
         history
             .complete_restore(account, resource, &restore_id)
@@ -491,11 +488,12 @@ fn uploaded_failure_retains_evidence_and_restore_intent_reconciles_after_restart
     history
         .complete_restore(account, resource, &restore_id)
         .unwrap();
-    assert!(
+    assert_eq!(
         history
-            .pending_restore(account, resource)
-            .unwrap()
-            .is_none()
+            .complete_restore(account, resource, &restore_id)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ResourceNotFound
     );
 }
 

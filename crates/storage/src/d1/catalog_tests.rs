@@ -96,22 +96,10 @@ fn database_catalog_validates_identity_updates_and_scope() {
         .unwrap();
     assert_eq!(created.storage_key, key);
     assert_eq!(repository.list(resource.instance_id).unwrap().len(), 1);
-    repository.record_open(resource.id, 20).unwrap();
-    repository.record_quick_check(resource.id, 21).unwrap();
-    let updated = repository.get(resource.instance_id, resource.id).unwrap();
-    assert_eq!(updated.last_opened_at_ms, Some(20));
-    assert_eq!(updated.last_quick_check_ms, Some(21));
 
     assert_eq!(
         repository
             .get(InstanceId::generate(), resource.id)
-            .unwrap_err()
-            .code(),
-        ErrorCode::ResourceNotFound
-    );
-    assert_eq!(
-        repository
-            .record_open(ResourceId::generate(), 30)
             .unwrap_err()
             .code(),
         ErrorCode::ResourceNotFound
@@ -240,18 +228,6 @@ fn backup_catalog_covers_replay_failure_ready_and_tombstone_states() {
             .code(),
         ErrorCode::ResourceNotFound
     );
-    assert_eq!(
-        repository
-            .tombstone_backup(InstanceId::generate(), &ready_id, 42)
-            .unwrap_err()
-            .code(),
-        ErrorCode::ResourceNotFound
-    );
-    let retired = repository
-        .tombstone_backup(resource.instance_id, &ready_id, 43)
-        .unwrap();
-    assert_eq!(retired.state, D1BackupState::Tombstoned);
-    assert!(retired.sha256.is_none());
 
     for (id, schema, key) in [
         ("bad".to_owned(), 1, "x"),

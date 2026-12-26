@@ -33,7 +33,6 @@ time.workspace = true
 tracing.workspace = true
 sha2.workspace = true
 uuid.workspace = true
-url.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]

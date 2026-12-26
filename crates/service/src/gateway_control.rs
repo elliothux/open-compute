@@ -1,20 +1,20 @@
 //! Serialized managed Caddy configuration and secret-free runtime status.
 
+use bytes::Bytes;
+use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
+use hyper::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use hyper_util::rt::TokioIo;
 use open_compute_core::{DaemonGatewayConfig, ErrorCode, PlatformError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::fs;
-#[cfg(unix)]
-use std::io::{Read as _, Write as _};
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
-#[cfg(unix)]
 use std::time::Duration;
 
-const MAX_ADMIN_RESPONSE: u64 = 8 * 1024 * 1024;
+const MAX_ADMIN_RESPONSE: usize = 8 * 1024 * 1024;
+const ADMIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Operator-safe state for the one managed Caddy child.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -314,178 +314,160 @@ pub(crate) fn confirmed_snapshot(
     Some(snapshot)
 }
 
-#[cfg(unix)]
 fn admin_request(
+    endpoint: &Path,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<Vec<u8>, PlatformError> {
+    admin_request_bounded(
+        endpoint,
+        method,
+        path,
+        content_type,
+        body,
+        MAX_ADMIN_RESPONSE,
+    )
+}
+
+#[cfg(unix)]
+fn admin_request_bounded(
     socket: &Path,
     method: &str,
     path: &str,
     content_type: &str,
     body: &[u8],
+    max_response_bytes: usize,
 ) -> Result<Vec<u8>, PlatformError> {
     if !crate::instance_control::unix_socket_path_is_valid(socket) {
         return Err(control_error("managed Caddy admin socket path is invalid"));
     }
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|_| control_error("managed Caddy admin socket is unavailable"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
-    write!(
-        stream,
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    )
-    .and_then(|()| stream.write_all(body))
-    .map_err(|_| control_error("failed to write managed Caddy request"))?;
-    let mut response = Vec::new();
-    let mut chunk = [0_u8; 8192];
-    loop {
-        let read = stream
-            .read(&mut chunk)
-            .map_err(|_| control_error("failed to read managed Caddy response"))?;
-        if read == 0 {
-            break;
-        }
-        response.extend_from_slice(&chunk[..read]);
-        if response.len() as u64 > MAX_ADMIN_RESPONSE {
-            return Err(control_error("managed Caddy response exceeded its bound"));
-        }
-    }
-    parse_admin_response(&response)
-}
-
-#[cfg(windows)]
-fn admin_request(
-    pipe: &Path,
-    method: &str,
-    path: &str,
-    content_type: &str,
-    body: &[u8],
-) -> Result<Vec<u8>, PlatformError> {
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    let raw = pipe.to_string_lossy();
-    let pipe_name = raw.strip_prefix("npipe/").unwrap_or(&raw).to_owned();
-    open_compute_host::validate_pipe_name(&pipe_name)
-        .map_err(|_| control_error("managed Caddy admin pipe name is invalid"))?;
-    let mut request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    request.extend_from_slice(body);
-    let response = std::thread::spawn(move || {
+    let socket = socket.to_path_buf();
+    let method = method.to_owned();
+    let path = path.to_owned();
+    let content_type = content_type.to_owned();
+    let body = body.to_vec();
+    std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| control_error("failed to create Caddy admin IPC runtime"))?;
         rt.block_on(async move {
-            let mut stream =
-                open_compute_host::LocalPipeClient::connect(&pipe_name, Duration::from_secs(5))
+            tokio::time::timeout(ADMIN_REQUEST_TIMEOUT, async move {
+                let stream = tokio::net::UnixStream::connect(&socket)
                     .await
-                    .map_err(|_| control_error("managed Caddy admin pipe is unavailable"))?;
-            tokio::time::timeout(Duration::from_secs(10), async {
-                stream
-                    .write_all(&request)
-                    .await
-                    .map_err(|_| control_error("failed to write managed Caddy request"))?;
-                stream
-                    .flush()
-                    .await
-                    .map_err(|_| control_error("failed to flush managed Caddy request"))?;
-                let mut response = Vec::new();
-                let mut chunk = [0_u8; 8192];
-                loop {
-                    let read = stream
-                        .read(&mut chunk)
-                        .await
-                        .map_err(|_| control_error("failed to read managed Caddy response"))?;
-                    if read == 0 {
-                        break;
-                    }
-                    response.extend_from_slice(&chunk[..read]);
-                    if response.len() as u64 > MAX_ADMIN_RESPONSE {
-                        return Err(control_error("managed Caddy response exceeded its bound"));
-                    }
-                }
-                Ok::<Vec<u8>, PlatformError>(response)
+                    .map_err(|_| control_error("managed Caddy admin socket is unavailable"))?;
+                send_admin_http1(
+                    stream,
+                    &method,
+                    &path,
+                    &content_type,
+                    body,
+                    max_response_bytes,
+                )
+                .await
             })
             .await
             .map_err(|_| control_error("managed Caddy admin request timed out"))?
         })
     })
     .join()
-    .map_err(|_| control_error("managed Caddy admin IPC thread failed"))??;
-    parse_admin_response(&response)
+    .map_err(|_| control_error("managed Caddy admin IPC thread failed"))?
 }
 
-fn parse_admin_response(response: &[u8]) -> Result<Vec<u8>, PlatformError> {
-    let split = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| control_error("managed Caddy returned an invalid HTTP response"))?;
-    let headers = std::str::from_utf8(&response[..split])
-        .map_err(|_| control_error("managed Caddy returned invalid HTTP headers"))?;
-    let status = headers
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|value| value.parse::<u16>().ok())
-        .ok_or_else(|| control_error("managed Caddy returned an invalid HTTP status"))?;
-    if !(200..300).contains(&status) {
+#[cfg(windows)]
+fn admin_request_bounded(
+    pipe: &Path,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, PlatformError> {
+    let raw = pipe.to_string_lossy();
+    let pipe_name = raw.strip_prefix("npipe/").unwrap_or(&raw).to_owned();
+    open_compute_host::validate_pipe_name(&pipe_name)
+        .map_err(|_| control_error("managed Caddy admin pipe name is invalid"))?;
+    let method = method.to_owned();
+    let path = path.to_owned();
+    let content_type = content_type.to_owned();
+    let body = body.to_vec();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| control_error("failed to create Caddy admin IPC runtime"))?;
+        rt.block_on(async move {
+            let stream =
+                open_compute_host::LocalPipeClient::connect(&pipe_name, Duration::from_secs(5))
+                    .await
+                    .map_err(|_| control_error("managed Caddy admin pipe is unavailable"))?;
+            tokio::time::timeout(
+                ADMIN_REQUEST_TIMEOUT,
+                send_admin_http1(
+                    stream,
+                    &method,
+                    &path,
+                    &content_type,
+                    body,
+                    max_response_bytes,
+                ),
+            )
+            .await
+            .map_err(|_| control_error("managed Caddy admin request timed out"))?
+        })
+    })
+    .join()
+    .map_err(|_| control_error("managed Caddy admin IPC thread failed"))?
+}
+
+async fn send_admin_http1<S>(
+    stream: S,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: Vec<u8>,
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, PlatformError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| control_error("failed to connect to managed Caddy HTTP admin"))?;
+    let conn_task = tokio::spawn(conn);
+    let request = hyper::Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, "localhost")
+        .header(CONTENT_TYPE, content_type)
+        .header(CONTENT_LENGTH, body.len())
+        .header(CONNECTION, "close")
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|_| control_error("failed to build managed Caddy request"))?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|_| control_error("failed to read managed Caddy response"))?;
+    if !response.status().is_success() {
         return Err(control_error(
             "managed Caddy rejected the complete configuration",
         ));
     }
-    let body = &response[split + 4..];
-    if headers.lines().any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            name.eq_ignore_ascii_case("transfer-encoding")
-                && value.trim().eq_ignore_ascii_case("chunked")
-        })
-    }) {
-        return decode_chunked(body);
-    }
-    if let Some(length) = headers.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("content-length")
-            .then(|| value.trim().parse::<usize>().ok())
-            .flatten()
-    }) {
-        return body
-            .get(..length)
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| control_error("managed Caddy response was truncated"));
-    }
-    Ok(body.to_vec())
-}
-
-fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, PlatformError> {
-    let mut decoded = Vec::new();
-    let mut rest = body;
-    loop {
-        let split = rest
-            .windows(2)
-            .position(|bytes| bytes == b"\r\n")
-            .ok_or_else(|| control_error("managed Caddy chunked response is invalid"))?;
-        let size = std::str::from_utf8(&rest[..split])
-            .ok()
-            .and_then(|line| line.split(';').next())
-            .and_then(|value| usize::from_str_radix(value.trim(), 16).ok())
-            .ok_or_else(|| control_error("managed Caddy chunked response is invalid"))?;
-        rest = &rest[split + 2..];
-        if size == 0 {
-            return Ok(decoded);
-        }
-        let chunk = rest
-            .get(..size)
-            .ok_or_else(|| control_error("managed Caddy chunked response is truncated"))?;
-        decoded.extend_from_slice(chunk);
-        rest = rest
-            .get(size..)
-            .and_then(|tail| tail.strip_prefix(b"\r\n"))
-            .ok_or_else(|| control_error("managed Caddy chunked response is invalid"))?;
-    }
+    let collected = Limited::new(response.into_body(), max_response_bytes)
+        .collect()
+        .await
+        .map_err(|error| {
+            if error.downcast_ref::<LengthLimitError>().is_some() {
+                control_error("managed Caddy response exceeded its bound")
+            } else {
+                control_error("managed Caddy returned an invalid HTTP response")
+            }
+        })?;
+    drop(sender);
+    let _ = conn_task.await;
+    Ok(collected.to_bytes().to_vec())
 }
 
 fn snapshot_digest(path: &Path) -> Option<String> {
@@ -510,6 +492,7 @@ fn control_error(message: &'static str) -> PlatformError {
 mod tests {
     use super::*;
     use open_compute_core::PublicGatewayConfig;
+    use std::io::{Read as _, Write as _};
     use std::net::Ipv4Addr;
     use std::os::unix::net::UnixListener;
     use std::sync::Arc;
@@ -574,16 +557,35 @@ mod tests {
                         break;
                     }
                 }
-                stream.write_all(response).unwrap();
+                let _ = stream.write_all(response);
             }
         })
     }
 
     #[test]
     fn chunked_admin_response_is_bounded_and_rejects_truncation() {
-        assert_eq!(decode_chunked(b"2\r\n{}\r\n0\r\n\r\n").unwrap(), b"{}");
-        assert!(decode_chunked(b"2\r\n{\r\n0\r\n\r\n").is_err());
-        assert!(decode_chunked(b"bad\r\n").is_err());
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = temp.path().join("admin.sock");
+        let server = serve_admin(
+            &socket,
+            vec![
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{\r\n0\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nbad\r\n",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+            ],
+        );
+        assert_eq!(
+            admin_request(&socket, "POST", "/adapt", "text/caddyfile", b"").unwrap(),
+            b"{}"
+        );
+        assert!(admin_request(&socket, "POST", "/adapt", "text/caddyfile", b"").is_err());
+        assert!(admin_request(&socket, "POST", "/adapt", "text/caddyfile", b"").is_err());
+        let oversized =
+            admin_request_bounded(&socket, "POST", "/adapt", "text/caddyfile", b"", 4).unwrap_err();
+        assert_eq!(oversized.code(), ErrorCode::RuntimeInvalid);
+        assert!(oversized.to_string().contains("exceeded its bound"));
+        server.join().unwrap();
     }
 
     #[test]

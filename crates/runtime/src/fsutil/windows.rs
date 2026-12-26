@@ -72,6 +72,7 @@ pub(crate) fn open_optional_file(path: &Path) -> Result<Option<File>, PlatformEr
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn require_regular_file(path: &Path) -> Result<fs::Metadata, PlatformError> {
     let file = open_file(path, false, false)?;
     let meta = file
