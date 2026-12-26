@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstat, open, readdir, readFile } from "node:fs/promises";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, posix, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkGlibcBaseline, LINUX_GLIBC_BASELINE } from "./glibc-baseline.ts";
 import { checkPeX64 } from "./pe-check.ts";
@@ -241,7 +241,9 @@ export async function verifyPackageArtifact(
   const bytes = await readFile(path);
   if (
     report.target !== target ||
-    basename(report.destination) !== filename ||
+    (target === "windows-x64"
+      ? win32.basename(report.destination)
+      : posix.basename(report.destination)) !== filename ||
     report.version !== identity.version ||
     report.revision !== identity.revision ||
     report.workerd !== identity.workerd ||
