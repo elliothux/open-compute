@@ -520,7 +520,7 @@ P21 临时例外只限开发侧 Python 构建：调用用户安装的 PyWrangler
 Worker 配置仍为 `cloudflare.config.ts`，上游构建的 Build Output 只由 cf `--prebuilt` 上传/部署。
 认证与资源管理保持 cf。官方 cf Python builder 可用且资格通过后删除桥接，不保留双构建路径；
 fresh sync/build 与 cf loopback prebuilt capture 已通过并保留真实静态输入；七类 ordinary 场景已随 `cf@1.4.0` 与 `workers-runtime-sdk@1.9.7` 重新验证。
-移除 TODO 与具体资格边界见 [P28 构建桥接移除待办](../p28-platform-follow-ups.md)。
+移除 TODO 与具体资格边界见 [P28 构建桥接移除待办](../implemented/p28-platform-follow-ups.md)。
 支持范围以本页的普通部署合同和已接受限制为准。
 
 2026-10-04 的 P21 扩展源码审查核对了 shared materializer、核心 binding policy 与 prepared artifact 的

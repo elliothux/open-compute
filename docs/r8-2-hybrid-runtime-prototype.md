@@ -7,7 +7,7 @@
 2026 年 12 月 26 日在本机（macOS arm64，使用与上游基线同系列的 `@cloudflare/workerd-darwin-arm64@1.20261129.1`）对三种候选拓扑完成了初步隔离实验：
 
 - **单进程全静态整代重启（已排除为默认方案）**：50 个静态 Worker 配齐内置 KV、D1、R2、Queues、Cache 与 Assets 时，进程到 `--control-fd` `listen` 耗时 `111.9–142.0` 毫秒。但当实例内存在一个 1.5 秒在途请求时，三次“发 `SIGTERM` 等排空 → 启动新进程 → 新 HTTP 请求成功”总耗时分别为 `1,534.3`、`1,532.5`、`1,534.2` 毫秒（其中新进程启动占 `16.9–21.6` 毫秒）。发版单个 Worker 会连带阻塞无关 Worker 并中断其长连接。
-- **常驻数据进程 + 每 Worker 独立蓝绿进程（已验证无需启用）**：数据进程启动 `136.8` 毫秒（RSS `62.4 MiB`），裸租户进程启动 `18.7–19.5` 毫秒（RSS `54.2 MiB`）。蓝绿拉起新版本不会打断 1.5 秒在途请求与邻居请求，但跨 Unix Socket 桥接使单次 KV `get` 与 D1 `SELECT` 耗时升至 `613.3` 与 `423.3` 微秒。多进程方案还需配懒启动与空闲回收（[P28](p28-platform-follow-ups.md)），并单独证明蓝绿重叠与缩零期间 DO 的单一执行者语义。
+- **常驻数据进程 + 每 Worker 独立蓝绿进程（已验证无需启用）**：数据进程启动 `136.8` 毫秒（RSS `62.4 MiB`），裸租户进程启动 `18.7–19.5` 毫秒（RSS `54.2 MiB`）。蓝绿拉起新版本不会打断 1.5 秒在途请求与邻居请求，但跨 Unix Socket 桥接使单次 KV `get` 与 D1 `SELECT` 耗时升至 `613.3` 与 `423.3` 微秒。多进程方案还需配懒启动与空闲回收（[P28](implemented/p28-platform-follow-ups.md)），并单独证明蓝绿重叠与缩零期间 DO 的单一执行者语义。
 - **常驻单进程 `Hybrid`（已验证通过，正式选定）**：初步实验测得同进程内静态父 Worker 与动态子 Worker 串行 500 条 D1 `SELECT` 耗时分别为 `113.37` 与 `131.71` 微秒/条；后续在 Linux x86_64 同机正式锁定 Fork 上完成全链路 6 项验收与三组同场对照（见第 5–6 节），未出现不可接受的事件循环阻塞或内存失控，因此不启动 `PerWorker` 原型。
 
 ## 2. 运行期动态资源、原生绑定与版本密钥交付
@@ -24,7 +24,7 @@
 
 - **DO 与 Alarm（第一阶段保留 `DoHost`）**：原型保留 [config.capnp](../packages/runtime/config.capnp) 第 282 行 `DoHost`、[namespaces.rs](../crates/storage/src/durable_objects/namespaces.rs) 第 342 行 `hostKey` 与 [host.ts](../packages/runtime/src/durable-objects/host.ts) 第 406 行租户 Facet，并向 `do-router` 注入同一套同进程 KV/D1/Cache 绑定。这部分代码计入维护预算，不与原生 DO 替换混做。
 - **KV 与 D1**：将 `loader-host` 的 KV 与 D1 `Fetcher` 直连同进程内置 `/workerd/kv.js`（独立 `kv-do-storage` + `kv-blobs`）与 `/workerd/d1.js`（独立 `d1-do-storage`）。内部管理入口同步暴露供 `/client/v4` 调用的读写、列举、`GET /metadata/:key`（经 `SHARD.read([key])` 跳过大值读盘）、批量读写删与 `PRAGMA miniflare_d1_export(?,?,?)` SQL 导出，省去双层私有帧和 `bindings.sock` 往返。
-- **Cache API**：对照 [cache_backend.rs](../crates/service/src/cache_backend.rs) 第 528 行 `CacheIdentity` 与上游 `server/services/cache.rs` 第 108–121 行命名规则，通过 `ScopedCacheTransport` 接入 `openComputeCache` 重写 `CF-Cache-Namespace` 后直连同进程 `CacheDirectory`，实现异 Worker 隔离、同 Worker 跨版本共享（`default` 与具名缓存）、版本隔离（`cross_version_cache: false`）、`cf.cacheKey` 与管理端 `PURGE`。
+- **Cache API**：对照 `crates/service/src/cache_backend.rs` 第 528 行 `CacheIdentity` 与上游 `server/services/cache.rs` 第 108–121 行命名规则，通过 `ScopedCacheTransport` 接入 `openComputeCache` 重写 `CF-Cache-Namespace` 后直连同进程 `CacheDirectory`，实现异 Worker 隔离、同 Worker 跨版本共享（`default` 与具名缓存）、版本隔离（`cross_version_cache: false`）、`cf.cacheKey` 与管理端 `PURGE`。
 - **Static Assets 与 Service Bindings**：验证本地解包目录交由原生 `AssetsService` 与只读 `ASSETS_DISK`（`DiskDirectory`）托管的边界差异；通过无状态 `DynamicServiceDispatcher`（标准 `Fetcher` + JS Proxy，零 `open-compute-service.c++` 策略 hook）实测 Service Binding 的 HTTP、JS RPC、异常传播、流取消与递归深度限制，并验证内置 `/workerd/ratelimit.js`。
 - **Queues 与 Cron**：实测预声明队列/定时器的零重启切流与 DLQ 重试，并确认未修改的 `/workerd/queues.js` 与 `/workerd/cron.js` 在运行期动态新增队列消费者与任意 Cron 表达式上的静态限制（移交 R8.3 处理）。
 - **Workflows**：保留上游 `/workerd/workflows.js` 的持久化步骤日志、休眠 Alarm 与补偿机制，在实例化时向 `meta` 写入锁定版本元数据，经静态 `LOADER_HOST` 动态加载旧 `version_id` 对应的代码、绑定、密钥和补偿函数，并保留 [workflows/integrity.rs](../crates/storage/src/workflows/integrity.rs) 第 125 行 `version_referrers` 防回收引用。

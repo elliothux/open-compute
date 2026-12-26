@@ -61,7 +61,7 @@ All file sizes, SHA-256 digests, gate reports, and `.temp\scm-verify\output.txt`
 - `.github/workflows/release.yml`: defines `package-windows-x64`, `package-gate-windows-x64`, `upgrade-driver`, and excludes `windows-x64` from POSIX `install-lifecycle`.
 - `.github/workflows/release-recovery.yml`: checks 24 successful jobs and assembles the 8 assets.
 - `.github/workflows/ci.yml`: defines `windows-check`. Actions `.github/actions/setup-open-compute/action.yml` and `.github/actions/prepare-container-fixture-images/action.yml`, `apps/website/src/pages/install.ps1.ts`, and EN/ZH docs are present.
-- Prior Wave 7 WSL2 run of `test/release-tools.test.mjs` passed 30/34 (3 CRLF regex mismatches on Windows checkout + 1 missing `jq`).
+- Prior Wave 7 WSL2 run of `test/release-tools.test.mjs` passed 30/34 (3 CRLF regex mismatches on Windows checkout + 1 missing `jq`); subsequently verified **34/34 PASS** on Linux LF (`node --test test/release-tools.test.mjs`, commit `eb395f8`, updating the `.cargo/config.toml` `+crt-static` expectation).
 
 ### Clean-Host Elevated `--system` SCM and Offline `doctor --system --json`
 
@@ -164,9 +164,9 @@ Report UTC: `2026-12-22T22:01:42.9316159Z`. Top-level `"result": "failed"` refle
 1. **Non-elevated interactive user-mode `setup --yes`**: validate with a standard non-admin guest account in an active desktop session (`LogonType=InteractiveToken`); elevated PowerShell Direct hits the intentional exit-3 guardrail.
 2. **Physical-host sleep/hibernate recovery**: Hyper-V Gen2 firmware reports all sleep and hibernate states unsupported in `powercfg /a`.
 3. **Authenticode signing**: sign `ocd.exe` before GA distribution.
-4. **Fork tags, Linux LF test run, and real CI release**: push unified `third_party/{workerd,caddy}` tags, run `test/release-tools.test.mjs` on a Linux LF checkout with `jq` installed (prior WSL2 CRLF run was 30/34), and run the real release workflow from a clean committed tree (`package-release.ts` rejects dirty worktrees).
+4. **Fork tags and real CI release**: push unified `third_party/{workerd,caddy}` tags and run the real release workflow from a clean committed tree (`package-release.ts` rejects dirty worktrees). (`node --test test/release-tools.test.mjs` has been verified **34/34 PASS** on Linux LF at commit `eb395f8`.)
 5. **Bootstrap Windows release lifecycle**: add `windows-x64` to `installEvidence` in `scripts/release-test-report.ts` and enable Windows `install-lifecycle` in `.github/workflows/release.yml` after the first official Windows release ships.
-6. **Prior Gate re-run note and known cross-platform / upstream items**: prior Gate suites (`browser` `20261222T222941-806c3272`, `containers` `20261223T011416-e4ee0608`, etc.) ran before the static-CRT `workerd.exe` rebuild (`kj-rs-io_test`, `container-client-test@`, and clean-VM Worker deploy/invoke passed on the rebuilt static-CRT `workerd.exe`). Known items remain: `shared_ready()` returning `200` on empty `entries` before leaving `starting`; MSVC `LNK4098` debug/test-only linker warning; WSL2 `loopback0` MTU 1500 note; upstream `mio-1.2.2` `PipeMode::Message` `ERROR_MORE_DATA` truncation bug (worked around with 4096-byte write cap).
+6. **Prior Gate re-run note and known cross-platform / upstream items**: prior Gate suites (`browser` `20261222T222941-806c3272`, `containers` `20261223T011416-e4ee0608`, etc.) ran before the static-CRT `workerd.exe` rebuild (`kj-rs-io_test`, `container-client-test@`, and clean-VM Worker deploy/invoke passed on the rebuilt static-CRT `workerd.exe`). `shared_ready()` returning `503` (`STARTING`) on empty starting entries is now fixed and verified (`eb395f8`, `crates/service/src/http/shared.rs` & `shared_tests.rs`). Remaining upstream/platform notes: MSVC `LNK4098` debug/test-only linker warning; WSL2 `loopback0` MTU 1500 note; upstream `mio-1.2.2` `PipeMode::Message` `ERROR_MORE_DATA` truncation bug (worked around with 4096-byte write cap).
 
 ## 历史验证基线（Wave 6.6 及更早）
 

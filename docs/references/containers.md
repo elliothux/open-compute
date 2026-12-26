@@ -198,10 +198,9 @@ Broker 不自动创建或修复此输入，也不在 execution 终止时删除�
 `max_image_bytes` 同时限制 registry staging、压缩与解压后的 image graph，以及 Docker-save transport。
 operator 应按完整镜像设置该上限。
 
-启动资格检查创建独立 probe container，正常完成后删除并确认其不存在。
-若 Broker 在 create 响应未知时退出或被强制终止，probe 可能残留。
-operator 应核对本次检查生成的名称、image digest 和 Docker ID，再删除该 probe。
-probe 的自动 crash recovery 属于后续范围；execution lease 的持久 fencing 不依赖该 probe。
+启动资格检查在创建 `resource`/`sidecar` probe container 前，先于 `state_dir` 原子写入并 `fsync` `probe-pending-<probe_id>` 日志，并为探针容器附加可信标签 `dev.open-compute.qualification.{probe,role,broker}`；正常完成后删除并双重确认 `404` 不存在再清除日志。
+若 Broker 在 create 响应未知时退出、被强制终止或调用失败，启动与未知创建对账会按 `probe-pending-*` 逐项核对容器名、image digest、三项可信标签及资源/网络约束后强制删除并确认 `404`，无需手工猜测清理。
+execution lease 的持久 fencing 保持独立，不依赖该 probe 日志。
 
 ## 实例 admission
 
@@ -570,9 +569,9 @@ macOS ARM64 的当前两项 P23 产品用例也已通过。
 
 ## 日志设置
 
-application 的 `observability.logs` 保存 cf 请求的设置；GET 返回该请求意图。
-基础 13 family 没有 application 主进程日志读取操作，此次未实现 stdout/stderr 采集。
-`logs.enabled = true` 不能作为采集生效的证据，日志能力保持 `blocked`。
+application 的 `observability.logs` 保存 cf 请求的设置；GET 返回该配置。
+当 `observability.logs.enabled = true` 时，Broker 为主容器启用受控轮转的 Docker `json-file` 日志（`max-size=4m`、`max-file=2`，并在 inspect 时校验），通过有界 8 字节多路复用解帧器（超时 `10 s`、默认/上限 `256 KiB`/`512 KiB`、`512`/`1,024` 行、单行 `16 KiB` 截断）采集 stdout/stderr，经去重游标与 `Redactor`（含版本密钥）清理后写入本地 `ObservabilityService` 并扇出至 Live/Script Tail。
+当 `observability.logs.enabled = false` 时，容器保持 `LogConfig.Type = none` 不落盘；真实 rootful Docker Engine 宿主的实机日志流转仍归属宿主 Gate 验收。
 
 ## Owner 与出站回调
 
