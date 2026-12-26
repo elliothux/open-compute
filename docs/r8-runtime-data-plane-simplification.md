@@ -60,7 +60,7 @@
 - **[R6 简化哈希](implemented/r6-hash-simplification.md)**：已随 Phase 1（`81a0f7c`）与 Phase 2（`101c6f3`）全部完成并归档，解除版本摘要对根目录 `bun.lock` 等构建输入的依赖，并消除 R2、静态清单与 Worker 上传的重复哈希。
 - **[R7 替换 Dashboard](r7-dashboard-replacement.md)**：内置存储服务不能自动提供资源发现、会话鉴权和操作路由；R7 继续按自身功能清单验收后一次性切换。
 - **[W4 workerd fork 收薄](workerd/w4-thin-fork.md)**：R8.2 继续使用正式 Fork 的宿主绑定构造与资源限额补丁；R8.4 仅删除已被内置服务替代且无调用者的策略分支。
-- **[I202](i202-cf-python-and-docs.md) 与 [I203](i203-worker-languages.md)**：应用构建与官方 `cf` 单一入口保持不变，不与数据面替换捆绑。
+- **[I202](implemented/i202-cf-python-and-docs.md) 与 [I203](i203-worker-languages.md)**：应用构建与官方 `cf` 单一入口保持不变，不与数据面替换捆绑。
 
 ## 5. 过度设计审查项处置索引
 

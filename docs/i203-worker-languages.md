@@ -1,6 +1,6 @@
 # I203 Python、Rust 与 Worker 部署限制
 
-**待实施。** [#128](https://github.com/elliothux/open-compute/issues/128) 补齐 Python 应用验证，[#218](https://github.com/elliothux/open-compute/issues/218) 对齐官方 Worker 大小、Rust 工具链与跨语言绑定。依赖 [I202](i202-cf-python-and-docs.md) 选定的构建和上传接口。先交付通用大小限制，再按语言验证，跨脚本引用和动态加载各自收尾。
+**待实施。** [#128](https://github.com/elliothux/open-compute/issues/128) 补齐 Python 应用验证，[#218](https://github.com/elliothux/open-compute/issues/218) 对齐官方 Worker 大小、Rust 工具链与跨语言绑定。依赖 [I202](implemented/i202-cf-python-and-docs.md) 选定的构建和上传接口。先交付通用大小限制，再按语言验证，跨脚本引用和动态加载各自收尾。
 
 ## 1. 与官方 Worker 大小一致
 
