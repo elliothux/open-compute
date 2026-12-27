@@ -419,39 +419,68 @@ async fn restore_downloaded_database(
         Err(replay) => return Ok(replay),
     };
 
-    if resource.state != ResourceState::Creating && resource.state != ResourceState::Ready {
+    // Serialize restore per resource and never wipe/import into an already-Ready database.
+    let _restore_guard = lock_d1_restore(resource.id).await;
+    let storage_check = api.storage.clone();
+    let current_state = tokio::task::spawn_blocking(move || {
+        ResourceRepository::new(storage_check.db())
+            .get(resource.instance_id, resource.id)
+            .map(|r| r.state)
+    })
+    .await
+    .map_err(|_| internal())??;
+    if current_state == ResourceState::Creating {
+        let db_name = d1_admin_database_name(resource.instance_id, resource.id);
+        api.transport().d1_restore(&db_name, sql_bytes).await?;
+    } else if current_state != ResourceState::Ready {
         return Err(PlatformError::new(
             ErrorCode::ResourceNotReady,
             "D1 restore cannot resume from this resource state",
         ));
     }
 
-    let db_name = d1_admin_database_name(resource.instance_id, resource.id);
-    api.transport().d1_restore(&db_name, sql_bytes).await?;
-
     let storage = api.storage.clone();
     let idempotency_key = operation.idempotency_key.clone();
     tokio::task::spawn_blocking(move || {
         let repository = ResourceRepository::new(storage.db());
-        if resource.state == ResourceState::Creating {
-            repository.mark_ready(resource.id, operation_now)?;
-        }
         let result = CreateResourceResult {
             resource_id: resource.id,
             state: ResourceState::Ready,
         };
         let response = serde_json::to_vec(&result).map_err(|_| internal())?;
-        repository.complete_create(
+        let replay = repository.complete_create_and_mark_ready(
             resource.instance_id,
             &idempotency_key,
             &fingerprint,
             resource.id,
             &response,
+            operation_now,
         )?;
-        Ok(CreateResourceOutcome::Applied(result))
+        Ok(match replay {
+            Some(bytes) => CreateResourceOutcome::Replay(bytes),
+            None => CreateResourceOutcome::Applied(result),
+        })
     })
     .await
     .map_err(|_| internal())?
+}
+
+async fn lock_d1_restore(resource_id: ResourceId) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<ResourceId, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mutex = {
+        let mut guard = map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, value| Arc::strong_count(value) > 1);
+        guard
+            .entry(resource_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    mutex.lock_owned().await
 }
 
 fn materialize_backup_sqlite(
@@ -489,25 +518,751 @@ fn materialize_backup_sqlite(
 
 fn strip_backup_sql_wrappers(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
-    for line in sql.lines() {
-        let trimmed = line.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        if upper.is_empty()
-            || trimmed.starts_with("--")
-            || upper.starts_with("PRAGMA DEFER_FOREIGN_KEYS")
-            || upper == "BEGIN;"
-            || upper == "BEGIN TRANSACTION;"
-            || upper == "COMMIT;"
-            || upper == "COMMIT TRANSACTION;"
-            || upper.contains("__OPEN_COMPUTE_")
-            || upper.contains("REFINERY_SCHEMA_HISTORY")
-        {
+    for statement in split_sql_statements_quote_aware(sql) {
+        let body = strip_leading_comments(&statement);
+        if body.is_empty() || is_wrapper_or_excluded_internal_statement(body) {
             continue;
         }
-        out.push_str(line);
-        out.push('\n');
+        let rewritten = coerce_legacy_migration_ledger_insert(&statement);
+        out.push_str(rewritten.trim());
+        out.push_str(";\n");
     }
     out
+}
+
+fn split_sql_statements_quote_aware(sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let mut statements = Vec::new();
+    let mut start = 0_usize;
+    let mut i = 0_usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_bracket = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut is_trigger = false;
+    let mut trigger_block_depth = 0_usize;
+    let mut saw_create = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                } else {
+                    in_single = false;
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                } else {
+                    in_double = false;
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                if bytes.get(i + 1) == Some(&b'`') {
+                    i += 2;
+                } else {
+                    in_backtick = false;
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_bracket {
+            if b == b']' {
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                in_line_comment = true;
+                i += 2;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                in_block_comment = true;
+                i += 2;
+            }
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'`' => {
+                in_backtick = true;
+                i += 1;
+            }
+            b'[' => {
+                in_bracket = true;
+                i += 1;
+            }
+            b';' if trigger_block_depth == 0 => {
+                statements.push(sql[start..i].to_owned());
+                i += 1;
+                start = i;
+                saw_create = false;
+                is_trigger = false;
+            }
+            _ if b.is_ascii_alphabetic() || b == b'_' => {
+                let word_start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &sql[word_start..i];
+                if word.eq_ignore_ascii_case("CREATE") {
+                    saw_create = true;
+                } else if saw_create && word.eq_ignore_ascii_case("TRIGGER") {
+                    is_trigger = true;
+                    saw_create = false;
+                } else if saw_create
+                    && !word.eq_ignore_ascii_case("TEMP")
+                    && !word.eq_ignore_ascii_case("TEMPORARY")
+                {
+                    saw_create = false;
+                } else if is_trigger
+                    && (word.eq_ignore_ascii_case("BEGIN") || word.eq_ignore_ascii_case("CASE"))
+                {
+                    trigger_block_depth += 1;
+                } else if is_trigger && word.eq_ignore_ascii_case("END") {
+                    trigger_block_depth = trigger_block_depth.saturating_sub(1);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if start < sql.len() {
+        statements.push(sql[start..].to_owned());
+    }
+    statements
+}
+
+fn strip_leading_comments(mut input: &str) -> &str {
+    loop {
+        let trimmed = input.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            input = rest.split_once('\n').map_or("", |(_, tail)| tail);
+        } else if let Some(rest) = trimmed.strip_prefix("/*") {
+            input = rest.split_once("*/").map_or("", |(_, tail)| tail);
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn is_wrapper_or_excluded_internal_statement(stmt: &str) -> bool {
+    let tokens = scan_header_tokens(stmt, 12);
+    let Some(first) = tokens.first() else {
+        return true;
+    };
+    let kw = |idx: usize, expected: &str| {
+        tokens
+            .get(idx)
+            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(expected))
+    };
+    if first.quoted {
+        return false;
+    }
+    if (kw(0, "BEGIN") || kw(0, "COMMIT") || kw(0, "ROLLBACK") || kw(0, "END"))
+        && (tokens.len() == 1 || (tokens.len() == 2 && kw(1, "TRANSACTION")))
+    {
+        return true;
+    }
+    if kw(0, "PRAGMA") && kw(1, "defer_foreign_keys") {
+        return true;
+    }
+    let mut is_create_migrations_table = false;
+    let target = if kw(0, "CREATE") {
+        let mut idx = 1;
+        if kw(idx, "TEMP") || kw(idx, "TEMPORARY") {
+            idx += 1;
+        }
+        if kw(idx, "TABLE") {
+            idx += 1;
+            if kw(idx, "IF") && kw(idx + 1, "NOT") && kw(idx + 2, "EXISTS") {
+                idx += 3;
+            }
+            is_create_migrations_table = true;
+            tokens.get(idx).map(|t| t.table_name.as_str())
+        } else if kw(idx, "UNIQUE") && kw(idx + 1, "INDEX")
+            || kw(idx, "INDEX")
+            || kw(idx, "TRIGGER")
+        {
+            tokens
+                .iter()
+                .position(|t| !t.quoted && t.text.eq_ignore_ascii_case("ON"))
+                .and_then(|pos| tokens.get(pos + 1).map(|t| t.table_name.as_str()))
+        } else {
+            None
+        }
+    } else if kw(0, "DROP") && kw(1, "TABLE") {
+        let idx = if kw(2, "IF") && kw(3, "EXISTS") { 4 } else { 2 };
+        tokens.get(idx).map(|t| t.table_name.as_str())
+    } else if kw(0, "INSERT") {
+        let idx = if kw(1, "OR") { 3 } else { 1 };
+        if kw(idx, "INTO") {
+            tokens.get(idx + 1).map(|t| t.table_name.as_str())
+        } else {
+            None
+        }
+    } else if kw(0, "REPLACE") && kw(1, "INTO") || kw(0, "DELETE") && kw(1, "FROM") {
+        tokens.get(2).map(|t| t.table_name.as_str())
+    } else if kw(0, "UPDATE") {
+        let idx = if kw(1, "OR") { 3 } else { 1 };
+        tokens.get(idx).map(|t| t.table_name.as_str())
+    } else {
+        None
+    };
+    target.is_some_and(|unqualified| {
+        // `D1Engine::create` already creates `__open_compute_migrations`, so skip its duplicate
+        // CREATE TABLE while preserving all INSERT/data rows (R8.3 / 3B-F5).
+        // `table_name` only splits on dots outside quoted identifiers (3B-R12).
+        (is_create_migrations_table
+            && unqualified.eq_ignore_ascii_case("__open_compute_migrations"))
+            || unqualified.eq_ignore_ascii_case("__open_compute_meta")
+            || unqualified.eq_ignore_ascii_case("refinery_schema_history")
+    })
+}
+
+struct SqlHeaderToken {
+    text: String,
+    /// Unquoted table name after splitting any unquoted `schema.` qualifier.
+    table_name: String,
+    quoted: bool,
+}
+
+fn scan_header_tokens(stmt: &str, max_tokens: usize) -> Vec<SqlHeaderToken> {
+    let bytes = stmt.as_bytes();
+    let mut i = 0_usize;
+    let mut out = Vec::new();
+    while i < bytes.len() && out.len() < max_tokens {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'"' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                let mut text = String::new();
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        if bytes.get(i + 1) == Some(&quote) {
+                            text.push(quote as char);
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        text.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+                out.push(SqlHeaderToken {
+                    table_name: text.clone(),
+                    text,
+                    quoted: true,
+                });
+            }
+            b'[' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b']' {
+                    i += 1;
+                }
+                let text = stmt[start..i].to_owned();
+                out.push(SqlHeaderToken {
+                    table_name: text.clone(),
+                    text,
+                    quoted: true,
+                });
+                i = (i + 1).min(bytes.len());
+            }
+            b'.' => {
+                if let Some(last) = out.last_mut() {
+                    last.text.push('.');
+                    i += 1;
+                    let mut next = String::new();
+                    if bytes.get(i) == Some(&b'"') || bytes.get(i) == Some(&b'`') {
+                        let q = bytes[i];
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == q {
+                                if bytes.get(i + 1) == Some(&q) {
+                                    next.push(q as char);
+                                    i += 2;
+                                } else {
+                                    i += 1;
+                                    break;
+                                }
+                            } else {
+                                next.push(bytes[i] as char);
+                                i += 1;
+                            }
+                        }
+                    } else if bytes.get(i) == Some(&b'[') {
+                        i += 1;
+                        let start_next = i;
+                        while i < bytes.len() && bytes[i] != b']' {
+                            i += 1;
+                        }
+                        next.push_str(&stmt[start_next..i]);
+                        i = (i + 1).min(bytes.len());
+                    } else {
+                        let start_next = i;
+                        while i < bytes.len()
+                            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                        {
+                            i += 1;
+                        }
+                        next.push_str(&stmt[start_next..i]);
+                    }
+                    last.text.push_str(&next);
+                    last.table_name = next;
+                } else {
+                    i += 1;
+                }
+            }
+            b'(' | b')' | b',' | b'=' => break,
+            b'\'' => break,
+            _ if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let text = stmt[start..i].to_owned();
+                out.push(SqlHeaderToken {
+                    table_name: text.clone(),
+                    text,
+                    quoted: false,
+                });
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// Coerce legacy 64-character hex TEXT digests in `__open_compute_migrations` inserts to
+/// `X'...'` BLOB literals so backups from pre-BLOB Hybrid ledgers replay cleanly (3B-R13).
+fn coerce_legacy_migration_ledger_insert(stmt: &str) -> std::borrow::Cow<'_, str> {
+    let tokens = scan_header_tokens(stmt, 6);
+    let kw = |idx: usize, expected: &str| {
+        tokens
+            .get(idx)
+            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(expected))
+    };
+    let table_token = if kw(0, "INSERT") {
+        let idx = if kw(1, "OR") { 3 } else { 1 };
+        if kw(idx, "INTO") {
+            tokens.get(idx + 1)
+        } else {
+            None
+        }
+    } else if kw(0, "REPLACE") && kw(1, "INTO") {
+        tokens.get(2)
+    } else {
+        None
+    };
+    if !table_token.is_some_and(|t| {
+        t.table_name
+            .eq_ignore_ascii_case("__open_compute_migrations")
+    }) {
+        return std::borrow::Cow::Borrowed(stmt);
+    }
+    let Some(values_pos) = find_keyword_outside_quotes(stmt, "VALUES") else {
+        return std::borrow::Cow::Borrowed(stmt);
+    };
+    let sha_col_idx = find_migration_sha_column_index(&stmt[..values_pos]);
+    let Some(sha_idx) = sha_col_idx else {
+        return std::borrow::Cow::Borrowed(stmt);
+    };
+    let bytes = stmt.as_bytes();
+    let mut pos = skip_sql_ws_and_comments(bytes, values_pos + "VALUES".len());
+    let mut replacements = Vec::new();
+    while bytes.get(pos) == Some(&b'(') {
+        let Some(tuple_end) = find_matching_paren(stmt, pos) else {
+            break;
+        };
+        let spans = split_top_level_value_spans(stmt, pos + 1, tuple_end);
+        if let Some(&(expr_start, expr_end)) = spans.get(sha_idx) {
+            let expr = stmt[expr_start..expr_end].trim();
+            if let Some(hex_digest) = decode_legacy_hex_text_literal(expr) {
+                replacements.push((expr_start, expr_end, hex_digest));
+            }
+        }
+        pos = skip_sql_ws_and_comments(bytes, tuple_end + 1);
+        if bytes.get(pos) == Some(&b',') {
+            pos = skip_sql_ws_and_comments(bytes, pos + 1);
+        } else {
+            break;
+        }
+    }
+    if replacements.is_empty() {
+        return std::borrow::Cow::Borrowed(stmt);
+    }
+    let mut updated = String::with_capacity(stmt.len());
+    let mut cursor = 0_usize;
+    for (expr_start, expr_end, hex_digest) in replacements {
+        updated.push_str(&stmt[cursor..expr_start]);
+        updated.push_str("X'");
+        updated.push_str(&hex_digest);
+        updated.push('\'');
+        cursor = expr_end;
+    }
+    updated.push_str(&stmt[cursor..]);
+    std::borrow::Cow::Owned(updated)
+}
+
+fn skip_sql_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn find_migration_sha_column_index(prefix: &str) -> Option<usize> {
+    let Some(open_idx) = prefix.find('(') else {
+        // Default column order in `__open_compute_migrations` is (id, name, sha256, applied_at_ms).
+        return Some(2);
+    };
+    let close_idx = find_matching_paren(prefix, open_idx)?;
+    let spans = split_top_level_value_spans(prefix, open_idx + 1, close_idx);
+    spans.iter().position(|&(s, e)| {
+        let name = prefix[s..e].trim();
+        let unquoted = name
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| name.strip_prefix('`').and_then(|v| v.strip_suffix('`')))
+            .or_else(|| name.strip_prefix('[').and_then(|v| v.strip_suffix(']')))
+            .unwrap_or(name);
+        unquoted.eq_ignore_ascii_case("sha256")
+    })
+}
+
+fn find_keyword_outside_quotes(sql: &str, keyword: &str) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut i = 0_usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_bracket = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                i += if bytes.get(i + 1) == Some(&b'\'') {
+                    2
+                } else {
+                    in_single = false;
+                    1
+                };
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                i += if bytes.get(i + 1) == Some(&b'"') {
+                    2
+                } else {
+                    in_double = false;
+                    1
+                };
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                i += if bytes.get(i + 1) == Some(&b'`') {
+                    2
+                } else {
+                    in_backtick = false;
+                    1
+                };
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_bracket {
+            if b == b']' {
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'`' => {
+                in_backtick = true;
+                i += 1;
+            }
+            b'[' => {
+                in_bracket = true;
+                i += 1;
+            }
+            _ if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if sql[start..i].eq_ignore_ascii_case(keyword) {
+                    return Some(start);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn find_matching_paren(sql: &str, open_idx: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut i = open_idx + 1;
+    let mut depth = 1_usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                i += if bytes.get(i + 1) == Some(&b'\'') {
+                    2
+                } else {
+                    in_single = false;
+                    1
+                };
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                i += if bytes.get(i + 1) == Some(&b'"') {
+                    2
+                } else {
+                    in_double = false;
+                    1
+                };
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn split_top_level_value_spans(sql: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let bytes = sql.as_bytes();
+    let mut spans = Vec::new();
+    let mut item_start = start;
+    let mut i = start;
+    let mut depth = 0_usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < end {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                i += if bytes.get(i + 1) == Some(&b'\'') {
+                    2
+                } else {
+                    in_single = false;
+                    1
+                };
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                i += if bytes.get(i + 1) == Some(&b'"') {
+                    2
+                } else {
+                    in_double = false;
+                    1
+                };
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                spans.push((item_start, i));
+                i += 1;
+                item_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    spans.push((item_start, end));
+    spans
+}
+
+fn decode_legacy_hex_text_literal(expr: &str) -> Option<String> {
+    if let Some(inner) = expr.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+        && inner.len() == 64
+        && inner.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Some(inner.to_ascii_lowercase());
+    }
+    let upper = expr.to_ascii_uppercase();
+    if upper.starts_with("CAST(") && upper.ends_with("AS TEXT)") {
+        let inner = expr[5..expr.len() - 8].trim();
+        let hex_payload = inner
+            .strip_prefix("X'")
+            .or_else(|| inner.strip_prefix("x'"))
+            .and_then(|s| s.strip_suffix('\''))?;
+        let decoded = hex::decode(hex_payload).ok()?;
+        if decoded.len() == 64 && decoded.iter().all(u8::is_ascii_hexdigit) {
+            return String::from_utf8(decoded)
+                .ok()
+                .map(|s| s.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 async fn fail_backup(

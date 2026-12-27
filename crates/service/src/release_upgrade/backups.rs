@@ -39,29 +39,45 @@ impl UpgradeBackups {
                 "failed to preserve the install receipt",
             ));
         };
+        let temp_receipt = backups.receipt.with_file_name(format!(
+            ".receipt-backup-tmp-{}",
+            Uuid::now_v7().as_hyphenated()
+        ));
         #[cfg(unix)]
-        let result = OpenOptions::new()
+        let write_result = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&backups.receipt)
+            .open(&temp_receipt)
             .and_then(|mut file| {
                 file.write_all(&receipt_bytes)?;
                 file.sync_all()
             });
         #[cfg(windows)]
-        let result = open_compute_host::open_regular_nofollow(&backups.receipt, false, true, true)
-            .and_then(|mut file| {
-                file.write_all(&receipt_bytes)?;
-                file.sync_all()
-            });
-        if result.is_err() {
+        let write_result =
+            open_compute_host::open_regular_nofollow(&temp_receipt, false, true, true).and_then(
+                |mut file| {
+                    file.write_all(&receipt_bytes)?;
+                    file.sync_all()
+                },
+            );
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temp_receipt);
             let _ = fs::remove_file(&backups.binary);
             return Err(PlatformError::new(
                 ErrorCode::PathInvalid,
                 "failed to preserve the install receipt",
             ));
         }
+        if fs::rename(&temp_receipt, &backups.receipt).is_err() {
+            let _ = fs::remove_file(&temp_receipt);
+            let _ = fs::remove_file(&backups.binary);
+            return Err(PlatformError::new(
+                ErrorCode::PathInvalid,
+                "failed to publish the install receipt backup",
+            ));
+        }
+        sync_parent(&backups.receipt);
         Ok(backups)
     }
 

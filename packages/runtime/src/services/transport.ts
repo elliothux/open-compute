@@ -90,6 +90,7 @@ interface ServiceTargetContext {
   completion?: Fetcher;
   backgroundSignal?: Fetcher;
   rpcGetter?: boolean;
+  serviceBindings?: Record<string, Fetcher>;
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -139,22 +140,32 @@ async function completeInvocation(
   env: BindingEnv,
   handle: string,
   callerFrame: string,
+  closeRoot = true,
 ): Promise<void> {
   try {
     await retryServiceControl(env, "/internal/services/v1/complete", {
       handle,
     });
   } finally {
-    await retryServiceControl(env, "/internal/services/v1/root/complete", {
-      frame: callerFrame,
-    }).catch(() => undefined);
+    if (closeRoot) {
+      await retryServiceControl(env, "/internal/services/v1/root/complete", {
+        frame: callerFrame,
+      }).catch(() => undefined);
+    }
   }
 }
 
 async function finalizeServiceConnect(
   env: BindingEnv,
   admission: ServiceAdmission,
+  closeRoot = true,
 ): Promise<void> {
+  if (!closeRoot) {
+    await retryServiceControl(env, "/internal/services/v1/complete", {
+      handle: admission.handle,
+    });
+    return;
+  }
   await retryServiceControl(env, "/internal/services/v1/connect/finalize", {
     handle: admission.handle,
     callerFrame: admission.callerFrame,
@@ -165,14 +176,22 @@ class ServiceDrain {
   readonly #env: BindingEnv;
   readonly #handle: string;
   readonly #callerFrame: string;
+  readonly #closeRoot: boolean;
   #background = false;
   #result = false;
   #completed = false;
+  #fallbackAbort: AbortController | undefined;
 
-  constructor(env: BindingEnv, handle: string, callerFrame: string) {
+  constructor(
+    env: BindingEnv,
+    handle: string,
+    callerFrame: string,
+    closeRoot = true,
+  ) {
     this.#env = env;
     this.#handle = handle;
     this.#callerFrame = callerFrame;
+    this.#closeRoot = closeRoot;
   }
 
   backgroundDone(): Promise<void> {
@@ -191,11 +210,51 @@ class ServiceDrain {
     return this.#complete();
   }
 
+  /**
+   * Ensure an orphaned drain is reclaimed by the invocation deadline if a
+   * target constructor or RPC transport throws before signaling background
+   * completion, without releasing live background tasks early.
+   */
+  scheduleFallbackCleanup(deadlineAt: number): void {
+    if (this.#completed || this.#background || this.#fallbackAbort) return;
+    if (
+      typeof scheduler === "undefined" ||
+      typeof scheduler.wait !== "function"
+    ) {
+      return;
+    }
+    const remaining = Math.max(0, Math.ceil(deadlineAt - Date.now()));
+    const controller = new AbortController();
+    this.#fallbackAbort = controller;
+    waitUntil(
+      scheduler
+        .wait(remaining, { signal: controller.signal })
+        .then(
+          () => this.forceDone(),
+          () => undefined,
+        )
+        .finally(() => {
+          if (this.#fallbackAbort === controller) {
+            this.#fallbackAbort = undefined;
+          }
+        }),
+    );
+  }
+
   async #complete(): Promise<void> {
     if (this.#completed || !this.#background || !this.#result) return;
     this.#completed = true;
+    if (this.#fallbackAbort) {
+      this.#fallbackAbort.abort();
+      this.#fallbackAbort = undefined;
+    }
     activeDrains.delete(this.#handle);
-    await completeInvocation(this.#env, this.#handle, this.#callerFrame);
+    await completeInvocation(
+      this.#env,
+      this.#handle,
+      this.#callerFrame,
+      this.#closeRoot,
+    );
   }
 }
 
@@ -685,6 +744,30 @@ async function loadedServiceTarget(
     return code;
   });
   const runtimeEntrypoint = entrypoint ?? "__OpenComputeDefaultService";
+  let effectiveContext = serviceContext;
+  if (
+    serviceContext !== undefined &&
+    snapshot.services.length > 0 &&
+    typeof ctx.exports?.DynamicServiceDispatcher === "function"
+  ) {
+    const targetVersionId = worker.loaderKey.split("/")[2]!;
+    const serviceBindings: Record<string, Fetcher> = {};
+    for (const service of snapshot.services) {
+      serviceBindings[service.name] = ctx.exports.DynamicServiceDispatcher({
+        props: Object.freeze({
+          versionId: targetVersionId,
+          bindingName: service.name,
+          descriptorSha256: service.descriptorSha256,
+          ...(service.entrypoint === undefined
+            ? {}
+            : { entrypoint: service.entrypoint }),
+          depth: depth + 1,
+          parentFrame: serviceContext.frame,
+        }),
+      });
+    }
+    effectiveContext = { ...serviceContext, serviceBindings };
+  }
   return {
     snapshot,
     target: observedEntrypoint(
@@ -693,13 +776,13 @@ async function loadedServiceTarget(
       ctx,
       snapshot.observability,
       runtimeEntrypoint,
-      serviceContext === undefined
+      effectiveContext === undefined
         ? worker.props === undefined
           ? undefined
           : { props: worker.props }
         : {
             props: {
-              __OPEN_COMPUTE_SERVICE_CONTEXT: serviceContext,
+              __OPEN_COMPUTE_SERVICE_CONTEXT: effectiveContext,
               userProps: worker.props,
             },
           },
@@ -710,14 +793,30 @@ async function loadedServiceTarget(
 /** Completion capability for Service fetch; completes operation + root once target drains. */
 export class ServiceFetchCompletion extends WorkerEntrypoint<
   LoaderEnv,
-  { handle: string; callerFrame: string }
+  { handle: string; callerFrame: string; closeRoot?: boolean }
 > {
   async fetch(): Promise<Response> {
     await completeInvocation(
       this.env,
       this.ctx.props.handle,
       this.ctx.props.callerFrame,
+      this.ctx.props.closeRoot !== false,
     );
+    return new Response(null, { status: 204 });
+  }
+}
+
+/** Completion capability for public HTTP dispatch; releases the generation guard after waitUntil drains. */
+export class DispatchCompletion extends WorkerEntrypoint<
+  LoaderEnv,
+  { requestId: string }
+> {
+  async fetch(): Promise<Response> {
+    await retryServiceControl(
+      this.env,
+      "/internal/services/v1/dispatch/complete",
+      { requestId: this.ctx.props.requestId },
+    ).catch(() => undefined);
     return new Response(null, { status: 204 });
   }
 }
@@ -839,11 +938,19 @@ export class DynamicServiceDispatcher extends WorkerEntrypoint<
 
   async #admit(
     operation: "default_fetch" | "named_fetch" | "rpc" | "connect",
-  ): Promise<{ admitted: ServiceAdmission; depth: number }> {
+  ): Promise<{
+    admitted: ServiceAdmission;
+    depth: number;
+    closeRoot: boolean;
+  }> {
     const props = this.#props();
     if (props.depth > MAX_SERVICE_DEPTH) {
       throw bindingError("SERVICE_LIMIT_EXCEEDED");
     }
+    const parentFrame =
+      typeof props.parentFrame === "string" && props.parentFrame.length > 0
+        ? props.parentFrame
+        : null;
     const admitted = await serviceControl<ServiceAdmission>(
       this.env,
       "/internal/services/v1/resolve",
@@ -851,7 +958,7 @@ export class DynamicServiceDispatcher extends WorkerEntrypoint<
         callerVersionId: props.versionId,
         bindingName: props.bindingName,
         descriptorSha256: props.descriptorSha256,
-        parentFrame: null,
+        parentFrame,
         operation,
       },
     );
@@ -864,7 +971,11 @@ export class DynamicServiceDispatcher extends WorkerEntrypoint<
     ) {
       throw bindingError("SERVICE_UNAVAILABLE");
     }
-    return { admitted, depth: props.depth };
+    return {
+      admitted,
+      depth: props.depth,
+      closeRoot: parentFrame === null,
+    };
   }
 
   async #invokeRpc(
@@ -875,16 +986,17 @@ export class DynamicServiceDispatcher extends WorkerEntrypoint<
     if (typeof method !== "string" || RPC_RESERVED.has(method)) {
       throw bindingError("SERVICE_BINDING_DENIED");
     }
-    const { admitted, depth } = await this.#admit("rpc");
+    const { admitted, depth, closeRoot } = await this.#admit("rpc");
     const drain = new ServiceDrain(
       this.env,
       admitted.handle,
       admitted.callerFrame,
+      closeRoot,
     );
     activeDrains.set(admitted.handle, drain);
+    const deadlineAt = serviceDeadlineAt(admitted.deadlineMs);
     let dispatched = false;
     try {
-      const deadlineAt = serviceDeadlineAt(admitted.deadlineMs);
       const backgroundSignal = this.ctx.exports.ServiceBackgroundSignal({
         props: { handle: admitted.handle },
       });
@@ -902,14 +1014,15 @@ export class DynamicServiceDispatcher extends WorkerEntrypoint<
         throw bindingError("SERVICE_ENTRYPOINT_NOT_FOUND");
       }
       const value = await serviceDeadline(async () => {
-        dispatched = true;
         if (getter) {
+          dispatched = true;
           return await Promise.resolve(Reflect.get(loaded.target, method));
         }
         const fn = Reflect.get(loaded.target, method);
         if (!serviceCallable(fn)) {
           throw bindingError("SERVICE_ENTRYPOINT_NOT_FOUND");
         }
+        dispatched = true;
         return await Promise.resolve(Reflect.apply(fn, loaded.target, args));
       }, deadlineAt);
       const retained = await retainReturnedCapabilities(
@@ -922,17 +1035,10 @@ export class DynamicServiceDispatcher extends WorkerEntrypoint<
       if (!dispatched) {
         await drain.forceDone().catch(() => undefined);
       } else {
-        // Target may have thrown before or after wrapInstance; ensure result side finishes,
-        // and if workerd rejected before entering wrapInstance (e.g. missing method), force done.
-        const message = String(error instanceof Error ? error.message : error);
-        if (
-          message.includes("does not implement the method") ||
-          message.includes("is not a function")
-        ) {
-          await drain.forceDone().catch(() => undefined);
-        } else {
-          drain.resultDone();
-        }
+        // Once dispatched, target errors (even with a forged stableCode own
+        // property) may follow ctx.waitUntil() registration and must drain.
+        drain.resultDone();
+        drain.scheduleFallbackCleanup(deadlineAt);
       }
       throw error;
     }
@@ -946,7 +1052,7 @@ export class DynamicServiceDispatcher extends WorkerEntrypoint<
 
   async #fetch(request: Request): Promise<Response> {
     const props = this.#props();
-    const { admitted, depth } = await this.#admit(
+    const { admitted, depth, closeRoot } = await this.#admit(
       props.entrypoint ? "named_fetch" : "default_fetch",
     );
     let dispatched = false;
@@ -1007,6 +1113,7 @@ export class DynamicServiceDispatcher extends WorkerEntrypoint<
             this.env,
             admitted.handle,
             admitted.callerFrame,
+            closeRoot,
           );
         }
       }
@@ -1015,6 +1122,7 @@ export class DynamicServiceDispatcher extends WorkerEntrypoint<
           this.env,
           admitted.handle,
           admitted.callerFrame,
+          closeRoot,
         );
         const loaded = await serviceDeadline(
           () => loadedServiceTarget(this.env, this.ctx, admitted, depth),
@@ -1031,6 +1139,7 @@ export class DynamicServiceDispatcher extends WorkerEntrypoint<
         props: {
           handle: admitted.handle,
           callerFrame: admitted.callerFrame,
+          closeRoot,
         },
       });
       const loaded = await serviceDeadline(
@@ -1048,18 +1157,21 @@ export class DynamicServiceDispatcher extends WorkerEntrypoint<
       }, deadlineAt);
       if (!response.webSocket) return response;
       try {
-        // Close root anchor while keeping admitted.handle alive for WebSocket handoff lease.
-        await retryServiceControl(
-          this.env,
-          "/internal/services/v1/root/complete",
-          { frame: admitted.callerFrame },
-        );
+        if (closeRoot) {
+          // Close root anchor while keeping admitted.handle alive for WebSocket handoff lease.
+          await retryServiceControl(
+            this.env,
+            "/internal/services/v1/root/complete",
+            { frame: admitted.callerFrame },
+          );
+        }
         return appendServiceWebSocketHandoff(response, admitted.handle);
       } catch (error) {
         await completeInvocation(
           this.env,
           admitted.handle,
           admitted.callerFrame,
+          closeRoot,
         );
         throw error;
       }
@@ -1069,6 +1181,7 @@ export class DynamicServiceDispatcher extends WorkerEntrypoint<
           this.env,
           admitted.handle,
           admitted.callerFrame,
+          closeRoot,
         ).catch(() => undefined);
       }
       throw error;
@@ -1083,11 +1196,13 @@ export class DynamicServiceDispatcher extends WorkerEntrypoint<
 
   async #connect(socket: Socket): Promise<void> {
     let admitted: ServiceAdmission | undefined;
+    let closeRoot = true;
     let target: Socket | undefined;
     try {
       const address = await inboundSocketTargetAddress(socket);
       const result = await this.#admit("connect");
       admitted = result.admitted;
+      closeRoot = result.closeRoot;
       const deadlineAt = serviceDeadlineAt(admitted.deadlineMs);
       const loaded = await serviceDeadline(
         () =>
@@ -1118,7 +1233,7 @@ export class DynamicServiceDispatcher extends WorkerEntrypoint<
       throw bindingError("SERVICE_UNAVAILABLE");
     } finally {
       if (admitted) {
-        await finalizeServiceConnect(this.env, admitted);
+        await finalizeServiceConnect(this.env, admitted, closeRoot);
       }
     }
   }

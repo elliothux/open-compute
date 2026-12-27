@@ -12,7 +12,11 @@ import {
 import { PageHeader } from "../../components/ui/empty-state";
 import { Input } from "../../components/ui/input";
 import { formatApiError } from "../../lib/management-client";
-import { useAuth } from "../../lib/operator-auth";
+import {
+  getInstanceGeneration,
+  isCurrentInstanceGeneration,
+  useAuth,
+} from "../../lib/operator-auth";
 import { queryKeys } from "../../lib/query-keys";
 import { useMutationFeedback } from "../../lib/toast-store";
 
@@ -28,16 +32,21 @@ function CreateR2BucketPage() {
   const [name, setName] = useState("");
 
   const create = useMutation({
-    mutationFn: () =>
-      client!.r2.buckets.create({
+    mutationFn: async () => {
+      const generation = getInstanceGeneration();
+      const created = await client!.r2.buckets.create({
         account_id: instanceId!,
         name: name.trim(),
-      }),
-    onSuccess: async (created) => {
-      const bucketName = created.name ?? name.trim();
+      });
+      return { created, generation, submittedName: name.trim() };
+    },
+    onSuccess: async ({ created, generation, submittedName }) => {
+      if (!isCurrentInstanceGeneration(generation)) return;
+      const bucketName = created.name ?? submittedName;
       await queryClient.invalidateQueries({
         queryKey: queryKeys.r2(instanceId),
       });
+      if (!isCurrentInstanceGeneration(generation)) return;
       feedback.success("R2 bucket created.");
       await navigate({
         to: "/r2/$bucketId",

@@ -6,13 +6,14 @@ mod transfer;
 
 use crate::metrics::{D1Operation as D1MetricOperation, MetricsRegistry};
 use crate::runtime_bridge::{
-    D1AdminExportResponse, D1AdminStatsResponse, WorkerdTransport, d1_admin_database_name,
+    D1AdminExportResponse, D1AdminQueryLimits, D1AdminStatsResponse, WorkerdTransport,
+    d1_admin_database_name,
 };
 pub(crate) use lanes::D1HandleManager;
 use lanes::D1LaneLease;
 use open_compute_core::{
     D1Config, ErrorCode, InstanceId, OperationClass, PlatformError, ResourceAvailability,
-    ResourceId,
+    ResourceId, ResourceState,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::d1::{
@@ -21,7 +22,7 @@ use open_compute_storage::d1::{
 use open_compute_workers::{ResourcePin, ResourcePins};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-pub use transfer::{D1TimeTravelTarget, D1TransferGrant};
+pub use transfer::{D1TimeTravelRestoreResult, D1TimeTravelTarget, D1TransferGrant};
 
 /// One owner for per-database management lanes, `WorkerdTransport` D1 admin RPCs, and completed history.
 #[derive(Clone)]
@@ -102,15 +103,53 @@ impl D1Coordinator {
         let started = Instant::now();
         let timeout = Duration::from_millis(self.config.batch_timeout_ms);
         let result = async {
-            let (_pin, _lane, _catalog) =
+            let (_pin, _lane, catalog) =
                 self.acquire_lane(instance_id, resource_id, timeout).await?;
             let _admission =
                 self.reserve_d1_mutation(self.config.max_result_bytes.saturating_add(64 * 1024))?;
             ensure_d1_storage_headroom(&self.storage)?;
             let db_name = d1_admin_database_name(instance_id, resource_id);
-            self.transport
-                .d1_query(&db_name, &statements, raw, timeout)
-                .await
+            let results = self
+                .transport
+                .d1_query_with_limits(
+                    &db_name,
+                    &statements,
+                    raw,
+                    timeout,
+                    D1AdminQueryLimits {
+                        max_result_rows: Some(u64::from(self.config.max_result_rows)),
+                        max_result_bytes: Some(self.config.max_result_bytes),
+                        max_database_bytes: Some(catalog.quota_bytes),
+                    },
+                )
+                .await?;
+            let total_rows = results
+                .iter()
+                .map(|r| u64::try_from(r.rows.len()).unwrap_or(u64::MAX))
+                .fold(0_u64, u64::saturating_add);
+            if total_rows > u64::from(self.config.max_result_rows) {
+                return Err(PlatformError::new(
+                    ErrorCode::D1LimitError,
+                    "D1 query result exceeded max_result_rows",
+                ));
+            }
+            let max_size_after = results.iter().map(|r| r.meta.size_after).max().unwrap_or(0);
+            if max_size_after > catalog.quota_bytes {
+                return Err(PlatformError::new(
+                    ErrorCode::D1DatabaseFull,
+                    "D1 database exceeded configured quota_bytes",
+                ));
+            }
+            let encoded_bytes = serde_json::to_vec(&results)
+                .map(|bytes| bytes.len() as u64)
+                .map_err(|_| protocol_error())?;
+            if encoded_bytes > self.config.max_result_bytes {
+                return Err(PlatformError::new(
+                    ErrorCode::D1LimitError,
+                    "D1 query result exceeded max_result_bytes",
+                ));
+            }
+            Ok(results)
         }
         .await;
         self.observe_query_result(op, started, &result);
@@ -200,6 +239,12 @@ impl D1Coordinator {
         let storage = self.storage.clone();
         let catalog = tokio::task::spawn_blocking(move || {
             let record = D1DatabaseRepository::new(storage.db()).get(instance_id, resource_id)?;
+            if record.resource.state != ResourceState::Ready {
+                return Err(PlatformError::new(
+                    ErrorCode::ResourceNotReady,
+                    "D1 database is not ready",
+                ));
+            }
             if record.resource.availability != ResourceAvailability::Healthy {
                 return Err(PlatformError::new(
                     ErrorCode::ResourceUnavailable,

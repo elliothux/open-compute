@@ -11,6 +11,7 @@ const COUNT_MASK: usize = !SEALED_BIT;
 #[derive(Debug, Default)]
 pub(crate) struct DrainTracker {
     active: AtomicUsize,
+    workload_active: AtomicUsize,
     activity_seq: AtomicU64,
     idle: Notify,
 }
@@ -19,6 +20,7 @@ pub(crate) struct DrainTracker {
 #[derive(Debug)]
 pub struct ActiveWorkGuard {
     tracker: Arc<DrainTracker>,
+    bump_activity: bool,
 }
 
 impl DrainTracker {
@@ -28,14 +30,25 @@ impl DrainTracker {
 
     pub(crate) fn enter(self: &Arc<Self>) -> ActiveWorkGuard {
         self.active.fetch_add(1, Ordering::AcqRel);
+        self.workload_active.fetch_add(1, Ordering::AcqRel);
         self.activity_seq.fetch_add(1, Ordering::Release);
         ActiveWorkGuard {
             tracker: Arc::clone(self),
+            bump_activity: true,
         }
     }
 
     /// Acquire a guard only if the tracker is not sealed for idle teardown.
     pub(crate) fn try_enter(self: &Arc<Self>) -> Option<ActiveWorkGuard> {
+        self.try_enter_with_mode(true)
+    }
+
+    /// Acquire a teardown-preventing maintenance guard without resetting idle activity.
+    pub(crate) fn try_enter_maintenance(self: &Arc<Self>) -> Option<ActiveWorkGuard> {
+        self.try_enter_with_mode(false)
+    }
+
+    fn try_enter_with_mode(self: &Arc<Self>, bump_activity: bool) -> Option<ActiveWorkGuard> {
         let mut current = self.active.load(Ordering::Acquire);
         loop {
             if (current & SEALED_BIT) != 0 {
@@ -52,9 +65,13 @@ impl DrainTracker {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    self.activity_seq.fetch_add(1, Ordering::Release);
+                    if bump_activity {
+                        self.workload_active.fetch_add(1, Ordering::AcqRel);
+                        self.activity_seq.fetch_add(1, Ordering::Release);
+                    }
                     return Some(ActiveWorkGuard {
                         tracker: Arc::clone(self),
+                        bump_activity,
                     });
                 }
                 Err(observed) => current = observed,
@@ -93,14 +110,22 @@ impl DrainTracker {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn active_count(&self) -> usize {
         self.active.load(Ordering::Acquire) & COUNT_MASK
+    }
+
+    pub(crate) fn workload_active_count(&self) -> usize {
+        self.workload_active.load(Ordering::Acquire)
     }
 }
 
 impl Drop for ActiveWorkGuard {
     fn drop(&mut self) {
-        self.tracker.activity_seq.fetch_add(1, Ordering::Release);
+        if self.bump_activity {
+            self.tracker.workload_active.fetch_sub(1, Ordering::AcqRel);
+            self.tracker.activity_seq.fetch_add(1, Ordering::Release);
+        }
         let prev = self.tracker.active.fetch_sub(1, Ordering::AcqRel);
         if (prev & COUNT_MASK) == 1 {
             self.tracker.idle.notify_waiters();
@@ -215,5 +240,26 @@ mod tests {
             .try_enter()
             .expect("unsealed tracker must accept entries again");
         drop(reopened);
+    }
+
+    #[test]
+    fn maintenance_guard_blocks_idle_seal_without_bumping_workload_activity() {
+        let tracker = DrainTracker::new();
+        let initial_seq = tracker.activity_seq();
+        let maint = tracker
+            .try_enter_maintenance()
+            .expect("unsealed tracker admits maintenance guard");
+        assert_eq!(tracker.active_count(), 1);
+        assert_eq!(tracker.workload_active_count(), 0);
+        assert_eq!(tracker.activity_seq(), initial_seq);
+        assert!(
+            !tracker.try_seal_if_idle(),
+            "maintenance guard must block concurrent teardown"
+        );
+        drop(maint);
+        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(tracker.activity_seq(), initial_seq);
+        assert!(tracker.try_seal_if_idle());
+        assert!(tracker.try_enter_maintenance().is_none());
     }
 }

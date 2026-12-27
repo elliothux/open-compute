@@ -35,13 +35,15 @@ impl D1HandleManager {
         resource: ResourceId,
         timeout: Duration,
     ) -> Result<D1LaneLease, PlatformError> {
-        let (lane, open_databases) = {
+        // Reserve queue membership while holding the map lock so an idle-looking lane
+        // can never be evicted concurrently while another caller holds a cloned reference.
+        let (lane, open_databases, prior) = {
             let mut lanes = self
                 .lanes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(lane) = lanes.get(&resource) {
-                (lane.clone(), lanes.len())
+            let lane = if let Some(lane) = lanes.get(&resource) {
+                lane.clone()
             } else {
                 let now = Instant::now();
                 lanes.retain(|_, lane| {
@@ -69,10 +71,17 @@ impl D1HandleManager {
                     last_used: Mutex::new(now),
                 });
                 lanes.insert(resource, lane.clone());
-                (lane, lanes.len())
+                lane
+            };
+            let prior = lane.queued.fetch_add(1, Ordering::AcqRel);
+            if prior >= self.queue_limit {
+                lane.queued.fetch_sub(1, Ordering::AcqRel);
+                return Err(overloaded());
             }
+            (lane, lanes.len(), prior)
         };
-        let prior = lane.queued.fetch_add(1, Ordering::AcqRel);
+        // RAII guard guarantees `queued` decrements on success, timeout, or future cancellation.
+        let _queue_guard = QueueGuard { lane: lane.clone() };
         if let Some(metrics) = self
             .metrics
             .lock()
@@ -82,19 +91,24 @@ impl D1HandleManager {
             metrics.set_d1_open_databases(open_databases as u64);
             metrics.observe_d1_queue_depth(prior.saturating_add(1) as u64);
         }
-        if prior >= self.queue_limit {
-            lane.queued.fetch_sub(1, Ordering::AcqRel);
-            return Err(overloaded());
-        }
         let permit = tokio::time::timeout(timeout, lane.semaphore.clone().acquire_owned())
             .await
             .map_err(|_| overloaded())?
-            .map_err(|_| overloaded());
-        lane.queued.fetch_sub(1, Ordering::AcqRel);
+            .map_err(|_| overloaded())?;
         Ok(D1LaneLease {
-            _resource: permit?,
+            _resource: permit,
             lane,
         })
+    }
+}
+
+struct QueueGuard {
+    lane: Arc<D1Lane>,
+}
+
+impl Drop for QueueGuard {
+    fn drop(&mut self) {
+        self.lane.queued.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

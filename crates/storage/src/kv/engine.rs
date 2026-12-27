@@ -146,6 +146,35 @@ fn validate_put_options(options: &KvPutOptions, now_ms: i64) -> Result<(), Platf
     validate_stored_metadata(options.metadata_json.as_deref())
 }
 
+fn validate_backup_put_options(
+    options: &KvPutOptions,
+    now_ms: i64,
+) -> Result<Option<Vec<u8>>, PlatformError> {
+    if now_ms < 0
+        || options
+            .expires_at_ms
+            .is_some_and(|expires| expires <= now_ms)
+    {
+        return Err(PlatformError::new(
+            ErrorCode::KvInvalidOptions,
+            "KV expiration is outside the supported range",
+        ));
+    }
+    match options.metadata_json.as_deref() {
+        None => Ok(None),
+        Some(raw) => {
+            if raw.len() > 64 * 1024 {
+                return Err(PlatformError::new(
+                    ErrorCode::KvMetadataTooLarge,
+                    "KV metadata exceeds the 1024-byte limit",
+                ));
+            }
+            let parsed: Value = serde_json::from_slice(raw).map_err(|_| metadata_invalid())?;
+            canonical_metadata(&parsed).map(Some)
+        }
+    }
+}
+
 fn validate_stored_metadata(metadata: Option<&[u8]>) -> Result<(), PlatformError> {
     let Some(metadata) = metadata else {
         return Ok(());

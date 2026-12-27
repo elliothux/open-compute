@@ -126,6 +126,7 @@ pub struct RuntimeSource {
     cache: Option<Arc<ArtifactCache>>,
     cache_fail_open: bool,
     limits: BundleLimits,
+    d1_limits: Option<(u64, u64)>,
     python_runtime_pin: crate::python_artifact::PythonRuntimePin,
 }
 
@@ -154,8 +155,16 @@ impl RuntimeSource {
             cache: None,
             cache_fail_open: true,
             limits,
+            d1_limits: None,
             python_runtime_pin,
         })
+    }
+
+    /// Forward configured D1 query limits (`max_result_rows`, `max_result_bytes`) to the runtime binding host.
+    #[must_use]
+    pub const fn with_d1_limits(mut self, config: &open_compute_core::D1Config) -> Self {
+        self.d1_limits = Some((config.max_result_rows as u64, config.max_result_bytes));
+        self
     }
 
     /// Resolve verified artifacts through the platform's bounded local cache.
@@ -403,6 +412,8 @@ impl RuntimeSource {
             namespace_prefix: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             namespace_name_key: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            limits: Option<&'a RuntimeD1Limits>,
         }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -473,6 +484,7 @@ impl RuntimeSource {
                         .durable_object_identity
                         .as_ref()
                         .map(|identity| identity.namespace_name_key.expose()),
+                    limits: binding.limits.as_ref(),
                 })
             })
             .chain(snapshot.queue_bindings.iter().map(|binding| {

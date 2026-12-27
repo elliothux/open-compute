@@ -12,7 +12,11 @@ import {
 import { PageHeader } from "../../components/ui/empty-state";
 import { Input } from "../../components/ui/input";
 import { formatApiError } from "../../lib/management-client";
-import { useAuth } from "../../lib/operator-auth";
+import {
+  getInstanceGeneration,
+  isCurrentInstanceGeneration,
+  useAuth,
+} from "../../lib/operator-auth";
 import { queryKeys } from "../../lib/query-keys";
 import { useMutationFeedback } from "../../lib/toast-store";
 
@@ -28,15 +32,20 @@ function CreateD1DatabasePage() {
   const [name, setName] = useState("");
 
   const create = useMutation({
-    mutationFn: () =>
-      client!.d1.database.create({
+    mutationFn: async () => {
+      const generation = getInstanceGeneration();
+      const created = await client!.d1.database.create({
         account_id: instanceId!,
         name: name.trim(),
-      }),
-    onSuccess: async (created) => {
+      });
+      return { created, generation };
+    },
+    onSuccess: async ({ created, generation }) => {
+      if (!isCurrentInstanceGeneration(generation)) return;
       await queryClient.invalidateQueries({
         queryKey: queryKeys.d1(instanceId),
       });
+      if (!isCurrentInstanceGeneration(generation)) return;
       feedback.success("D1 database created.");
       const id = created.uuid;
       if (id) {
@@ -45,8 +54,9 @@ function CreateD1DatabasePage() {
         await navigate({ to: "/d1" });
       }
     },
-    onError: (error) =>
-      feedback.failure(error, "Unable to create the D1 database."),
+    onError: (error) => {
+      feedback.failure(error, "Unable to create the D1 database.");
+    },
   });
 
   return (

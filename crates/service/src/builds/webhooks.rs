@@ -123,11 +123,10 @@ fn verify_signature(
             if provided_hex.len() != 64 {
                 return Err(auth_failed());
             }
-            // Key priority: explicit HMAC key if available; else the connection's stored secret hash key.
-            let key_bytes: &[u8] = match (hmac_key, stored_secret_sha256) {
-                (Some(key), _) => key,
-                (None, Some(stored)) => stored.as_bytes(),
-                (None, None) => return Err(auth_failed()),
+            // Fail closed: GitHub/Gitea/Forgejo HMAC verification requires the plaintext secret key.
+            // Never fall back to the stored SHA-256 hex digest string as an HMAC key.
+            let Some(key_bytes) = hmac_key.filter(|key| !key.is_empty()) else {
+                return Err(auth_failed());
             };
             let expected_hex = compute_hmac_sha256_hex(key_bytes, body)?;
             if !ct_eq_str(&provided_hex.to_ascii_lowercase(), &expected_hex) {
@@ -437,6 +436,27 @@ mod tests {
                 &raw,
                 None,
                 Some(b"wrong")
+            )
+            .is_err()
+        );
+        // Missing plaintext HMAC key must fail closed even when stored_secret_sha256 is supplied.
+        let stored_digest = sha256_hex(secret);
+        let digest_sig = format!(
+            "sha256={}",
+            compute_hmac_sha256_hex(stored_digest.as_bytes(), &raw).unwrap()
+        );
+        let mut digest_headers = headers.clone();
+        digest_headers.insert(
+            "x-hub-signature-256",
+            HeaderValue::from_str(&digest_sig).unwrap(),
+        );
+        assert!(
+            verify_and_parse_webhook(
+                WebhookProvider::Github,
+                &digest_headers,
+                &raw,
+                Some(&stored_digest),
+                None,
             )
             .is_err()
         );

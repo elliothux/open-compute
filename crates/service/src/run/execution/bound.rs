@@ -145,6 +145,7 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         bundle_limits,
         crate::runtime_bridge::python_runtime_pin(&runtime),
     )?
+    .with_d1_limits(&loaded.config.d1)
     .with_cache(cache.clone())
     .with_cache_fail_open(loaded.config.response_cache.fail_open);
     transport.configure_python_preparation(
@@ -307,8 +308,27 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
     }
     record(&opts, "supervisor");
     metrics.inc_start(StartResult::Success, StartStage::Supervisor);
+    let (build_shutdown_tx, build_shutdown_rx) = watch::channel(*scheduler_shutdown_rx.borrow());
+    let build_scheduler_task = crate::builds::scheduler::spawn_build_scheduler(
+        state.clone(),
+        instance_id,
+        supervisor_handle,
+        build_shutdown_rx,
+    );
     let scheduler_task = Some(tokio::spawn(async move {
-        scheduler_service.run(scheduler_shutdown_rx).await
+        let mut build_scheduler_task = build_scheduler_task;
+        let result = scheduler_service.run(scheduler_shutdown_rx).await;
+        let _ = build_shutdown_tx.send(true);
+        if !build_scheduler_task.is_finished()
+            && tokio::time::timeout(Duration::from_secs(10), &mut build_scheduler_task)
+                .await
+                .is_err()
+        {
+            tracing::warn!("build scheduler exceeded shutdown grace; aborting");
+            build_scheduler_task.abort();
+            let _ = build_scheduler_task.await;
+        }
+        result
     }));
 
     let (fatal_tx, fatal_rx) = if opts.stop_on_instance_error {

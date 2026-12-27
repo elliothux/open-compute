@@ -73,7 +73,7 @@ impl D1Coordinator {
         }
 
         let timeout = Duration::from_millis(self.config.batch_timeout_ms);
-        let (_pin, _lane, _catalog) = self.acquire_lane(instance_id, resource_id, timeout).await?;
+        let (_pin, _lane, catalog) = self.acquire_lane(instance_id, resource_id, timeout).await?;
         let _admission =
             self.reserve_d1_mutation(self.config.max_result_bytes.saturating_add(64 * 1024))?;
         ensure_d1_storage_headroom(&self.storage)?;
@@ -143,28 +143,31 @@ impl D1Coordinator {
             "CREATE TABLE IF NOT EXISTS __open_compute_migrations (\
              id INTEGER PRIMARY KEY, \
              name TEXT NOT NULL UNIQUE, \
-             sha256 TEXT NOT NULL, \
-             applied_at_ms INTEGER NOT NULL);\n",
+             sha256 BLOB NOT NULL CHECK(length(sha256) = 32), \
+             applied_at_ms INTEGER NOT NULL, \
+             UNIQUE(name, sha256)) STRICT;\n",
         );
         for migration in pending {
             let body = migration.sql.trim();
             script.push_str(body);
-            if !body.ends_with(';') {
-                script.push(';');
-            }
-            script.push('\n');
+            script.push_str("\n;\n");
             let escaped_name = migration.name.replace('\'', "''");
             let sha_hex = hex::encode(migration.sha256);
             script.push_str(&format!(
                 "INSERT INTO __open_compute_migrations(id, name, sha256, applied_at_ms) \
-                 VALUES ({}, '{}', '{}', {});\n",
+                 VALUES ({}, '{}', X'{}', {});\n",
                 migration.id, escaped_name, sha_hex, now_ms
             ));
         }
 
         let db_name = d1_admin_database_name(instance_id, resource_id);
         self.transport
-            .d1_import(&db_name, script.into_bytes())
+            .d1_import_with_limit(
+                &db_name,
+                script.into_bytes(),
+                Some(catalog.quota_bytes),
+                None,
+            )
             .await?;
         Ok(applied.into_values().collect())
     }

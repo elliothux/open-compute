@@ -30,7 +30,11 @@ import {
 } from "../../components/ui/table";
 import { formatDateTime } from "../../lib/format";
 import { formatApiError } from "../../lib/management-client";
-import { useAuth } from "../../lib/operator-auth";
+import {
+  getInstanceGeneration,
+  isCurrentInstanceGeneration,
+  useAuth,
+} from "../../lib/operator-auth";
 import { queryKeys } from "../../lib/query-keys";
 import { useMutationFeedback } from "../../lib/toast-store";
 import { AiSearchPlayground } from "./-playground";
@@ -91,26 +95,35 @@ function AiSearchIndexPage() {
     queryFn: ({ signal }) =>
       client!.aiSearch.namespaces.instances.list(
         activeNamespace,
-        { account_id: instanceId! },
+        { account_id: instanceId!, per_page: 100 },
         { signal },
       ),
-    enabled: enabled && Boolean(activeNamespace) && section === "instances",
+    enabled:
+      enabled &&
+      Boolean(activeNamespace) &&
+      (section === "instances" || section === "playground"),
   });
 
   const createNamespace = useMutation({
-    mutationFn: () =>
-      client!.aiSearch.namespaces.create({
-        account_id: instanceId!,
+    mutationFn: async () => {
+      const generation = getInstanceGeneration();
+      const targetInstanceId = instanceId!;
+      const created = await client!.aiSearch.namespaces.create({
+        account_id: targetInstanceId,
         name: newNsName.trim(),
         ...(newNsDesc.trim() ? { description: newNsDesc.trim() } : {}),
-      }),
-    onSuccess: async (created) => {
+      });
+      return { created, generation, targetInstanceId };
+    },
+    onSuccess: async ({ created, generation, targetInstanceId }) => {
+      if (!isCurrentInstanceGeneration(generation)) return;
       setCreateNsOpen(false);
       setNewNsName("");
       setNewNsDesc("");
       await queryClient.invalidateQueries({
-        queryKey: queryKeys.aiSearch(instanceId),
+        queryKey: queryKeys.aiSearch(targetInstanceId),
       });
+      if (!isCurrentInstanceGeneration(generation)) return;
       feedback.success("AI Search namespace created.");
       await navigate({
         to: "/ai-search",
@@ -313,10 +326,15 @@ function AiSearchIndexPage() {
 
           {section === "playground" ? (
             <AiSearchPlayground
+              key={`${instanceId ?? ""}\0${activeNamespace}`}
               namespaceName={activeNamespace}
-              namespaceInstanceIds={(instances.data?.result ?? []).map(
-                (inst) => inst.id,
+              availableInstances={(instances.data?.result ?? []).map(
+                (inst) => ({
+                  id: inst.id,
+                  status: inst.status,
+                }),
               )}
+              instancesLoading={instances.isLoading}
               defaultMaxResults={10}
               defaultScoreThreshold={0.4}
               customMetadataFields={[]}
@@ -429,6 +447,7 @@ function AiSearchIndexPage() {
       <Dialog
         open={createNsOpen}
         onOpenChange={setCreateNsOpen}
+        closeDisabled={createNamespace.isPending}
         title="Create AI Search namespace"
         size="sm"
         footer={

@@ -551,7 +551,8 @@ fn workflow_exports_validate_definition_names_and_binding_consistency() {
         })).unwrap()
     };
     assert!(validate_metadata(&metadata("flow-name", "flow-name")).is_ok());
-    assert!(validate_metadata(&metadata("flow-name", "different-flow")).is_err());
+    // Cross-script binding consistency is enforced after owner resolution in `domain/upload.rs` (2-F9).
+    assert!(validate_metadata(&metadata("flow-name", "different-flow")).is_ok());
     assert!(validate_metadata(&metadata("invalid/name", "invalid/name")).is_err());
     assert!(serde_json::from_value::<WorkerUploadMetadata>(serde_json::json!({
         "main_module":"index.js","exports":{"Flow":{"type":"workflow","name":"flow-name","unknown":true}}
@@ -873,4 +874,29 @@ async fn staged_upload_handles_max_4096_modules_with_constant_file_descriptors()
     drop(ready);
     assert_eq!(admission.in_flight_bytes(), 0);
     assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn local_workflow_export_allows_same_class_name_on_cross_script_binding() {
+    let metadata: WorkerUploadMetadata = serde_json::from_value(serde_json::json!({
+        "main_module": "index.js",
+        "compatibility_date": "2026-09-08",
+        "exports": {
+            "Flow": {
+                "type": "workflow",
+                "name": "local-orders"
+            }
+        },
+        "bindings": [
+            {
+                "type": "workflow",
+                "name": "REMOTE_ORDERS",
+                "workflow_name": "remote-orders",
+                "class_name": "Flow",
+                "script_name": "other-worker"
+            }
+        ]
+    }))
+    .unwrap();
+    validate_metadata(&metadata).unwrap();
 }

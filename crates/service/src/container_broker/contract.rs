@@ -276,6 +276,8 @@ pub struct BrokerContainerLogs {
 pub struct BrokerLogsQuery {
     /// Optional Unix timestamp in seconds (`>= 0`) to fetch logs since.
     pub since: Option<i64>,
+    /// Optional nanosecond fraction (`0..=999_999_999`) paired with `since`.
+    pub since_ns: Option<u32>,
     /// Optional maximum trailing lines (`1..=1024`).
     pub tail: Option<u32>,
     /// Optional raw response byte cap (`1..=524288`).
@@ -288,6 +290,9 @@ impl BrokerLogsQuery {
     /// Validate bounded query limits before Broker or engine I/O.
     pub fn validate(&self) -> Result<(), PlatformError> {
         if self.since.is_some_and(|value| value < 0)
+            || self
+                .since_ns
+                .is_some_and(|value| value >= 1_000_000_000 || self.since.is_none())
             || self
                 .tail
                 .is_some_and(|value| value == 0 || value as usize > super::logs::MAX_LOG_LINES)

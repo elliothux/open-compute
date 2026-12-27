@@ -84,22 +84,23 @@ pub enum MigrationFault {
 }
 
 /// Apply pending control migrations and verify the resulting Day 1 schema.
-pub fn apply(db: &ControlDb, _clock: &dyn Clock) -> Result<(), PlatformError> {
-    apply_inner(db, None)
+pub fn apply(db: &ControlDb, clock: &dyn Clock) -> Result<(), PlatformError> {
+    apply_inner(db, clock, None)
 }
 
 /// Apply control migrations with test-only fault injection.
 #[cfg(any(test, feature = "test-support"))]
 pub fn apply_with_fault(
     db: &ControlDb,
-    _clock: &dyn Clock,
+    clock: &dyn Clock,
     fault: Option<MigrationFault>,
 ) -> Result<(), PlatformError> {
-    apply_inner(db, fault)
+    apply_inner(db, clock, fault)
 }
 
 fn apply_inner(
     db: &ControlDb,
+    clock: &dyn Clock,
     #[cfg(any(test, feature = "test-support"))] fault: Option<MigrationFault>,
     #[cfg(not(any(test, feature = "test-support")))] _fault: Option<()>,
 ) -> Result<(), PlatformError> {
@@ -110,8 +111,15 @@ fn apply_inner(
     db.with_connection_mut(|connection| {
         schema_migrations::migrate(connection, DatabaseKind::Control)
     })?;
+    let now_ms = clock
+        .now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or_else(open_compute_core::wall_time_ms);
     db.with_exclusive(|tx| {
         crate::resources::backfill_public_ids(tx)?;
+        crate::workflows::reclaim_abandoned_upload_state(tx, now_ms)?;
         run_invariants(tx)
     })?;
     db.quick_check()?;

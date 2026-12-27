@@ -4,7 +4,8 @@ use crate::backup_cli::{connect_snapshot_backend, load_manifest};
 use crate::config_load::LoadedConfig;
 use open_compute_artifacts::SnapshotObjectStore;
 use open_compute_core::{ErrorCode, PlatformError};
-use open_compute_storage::inspect::{inspect_control_db, inspect_master_key};
+use open_compute_storage::inspect::inspect_control_db;
+use open_compute_storage::master_key::inspect_existing_with_env;
 use serde::Serialize;
 
 /// One authenticated committed snapshot in a retention dry-run plan.
@@ -60,7 +61,8 @@ pub async fn backup_retention_plan(
         &loaded.config.data.path.join("control.sqlite"),
         loaded.config.data.sqlite_busy_timeout_ms,
     )?;
-    let key = inspect_master_key(&loaded.config.data)?;
+    let key =
+        inspect_existing_with_env(&loaded.config.data, |name| loaded.env.get_or_process(name))?;
     let objects = SnapshotObjectStore::new(
         connect_snapshot_backend(loaded, &identity)?,
         identity.instance_id,

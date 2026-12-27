@@ -167,11 +167,15 @@ fn inspect_extension_orphans(data_path: &std::path::Path) -> Result<(), Platform
     Ok(())
 }
 
-pub(crate) fn validate_registered_tokens(
-    records: &[InstanceRecord],
-    server: &DaemonServerConfig,
-) -> Result<Vec<daemon_control::RegisteredTokens>, PlatformError> {
-    validate_registered_tokens_with_env(records, server, &InstanceEnv::empty())
+pub(crate) fn load_with_effective_env(
+    config_path: &std::path::Path,
+    daemon_env: &InstanceEnv,
+) -> Result<LoadedConfig, PlatformError> {
+    let mut loaded = crate::config_load::load_absolute_platform_config(config_path)?;
+    if loaded.env.is_empty() && !daemon_env.is_empty() {
+        loaded.env = daemon_env.clone();
+    }
+    Ok(loaded)
 }
 
 pub(crate) fn validate_registered_tokens_with_env(
@@ -183,20 +187,15 @@ pub(crate) fn validate_registered_tokens_with_env(
     crate::operator_log::register_secret(&admin);
     let mut credentials: Vec<daemon_control::RegisteredTokens> = Vec::with_capacity(records.len());
     for record in records {
-        let loaded = crate::config_load::load_absolute_platform_config(record.config_path())?;
-        let effective_env = if loaded.env.is_empty() {
-            daemon_env
-        } else {
-            &loaded.env
-        };
-        crate::operator_log::register_instance_env(effective_env);
+        let loaded = load_with_effective_env(record.config_path(), daemon_env)?;
+        crate::operator_log::register_instance_env(&loaded.env);
         let deployer = crate::auth::resolve_bearer_auth_with_env(
             &loaded.config.auth.deployer_auth,
-            effective_env,
+            &loaded.env,
         )?;
         let read_only = crate::auth::resolve_bearer_auth_with_env(
             &loaded.config.auth.read_only_auth,
-            effective_env,
+            &loaded.env,
         )?;
         crate::operator_log::register_secret(&deployer);
         crate::operator_log::register_secret(&read_only);
@@ -292,18 +291,21 @@ pub(super) fn handle_daemon_command(
             ErrorCode::ConfigInvalid,
             "cache clean is not a lifecycle command",
         )),
-        daemon_control::ControlRequest::Add { config_path } => attach_instance(
-            plan,
-            config_path,
-            true,
-            true,
-            gateway,
-            opts,
-            instances,
-            active,
-            shutdowns,
-            daemon,
-        ),
+        daemon_control::ControlRequest::Add { config_path } => {
+            crate::release_upgrade::state::ensure_no_unfinished_cutover(&plan.root)?;
+            attach_instance(
+                plan,
+                config_path,
+                true,
+                true,
+                gateway,
+                opts,
+                instances,
+                active,
+                shutdowns,
+                daemon,
+            )
+        }
         daemon_control::ControlRequest::Create {
             config_path,
             data_dir,
@@ -311,6 +313,7 @@ pub(super) fn handle_daemon_command(
             autostart,
             start,
         } => {
+            crate::release_upgrade::state::ensure_no_unfinished_cutover(&plan.root)?;
             crate::setup::create_instance(
                 &plan.root,
                 plan.scope,
@@ -332,6 +335,7 @@ pub(super) fn handle_daemon_command(
             )
         }
         daemon_control::ControlRequest::Remove { instance_id } => {
+            crate::release_upgrade::state::ensure_no_unfinished_cutover(&plan.root)?;
             if active.contains_key(instance_id) {
                 return Err(PlatformError::new(
                     ErrorCode::InstanceRegistryInvalid,
@@ -355,6 +359,7 @@ pub(super) fn handle_daemon_command(
             Ok(())
         }
         daemon_control::ControlRequest::Start { instance_id } => {
+            crate::release_upgrade::state::ensure_no_unfinished_cutover(&plan.root)?;
             let id = instance_id;
             if active.contains_key(id) {
                 return Err(PlatformError::new(
@@ -445,14 +450,15 @@ fn refresh_stopped_instance(
                 "registered identity changed",
             )
         })?;
-    let loaded = crate::config_load::load_absolute_platform_config(record.config_path())?;
+    let loaded = load_with_effective_env(record.config_path(), &opts.daemon_env)?;
     if record.public_base_domain.is_some() && opts.daemon_gateway.is_none() {
         return Err(PlatformError::new(
             ErrorCode::ConfigInvalid,
             "public domain requires a shared gateway configuration",
         ));
     }
-    let credentials = validate_registered_tokens(&refreshed, &opts.daemon_server)?;
+    let credentials =
+        validate_registered_tokens_with_env(&refreshed, &opts.daemon_server, &opts.daemon_env)?;
     let credential = credentials
         .into_iter()
         .find(|credential| credential.instance_id == *id)
@@ -480,7 +486,7 @@ fn attach_instance(
     shutdowns: &mut Vec<watch::Sender<bool>>,
     daemon: Option<&daemon_control::DaemonApi>,
 ) -> Result<(), PlatformError> {
-    let candidate = crate::config_load::load_absolute_platform_config(config_path)?;
+    let candidate = load_with_effective_env(config_path, &opts.daemon_env)?;
     if candidate.config.public_gateway.is_some() && opts.daemon_gateway.is_none() {
         return Err(PlatformError::new(
             ErrorCode::ConfigInvalid,
@@ -490,9 +496,13 @@ fn attach_instance(
     let api = daemon.ok_or_else(|| {
         PlatformError::new(ErrorCode::RuntimeUnavailable, "daemon API is unavailable")
     })?;
-    let (record, credentials) =
-        plan.registry
-            .add_online(plan.scope, config_path, autostart, &plan.records)?;
+    let (record, credentials) = plan.registry.add_online(
+        plan.scope,
+        config_path,
+        autostart,
+        &plan.records,
+        &opts.daemon_env,
+    )?;
     let id = record.instance_id()?;
     plan.records.push(record.clone());
     plan.records

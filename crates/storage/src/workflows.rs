@@ -124,6 +124,24 @@ impl<'a> WorkflowRepository<'a> {
                 {
                     return reservation(existing);
                 }
+                if existing.reservation_owner.is_some() {
+                    return Err(error(ErrorCode::WorkflowNameConflict));
+                }
+                let competing_pending: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM workflow_versions
+                            WHERE definition_id=?1
+                              AND state IN ('staging','validating')
+                              AND (reservation_owner IS NULL OR reservation_owner!=?2)
+                        )",
+                        params![existing.id, owner],
+                        |row| row.get(0),
+                    )
+                    .map_err(sql_error)?;
+                if competing_pending {
+                    return Err(error(ErrorCode::WorkflowNameConflict));
+                }
                 let fence = existing
                     .reservation_fence
                     .checked_add(1)
@@ -176,92 +194,7 @@ impl<'a> WorkflowRepository<'a> {
         now_ms: i64,
     ) -> Result<bool, PlatformError> {
         self.db.with_immediate(|tx| {
-            let current = tx
-                .query_row(
-                    &format!("{DEFINITION_SELECT} WHERE (SELECT instance_id FROM instance_identity)=?1 AND id=?2"),
-                    params![instance, reservation.definition.id],
-                    definition_row,
-                )
-                .optional()
-                .map_err(sql_error)?;
-            let Some(current) = current else {
-                return Ok(false);
-            };
-            if current.reservation_owner.as_deref() != Some(reservation.owner.as_str())
-                || current.reservation_fence != reservation.fence
-            {
-                return Ok(false);
-            }
-            let active_consumer = reservation_has_active_consumer(tx, &current)?;
-            if active_consumer {
-                return Ok(false);
-            }
-            if reservation.created_definition
-                && current.reservation_created_definition == Some(true)
-                && current.state == ResourceState::Creating
-                && current.current_version_id.is_none()
-            {
-                let has_any_consumers = tx
-                    .query_row(
-                        "SELECT EXISTS(
-                            SELECT 1 FROM workflow_bindings WHERE definition_id=?1
-                            UNION ALL
-                            SELECT 1 FROM workflow_versions WHERE definition_id=?1
-                        )",
-                        [current.id],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .map_err(sql_error)?;
-                if has_any_consumers {
-                    return Ok(false);
-                }
-                let deleting = tx
-                    .execute(
-                        "UPDATE workflow_definitions SET state='deleting',reserved_class_name=NULL,
-                         reservation_owner=NULL,reservation_state=NULL,reservation_created_definition=NULL,
-                         delete_fence=delete_fence+1,updated_at_ms=?4
-                         WHERE (SELECT instance_id FROM instance_identity)=?1 AND id=?2 AND reservation_owner=?3 AND reservation_fence=?5
-                         AND state='creating' AND current_version_id IS NULL",
-                        params![
-                            instance,
-                            current.id,
-                            reservation.owner,
-                            now_ms,
-                            reservation.fence
-                        ],
-                    )
-                    .map_err(sql_error)?;
-                if deleting != 1 {
-                    return Ok(false);
-                }
-                let tombstoned = tx
-                    .execute(
-                        "UPDATE workflow_definitions SET state='tombstoned',updated_at_ms=?3,deleted_at_ms=?3
-                         WHERE (SELECT instance_id FROM instance_identity)=?1 AND id=?2 AND state='deleting'",
-                        params![instance, current.id, now_ms],
-                    )
-                    .map_err(sql_error)?;
-                return Ok(tombstoned == 1);
-            }
-            if matches!(current.state, ResourceState::Creating | ResourceState::Ready) {
-                let changed = tx
-                    .execute(
-                        "UPDATE workflow_definitions SET reserved_class_name=NULL,reservation_owner=NULL,
-                         reservation_state=NULL,reservation_created_definition=NULL,updated_at_ms=?5
-                         WHERE (SELECT instance_id FROM instance_identity)=?1 AND id=?2 AND reservation_owner=?3 AND reservation_fence=?4
-                         AND state IN ('creating','ready')",
-                        params![
-                            instance,
-                            current.id,
-                            reservation.owner,
-                            reservation.fence,
-                            now_ms
-                        ],
-                    )
-                    .map_err(sql_error)?;
-                return Ok(changed == 1);
-            }
-            Ok(false)
+            release_definition_reservation_tx(tx, instance, reservation, now_ms)
         })
     }
 
@@ -350,6 +283,26 @@ impl<'a> WorkflowRepository<'a> {
                 items: definitions,
                 next_cursor,
             })
+        })
+    }
+
+    /// Look up one non-tombstoned Workflow definition by exact instance-scoped name.
+    pub fn definition_by_name(
+        &self,
+        instance: InstanceId,
+        name: &str,
+    ) -> Result<Option<WorkflowDefinition>, PlatformError> {
+        self.db.with_read(|conn| {
+            conn.query_row(
+                &format!(
+                    "{DEFINITION_SELECT} WHERE (SELECT instance_id FROM instance_identity) = ?1 \
+                     AND name = ?2 AND state != 'tombstoned'"
+                ),
+                params![instance, name],
+                definition_row,
+            )
+            .optional()
+            .map_err(sql_error)
         })
     }
 
@@ -530,6 +483,260 @@ fn reservation(
         owner,
         created_definition,
     })
+}
+
+fn release_definition_reservation_tx(
+    tx: &rusqlite::Transaction<'_>,
+    instance: InstanceId,
+    reservation: &WorkflowDefinitionReservation,
+    now_ms: i64,
+) -> Result<bool, PlatformError> {
+    let current = tx
+        .query_row(
+            &format!(
+                "{DEFINITION_SELECT} WHERE (SELECT instance_id FROM instance_identity)=?1 AND id=?2"
+            ),
+            params![instance, reservation.definition.id],
+            definition_row,
+        )
+        .optional()
+        .map_err(sql_error)?;
+    let Some(current) = current else {
+        return Ok(false);
+    };
+    if current.reservation_owner.as_deref() != Some(reservation.owner.as_str())
+        || current.reservation_fence != reservation.fence
+    {
+        return Ok(false);
+    }
+    if reservation_has_active_consumer(tx, &current)? {
+        return Ok(false);
+    }
+    if reservation.created_definition
+        && current.reservation_created_definition == Some(true)
+        && current.state == ResourceState::Creating
+        && current.current_version_id.is_none()
+    {
+        if definition_has_any_consumers(tx, current.id)? {
+            return Ok(false);
+        }
+        let deleting = tx
+            .execute(
+                "UPDATE workflow_definitions SET state='deleting',reserved_class_name=NULL,
+                 reservation_owner=NULL,reservation_state=NULL,reservation_created_definition=NULL,
+                 delete_fence=delete_fence+1,updated_at_ms=?4
+                 WHERE (SELECT instance_id FROM instance_identity)=?1 AND id=?2 AND reservation_owner=?3 AND reservation_fence=?5
+                 AND state='creating' AND current_version_id IS NULL",
+                params![
+                    instance,
+                    current.id,
+                    reservation.owner,
+                    now_ms,
+                    reservation.fence
+                ],
+            )
+            .map_err(sql_error)?;
+        if deleting != 1 {
+            return Ok(false);
+        }
+        let tombstoned = tx
+            .execute(
+                "UPDATE workflow_definitions SET state='tombstoned',updated_at_ms=?3,deleted_at_ms=?3
+                 WHERE (SELECT instance_id FROM instance_identity)=?1 AND id=?2 AND state='deleting'",
+                params![instance, current.id, now_ms],
+            )
+            .map_err(sql_error)?;
+        return Ok(tombstoned == 1);
+    }
+    if matches!(
+        current.state,
+        ResourceState::Creating | ResourceState::Ready
+    ) {
+        let changed = tx
+            .execute(
+                "UPDATE workflow_definitions SET reserved_class_name=NULL,reservation_owner=NULL,
+                 reservation_state=NULL,reservation_created_definition=NULL,updated_at_ms=?5
+                 WHERE (SELECT instance_id FROM instance_identity)=?1 AND id=?2 AND reservation_owner=?3 AND reservation_fence=?4
+                 AND state IN ('creating','ready')",
+                params![
+                    instance,
+                    current.id,
+                    reservation.owner,
+                    reservation.fence,
+                    now_ms
+                ],
+            )
+            .map_err(sql_error)?;
+        return Ok(changed == 1);
+    }
+    Ok(false)
+}
+
+fn definition_has_any_consumers(
+    tx: &rusqlite::Transaction<'_>,
+    id: WorkflowId,
+) -> Result<bool, PlatformError> {
+    tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM workflow_bindings WHERE definition_id=?1
+            UNION ALL
+            SELECT 1 FROM workflow_versions WHERE definition_id=?1
+            UNION ALL
+            SELECT 1 FROM workflow_referrers WHERE definition_id=?1
+        )",
+        [id],
+        |row| row.get::<_, bool>(0),
+    )
+    .map_err(sql_error)
+}
+
+fn tombstone_rejected_version_tx(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    now_ms: i64,
+) -> Result<(), PlatformError> {
+    let referenced: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM workflow_definitions WHERE current_version_id=?1)
+             OR EXISTS(SELECT 1 FROM workflow_instance_referrers WHERE workflow_version_id=?1 AND state!='released')",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if referenced {
+        return Err(error(ErrorCode::WorkflowReferenced));
+    }
+    tx.execute(
+        "UPDATE workflow_versions SET state='deleting' WHERE id=?1 AND state='rejected'",
+        [id],
+    )
+    .map_err(sql_error)?;
+    tx.execute(
+        "UPDATE workflow_versions SET state='tombstoned',deleted_at_ms=?2 WHERE id=?1 AND state='deleting'",
+        params![id, now_ms],
+    )
+    .map_err(sql_error)?;
+    Ok(())
+}
+
+/// Reclaim abandoned Workflow uploads and unconsumed reservations during exclusive startup.
+///
+/// Must run only inside startup's exclusive transaction (never in read-only invariant checks).
+pub(crate) fn reclaim_abandoned_upload_state(
+    tx: &rusqlite::Transaction<'_>,
+    now_ms: i64,
+) -> Result<(), PlatformError> {
+    let abandoned_versions: Vec<(String, String, String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT v.id, v.state, d.id, d.state
+                 FROM workflow_versions v
+                 JOIN worker_versions d ON d.id = v.worker_version_id
+                 WHERE v.state IN ('staging', 'validating', 'rejected')
+                   AND d.state != 'ready'",
+            )
+            .map_err(sql_error)?;
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .map_err(sql_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_error)?
+    };
+    for (wf_id, wf_state, worker_version_id, worker_version_state) in abandoned_versions {
+        if matches!(wf_state.as_str(), "staging" | "validating") {
+            tx.execute(
+                "UPDATE workflow_versions
+                 SET state='rejected', rejected_at_ms=?2, rejection_code='WORKFLOW_VERSION_NOT_READY'
+                 WHERE id=?1 AND state IN ('staging', 'validating')",
+                params![&wf_id, now_ms],
+            )
+            .map_err(sql_error)?;
+        }
+        tombstone_rejected_version_tx(tx, &wf_id, now_ms)?;
+        if matches!(worker_version_state.as_str(), "staging" | "validating") {
+            tx.execute(
+                "UPDATE worker_versions
+                 SET state='rejected', rejected_at_ms=?2, rejection_code='WORKFLOW_VERSION_NOT_READY'
+                 WHERE id=?1 AND state IN ('staging', 'validating')
+                   AND NOT EXISTS(SELECT 1 FROM workflow_versions WHERE worker_version_id=?1 AND state='ready')",
+                params![&worker_version_id, now_ms],
+            )
+            .map_err(sql_error)?;
+        }
+    }
+    let abandoned_bound_workers: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT d.id
+                 FROM worker_versions d
+                 WHERE d.state IN ('staging', 'validating')
+                   AND EXISTS(SELECT 1 FROM workflow_bindings b WHERE b.version_id = d.id)
+                   AND NOT EXISTS(SELECT 1 FROM workflow_versions v WHERE v.worker_version_id = d.id AND v.state = 'ready')",
+            )
+            .map_err(sql_error)?;
+        stmt.query_map([], |row| row.get(0))
+            .map_err(sql_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql_error)?
+    };
+    for worker_version_id in abandoned_bound_workers {
+        tx.execute(
+            "UPDATE worker_versions
+             SET state='rejected', rejected_at_ms=?2, rejection_code='WORKFLOW_VERSION_NOT_READY'
+             WHERE id=?1 AND state IN ('staging', 'validating')",
+            params![&worker_version_id, now_ms],
+        )
+        .map_err(sql_error)?;
+    }
+    let reserved_definitions: Vec<WorkflowDefinition> = {
+        let mut stmt = tx
+            .prepare(&format!(
+                "{DEFINITION_SELECT} WHERE reservation_owner IS NOT NULL"
+            ))
+            .map_err(sql_error)?;
+        stmt.query_map([], definition_row)
+            .map_err(sql_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql_error)?
+    };
+    for definition in reserved_definitions {
+        if reservation_has_active_consumer(tx, &definition)? {
+            continue;
+        }
+        if definition.reservation_created_definition == Some(true)
+            && definition.state == ResourceState::Creating
+            && definition.current_version_id.is_none()
+            && !definition_has_any_consumers(tx, definition.id)?
+        {
+            tx.execute(
+                "UPDATE workflow_definitions SET state='deleting', reserved_class_name=NULL,
+                 reservation_owner=NULL, reservation_state=NULL, reservation_created_definition=NULL,
+                 delete_fence=delete_fence+1, updated_at_ms=?2
+                 WHERE id=?1 AND state='creating' AND current_version_id IS NULL",
+                params![definition.id, now_ms],
+            )
+            .map_err(sql_error)?;
+            tx.execute(
+                "UPDATE workflow_definitions SET state='tombstoned', updated_at_ms=?2, deleted_at_ms=?2
+                 WHERE id=?1 AND state='deleting'",
+                params![definition.id, now_ms],
+            )
+            .map_err(sql_error)?;
+        } else if matches!(
+            definition.state,
+            ResourceState::Creating | ResourceState::Ready
+        ) {
+            tx.execute(
+                "UPDATE workflow_definitions SET reserved_class_name=NULL, reservation_owner=NULL,
+                 reservation_state=NULL, reservation_created_definition=NULL, updated_at_ms=?2
+                 WHERE id=?1 AND state IN ('creating', 'ready')",
+                params![definition.id, now_ms],
+            )
+            .map_err(sql_error)?;
+        }
+    }
+    Ok(())
 }
 
 fn reservation_has_active_consumer(

@@ -556,9 +556,10 @@ fn load_record(
             "instance configuration path must be absolute",
         ));
     }
-    let loaded = crate::config_load::load_platform_config_from(
+    let loaded = crate::config_load::load_platform_config_for_scope_from(
         config_path,
         config_base_dir(config_path, ocd_root),
+        scope,
     )
     .map_err(|_| manifest_invalid("registered instance config is unavailable or invalid"))?;
     let data_path = validate_instance_data_path(ocd_root, &loaded.config.data.path)?;

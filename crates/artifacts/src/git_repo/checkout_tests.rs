@@ -91,6 +91,7 @@ fn checkout_pinned_subtree_extracts_exact_commit_and_subdir_only() {
     );
 
     assert_eq!(resolve_commit_oid(&bare, None).unwrap(), commit_v2);
+    assert_eq!(resolve_commit_oid(&bare, Some("HEAD")).unwrap(), commit_v2);
     assert_eq!(resolve_commit_oid(&bare, Some("main")).unwrap(), commit_v2);
     assert_eq!(
         resolve_commit_oid(&bare, Some("v1.0.0")).unwrap(),
@@ -100,6 +101,46 @@ fn checkout_pinned_subtree_extracts_exact_commit_and_subdir_only() {
         resolve_commit_oid(&bare, Some(&commit_v1)).unwrap(),
         commit_v1
     );
+
+    // Direct ref resolution returns the annotated tag object OID (not the peeled commit OID)
+    // and distinguishes confirmed absence (`Ok(None)`) from repository read errors (`Err`).
+    let tag_object_oid = run_git(&bare, &["rev-parse", "refs/tags/v1.0.0"]);
+    assert_ne!(tag_object_oid, commit_v1);
+    let repo_id = open_compute_core::ArtifactRepoId::generate();
+    let store_root = temp.path().join("store-repos");
+    let quarantine = temp.path().join("store-quarantine");
+    std::fs::create_dir_all(&store_root).unwrap();
+    std::fs::create_dir_all(&quarantine).unwrap();
+    let store = super::super::GitRepositoryStore::open(store_root.clone(), quarantine, 1024 * 1024)
+        .unwrap();
+    std::fs::rename(&bare, store.path(repo_id)).unwrap();
+    assert_eq!(
+        store
+            .resolve_direct_ref_oid(repo_id, "refs/tags/v1.0.0")
+            .unwrap()
+            .as_deref(),
+        Some(tag_object_oid.as_str())
+    );
+    assert_eq!(
+        store
+            .resolve_direct_ref_oid(repo_id, "refs/heads/main")
+            .unwrap()
+            .as_deref(),
+        Some(commit_v2.as_str())
+    );
+    assert_eq!(
+        store
+            .resolve_direct_ref_oid(repo_id, "refs/heads/does-not-exist")
+            .unwrap(),
+        None
+    );
+    let missing_repo = open_compute_core::ArtifactRepoId::generate();
+    assert!(
+        store
+            .resolve_direct_ref_oid(missing_repo, "refs/heads/main")
+            .is_err()
+    );
+    std::fs::rename(store.path(repo_id), &bare).unwrap();
 
     let out_v1 = temp.path().join("out-v1");
     let summary = checkout_pinned_subtree(

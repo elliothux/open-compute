@@ -42,7 +42,13 @@ import {
 } from "../components/ui/table";
 import { formatDateTime, shortId } from "../lib/format";
 import { useI18n } from "../lib/i18n-store";
-import { createAuthHeaders, useAuth } from "../lib/operator-auth";
+import { createV4HttpError } from "../lib/management-client";
+import {
+  createAuthHeaders,
+  getInstanceGeneration,
+  notifyUnauthorized,
+  useAuth,
+} from "../lib/operator-auth";
 import { queryKeys } from "../lib/query-keys";
 import { useMutationFeedback } from "../lib/toast-store";
 import { buildFallbackCliCommand, type DeployBuildMode } from "./deploy";
@@ -164,7 +170,11 @@ async function requestCatalogV4<T>(
     headers["content-type"] = "application/json";
     requestInit.body = JSON.stringify(init.body);
   }
+  const generation = getInstanceGeneration();
   const response = await fetch(path, requestInit);
+  if (response.status === 401) {
+    notifyUnauthorized(generation);
+  }
   const raw = await response.text();
   let parsed: CloudflareV4Envelope<T> | null = null;
   if (raw.trim().length > 0) {
@@ -179,8 +189,11 @@ async function requestCatalogV4<T>(
       ?.map((item) => item.message)
       .filter((msg): msg is string => Boolean(msg && msg.trim()))
       .join("; ");
-    throw new Error(
+    throw createV4HttpError(
+      response.status,
       apiMessage || `Catalog request failed with HTTP ${response.status}.`,
+      parsed ?? undefined,
+      response.headers,
     );
   }
   return parsed.result;

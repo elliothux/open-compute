@@ -137,3 +137,122 @@ pub(crate) fn version_digest(target: &WorkflowTarget) -> Result<[u8; 32], Platfo
         "loaderSchemaVersion":target.loader_schema_version,"capabilityVersion":target.capability_version});
     Ok(Sha256::digest(serde_json::to_vec(&descriptor).map_err(|_| invariant())?).into())
 }
+
+/// Validate source descriptors, recompute target `descriptor_sha256`, and update Workflow rows
+/// in either `workflow_versions` or `workflow_instances` while immutability triggers are off.
+pub(crate) fn update_workflow_digests_tx(
+    tx: &rusqlite::Transaction<'_>,
+    plan: &crate::upgrade_migrate::VersionConversionOverride,
+    table_is_versions: bool,
+) -> Result<(), PlatformError> {
+    use std::str::FromStr as _;
+    let select_sql = if table_is_versions {
+        "SELECT (SELECT instance_id FROM instance_identity), id, definition_id, id,
+                worker_id, worker_version_id, worker_code_sha256, class_name,
+                loader_schema_version, capability_version, descriptor_sha256
+         FROM main.workflow_versions
+         WHERE worker_version_id = ?1"
+    } else {
+        "SELECT (SELECT instance_id FROM instance_identity), id, definition_id,
+                workflow_version_id, worker_id, worker_version_id, worker_code_sha256,
+                class_name, loader_schema_version, capability_version, descriptor_sha256
+         FROM main.workflow_instances
+         WHERE worker_version_id = ?1"
+    };
+    let rows = {
+        let mut stmt = tx.prepare(select_sql).map_err(sql_error)?;
+        stmt.query_map([plan.version_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Vec<u8>>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, Vec<u8>>(10)?,
+            ))
+        })
+        .map_err(sql_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_error)?
+    };
+    let target_loader = crate::worker_repository::LOADER_SCHEMA_VERSION;
+    let update_sql = if table_is_versions {
+        "UPDATE main.workflow_versions
+         SET worker_code_sha256 = ?1, loader_schema_version = ?2, descriptor_sha256 = ?3
+         WHERE id = ?4"
+    } else {
+        "UPDATE main.workflow_instances
+         SET worker_code_sha256 = ?1, loader_schema_version = ?2, descriptor_sha256 = ?3
+         WHERE id = ?4"
+    };
+    for (
+        instance_raw,
+        row_id,
+        definition_raw,
+        wf_version_raw,
+        worker_raw,
+        worker_version_raw,
+        code_sha_raw,
+        class_name,
+        loader_schema,
+        capability_version,
+        existing_desc_raw,
+    ) in rows
+    {
+        let code_sha: [u8; 32] = code_sha_raw.try_into().map_err(|_| invariant())?;
+        let existing_desc: [u8; 32] = existing_desc_raw.try_into().map_err(|_| invariant())?;
+        let is_source = code_sha == plan.source_worker_code_sha256
+            && loader_schema == i64::from(plan.source_loader_schema_version);
+        let is_target =
+            code_sha == plan.target_worker_code_sha256 && loader_schema == target_loader;
+        if !is_source && !is_target {
+            return Err(PlatformError::new(
+                ErrorCode::MigrationFailed,
+                "Workflow digest reference does not match verified source version digest",
+            ));
+        }
+        let mut target = WorkflowTarget {
+            instance_id: InstanceId::from_str(&instance_raw).map_err(|_| invariant())?,
+            definition_id: WorkflowId::from_str(&definition_raw).map_err(|_| invariant())?,
+            definition_name: String::new(),
+            workflow_version_id: WorkflowVersionId::from_str(&wf_version_raw)
+                .map_err(|_| invariant())?,
+            worker_id: open_compute_core::WorkerId::from_str(&worker_raw)
+                .map_err(|_| invariant())?,
+            worker_version_id: VersionId::from_str(&worker_version_raw).map_err(|_| invariant())?,
+            worker_code_sha256: code_sha,
+            class_name,
+            loader_schema_version: loader_schema,
+            capability_version,
+            descriptor_sha256: existing_desc,
+        };
+        if version_digest(&target)? != existing_desc {
+            return Err(PlatformError::new(
+                ErrorCode::MigrationFailed,
+                "Workflow descriptor digest does not match source identity before conversion",
+            ));
+        }
+        if is_target {
+            continue;
+        }
+        target.worker_code_sha256 = plan.target_worker_code_sha256;
+        target.loader_schema_version = target_loader;
+        let next_desc = version_digest(&target)?;
+        tx.execute(
+            update_sql,
+            params![
+                plan.target_worker_code_sha256.as_slice(),
+                target_loader,
+                next_desc.as_slice(),
+                row_id,
+            ],
+        )
+        .map_err(sql_error)?;
+    }
+    Ok(())
+}

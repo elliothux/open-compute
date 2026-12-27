@@ -47,7 +47,15 @@ import {
   TableRow,
 } from "../components/ui/table";
 import { formatTimestamp, shortId } from "../lib/format";
-import { createAuthHeaders, useAuth } from "../lib/operator-auth";
+import { createV4HttpError } from "../lib/management-client";
+import {
+  createAuthHeaders,
+  getInstanceGeneration,
+  isCurrentInstanceGeneration,
+  notifyUnauthorized,
+  sanitizeSafeDeployRepoUrl,
+  useAuth,
+} from "../lib/operator-auth";
 import { queryKeys } from "../lib/query-keys";
 import { useMutationFeedback } from "../lib/toast-store";
 
@@ -187,6 +195,26 @@ export interface DeploySearchParams {
   name?: string | undefined;
   operation?: string | undefined;
   build?: string | undefined;
+  mode?: DeployPlanBuildModeInput | undefined;
+}
+
+const VALID_BUILD_MODE_INPUTS = new Set<DeployPlanBuildModeInput>([
+  "auto",
+  "direct_upload",
+  "local_build",
+  "broker_build",
+]);
+
+function readCleanBuildMode(
+  raw: unknown,
+): DeployPlanBuildModeInput | undefined {
+  if (
+    typeof raw === "string" &&
+    VALID_BUILD_MODE_INPUTS.has(raw as DeployPlanBuildModeInput)
+  ) {
+    return raw as DeployPlanBuildModeInput;
+  }
+  return undefined;
 }
 
 interface CloudflareV4Envelope<T> {
@@ -227,13 +255,17 @@ export function sanitizeDeploySearch(
   search: Record<string, unknown>,
 ): DeploySearchParams {
   const result: DeploySearchParams = {};
-  const repo = readCleanSearchParam(search.repo, 512);
+  const rawRepo = readCleanSearchParam(search.repo, 512);
+  const repo = rawRepo
+    ? (sanitizeSafeDeployRepoUrl(rawRepo) ?? undefined)
+    : undefined;
   const ref = readCleanSearchParam(search.ref, 200);
   const subdir = readCleanSearchParam(search.subdir, 240);
   const template = readCleanSearchParam(search.template, 64);
   const name = readCleanSearchParam(search.name, 64);
   const operation = readCleanSearchParam(search.operation, 128);
   const build = readCleanSearchParam(search.build, 128);
+  const mode = readCleanBuildMode(search.mode);
   if (repo) result.repo = repo;
   if (ref) result.ref = ref;
   if (subdir) result.subdir = subdir;
@@ -241,6 +273,7 @@ export function sanitizeDeploySearch(
   if (name) result.name = name;
   if (operation) result.operation = operation;
   if (build) result.build = build;
+  if (mode && mode !== "auto") result.mode = mode;
   return result;
 }
 
@@ -338,7 +371,11 @@ async function requestV4Json<T>(
     headers["content-type"] = "application/json";
     requestInit.body = JSON.stringify(init.body);
   }
+  const generation = getInstanceGeneration();
   const response = await fetch(path, requestInit);
+  if (response.status === 401) {
+    notifyUnauthorized(generation);
+  }
   const rawText = await response.text();
   let parsed: CloudflareV4Envelope<T> | null = null;
   if (rawText.trim().length > 0) {
@@ -353,11 +390,65 @@ async function requestV4Json<T>(
       ?.map((item) => item.message)
       .filter((msg): msg is string => Boolean(msg && msg.trim()))
       .join("; ");
-    throw new Error(
+    throw createV4HttpError(
+      response.status,
       apiMessage || `Request failed with HTTP ${response.status}.`,
+      parsed ?? undefined,
+      response.headers,
     );
   }
   return parsed.result;
+}
+
+/** Build a deploy execute payload with mutually exclusive template_id vs source_url. */
+export function buildDeployExecuteBody(params: {
+  plan: Pick<
+    DeployPlan,
+    | "template_id"
+    | "source_url"
+    | "git_ref"
+    | "subdir"
+    | "commit_oid"
+    | "script_name"
+    | "build_mode"
+    | "d1_migrations"
+    | "secret_names"
+  >;
+  acknowledgeD1: boolean;
+  secretValues: Record<string, string>;
+  retryOperationId?: string | undefined;
+}): DeployExecuteRequestBody {
+  const { plan, acknowledgeD1, secretValues, retryOperationId } = params;
+  const nonEmptySecrets: Record<string, string> = {};
+  for (const secretName of plan.secret_names) {
+    const value = secretValues[secretName];
+    if (value && value.length > 0) {
+      nonEmptySecrets[secretName] = value;
+    }
+  }
+  const body: DeployExecuteRequestBody = {
+    commit_oid: plan.commit_oid,
+    script_name: plan.script_name,
+    build_mode:
+      plan.build_mode === "direct_upload" ? "direct_upload" : "broker_build",
+    acknowledge_d1_migrations:
+      plan.d1_migrations.length === 0 ? true : acknowledgeD1,
+  };
+  const trimmedTemplateId = plan.template_id?.trim() ?? "";
+  if (trimmedTemplateId.length > 0) {
+    body.template_id = trimmedTemplateId;
+  } else {
+    if (plan.source_url) body.source_url = plan.source_url;
+    if (plan.git_ref) body.git_ref = plan.git_ref;
+    if (plan.subdir) body.subdir = plan.subdir;
+  }
+  if (Object.keys(nonEmptySecrets).length > 0) {
+    body.secrets = nonEmptySecrets;
+  }
+  if (retryOperationId) {
+    body.operation_id = retryOperationId;
+  }
+  return body;
 }
 
 export async function requestDeployPlan(
@@ -506,15 +597,26 @@ function DeployWizard({
   const [subdir, setSubdir] = useState(initialSearch.subdir ?? "");
   const [templateId, setTemplateId] = useState(initialSearch.template ?? "");
   const [scriptName, setScriptName] = useState(initialSearch.name ?? "");
-  const [buildMode, setBuildMode] = useState<DeployPlanBuildModeInput>("auto");
+  const initialBuildMode: DeployPlanBuildModeInput =
+    initialSearch.mode ?? "auto";
+  const [buildMode, setBuildMode] =
+    useState<DeployPlanBuildModeInput>(initialBuildMode);
 
-  const initialHasSource = Boolean(
-    initialSearch.repo?.trim() || initialSearch.template?.trim(),
+  const initialHasConflict = Boolean(
+    initialSearch.repo?.trim() && initialSearch.template?.trim(),
+  );
+  const initialHasSource =
+    !initialHasConflict &&
+    Boolean(initialSearch.repo?.trim() || initialSearch.template?.trim());
+  const [sourceError, setSourceError] = useState<string | null>(
+    initialHasConflict
+      ? "Specify either a Git repository URL or a template ID, not both."
+      : null,
   );
   const [submittedPlanInput, setSubmittedPlanInput] =
     useState<DeployPlanRequestBody | null>(() => {
       if (!initialHasSource) return null;
-      const body: DeployPlanRequestBody = { build_mode: "auto" };
+      const body: DeployPlanRequestBody = { build_mode: initialBuildMode };
       if (initialSearch.repo) body.source_url = initialSearch.repo;
       if (initialSearch.ref) body.git_ref = initialSearch.ref;
       if (initialSearch.subdir) body.subdir = initialSearch.subdir;
@@ -599,55 +701,42 @@ function DeployWizard({
   });
 
   const executeMutation = useMutation({
-    mutationFn: ({
+    mutationFn: async ({
       plan,
       retryOperationId,
     }: {
       plan: DeployPlan;
       retryOperationId?: string;
     }) => {
-      const nonEmptySecrets: Record<string, string> = {};
-      for (const secretName of plan.secret_names) {
-        const value = secretValues[secretName];
-        if (value && value.length > 0) {
-          nonEmptySecrets[secretName] = value;
-        }
-      }
-      const body: DeployExecuteRequestBody = {
-        commit_oid: plan.commit_oid,
-        script_name: plan.script_name,
-        build_mode:
-          plan.build_mode === "direct_upload"
-            ? "direct_upload"
-            : "broker_build",
-        acknowledge_d1_migrations:
-          plan.d1_migrations.length === 0 ? true : acknowledgeD1,
-      };
-      if (plan.source_url) body.source_url = plan.source_url;
-      if (plan.git_ref) body.git_ref = plan.git_ref;
-      if (plan.subdir) body.subdir = plan.subdir;
-      if (plan.template_id) body.template_id = plan.template_id;
-      if (Object.keys(nonEmptySecrets).length > 0) {
-        body.secrets = nonEmptySecrets;
-      }
-      if (retryOperationId) {
-        body.operation_id = retryOperationId;
-      }
-      return executeDeploy(token!, instanceId!, body);
+      const generation = getInstanceGeneration();
+      const body = buildDeployExecuteBody({
+        plan,
+        acknowledgeD1,
+        secretValues,
+        retryOperationId,
+      });
+      const result = await executeDeploy(token!, instanceId!, body);
+      return { result, generation };
     },
-    onSuccess: async (result) => {
+    onSuccess: async ({ result, generation }) => {
       // Clear secret values from component memory immediately after submit.
       setSecretValues({});
+      if (!isCurrentInstanceGeneration(generation)) return;
       setLastExecuteResult(result);
       setActiveOperationId(result.operation_id);
       setActiveBuildUuid(result.build_uuid);
 
       const nextSearch: DeploySearchParams = {};
-      if (sourceUrl.trim()) nextSearch.repo = sourceUrl.trim();
+      if (templateId.trim()) {
+        nextSearch.template = templateId.trim();
+      } else {
+        const safeRepo = sanitizeSafeDeployRepoUrl(sourceUrl);
+        if (safeRepo) nextSearch.repo = safeRepo;
+      }
       if (gitRef.trim()) nextSearch.ref = gitRef.trim();
       if (subdir.trim()) nextSearch.subdir = subdir.trim();
-      if (templateId.trim()) nextSearch.template = templateId.trim();
       if (scriptName.trim()) nextSearch.name = scriptName.trim();
+      if (buildMode !== "auto") nextSearch.mode = buildMode;
       nextSearch.operation = result.operation_id;
       if (result.build_uuid) nextSearch.build = result.build_uuid;
       void navigate({ to: "/deploy", search: nextSearch, replace: true });
@@ -660,6 +749,7 @@ function DeployWizard({
           queryKey: queryKeys.workers(instanceId),
         }),
       ]);
+      if (!isCurrentInstanceGeneration(generation)) return;
       feedback.success(
         result.state === "succeeded"
           ? `Deployed ${result.script_name}.`
@@ -672,14 +762,19 @@ function DeployWizard({
   });
 
   const cancelBuildMutation = useMutation({
-    mutationFn: (buildUuid: string) =>
-      cancelBuildJob(token!, instanceId!, buildUuid),
-    onSuccess: async () => {
+    mutationFn: async (buildUuid: string) => {
+      const generation = getInstanceGeneration();
+      const result = await cancelBuildJob(token!, instanceId!, buildUuid);
+      return { result, generation };
+    },
+    onSuccess: async ({ generation }) => {
+      if (!isCurrentInstanceGeneration(generation)) return;
       await Promise.all([
         buildJobQuery.refetch(),
         buildLogsQuery.refetch(),
         operationQuery.refetch(),
       ]);
+      if (!isCurrentInstanceGeneration(generation)) return;
       feedback.info("Build cancellation requested.");
     },
     onError: (error) => {
@@ -691,17 +786,37 @@ function DeployWizard({
     event.preventDefault();
     const trimmedRepo = sourceUrl.trim();
     const trimmedTemplate = templateId.trim();
-    if (!trimmedRepo && !trimmedTemplate) {
-      feedback.failure(
-        new Error("Enter a public HTTPS Git repository URL or a template ID."),
-      );
+    if (trimmedRepo && trimmedTemplate) {
+      const message =
+        "Specify either a Git repository URL or a template ID, not both.";
+      setSourceError(message);
+      feedback.failure(new Error(message));
       return;
     }
+    if (!trimmedRepo && !trimmedTemplate) {
+      const message =
+        "Enter a public HTTPS Git repository URL or a template ID.";
+      setSourceError(message);
+      feedback.failure(new Error(message));
+      return;
+    }
+    let validatedRepo: string | null = null;
+    if (trimmedRepo) {
+      validatedRepo = sanitizeSafeDeployRepoUrl(trimmedRepo);
+      if (!validatedRepo) {
+        const message =
+          "Repository URL must be a credential-free https:// URL without query parameters or fragments, or an artifacts:<namespace>/<repository> reference.";
+        setSourceError(message);
+        feedback.failure(new Error(message));
+        return;
+      }
+    }
+    setSourceError(null);
     const nextBody: DeployPlanRequestBody = { build_mode: buildMode };
     const nextSearch: DeploySearchParams = {};
-    if (trimmedRepo) {
-      nextBody.source_url = trimmedRepo;
-      nextSearch.repo = trimmedRepo;
+    if (validatedRepo) {
+      nextBody.source_url = validatedRepo;
+      nextSearch.repo = validatedRepo;
     }
     if (gitRef.trim()) {
       nextBody.git_ref = gitRef.trim();
@@ -718,6 +833,9 @@ function DeployWizard({
     if (scriptName.trim()) {
       nextBody.script_name = scriptName.trim();
       nextSearch.name = scriptName.trim();
+    }
+    if (buildMode !== "auto") {
+      nextSearch.mode = buildMode;
     }
     setAcknowledgeD1(false);
     setSubmittedPlanInput(nextBody);
@@ -791,19 +909,28 @@ function DeployWizard({
         <Card>
           <form onSubmit={handleInspectSubmit}>
             <CardContent className="grid gap-4">
+              {sourceError ? <Alert tone="danger">{sourceError}</Alert> : null}
               <div className="grid gap-4 md:grid-cols-2">
                 <Input
                   label="Git repository URL"
-                  type="url"
+                  type="text"
+                  inputMode="url"
+                  autoComplete="off"
                   value={sourceUrl}
-                  onChange={(event) => setSourceUrl(event.target.value)}
+                  onChange={(event) => {
+                    setSourceUrl(event.target.value);
+                    if (sourceError) setSourceError(null);
+                  }}
                   placeholder="https://github.com/org/worker-app"
-                  description="Public https:// URL without embedded credentials."
+                  description="Public https:// URL without credentials, query, or fragment (or artifacts:<namespace>/<repo>)."
                 />
                 <Input
                   label="Template ID"
                   value={templateId}
-                  onChange={(event) => setTemplateId(event.target.value)}
+                  onChange={(event) => {
+                    setTemplateId(event.target.value);
+                    if (sourceError) setSourceError(null);
+                  }}
                   placeholder="kv-counter"
                   description="Optional signed catalog template ID (leave Git URL blank to use template source)."
                 />

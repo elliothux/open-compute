@@ -1,26 +1,36 @@
 //! 4-step same-host upgrade workflow: `plan`, `prepare`, `switch`, and `recover`.
 
-use crate::config_load::load_platform_config_from;
+use crate::config_load::{
+    InstanceEnv, load_platform_config_with_env_for_scope_from, load_platform_config_with_env_from,
+};
 use crate::install_receipt;
-use crate::instance_ops::wait_scoped_daemon_state;
+use crate::instance_ops::{read_daemon, wait_scoped_daemon_state};
 use crate::instance_registry::{InstanceRegistry, RegisteredEntryInspection, ServiceScope};
 use crate::release_upgrade::preflight::{
-    ScopeUpgradePlanReport, plan_scope_upgrade, preflight_instance_config,
+    ScopeUpgradePlanReport, plan_scope_upgrade_with_env, preflight_instance_config_with_env,
+    preflight_loaded_platform_config,
 };
 use crate::release_upgrade::state::{
     UPGRADE_OPERATION_SCHEMA_VERSION, UpgradeInstanceOperation, UpgradeOperationPhase,
-    UpgradeOperationRecord, has_unfinished_operation, read_operation_record, validate_operation_id,
-    write_operation_record,
+    UpgradeOperationRecord, acquire_scope_lock, has_unfinished_operation, read_operation_record,
+    validate_operation_id, write_operation_record,
 };
 use crate::service_manager::ServiceManager;
+
+#[path = "workflow_rollback.rs"]
+mod rollback;
+
 use open_compute_core::{ErrorCode, PlatformError, SystemClock, VersionId};
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::data_dir::DataDir;
 use open_compute_storage::upgrade_migrate::{
     CopyMigrationRequest, VersionConversionOverride, list_legacy_versions,
-    migrate_data_root_to_staging,
+    migrate_data_root_to_staging_with_env,
 };
 use open_compute_storage::upgrade_preflight::{PreflightLimits, PreflightStatus};
+pub(super) use rollback::restore_running_instance_set;
+#[cfg(test)]
+pub(super) use rollback::restore_running_instance_set_with;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -33,6 +43,8 @@ use uuid::Uuid;
 pub struct PrepareOptions {
     /// Explicit single instance config path, or `None` to prepare every registered instance in scope.
     pub config_path: Option<PathBuf>,
+    /// Optional explicit `--env-file` path bound non-secretly to this operation.
+    pub env_file: Option<PathBuf>,
     /// Startup working directory used to resolve relative `--config`.
     pub startup_cwd: PathBuf,
     /// Optional explicit isolated staging root directory.
@@ -52,10 +64,28 @@ pub async fn run_upgrade_plan(
     json: bool,
     out: &mut impl Write,
 ) -> Result<ScopeUpgradePlanReport, PlatformError> {
+    run_upgrade_plan_with_env(config_path, None, startup_cwd, registry, scope, json, out).await
+}
+
+/// Step 1 with an optional explicit `--env-file` override.
+pub async fn run_upgrade_plan_with_env(
+    config_path: Option<&Path>,
+    env_file: Option<&Path>,
+    startup_cwd: &Path,
+    registry: &InstanceRegistry,
+    scope: ServiceScope,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<ScopeUpgradePlanReport, PlatformError> {
     let limits = PreflightLimits::default();
+    let resolved_env_file = env_file
+        .map(|path| crate::config_load::lexical_absolute(startup_cwd, path))
+        .transpose()?;
+    let env_ref = resolved_env_file.as_deref();
     let plan = if let Some(config) = config_path {
-        let loaded = load_platform_config_from(config, startup_cwd)?;
-        let report = preflight_instance_config(config, startup_cwd, limits).await?;
+        let loaded = load_platform_config_with_env_from(config, env_ref, startup_cwd)?;
+        let report =
+            preflight_instance_config_with_env(config, env_ref, startup_cwd, limits).await?;
         let overall_status = report.status;
         ScopeUpgradePlanReport {
             schema_version: report.schema_version,
@@ -71,7 +101,7 @@ pub async fn run_upgrade_plan(
             ],
         }
     } else {
-        plan_scope_upgrade(registry, scope, limits).await?
+        plan_scope_upgrade_with_env(registry, scope, env_ref, limits).await?
     };
     if json {
         let bytes = serde_json::to_vec_pretty(&plan).map_err(|_| {
@@ -94,6 +124,7 @@ pub async fn run_upgrade_prepare(
     out: &mut impl Write,
 ) -> Result<UpgradeOperationRecord, PlatformError> {
     let ocd_root = registry.root_for(scope);
+    let _scope_lock = acquire_scope_lock(ocd_root)?;
     if has_unfinished_operation(ocd_root)?.is_some() {
         return Err(PlatformError::new(
             ErrorCode::ReleaseUnsupported,
@@ -137,14 +168,29 @@ pub async fn run_upgrade_prepare(
         .ok()
         .map(|(lock, _)| lock.expected_version_output);
     let daemon_was_active = manager.is_active(scope)?;
+    let running_instance_ids = if daemon_was_active {
+        capture_running_instance_ids(registry, scope)
+    } else {
+        None
+    };
 
     let mut prepared_instances = Vec::with_capacity(targets.len());
     let mut source_version = "unknown".to_owned();
 
+    let bound_env_file = options
+        .env_file
+        .as_deref()
+        .map(|path| crate::config_load::lexical_absolute(&options.startup_cwd, path))
+        .transpose()?;
     for (config_path, was_autostart) in targets {
-        let loaded = load_platform_config_from(&config_path, &options.startup_cwd)?;
-        let report = preflight_instance_config(
+        let loaded = load_platform_config_with_env_from(
+            &config_path,
+            bound_env_file.as_deref(),
+            &options.startup_cwd,
+        )?;
+        let report = preflight_instance_config_with_env(
             &loaded.path,
+            bound_env_file.as_deref(),
             &options.startup_cwd,
             PreflightLimits {
                 require_initialized: true,
@@ -181,6 +227,7 @@ pub async fn run_upgrade_prepare(
 
         let conversions = resolve_conversions_for_instance(
             &loaded.config,
+            &loaded.env,
             ocd_root,
             &staging_root,
             &options.conversion_overrides,
@@ -201,24 +248,29 @@ pub async fn run_upgrade_prepare(
             version_conversions: conversions,
             now_ms,
         };
-        let verification =
-            match tokio::task::spawn_blocking(move || migrate_data_root_to_staging(&request)).await
-            {
-                Ok(Ok(v)) => v,
-                Ok(Err(err)) => {
-                    let _ = fs::remove_dir_all(&staging_root);
-                    return Err(err);
-                }
-                Err(_) => {
-                    let _ = fs::remove_dir_all(&staging_root);
-                    return Err(PlatformError::new(
-                        ErrorCode::MigrationFailed,
-                        "copy-based migration staging task failed",
-                    ));
-                }
-            };
+        let env_for_migrate = loaded.env.clone();
+        let verification = match tokio::task::spawn_blocking(move || {
+            migrate_data_root_to_staging_with_env(&request, move |name| {
+                env_for_migrate.get_or_process(name)
+            })
+        })
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
+                let _ = fs::remove_dir_all(&staging_root);
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = fs::remove_dir_all(&staging_root);
+                return Err(PlatformError::new(
+                    ErrorCode::MigrationFailed,
+                    "copy-based migration staging task failed",
+                ));
+            }
+        };
 
-        materialize_staged_assets(&loaded.config, &staged_data_dir)
+        materialize_staged_assets(&loaded.config, &loaded.env, &staged_data_dir)
             .await
             .inspect_err(|_| {
                 let _ = fs::remove_dir_all(&staging_root);
@@ -227,6 +279,7 @@ pub async fn run_upgrade_prepare(
         // Isolated readback and restart test on the staged target root (never touching live root).
         verify_staged_isolated_restart(
             &loaded.config.data,
+            &loaded.env,
             &loaded.config.data.path,
             &staged_data_dir,
             &instance_id,
@@ -236,6 +289,8 @@ pub async fn run_upgrade_prepare(
             let _ = fs::remove_dir_all(&staging_root);
         })?;
 
+        let source_control_identity = rollback::control_db_file_identity(&loaded.config.data.path);
+        let target_control_identity = rollback::control_db_file_identity(&staged_data_dir);
         prepared_instances.push(UpgradeInstanceOperation {
             instance_id,
             config_path: loaded.path,
@@ -244,8 +299,11 @@ pub async fn run_upgrade_prepare(
             retained_old_data_dir,
             source_manifest_fingerprint: verification.source_manifest_fingerprint.clone(),
             target_manifest_fingerprint: verification.target_manifest_fingerprint.clone(),
+            source_control_identity,
+            target_control_identity,
             was_autostart,
             switched: false,
+            deferred_object_verification: report.deferred_object_verification,
             verification,
         });
     }
@@ -260,6 +318,8 @@ pub async fn run_upgrade_prepare(
         created_at_ms: now_ms_u64,
         updated_at_ms: now_ms_u64,
         daemon_was_active,
+        running_instance_ids,
+        env_file: bound_env_file,
         staging_root,
         binary_backup_path: None,
         receipt_backup_path: None,
@@ -298,6 +358,15 @@ pub async fn run_upgrade_switch(
 ) -> Result<UpgradeOperationRecord, PlatformError> {
     let op_id = validate_operation_id(operation_id)?;
     let ocd_root = registry.root_for(scope);
+    let _scope_lock = acquire_scope_lock(ocd_root)?;
+    if let Some(other_id) = has_unfinished_operation(ocd_root)?
+        && other_id != op_id
+    {
+        return Err(PlatformError::new(
+            ErrorCode::ReleaseUnsupported,
+            "another unfinished upgrade cutover exists; run `ocd upgrade recover --operation-id <id>` first",
+        ));
+    }
     let mut record = read_operation_record(ocd_root, &op_id)?;
     if record.scope != scope {
         return Err(PlatformError::new(
@@ -311,18 +380,36 @@ pub async fn run_upgrade_switch(
             "upgrade operation is not in prepared state; inspect status or run `ocd upgrade recover`",
         ));
     }
+    if record.target_version != env!("CARGO_PKG_VERSION") {
+        return Err(PlatformError::new(
+            ErrorCode::ReleaseUnsupported,
+            "executing ocd version does not match the prepared upgrade target_version",
+        ));
+    }
     let expected_workerd = open_compute_runtime::embedded_runtime_lock()
         .ok()
         .map(|(lock, _)| lock.expected_version_output);
 
     // Verify all staged instances exist and still match their verified target fingerprint before touching live state.
     for inst in &record.instances {
-        verify_staged_fingerprint(inst, expected_workerd.as_deref())?;
+        verify_staged_fingerprint(
+            inst,
+            record.env_file.as_deref(),
+            ocd_root,
+            record.scope,
+            expected_workerd.as_deref(),
+        )?;
     }
 
     // Quiesce writes and schedules before switching.
     let daemon_was_active = manager.is_active(scope)?;
+    let running_instance_ids = if daemon_was_active {
+        capture_running_instance_ids(registry, scope)
+    } else {
+        None
+    };
     record.daemon_was_active = daemon_was_active;
+    record.running_instance_ids = running_instance_ids;
     record.phase = UpgradeOperationPhase::Quiescing;
     record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
     write_operation_record(ocd_root, &record)?;
@@ -331,46 +418,100 @@ pub async fn run_upgrade_switch(
         manager.stop(scope)?;
         wait_scoped_daemon_state(registry, manager, scope, false)?;
     }
+    // Hold the scope daemon lock (refusing concurrent foreground owners) until right before start.
+    let mut daemon_lock = Some(crate::run::DaemonLock::acquire(ocd_root)?);
 
-    // Re-verify source roots under exclusive data-dir lock while quiesced.
-    // If online writes occurred after `prepare`, perform a final consistent offline copy before switching.
-    let quiesce_result = quiesced_reverify_or_recopy(
+    // Re-verify source roots under exclusive data-dir locks held across the entire switch loop.
+    // Always perform full service-level preflight and quiesced offline recopy when Hybrid/DO stores exist.
+    let source_locks = match quiesced_reverify_or_recopy(
         &mut record,
         ocd_root,
         expected_workerd.as_deref(),
         conversion_overrides,
     )
-    .await;
-    if let Err(err) = quiesce_result {
-        record.phase = UpgradeOperationPhase::Failed;
-        record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
-        let _ = write_operation_record(ocd_root, &record);
-        if daemon_was_active {
-            let _ = manager.start(scope);
-            let _ = wait_scoped_daemon_state(registry, manager, scope, true);
+    .await
+    {
+        Ok(locks) => locks,
+        Err(err) => {
+            if daemon_was_active {
+                record.phase = UpgradeOperationPhase::RollingBack;
+                record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
+                write_operation_record(ocd_root, &record)?;
+                drop(daemon_lock.take());
+                rollback::restart_and_reconcile_daemon(
+                    registry,
+                    scope,
+                    manager,
+                    record.running_instance_ids.as_deref(),
+                )?;
+                record.phase = UpgradeOperationPhase::RolledBack;
+                record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
+                write_operation_record(ocd_root, &record)?;
+            } else {
+                record.phase = UpgradeOperationPhase::Failed;
+                record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
+                write_operation_record(ocd_root, &record)?;
+                drop(daemon_lock.take());
+            }
+            return Err(err);
         }
-        return Err(err);
-    }
+    };
 
     // All instances are prepared and verified under quiescence -> begin atomic directory switchover.
     record.phase = UpgradeOperationPhase::Switching;
     record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
     write_operation_record(ocd_root, &record)?;
 
+    let mut source_locks = Some(source_locks);
+    // NTFS forbids renaming a directory while any handle inside it (including `platform.lock`)
+    // remains open. `daemon_lock` stays held across the entire swap loop, and NTFS itself blocks
+    // concurrent processes holding open files inside `source`.
+    #[cfg(windows)]
+    drop(source_locks.take());
+
     for index in 0..record.instances.len() {
         let source = record.instances[index].source_data_dir.clone();
         let staged = record.instances[index].staged_data_dir.clone();
         let retained = record.instances[index].retained_old_data_dir.clone();
         if let Err(err) = swap_instance_directories(&source, &staged, &retained) {
-            record.phase = UpgradeOperationPhase::Failed;
+            // Never leave Failed while any instance may have been swapped or retained exists.
+            record.phase = UpgradeOperationPhase::RollingBack;
             record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
-            let _ = write_operation_record(ocd_root, &record);
+            write_operation_record(ocd_root, &record)?;
+            if let Err(rb_err) = rollback::rollback_pre_write_directories(
+                &mut record,
+                ocd_root,
+                expected_workerd.as_deref(),
+            ) {
+                record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
+                let _ = write_operation_record(ocd_root, &record);
+                return Err(rb_err);
+            }
+            record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
+            write_operation_record(ocd_root, &record)?;
+            drop(source_locks.take());
+            drop(daemon_lock.take());
+            if daemon_was_active
+                && let Err(restart_err) = rollback::restart_and_reconcile_daemon(
+                    registry,
+                    scope,
+                    manager,
+                    record.running_instance_ids.as_deref(),
+                )
+            {
+                return Err(restart_err);
+            }
+            record.phase = UpgradeOperationPhase::RolledBack;
+            record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
+            write_operation_record(ocd_root, &record)?;
             return Err(err);
         }
         record.instances[index].switched = true;
         record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
         write_operation_record(ocd_root, &record)?;
     }
+    // Promotion completed for every instance; release source locks so live verification can open promoted roots.
+    drop(source_locks.take());
 
     // Verify switched live target roots BEFORE opening writes and schedules.
     record.phase = UpgradeOperationPhase::VerifyingTarget;
@@ -378,16 +519,43 @@ pub async fn run_upgrade_switch(
     write_operation_record(ocd_root, &record)?;
 
     for inst in &record.instances {
-        if let Err(err) = verify_live_target_root(inst, expected_workerd.as_deref()) {
-            // Pre-write verification failed -> roll back cleanly to retained old roots.
-            let _ = rollback_pre_write_directories(&mut record);
+        if let Err(err) = verify_live_target_root(
+            inst,
+            record.env_file.as_deref(),
+            ocd_root,
+            record.scope,
+            expected_workerd.as_deref(),
+        ) {
+            // Persist RollingBack before mutating directories. Never mark RolledBack until
+            // restored roots are verified and (if previously active) daemon restart succeeds.
+            record.phase = UpgradeOperationPhase::RollingBack;
+            record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
+            write_operation_record(ocd_root, &record)?;
+            if let Err(rb_err) = rollback::rollback_pre_write_directories(
+                &mut record,
+                ocd_root,
+                expected_workerd.as_deref(),
+            ) {
+                record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
+                let _ = write_operation_record(ocd_root, &record);
+                return Err(rb_err);
+            }
+            record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
+            write_operation_record(ocd_root, &record)?;
+            drop(daemon_lock.take());
+            if daemon_was_active
+                && let Err(restart_err) = rollback::restart_and_reconcile_daemon(
+                    registry,
+                    scope,
+                    manager,
+                    record.running_instance_ids.as_deref(),
+                )
+            {
+                return Err(restart_err);
+            }
             record.phase = UpgradeOperationPhase::RolledBack;
             record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
-            let _ = write_operation_record(ocd_root, &record);
-            if daemon_was_active {
-                let _ = manager.start(scope);
-                let _ = wait_scoped_daemon_state(registry, manager, scope, true);
-            }
+            write_operation_record(ocd_root, &record)?;
             return Err(err);
         }
     }
@@ -398,9 +566,14 @@ pub async fn run_upgrade_switch(
     record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
     write_operation_record(ocd_root, &record)?;
 
+    drop(daemon_lock.take());
     if daemon_was_active {
-        manager.start(scope)?;
-        wait_scoped_daemon_state(registry, manager, scope, true)?;
+        rollback::restart_and_reconcile_daemon(
+            registry,
+            scope,
+            manager,
+            record.running_instance_ids.as_deref(),
+        )?;
     }
 
     record.phase = UpgradeOperationPhase::Completed;
@@ -446,6 +619,15 @@ pub fn run_upgrade_recover(
 ) -> Result<UpgradeOperationRecord, PlatformError> {
     let op_id = validate_operation_id(operation_id)?;
     let ocd_root = registry.root_for(scope);
+    let _scope_lock = acquire_scope_lock(ocd_root)?;
+    if let Some(other_id) = has_unfinished_operation(ocd_root)?
+        && other_id != op_id
+    {
+        return Err(PlatformError::new(
+            ErrorCode::ReleaseUnsupported,
+            "another unfinished upgrade cutover exists; run `ocd upgrade recover --operation-id <id>` first",
+        ));
+    }
     let mut record = read_operation_record(ocd_root, &op_id)?;
     if record.scope != scope {
         return Err(PlatformError::new(
@@ -485,25 +667,40 @@ pub fn run_upgrade_recover(
         | UpgradeOperationPhase::Failed => {}
     }
 
-    record.phase = UpgradeOperationPhase::RollingBack;
-    record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
-    write_operation_record(ocd_root, &record)?;
-
     if manager.is_active(scope)? {
         manager.stop(scope)?;
         wait_scoped_daemon_state(registry, manager, scope, false)?;
     }
+    // Hold the scope daemon lock until roots are restored and verified, releasing right before start.
+    let mut daemon_lock = Some(crate::run::DaemonLock::acquire(ocd_root)?);
 
-    rollback_pre_write_directories(&mut record)?;
+    record.phase = UpgradeOperationPhase::RollingBack;
+    record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
+    write_operation_record(ocd_root, &record)?;
 
+    let expected_workerd = open_compute_runtime::embedded_runtime_lock()
+        .ok()
+        .map(|(lock, _)| lock.expected_version_output);
+    rollback::rollback_pre_write_directories(&mut record, ocd_root, expected_workerd.as_deref())?;
+    // Persist cleared `switched` flags while remaining RollingBack so daemon startup can proceed
+    // once roots are restored, and stay RollingBack if `manager.start` fails.
+    record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
+    write_operation_record(ocd_root, &record)?;
+
+    drop(daemon_lock.take());
     if record.daemon_was_active {
-        manager.start(scope)?;
-        wait_scoped_daemon_state(registry, manager, scope, true)?;
+        rollback::restart_and_reconcile_daemon(
+            registry,
+            scope,
+            manager,
+            record.running_instance_ids.as_deref(),
+        )?;
     }
 
     record.phase = UpgradeOperationPhase::RolledBack;
     record.updated_at_ms = install_receipt::unix_ms_now(SystemTime::now())?;
     write_operation_record(ocd_root, &record)?;
+
     emit_recover_result(&record, json, out)?;
     Ok(record)
 }
@@ -538,7 +735,11 @@ fn resolve_prepare_targets(
     scope: ServiceScope,
 ) -> Result<Vec<(PathBuf, bool)>, PlatformError> {
     if let Some(config) = &options.config_path {
-        let loaded = load_platform_config_from(config, &options.startup_cwd)?;
+        let loaded = load_platform_config_with_env_from(
+            config,
+            options.env_file.as_deref(),
+            &options.startup_cwd,
+        )?;
         return Ok(vec![(loaded.path, true)]);
     }
     let entries = registry.inspect_scope_entries(scope)?;
@@ -558,13 +759,17 @@ fn resolve_prepare_targets(
                 });
             }
             RegisteredEntryInspection::Invalid { config_path, .. } => {
-                let loaded = load_platform_config_from(&config_path, registry.root_for(scope))
-                    .map_err(|_| {
-                        PlatformError::new(
-                            ErrorCode::InstanceRegistryInvalid,
-                            "registered instance config is unavailable or invalid",
-                        )
-                    })?;
+                let loaded = load_platform_config_with_env_from(
+                    &config_path,
+                    options.env_file.as_deref(),
+                    &options.startup_cwd,
+                )
+                .map_err(|_| {
+                    PlatformError::new(
+                        ErrorCode::InstanceRegistryInvalid,
+                        "registered instance config is unavailable or invalid",
+                    )
+                })?;
                 targets.push((loaded.path, true));
             }
         }
@@ -574,6 +779,7 @@ fn resolve_prepare_targets(
 
 async fn resolve_conversions_for_instance(
     config: &open_compute_core::PlatformConfig,
+    env: &InstanceEnv,
     ocd_root: &Path,
     snapshot_dir: &Path,
     provided: &HashMap<VersionId, VersionConversionOverride>,
@@ -599,18 +805,20 @@ async fn resolve_conversions_for_instance(
     // Automatic R6 §1 verification & conversion for retained legacy versions (v1/v2/v3 -> v4),
     // reading strictly from an online-backup snapshot and supporting V13..V28 schemas.
     let legacy_sources = discover_legacy_descriptor_sources(&config.data.path, ocd_root);
-    let key = open_compute_storage::master_key::inspect_existing(&config.data)?;
+    let key = open_compute_storage::master_key::inspect_existing_with_env(&config.data, |name| {
+        env.get_or_process(name)
+    })?;
     let crypto = open_compute_storage::crypto::SecretCrypto::new(key.bytes(), key.fingerprint())?;
     let backend = match &config.object_storage {
         open_compute_core::ObjectStorageConfig::Local(local) => {
-            open_compute_artifacts::ObjectBackend::open_local_existing(
+            open_compute_artifacts::ObjectBackend::open_local_readonly(
                 local,
                 open_compute_artifacts::R2_MAX_MULTIPART_OBJECT_BYTES,
             )?
             .0
         }
         open_compute_core::ObjectStorageConfig::S3(s3) => {
-            let creds = open_compute_artifacts::resolve_s3_credentials(s3)?;
+            let creds = open_compute_artifacts::resolve_s3_credentials_with(s3, env)?;
             open_compute_artifacts::ObjectBackend::connect_s3(
                 s3,
                 &creds,
@@ -728,6 +936,7 @@ fn discover_legacy_descriptor_sources(
 
 fn verify_staged_isolated_restart(
     source_data_config: &open_compute_core::config::DataConfig,
+    env: &InstanceEnv,
     source_root: &Path,
     staged_root: &Path,
     expected_instance_id: &str,
@@ -738,21 +947,40 @@ fn verify_staged_isolated_restart(
     if let Ok(rel) = source_data_config.master_key_file.strip_prefix(source_root) {
         cfg.master_key_file = staged_root.join(rel);
     }
+    let mut hardening = open_compute_core::HardeningConfig::default();
+    hardening.emergency_reserve_bytes = hardening
+        .emergency_reserve_bytes
+        .min(cfg.free_space_hard_bytes.saturating_sub(1));
     for _pass in 0..2 {
-        let storage = PlatformStorage::bootstrap(&cfg, &SystemClock)?;
+        let storage = PlatformStorage::bootstrap_with_hardening_and_workerd_with_env(
+            &cfg,
+            &hardening,
+            &SystemClock,
+            None,
+            |name| env.get_or_process(name),
+        )?;
         if storage.identity().instance_id.as_str() != expected_instance_id {
             return Err(PlatformError::new(
                 ErrorCode::MigrationFailed,
                 "staged target instance identity changed during isolated restart test",
             ));
         }
-        let repo = open_compute_storage::worker_repository::WorkerRepository::new(storage.db());
-        let workers = repo.list_workers(storage.identity().instance_id)?;
-        let mut total_deployments = 0_u64;
-        for worker in &workers {
-            let deployments = repo.list_deployments(storage.identity().instance_id, worker.id)?;
-            total_deployments += u64::try_from(deployments.len()).unwrap_or(0);
-        }
+        // Initialize scheduler tables and run production startup schema inspection
+        // (matching `run/storage_bootstrap.rs`, accepting Hybrid KV/D1 DO layouts).
+        drop(open_compute_storage::scheduler::SchedulerStore::open(
+            &storage.data_dir().control_db_path(),
+            cfg.sqlite_busy_timeout_ms,
+            open_compute_core::wall_time_ms(),
+            storage.identity().instance_id,
+        )?);
+        open_compute_storage::schema_inspection::inspect_current_schema(
+            storage.data_dir(),
+            storage.db(),
+            cfg.sqlite_busy_timeout_ms,
+        )?;
+        // Match all deployment history rows (active and soft-deleted) against migration parity.
+        let total_deployments =
+            open_compute_storage::upgrade_migrate::count_all_deployments(storage.db())?;
         if total_deployments != expected_deployments {
             return Err(PlatformError::new(
                 ErrorCode::MigrationFailed,
@@ -765,8 +993,43 @@ fn verify_staged_isolated_restart(
     Ok(())
 }
 
+pub(super) fn config_startup_cwd<'a>(config_path: &'a Path, ocd_root: &'a Path) -> &'a Path {
+    config_path
+        .parent()
+        .filter(|p| p.is_absolute())
+        .unwrap_or(ocd_root)
+}
+
+fn normalize_binding_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = crate::config_load::canonicalize_path(path) {
+        return canonical;
+    }
+    if path.is_absolute()
+        && let Ok(normalized) = crate::config_load::lexical_absolute(path, path)
+    {
+        return normalized;
+    }
+    path.to_path_buf()
+}
+
+pub(super) fn verify_source_path_binding(
+    loaded_path: &Path,
+    recorded_source: &Path,
+) -> Result<(), PlatformError> {
+    if normalize_binding_path(loaded_path) != normalize_binding_path(recorded_source) {
+        return Err(PlatformError::new(
+            ErrorCode::ConfigInvalid,
+            "instance data.path changed since upgrade prepare; re-run `ocd upgrade prepare`",
+        ));
+    }
+    Ok(())
+}
+
 fn verify_staged_fingerprint(
     inst: &UpgradeInstanceOperation,
+    env_file: Option<&Path>,
+    ocd_root: &Path,
+    scope: ServiceScope,
     expected_workerd: Option<&str>,
 ) -> Result<(), PlatformError> {
     if !inst.staged_data_dir.is_dir() {
@@ -775,13 +1038,20 @@ fn verify_staged_fingerprint(
             "prepared staging directory is missing; re-run `ocd upgrade prepare`",
         ));
     }
-    let loaded = load_platform_config_from(&inst.config_path, Path::new("/"))?;
+    let loaded = load_platform_config_with_env_for_scope_from(
+        &inst.config_path,
+        env_file,
+        config_startup_cwd(&inst.config_path, ocd_root),
+        scope,
+    )?;
+    verify_source_path_binding(&loaded.config.data.path, &inst.source_data_dir)?;
+    let env = loaded.env;
     let mut cfg = loaded.config.data;
     cfg.path = inst.staged_data_dir.clone();
     if let Ok(rel) = cfg.master_key_file.strip_prefix(&inst.source_data_dir) {
         cfg.master_key_file = inst.staged_data_dir.join(rel);
     }
-    let report = PlatformStorage::preflight_upgrade_report(
+    let report = PlatformStorage::preflight_upgrade_report_with_env(
         &cfg,
         PreflightLimits {
             require_initialized: true,
@@ -789,6 +1059,7 @@ fn verify_staged_fingerprint(
             expected_workerd_version: expected_workerd.map(str::to_owned),
             ..PreflightLimits::default()
         },
+        |name| env.get_or_process(name),
     )?;
     if report.status != PreflightStatus::CompatibleInPlace {
         return Err(report.to_platform_error().unwrap_or_else(|| {
@@ -806,31 +1077,62 @@ async fn quiesced_reverify_or_recopy(
     ocd_root: &Path,
     expected_workerd: Option<&str>,
     conversion_overrides: &HashMap<VersionId, VersionConversionOverride>,
-) -> Result<(), PlatformError> {
+) -> Result<Vec<DataDir>, PlatformError> {
     let now_ms =
         i64::try_from(install_receipt::unix_ms_now(SystemTime::now())?).unwrap_or(i64::MAX);
+    let mut source_locks = Vec::with_capacity(record.instances.len());
+    let scope = record.scope;
     for inst in &mut record.instances {
-        let loaded = load_platform_config_from(&inst.config_path, Path::new("/"))?;
-        // Acquire exclusive lock when platform.lock exists to prove no concurrent writer remains.
-        let _lock = if loaded.config.data.data_lock_path().exists() {
-            Some(DataDir::acquire_existing_offline(&loaded.config.data)?)
-        } else {
-            None
-        };
-        let current = PlatformStorage::preflight_upgrade_report(
-            &loaded.config.data,
-            PreflightLimits {
-                require_initialized: true,
-                min_free_bytes: 0,
-                expected_workerd_version: expected_workerd.map(str::to_owned),
-                ..PreflightLimits::default()
-            },
+        let loaded = load_platform_config_with_env_for_scope_from(
+            &inst.config_path,
+            record.env_file.as_deref(),
+            config_startup_cwd(&inst.config_path, ocd_root),
+            scope,
         )?;
+        verify_source_path_binding(&loaded.config.data.path, &inst.source_data_dir)?;
+        // Retain every source exclusive lock until ALL instances finish promotion (1-R2).
+        // Initialized sources must have a valid lock file; never proceed unlocked if missing.
+        source_locks.push(DataDir::acquire_existing_offline(&loaded.config.data)?);
+        let mut limits = PreflightLimits {
+            require_initialized: true,
+            min_free_bytes: 0,
+            expected_workerd_version: expected_workerd.map(str::to_owned),
+            ..PreflightLimits::default()
+        };
+        let current =
+            preflight_loaded_platform_config(&loaded.config, &loaded.env, &mut limits).await?;
+        if matches!(
+            current.status,
+            PreflightStatus::Corrupt | PreflightStatus::Blocked
+        ) {
+            return Err(current.to_platform_error().unwrap_or_else(|| {
+                PlatformError::new(
+                    ErrorCode::MigrationFailed,
+                    "source instance failed quiesced service preflight before cutover",
+                )
+            }));
+        }
+        if current.deferred_object_verification {
+            return Err(PlatformError::new(
+                ErrorCode::ObjectStorageIntegrityError,
+                "object reference verification remained deferred under quiescence",
+            ));
+        }
         let current_fp = current.manifest_fingerprint.clone().unwrap_or_default();
-        if current_fp == inst.source_manifest_fingerprint {
+        let was_deferred = inst.deferred_object_verification;
+        inst.deferred_object_verification = false;
+        if !was_deferred
+            && !has_hybrid_or_do_stores(&loaded.config.data.path)
+            && current_fp == inst.source_manifest_fingerprint
+        {
+            inst.source_control_identity =
+                rollback::control_db_file_identity(&loaded.config.data.path);
+            inst.target_control_identity =
+                rollback::control_db_file_identity(&inst.staged_data_dir);
             continue;
         }
-        // Online writes happened between `prepare` and `switch`: perform a final quiesced offline copy.
+        // Online writes happened between `prepare` and `switch`, or Hybrid/DO stores exist,
+        // or object verification was deferred: perform a final quiesced offline copy.
         let quiesced_parent = record.staging_root.join("quiesced");
         open_compute_storage::fs::ensure_dir_secure(&quiesced_parent)?;
         let refreshed_staging = quiesced_parent.join(&inst.instance_id);
@@ -839,6 +1141,7 @@ async fn quiesced_reverify_or_recopy(
         }
         let conversions = resolve_conversions_for_instance(
             &loaded.config,
+            &loaded.env,
             ocd_root,
             &record.staging_root,
             conversion_overrides,
@@ -856,33 +1159,41 @@ async fn quiesced_reverify_or_recopy(
             version_conversions: conversions,
             now_ms,
         };
-        let verification =
-            tokio::task::spawn_blocking(move || migrate_data_root_to_staging(&request))
-                .await
-                .map_err(|_| {
-                    PlatformError::new(
-                        ErrorCode::MigrationFailed,
-                        "quiesced final copy migration task failed",
-                    )
-                })??;
-        materialize_staged_assets(&loaded.config, &refreshed_staging).await?;
+        let env_for_migrate = loaded.env.clone();
+        let verification = tokio::task::spawn_blocking(move || {
+            migrate_data_root_to_staging_with_env(&request, move |name| {
+                env_for_migrate.get_or_process(name)
+            })
+        })
+        .await
+        .map_err(|_| {
+            PlatformError::new(
+                ErrorCode::MigrationFailed,
+                "quiesced final copy migration task failed",
+            )
+        })??;
+        materialize_staged_assets(&loaded.config, &loaded.env, &refreshed_staging).await?;
         verify_staged_isolated_restart(
             &loaded.config.data,
+            &loaded.env,
             &loaded.config.data.path,
             &refreshed_staging,
             &inst.instance_id,
             verification.preserved_deployments,
         )?;
         inst.staged_data_dir = refreshed_staging;
+        inst.source_control_identity = rollback::control_db_file_identity(&loaded.config.data.path);
+        inst.target_control_identity = rollback::control_db_file_identity(&inst.staged_data_dir);
         inst.source_manifest_fingerprint = verification.source_manifest_fingerprint.clone();
         inst.target_manifest_fingerprint = verification.target_manifest_fingerprint.clone();
         inst.verification = verification;
     }
-    Ok(())
+    Ok(source_locks)
 }
 
 async fn materialize_staged_assets(
     config: &open_compute_core::PlatformConfig,
+    env: &InstanceEnv,
     staged_root: &Path,
 ) -> Result<(), PlatformError> {
     let assets_dir = crate::workerd_assets::prepare_workerd_assets_dir(staged_root)?;
@@ -891,8 +1202,19 @@ async fn materialize_staged_assets(
     if let Ok(rel) = config.data.master_key_file.strip_prefix(&config.data.path) {
         data_cfg.master_key_file = staged_root.join(rel);
     }
+    let env_for_assets = env.clone();
     let blobs = tokio::task::spawn_blocking(move || {
-        let storage = PlatformStorage::bootstrap(&data_cfg, &SystemClock)?;
+        let mut hardening = open_compute_core::HardeningConfig::default();
+        hardening.emergency_reserve_bytes = hardening
+            .emergency_reserve_bytes
+            .min(data_cfg.free_space_hard_bytes.saturating_sub(1));
+        let storage = PlatformStorage::bootstrap_with_hardening_and_workerd_with_env(
+            &data_cfg,
+            &hardening,
+            &SystemClock,
+            None,
+            |name| env_for_assets.get_or_process(name),
+        )?;
         let instance_id = storage.identity().instance_id;
         let workers = open_compute_storage::worker_repository::WorkerRepository::new(storage.db());
         let assets_repo = open_compute_storage::assets::VersionAssetsRepository::new(storage.db());
@@ -930,14 +1252,14 @@ async fn materialize_staged_assets(
                     local_cfg.path = staged_objects;
                 }
             }
-            open_compute_artifacts::ObjectBackend::open_local_existing(
+            open_compute_artifacts::ObjectBackend::open_local_readonly(
                 &local_cfg,
                 open_compute_artifacts::R2_MAX_MULTIPART_OBJECT_BYTES,
             )?
             .0
         }
         open_compute_core::ObjectStorageConfig::S3(s3) => {
-            let creds = open_compute_artifacts::resolve_s3_credentials(s3)?;
+            let creds = open_compute_artifacts::resolve_s3_credentials_with(s3, env)?;
             open_compute_artifacts::ObjectBackend::connect_s3(
                 s3,
                 &creds,
@@ -977,27 +1299,43 @@ fn swap_instance_directories(
         )
     })?;
     if fs::rename(staged, source).is_err() {
-        let _ = fs::rename(retained, source);
-        sync_parent_dir(source);
+        let comp = fs::rename(retained, source);
+        super::sync_parent(source);
+        if comp.is_err() {
+            return Err(PlatformError::new(
+                ErrorCode::PathInvalid,
+                "failed to promote staged target directory and failed to restore retained source directory",
+            ));
+        }
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
             "failed to promote staged target directory to live data path",
         ));
     }
-    sync_parent_dir(source);
+    super::sync_parent(source);
     Ok(())
 }
 
 fn verify_live_target_root(
     inst: &UpgradeInstanceOperation,
+    env_file: Option<&Path>,
+    ocd_root: &Path,
+    scope: ServiceScope,
     expected_workerd: Option<&str>,
 ) -> Result<(), PlatformError> {
-    let loaded = load_platform_config_from(&inst.config_path, Path::new("/"))?;
-    let storage = PlatformStorage::bootstrap_with_hardening_and_workerd(
+    let loaded = load_platform_config_with_env_for_scope_from(
+        &inst.config_path,
+        env_file,
+        config_startup_cwd(&inst.config_path, ocd_root),
+        scope,
+    )?;
+    verify_source_path_binding(&loaded.config.data.path, &inst.source_data_dir)?;
+    let storage = PlatformStorage::bootstrap_with_hardening_and_workerd_with_env(
         &loaded.config.data,
         &loaded.config.hardening,
         &SystemClock,
         expected_workerd.map(str::to_owned),
+        |name| loaded.env.get_or_process(name),
     )?;
     if storage.identity().instance_id.as_str() != inst.instance_id {
         return Err(PlatformError::new(
@@ -1005,41 +1343,42 @@ fn verify_live_target_root(
             "live target root identity mismatch before opening writes",
         ));
     }
+    // Initialize scheduler tables and execute production startup schema inspection
+    // BEFORE recording OpenedWrites.
+    drop(open_compute_storage::scheduler::SchedulerStore::open(
+        &storage.data_dir().control_db_path(),
+        loaded.config.data.sqlite_busy_timeout_ms,
+        open_compute_core::wall_time_ms(),
+        storage.identity().instance_id,
+    )?);
+    open_compute_storage::schema_inspection::inspect_current_schema(
+        storage.data_dir(),
+        storage.db(),
+        loaded.config.data.sqlite_busy_timeout_ms,
+    )?;
     drop(storage);
     Ok(())
 }
 
-fn rollback_pre_write_directories(
-    record: &mut UpgradeOperationRecord,
-) -> Result<(), PlatformError> {
-    let aborted_root = record.staging_root.join("aborted-targets");
-    for inst in &mut record.instances {
-        if inst.retained_old_data_dir.exists() {
-            if inst.source_data_dir.exists() {
-                open_compute_storage::fs::ensure_dir_secure(&aborted_root)?;
-                let aside = aborted_root.join(format!(
-                    "{}-{}",
-                    inst.instance_id,
-                    Uuid::now_v7().as_hyphenated()
-                ));
-                fs::rename(&inst.source_data_dir, &aside).map_err(|_| {
-                    PlatformError::new(
-                        ErrorCode::PathInvalid,
-                        "failed to move aborted target directory aside during recovery",
-                    )
-                })?;
-            }
-            fs::rename(&inst.retained_old_data_dir, &inst.source_data_dir).map_err(|_| {
-                PlatformError::new(
-                    ErrorCode::PathInvalid,
-                    "failed to restore retained pre-upgrade directory during recovery",
-                )
-            })?;
-            sync_parent_dir(&inst.source_data_dir);
-        }
-        inst.switched = false;
-    }
-    Ok(())
+pub(super) fn has_hybrid_or_do_stores(data_root: &Path) -> bool {
+    data_root.join("kv").join("workerd-do").is_dir()
+        || data_root.join("kv").join("workerd-blobs").is_dir()
+        || data_root.join("d1").join("workerd-do").is_dir()
+        || data_root.join("do").is_dir()
+}
+
+pub(super) fn capture_running_instance_ids(
+    registry: &InstanceRegistry,
+    scope: ServiceScope,
+) -> Option<Vec<String>> {
+    let views = read_daemon(registry.root_for(scope)).ok().flatten()?;
+    Some(
+        views
+            .into_iter()
+            .filter(|view| matches!(view.state.as_str(), "running" | "starting"))
+            .map(|view| view.instance_id)
+            .collect(),
+    )
 }
 
 fn retained_old_path(source: &Path, operation_id: &str) -> Result<PathBuf, PlatformError> {
@@ -1053,10 +1392,6 @@ fn retained_old_path(source: &Path, operation_id: &str) -> Result<PathBuf, Platf
             )
         })?;
     Ok(source.with_file_name(format!(".{leaf}.pre-upgrade-{operation_id}")))
-}
-
-fn sync_parent_dir(path: &Path) {
-    super::sync_parent(path);
 }
 
 fn io_err() -> PlatformError {

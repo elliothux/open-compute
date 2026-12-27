@@ -8,6 +8,8 @@ use open_compute_storage::kv::KvPutOptions;
 use std::path::Path;
 
 const EXPORT_PAGE_LIMIT: u16 = 256;
+const EXPORT_MAX_CONFLICT_RETRIES: usize = 5;
+const EXPORT_DEADLINE: Duration = Duration::from_secs(60);
 const IMPORT_BATCH_ENTRIES: usize = 256;
 const IMPORT_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
@@ -154,81 +156,142 @@ async fn export_namespace_to_staging(
     stage: &Path,
 ) -> Result<([u8; 32], u64), PlatformError> {
     let work_stage = stage.with_extension("work.sqlite");
-    let stage_init = stage.to_path_buf();
-    let work_init = work_stage.clone();
-    let engine = tokio::task::spawn_blocking(move || {
-        crate::sqlite_staging::remove_sqlite_staging(&stage_init);
-        crate::sqlite_staging::remove_sqlite_staging(&work_init);
-        KvEngine::create(&work_init, instance_id, resource_id, now_ms, quota_bytes)
-    })
-    .await
-    .map_err(|_| internal())??;
-    let engine = Arc::new(engine);
-
     let namespace_name = kv_admin_namespace_name(instance_id, resource_id);
-    let mut cursor: Option<String> = None;
-    let export_result: Result<(), PlatformError> = async {
-        loop {
-            let page = api
-                .transport()
-                .kv_export_page(&namespace_name, cursor.as_deref(), Some(EXPORT_PAGE_LIMIT))
-                .await?;
-            if !page.entries.is_empty() {
-                let engine_write = engine.clone();
-                let entries = page.entries;
-                tokio::task::spawn_blocking(move || {
-                    for entry in entries {
-                        let value = base64::engine::general_purpose::STANDARD
-                            .decode(&entry.value_base64)
-                            .map_err(|_| internal())?;
-                        let options = KvPutOptions {
-                            expires_at_ms: entry.expiration_ms.filter(|ms| *ms > 0),
-                            metadata_json: entry.metadata_json.map(String::into_bytes),
-                        };
-                        engine_write.put(&entry.key, &value, &options, now_ms.max(0))?;
+    let deadline = std::time::Instant::now() + EXPORT_DEADLINE;
+
+    for attempt in 0..=EXPORT_MAX_CONFLICT_RETRIES {
+        if std::time::Instant::now() >= deadline {
+            crate::sqlite_staging::remove_sqlite_staging(&work_stage);
+            return Err(PlatformError::new(
+                ErrorCode::KvBusy,
+                "KV backup export exceeded consistency retry deadline",
+            ));
+        }
+        let stage_init = stage.to_path_buf();
+        let work_init = work_stage.clone();
+        let engine = tokio::task::spawn_blocking(move || {
+            crate::sqlite_staging::remove_sqlite_staging(&stage_init);
+            crate::sqlite_staging::remove_sqlite_staging(&work_init);
+            KvEngine::create(&work_init, instance_id, resource_id, now_ms, quota_bytes)
+        })
+        .await
+        .map_err(|_| internal())??;
+        let engine = Arc::new(engine);
+
+        let mut cursor: Option<String> = None;
+        let mut expected_mutation_version: Option<u64> = None;
+        let mut as_of_ms: Option<i64> = None;
+        let export_result: Result<(), PlatformError> = async {
+            loop {
+                if std::time::Instant::now() >= deadline {
+                    return Err(PlatformError::new(
+                        ErrorCode::KvBusy,
+                        "KV backup export exceeded consistency retry deadline",
+                    ));
+                }
+                let page = api
+                    .transport()
+                    .kv_export_page(
+                        &namespace_name,
+                        cursor.as_deref(),
+                        Some(EXPORT_PAGE_LIMIT),
+                        expected_mutation_version,
+                        as_of_ms,
+                    )
+                    .await?;
+                match expected_mutation_version {
+                    None => {
+                        expected_mutation_version = Some(page.mutation_version);
+                        as_of_ms = Some(page.as_of_ms);
                     }
-                    Ok::<_, PlatformError>(())
+                    Some(expected) if page.mutation_version != expected => {
+                        return Err(PlatformError::new(
+                            ErrorCode::KvBusy,
+                            "KV namespace changed during export",
+                        ));
+                    }
+                    Some(_) => {}
+                }
+                if !page.entries.is_empty() {
+                    let engine_write = engine.clone();
+                    let entries = page.entries;
+                    let write_now_ms = as_of_ms.unwrap_or(now_ms).max(0);
+                    tokio::task::spawn_blocking(move || {
+                        for entry in entries {
+                            let value = base64::engine::general_purpose::STANDARD
+                                .decode(&entry.value_base64)
+                                .map_err(|_| internal())?;
+                            let options = KvPutOptions {
+                                expires_at_ms: entry.expiration_ms.filter(|ms| *ms > 0),
+                                metadata_json: entry.metadata_json.map(String::into_bytes),
+                            };
+                            engine_write.put_backup_entry(
+                                &entry.key,
+                                &value,
+                                &options,
+                                write_now_ms,
+                            )?;
+                        }
+                        Ok::<_, PlatformError>(())
+                    })
+                    .await
+                    .map_err(|_| internal())??;
+                }
+                if page.list_complete {
+                    break;
+                }
+                let next = page.cursor.filter(|value| !value.is_empty());
+                if next.is_none() || next == cursor {
+                    return Err(PlatformError::new(
+                        ErrorCode::KvUnavailable,
+                        "KV export pagination did not advance",
+                    ));
+                }
+                cursor = next;
+            }
+            Ok(())
+        }
+        .await;
+
+        match export_result {
+            Ok(()) => {
+                let stage_final = stage.to_path_buf();
+                let work_cleanup = work_stage.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    engine.quick_check()?;
+                    engine.online_backup(&stage_final)?;
+                    drop(engine);
+                    crate::sqlite_staging::remove_sqlite_staging(&work_cleanup);
+                    hash_file(&stage_final)
                 })
                 .await
-                .map_err(|_| internal())??;
+                .map_err(|_| internal())?;
+                if result.is_err() {
+                    crate::sqlite_staging::remove_sqlite_staging(&work_stage);
+                }
+                return result;
             }
-            if page.list_complete {
-                break;
+            Err(error)
+                if error.code() == ErrorCode::KvBusy
+                    && attempt < EXPORT_MAX_CONFLICT_RETRIES
+                    && std::time::Instant::now() < deadline =>
+            {
+                drop(engine);
+                crate::sqlite_staging::remove_sqlite_staging(&work_stage);
             }
-            let next = page.cursor.filter(|value| !value.is_empty());
-            if next.is_none() || next == cursor {
-                return Err(PlatformError::new(
-                    ErrorCode::KvUnavailable,
-                    "KV export pagination did not advance",
-                ));
+            Err(error) => {
+                drop(engine);
+                crate::sqlite_staging::remove_sqlite_staging(&work_stage);
+                return Err(error);
             }
-            cursor = next;
         }
-        Ok(())
-    }
-    .await;
-
-    if let Err(error) = export_result {
-        drop(engine);
-        crate::sqlite_staging::remove_sqlite_staging(&work_stage);
-        return Err(error);
     }
 
-    let stage_final = stage.to_path_buf();
-    let work_cleanup = work_stage.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        engine.quick_check()?;
-        engine.online_backup(&stage_final)?;
-        drop(engine);
-        crate::sqlite_staging::remove_sqlite_staging(&work_cleanup);
-        hash_file(&stage_final)
-    })
-    .await
-    .map_err(|_| internal())?;
-    if result.is_err() {
-        crate::sqlite_staging::remove_sqlite_staging(&work_stage);
-    }
-    result
+    crate::sqlite_staging::remove_sqlite_staging(&work_stage);
+    Err(PlatformError::new(
+        ErrorCode::KvBusy,
+        "KV namespace changed repeatedly during backup export",
+    ))
 }
 
 /// Restore a ready KV backup (new or legacy SQLite) as a new Hybrid KV namespace.
@@ -442,61 +505,92 @@ async fn restore_downloaded_namespace(
         } => (resource, fingerprint),
     };
 
-    // 3. Import live entries in bounded batches into the target workerd KV DO.
-    let target_namespace = kv_admin_namespace_name(resource.instance_id, resource.id);
-    let mut batch = Vec::new();
-    let mut batch_bytes = 0_usize;
-    for entry in entries {
-        let entry_bytes = entry.key.len().saturating_add(entry.value_base64.len());
-        if !batch.is_empty()
-            && (batch.len() >= IMPORT_BATCH_ENTRIES
-                || batch_bytes.saturating_add(entry_bytes) > IMPORT_BATCH_BYTES)
-        {
+    // 3. Serialize imports per target resource, never import into an already-Ready resource,
+    //    and atomically publish Ready + completed idempotency state in one transaction.
+    let _import_guard = lock_kv_restore(resource.id).await;
+    let storage_check = api.storage.clone();
+    let current_state = tokio::task::spawn_blocking(move || {
+        ResourceRepository::new(storage_check.db())
+            .get(resource.instance_id, resource.id)
+            .map(|r| r.state)
+    })
+    .await
+    .map_err(|_| internal())??;
+    if current_state == ResourceState::Creating {
+        let target_namespace = kv_admin_namespace_name(resource.instance_id, resource.id);
+        let mut batch = Vec::new();
+        let mut batch_bytes = 0_usize;
+        for entry in entries {
+            let entry_bytes = entry.key.len().saturating_add(entry.value_base64.len());
+            if !batch.is_empty()
+                && (batch.len() >= IMPORT_BATCH_ENTRIES
+                    || batch_bytes.saturating_add(entry_bytes) > IMPORT_BATCH_BYTES)
+            {
+                api.transport()
+                    .kv_import_entries(&target_namespace, &batch)
+                    .await?;
+                batch.clear();
+                batch_bytes = 0;
+            }
+            batch_bytes = batch_bytes.saturating_add(entry_bytes);
+            batch.push(entry);
+        }
+        if !batch.is_empty() {
             api.transport()
                 .kv_import_entries(&target_namespace, &batch)
                 .await?;
-            batch.clear();
-            batch_bytes = 0;
         }
-        batch_bytes = batch_bytes.saturating_add(entry_bytes);
-        batch.push(entry);
-    }
-    if !batch.is_empty() {
-        api.transport()
-            .kv_import_entries(&target_namespace, &batch)
-            .await?;
+    } else if current_state != ResourceState::Ready {
+        return Err(PlatformError::new(
+            ErrorCode::ResourceNotReady,
+            "KV restore cannot resume from this resource state",
+        ));
     }
 
-    // 4. Mark target namespace Ready and finalize idempotency record.
+    // 4. Atomically mark target namespace Ready and finalize idempotency record.
     let storage = api.storage.clone();
     let idempotency_key = operation.idempotency_key.clone();
     let now_ms = operation.now_ms;
     tokio::task::spawn_blocking(move || {
         let repository = ResourceRepository::new(storage.db());
-        if resource.state == ResourceState::Creating {
-            repository.mark_ready(resource.id, now_ms)?;
-        } else if resource.state != ResourceState::Ready {
-            return Err(PlatformError::new(
-                ErrorCode::ResourceNotReady,
-                "KV restore cannot resume from this resource state",
-            ));
-        }
         let result = CreateResourceResult {
             resource_id: resource.id,
             state: ResourceState::Ready,
         };
         let response = serde_json::to_vec(&result).map_err(|_| internal())?;
-        repository.complete_create(
+        let replay = repository.complete_create_and_mark_ready(
             resource.instance_id,
             &idempotency_key,
             &fingerprint,
             resource.id,
             &response,
+            now_ms,
         )?;
-        Ok(CreateResourceOutcome::Applied(result))
+        Ok(match replay {
+            Some(bytes) => CreateResourceOutcome::Replay(bytes),
+            None => CreateResourceOutcome::Applied(result),
+        })
     })
     .await
     .map_err(|_| internal())?
+}
+
+async fn lock_kv_restore(resource_id: ResourceId) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<ResourceId, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mutex = {
+        let mut guard = map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, value| Arc::strong_count(value) > 1);
+        guard
+            .entry(resource_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    mutex.lock_owned().await
 }
 
 #[allow(clippy::too_many_arguments)]

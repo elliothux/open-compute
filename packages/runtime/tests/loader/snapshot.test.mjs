@@ -283,3 +283,61 @@ test("snapshot trusts Version limits validated at the upload boundary", () => {
     }),
   );
 });
+
+test("snapshot validates optional D1 binding limits and rejects them on other binding kinds", () => {
+  const baseBinding = {
+    name: "DB",
+    kind: "d1_database",
+    bindingId: "bind-1",
+    descriptorSha256: "c".repeat(64),
+    capabilityVersion: 1,
+    resourceId: "db-1",
+    resourceSpecGeneration: 1,
+    permissions: { read: true, write: true },
+  };
+  assert.doesNotThrow(() =>
+    assertSnapshot({
+      ...snapshot({}),
+      bindings: [
+        {
+          ...baseBinding,
+          limits: {
+            maxResultRows: 100,
+            maxResultBytes: 65_536,
+            maxDatabaseBytes: 1_048_576,
+          },
+        },
+      ],
+    }),
+  );
+  assert.throws(
+    () =>
+      assertSnapshot({
+        ...snapshot({}),
+        bindings: [
+          {
+            ...baseBinding,
+            kind: "kv_namespace",
+            limits: { maxResultRows: 1 },
+          },
+        ],
+      }),
+    /VERSION_INVARIANT_VIOLATION/,
+  );
+  assert.throws(
+    () =>
+      assertSnapshot({
+        ...snapshot({}),
+        bindings: [{ ...baseBinding, limits: { maxResultRows: -1 } }],
+      }),
+    /VERSION_INVARIANT_VIOLATION/,
+  );
+  assert.throws(
+    () =>
+      assertSnapshot({
+        ...snapshot({}),
+        bindings: [{ ...baseBinding, limits: { unknownLimit: 1 } }],
+      }),
+    /VERSION_INVARIANT_VIOLATION/,
+  );
+});

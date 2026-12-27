@@ -71,10 +71,19 @@ pub struct UpgradeInstanceOperation {
     pub source_manifest_fingerprint: String,
     /// Target manifest fingerprint verified on the staged root.
     pub target_manifest_fingerprint: String,
+    /// Stable `(volume_id, file_id)` of the source root's `control.sqlite`, invariant across dir rename and WAL `-shm` changes.
+    #[serde(default)]
+    pub source_control_identity: Option<(u64, u64)>,
+    /// Stable `(volume_id, file_id)` of the staged target root's `control.sqlite`.
+    #[serde(default)]
+    pub target_control_identity: Option<(u64, u64)>,
     /// Original autostart flag from `ocd.toml`.
     pub was_autostart: bool,
     /// Whether this instance's live root was swapped to the staged target.
     pub switched: bool,
+    /// Whether object reference verification was deferred during prepare because the backend was locked.
+    #[serde(default)]
+    pub deferred_object_verification: bool,
     /// Parity verification summary produced during preparation.
     pub verification: CopyMigrationVerification,
 }
@@ -101,6 +110,12 @@ pub struct UpgradeOperationRecord {
     pub updated_at_ms: u64,
     /// Whether the scoped daemon was active prior to cutover.
     pub daemon_was_active: bool,
+    /// Exact instance IDs that were running immediately before quiescence (`None` if daemon control was unavailable).
+    #[serde(default)]
+    pub running_instance_ids: Option<Vec<String>>,
+    /// Optional non-secret explicit `--env-file` path bound during prepare.
+    #[serde(default)]
+    pub env_file: Option<PathBuf>,
     /// Isolated staging root directory owned by this operation.
     pub staging_root: PathBuf,
     /// Optional binary backup path created by `UpgradeBackups`.
@@ -199,8 +214,24 @@ pub fn read_operation_record(
     Ok(record)
 }
 
+/// Check whether every instance in `record` has its original source root restored.
+#[must_use]
+pub(crate) fn all_roots_restored(record: &UpgradeOperationRecord) -> bool {
+    !record.instances.is_empty()
+        && record.instances.iter().all(|inst| {
+            !inst.switched && !inst.retained_old_data_dir.exists() && inst.source_data_dir.exists()
+        })
+}
+
 /// Check whether any active/unfinished upgrade operation exists in `ocd_root`.
 pub fn has_unfinished_operation(ocd_root: &Path) -> Result<Option<String>, PlatformError> {
+    has_unfinished_operation_inner(ocd_root, false)
+}
+
+fn has_unfinished_operation_inner(
+    ocd_root: &Path,
+    allow_restored_rolling_back: bool,
+) -> Result<Option<String>, PlatformError> {
     let dir = ocd_root.join(OPERATIONS_DIR);
     if !dir.is_dir() {
         return Ok(None);
@@ -218,16 +249,79 @@ pub fn has_unfinished_operation(ocd_root: &Path) -> Result<Option<String>, Platf
         }
         if let Ok(bytes) = std::fs::read(&path)
             && let Ok(record) = serde_json::from_slice::<UpgradeOperationRecord>(&bytes)
-            && matches!(
+            && (matches!(
                 record.phase,
                 UpgradeOperationPhase::Quiescing
                     | UpgradeOperationPhase::Switching
                     | UpgradeOperationPhase::VerifyingTarget
-                    | UpgradeOperationPhase::RollingBack
-            )
+            ) || (record.phase == UpgradeOperationPhase::RollingBack
+                && !(allow_restored_rolling_back && all_roots_restored(&record)))
+                || (record.phase == UpgradeOperationPhase::Failed
+                    && record
+                        .instances
+                        .iter()
+                        .any(|inst| inst.switched || inst.retained_old_data_dir.exists())))
         {
             return Ok(Some(record.operation_id));
         }
     }
     Ok(None)
+}
+
+/// Exclusive operation-wide scope lock serializing `prepare`, `switch`, and `recover`.
+#[derive(Debug)]
+pub(crate) struct UpgradeScopeLock(#[allow(dead_code)] open_compute_host::FileLock);
+
+/// Acquire `<ocd_root>/upgrade-operations/upgrade.lock` without blocking.
+pub(crate) fn acquire_scope_lock(ocd_root: &Path) -> Result<UpgradeScopeLock, PlatformError> {
+    std::fs::create_dir_all(ocd_root).map_err(|_| {
+        PlatformError::new(
+            ErrorCode::PathInvalid,
+            "failed to create OCD state root for upgrade lock",
+        )
+    })?;
+    let dir = ocd_root.join(OPERATIONS_DIR);
+    open_compute_storage::fs::ensure_dir_secure(&dir)?;
+    let lock_path = dir.join("upgrade.lock");
+    let file =
+        open_compute_host::open_regular_nofollow(&lock_path, true, true, false).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::PathInvalid,
+                "failed to open upgrade scope lock file",
+            )
+        })?;
+    open_compute_storage::fs::validate_owned_file(&lock_path)?;
+    let lock = open_compute_host::try_lock_exclusive(file)
+        .map_err(|_| {
+            PlatformError::new(
+                ErrorCode::PathInvalid,
+                "failed to lock upgrade scope lock file",
+            )
+        })?
+        .ok_or_else(|| {
+            PlatformError::new(
+                ErrorCode::DataDirInUse,
+                "another upgrade switch, prepare, or recover operation is currently running",
+            )
+        })?;
+    Ok(UpgradeScopeLock(lock))
+}
+
+/// Refuse normal daemon startup or lifecycle mutations while an unresolved cutover exists.
+///
+/// Called by `run.rs` before starting registered roots. Phases `quiescing`, `switching`,
+/// and `verifying_target` always block; `rolling_back` is permitted once every instance
+/// has its original source root restored (`!switched`, no retained old dir, source present).
+pub(crate) fn ensure_no_unfinished_cutover(ocd_root: &Path) -> Result<(), PlatformError> {
+    if let Some(operation_id) = has_unfinished_operation_inner(ocd_root, true)? {
+        tracing::error!(
+            operation_id = %operation_id,
+            "refusing daemon startup while an upgrade cutover is unresolved"
+        );
+        return Err(PlatformError::new(
+            ErrorCode::ReleaseUnsupported,
+            "an unfinished upgrade cutover exists; run `ocd upgrade recover --operation-id <id>` before starting the daemon",
+        ));
+    }
+    Ok(())
 }

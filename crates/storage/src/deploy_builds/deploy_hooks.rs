@@ -181,7 +181,28 @@ impl<'a> DeployHookRepository<'a> {
         })
     }
 
+    /// Validate an explicit or uniquely resolvable compatible build connection for a Deploy Hook.
+    pub fn validate_hook_connection(
+        &self,
+        instance_id: InstanceId,
+        worker_id: WorkerId,
+        branch: &str,
+        connection_id: Option<&str>,
+    ) -> Result<String, PlatformError> {
+        validate_branch_or_ref(branch)?;
+        if let Some(cid) = connection_id {
+            validate_non_empty(cid, 128, "Build connection ID is invalid")?;
+        }
+        self.db.with_read(|conn| {
+            require_instance(conn, instance_id)?;
+            resolve_compatible_connection_conn(conn, instance_id, worker_id, branch, connection_id)
+        })
+    }
+
     /// Atomically trigger a Deploy Hook build or return the existing `queued`/`initializing` build UUID.
+    ///
+    /// Resolves and persists the explicit or unique compatible `connection_id` onto the enqueued
+    /// build job, rejecting missing or ambiguous connections before enqueueing.
     ///
     /// Once the previous job advances to `running`, `succeeded`, `failed`, or `canceled`,
     /// a subsequent trigger enqueues a new `queued` build job.
@@ -230,6 +251,13 @@ impl<'a> DeployHookRepository<'a> {
                     deduplicated: true,
                 });
             }
+            let resolved_connection_id = resolve_compatible_connection_conn(
+                tx,
+                instance_id,
+                hook.worker_id,
+                &hook.branch,
+                connection_id,
+            )?;
             tx.execute(
                 "INSERT INTO build_jobs
                  (build_uuid, instance_id, connection_id, hook_id, worker_id, trigger_kind,
@@ -240,7 +268,7 @@ impl<'a> DeployHookRepository<'a> {
                 params![
                     new_build_uuid,
                     instance_id,
-                    connection_id,
+                    resolved_connection_id,
                     hook.id,
                     hook.worker_id,
                     commit_oid,
@@ -255,6 +283,84 @@ impl<'a> DeployHookRepository<'a> {
                 deduplicated: false,
             })
         })
+    }
+}
+
+fn resolve_compatible_connection_conn(
+    conn: &Connection,
+    instance_id: InstanceId,
+    worker_id: WorkerId,
+    branch: &str,
+    explicit_connection_id: Option<&str>,
+) -> Result<String, PlatformError> {
+    if let Some(connection_id) = explicit_connection_id {
+        let matched: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT branch, preview_enabled FROM build_connections
+                 WHERE id = ?1 AND instance_id = ?2 AND worker_id = ?3",
+                params![connection_id, instance_id, worker_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| db_error())?;
+        let Some((conn_branch, preview_enabled)) = matched else {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "Deploy hook build connection was not found for this Worker",
+            ));
+        };
+        if conn_branch != branch && preview_enabled == 0 {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "Deploy hook branch is not enabled on the selected build connection",
+            ));
+        }
+        return Ok(connection_id.to_owned());
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, branch, preview_enabled FROM build_connections
+             WHERE instance_id = ?1 AND worker_id = ?2
+             ORDER BY created_at_ms ASC, id ASC",
+        )
+        .map_err(|_| db_error())?;
+    let rows = stmt
+        .query_map(params![instance_id, worker_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? != 0,
+            ))
+        })
+        .map_err(|_| db_error())?;
+    let mut exact = Vec::new();
+    let mut preview_compatible = Vec::new();
+    for row in rows {
+        let (id, conn_branch, preview_enabled) = row.map_err(|_| db_error())?;
+        if conn_branch == branch {
+            exact.push(id);
+        } else if preview_enabled {
+            preview_compatible.push(id);
+        }
+    }
+    match exact.len() {
+        1 => Ok(exact.remove(0)),
+        n if n > 1 => Err(PlatformError::new(
+            ErrorCode::ConfigInvalid,
+            "Deploy hook Worker has multiple matching build connections; specify connection_id",
+        )),
+        _ => match preview_compatible.len() {
+            1 => Ok(preview_compatible.remove(0)),
+            n if n > 1 => Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "Deploy hook Worker has multiple compatible build connections; specify connection_id",
+            )),
+            _ => Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "Deploy hook requires a compatible build connection before enqueueing",
+            )),
+        },
     }
 }
 

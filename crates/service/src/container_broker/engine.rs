@@ -213,6 +213,16 @@ impl Engine {
         path: &str,
         body: Value,
     ) -> Result<(u16, Value), PlatformError> {
+        self.json_with_limit(method, path, body, 1 << 20).await
+    }
+
+    pub(super) async fn json_with_limit(
+        &self,
+        method: Method,
+        path: &str,
+        body: Value,
+        max_bytes: usize,
+    ) -> Result<(u16, Value), PlatformError> {
         let response = self
             .send(
                 method,
@@ -226,7 +236,7 @@ impl Engine {
             )
             .await?;
         let status = response.status().as_u16();
-        let bytes = bounded_response(response, 1 << 20).await?;
+        let bytes = bounded_response(response, max_bytes).await?;
         let value = if bytes.is_empty() {
             Value::Null
         } else {

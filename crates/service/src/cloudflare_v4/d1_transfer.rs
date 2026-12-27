@@ -312,15 +312,7 @@ async fn time_travel_restore(
         Err(error) => return error_response(error, context.request_id()),
     };
     let api = state.d1_api();
-    let previous = match api
-        .coordinator()
-        .time_travel_bookmark(account, database, None)
-        .await
-    {
-        Ok(value) => value,
-        Err(error) => return platform_error(&error, context),
-    };
-    let bookmark = match api
+    let restored = match api
         .coordinator()
         .time_travel_restore(account, database, query)
         .await
@@ -331,9 +323,9 @@ async fn time_travel_restore(
     success_response(
         context,
         RestoreResponse {
-            bookmark,
+            bookmark: restored.bookmark,
             message: "Database restored successfully.",
-            previous_bookmark: previous,
+            previous_bookmark: restored.previous_bookmark,
         },
     )
 }

@@ -67,6 +67,7 @@ export const INTERNAL_HEADERS = Object.freeze([
   "x-open-compute-entrypoint",
   "x-open-compute-original-method",
   "x-open-compute-original-url",
+  "x-open-compute-wait-until-pending",
   "x-open-compute-route-generation",
   "x-open-compute-request-id",
   "x-open-compute-output-gate",

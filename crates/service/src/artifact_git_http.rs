@@ -211,17 +211,21 @@ async fn receive_pack(
     let db = state.platform_storage().db();
     let push_repo = open_compute_storage::deploy_builds::ArtifactPushRepository::new(db);
     let authorized_instance_id = state.v4_instance_context().instance_id();
-    let repo_path = api.git().path(repository.id);
+    let zero_oid = "0000000000000000000000000000000000000000";
     for cmd in &parsed_commands {
         match push_repo.is_ref_paused(authorized_instance_id, repository.id, &cmd.ref_name) {
             Ok(true) => return StatusCode::CONFLICT.into_response(),
             Ok(false) => {}
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
-        let current_oid =
-            open_compute_artifacts::resolve_commit_oid(&repo_path, Some(&cmd.ref_name))
-                .ok()
-                .unwrap_or_else(|| "0000000000000000000000000000000000000000".to_owned());
+        let current_oid = match api
+            .git()
+            .resolve_direct_ref_oid(repository.id, &cmd.ref_name)
+        {
+            Ok(Some(oid)) => oid,
+            Ok(None) => zero_oid.to_owned(),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
         if !current_oid.eq_ignore_ascii_case(&cmd.old_oid) {
             return StatusCode::CONFLICT.into_response();
         }
@@ -255,18 +259,62 @@ async fn receive_pack(
             let now_after = open_compute_core::wall_time_ms();
             let _ = api.record_push(repository.id, now_after);
             let builds_repo = open_compute_storage::deploy_builds::BuildsRepository::new(db);
-            let connections = builds_repo
+            let Ok(connections) = builds_repo
                 .find_connections_for_artifact_repo(authorized_instance_id, repository.id)
-                .unwrap_or_default();
+            else {
+                for (intent, _) in recorded_intents {
+                    if let Err(err) =
+                        push_repo.pause_intent(authorized_instance_id, &intent.id, now_after)
+                    {
+                        tracing::warn!(
+                            error_code = err.code().as_str(),
+                            intent_id = intent.id.as_str(),
+                            "failed to pause push intent after connection lookup error"
+                        );
+                    }
+                }
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(
+                        header::CONTENT_TYPE,
+                        "application/x-git-receive-pack-result",
+                    )
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .body(Body::from(body))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            };
 
             for (intent, cmd) in recorded_intents {
-                let actual_oid =
-                    open_compute_artifacts::resolve_commit_oid(&repo_path, Some(&cmd.ref_name))
-                        .ok()
-                        .unwrap_or_else(|| "0000000000000000000000000000000000000000".to_owned());
+                let actual_oid = match api
+                    .git()
+                    .resolve_direct_ref_oid(repository.id, &cmd.ref_name)
+                {
+                    Ok(Some(oid)) => oid,
+                    Ok(None) => zero_oid.to_owned(),
+                    Err(_) => {
+                        if let Err(err) =
+                            push_repo.pause_intent(authorized_instance_id, &intent.id, now_after)
+                        {
+                            tracing::warn!(
+                                error_code = err.code().as_str(),
+                                intent_id = intent.id.as_str(),
+                                "failed to pause push intent after ref read error"
+                            );
+                        }
+                        continue;
+                    }
+                };
                 if !actual_oid.eq_ignore_ascii_case(&cmd.new_oid) {
-                    // Bare repo ref update did not apply; pause intent if diverged, else leave old ref clean.
-                    let _ = push_repo.pause_intent(authorized_instance_id, &intent.id, now_after);
+                    // Bare repo ref update did not apply or diverged; pause intent for reconciliation.
+                    if let Err(err) =
+                        push_repo.pause_intent(authorized_instance_id, &intent.id, now_after)
+                    {
+                        tracing::warn!(
+                            error_code = err.code().as_str(),
+                            intent_id = intent.id.as_str(),
+                            "failed to pause diverged push intent"
+                        );
+                    }
                     continue;
                 }
                 let branch = cmd
@@ -276,13 +324,48 @@ async fn receive_pack(
                 let is_delete = cmd.new_oid.bytes().all(|b| b == b'0');
                 let mut outbox_owned = Vec::new();
                 if is_delete {
+                    let mut delete_failed = false;
+                    if let Err(err) = push_repo.cancel_pending_build_outbox_for_ref(
+                        authorized_instance_id,
+                        repository.id,
+                        &cmd.ref_name,
+                        &intent.id,
+                        intent.created_at_ms,
+                        now_after,
+                    ) {
+                        tracing::warn!(
+                            error_code = err.code().as_str(),
+                            intent_id = intent.id.as_str(),
+                            "failed to supersede pending push outbox events on branch delete"
+                        );
+                        delete_failed = true;
+                    }
                     for conn in &connections {
-                        let _ = crate::builds::previews::teardown_branch(
+                        if let Err(err) = crate::builds::previews::teardown_branch(
                             &state,
                             authorized_instance_id,
                             conn.worker_id,
                             branch,
-                        );
+                        ) {
+                            tracing::warn!(
+                                error_code = err.code().as_str(),
+                                intent_id = intent.id.as_str(),
+                                "failed to tear down branch preview on delete"
+                            );
+                            delete_failed = true;
+                        }
+                    }
+                    if delete_failed {
+                        if let Err(err) =
+                            push_repo.pause_intent(authorized_instance_id, &intent.id, now_after)
+                        {
+                            tracing::warn!(
+                                error_code = err.code().as_str(),
+                                intent_id = intent.id.as_str(),
+                                "failed to pause push intent after teardown error"
+                            );
+                        }
+                        continue;
                     }
                 } else if cmd.ref_name.starts_with("refs/heads/") {
                     for conn in &connections {
@@ -316,12 +399,18 @@ async fn receive_pack(
                         }
                     })
                     .collect::<Vec<_>>();
-                let _ = push_repo.commit_intent_with_outbox(
+                if let Err(err) = push_repo.commit_intent_with_outbox(
                     authorized_instance_id,
                     &intent.id,
                     &outbox_refs,
                     now_after,
-                );
+                ) {
+                    tracing::warn!(
+                        error_code = err.code().as_str(),
+                        intent_id = intent.id.as_str(),
+                        "failed to commit push intent with outbox; leaving pending for reconciliation"
+                    );
+                }
             }
 
             Response::builder()

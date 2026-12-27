@@ -767,12 +767,31 @@ impl WorkerdSupervisor {
             .map_err(|_| runtime_unavailable())?
     }
 
-    fn try_acquire_running_endpoint(&self) -> Option<WorkerdEndpoint> {
+    /// Acquire an already-running endpoint without starting a dormant runtime or bypassing teardown seals.
+    #[must_use]
+    pub fn try_acquire_running_endpoint(&self) -> Option<WorkerdEndpoint> {
         let snapshot = self.rx.borrow().clone();
         if snapshot.state != SupervisorState::Running {
             return None;
         }
         let work_guard = self.drain.try_enter()?;
+        let confirmed = self.rx.borrow().clone();
+        if confirmed.state != SupervisorState::Running
+            || confirmed.startup_id != snapshot.startup_id
+        {
+            return None;
+        }
+        endpoint_from_snapshot(&confirmed, work_guard)
+    }
+
+    /// Acquire a running endpoint for routine maintenance without resetting the idle shutdown deadline.
+    #[must_use]
+    pub fn try_acquire_maintenance_endpoint(&self) -> Option<WorkerdEndpoint> {
+        let snapshot = self.rx.borrow().clone();
+        if snapshot.state != SupervisorState::Running {
+            return None;
+        }
+        let work_guard = self.drain.try_enter_maintenance()?;
         let confirmed = self.rx.borrow().clone();
         if confirmed.state != SupervisorState::Running
             || confirmed.startup_id != snapshot.startup_id

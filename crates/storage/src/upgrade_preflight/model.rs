@@ -9,10 +9,10 @@ use std::time::Duration;
 
 /// Schema version for JSON-encoded [`UpgradePreflightReport`].
 pub const PREFLIGHT_REPORT_SCHEMA_VERSION: u32 = 1;
-/// Default maximum single SQLite database size snapshotted during preflight (2 GiB).
-pub const DEFAULT_MAX_PREFLIGHT_SQLITE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// Default maximum aggregate SQLite bytes snapshotted during preflight (8 GiB).
-pub const DEFAULT_MAX_PREFLIGHT_TOTAL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Default maximum single SQLite database size snapshotted during preflight (12 GiB, covering 10 GiB D1 quota + WAL headroom).
+pub const DEFAULT_MAX_PREFLIGHT_SQLITE_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+/// Default maximum aggregate SQLite bytes snapshotted during preflight (64 GiB).
+pub const DEFAULT_MAX_PREFLIGHT_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Default per-database preflight wall deadline.
 pub const DEFAULT_MAX_DATABASE_DURATION: Duration = Duration::from_secs(30);
 /// Default overall instance preflight wall deadline.
@@ -360,6 +360,10 @@ pub struct UpgradePreflightReport {
     /// Stable SHA-256 fingerprint of instance identity, DB versions, and catalog state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_fingerprint: Option<String>,
+    /// True when online object-storage verification could not run (e.g. `DataDirInUse`)
+    /// and MUST complete under quiescence before promoting an upgrade.
+    #[serde(default)]
+    pub deferred_object_verification: bool,
 }
 
 impl UpgradePreflightReport {

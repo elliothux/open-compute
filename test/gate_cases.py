@@ -25,7 +25,10 @@ SERVICE_PROCESS_CASES = (
 
 ONCE = {
     'd1': ('http_migrations::public_d1_schema_migrations_preserve_rows_across_daemon_restart',),
-    'recorded': ('portable_recordings_match_local_ocd',),
+    'recorded': (
+        'portable_contracts_cover_queues_dlq_do_alarm_rollback_and_errors',
+        'portable_recordings_match_local_ocd',
+    ),
     'containers': (
         'exec_options_probe::native_exec_streams_and_code_updates_preserve_owned_processes',
         'snapshots::snapshot_rootfs_excludes_helper_entities_and_hardlink_references',
@@ -199,6 +202,7 @@ TIMING = {
         'compile_failure_does_not_inherit_prior_exit',
         'control_faults_reap_pid_and_pgid',
         'controlled_generation_rotation',
+        'dormant_coalesces_concurrent_first_requests',
         'drain_times_out_when_work_guard_is_stuck',
         'drain_waits_for_held_work_guard_then_stops_immediately',
         'drop_does_not_signal_or_double_wait_reaped_pid',
@@ -208,6 +212,8 @@ TIMING = {
         'isolated_python_preparation_owner_lifecycle',
         'isolated_python_preparation_owner_rejection_matrix',
         'late_control_event_is_unhealthy_restart',
+        'lazy_first_request_failure_returns_unavailable_and_preserves_budget',
+        'lazy_idle_shutdown_respects_active_work_and_wakes_again',
         'lease_persist_failure_reaps_child_and_never_runs',
         'logs_bounded_and_redacted',
         'owner_registry_does_not_grow_across_restarts',

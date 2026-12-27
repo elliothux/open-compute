@@ -18,6 +18,8 @@ const D1_ADMIN_DELETE_URI: &str = "http://runtime/internal/admin/d1/delete";
 const D1_DATABASE_HEADER: &str = "x-open-compute-d1-database";
 const D1_SIZE_AFTER_HEADER: &str = "x-open-compute-d1-size-after";
 const D1_NUM_STATEMENTS_HEADER: &str = "x-open-compute-d1-num-statements";
+const D1_MAX_DATABASE_BYTES_HEADER: &str = "x-open-compute-d1-max-database-bytes";
+const D1_IMPORT_SESSION_HEADER: &str = "x-open-compute-d1-import-session";
 
 const MAX_D1_ADMIN_JSON_RESPONSE: usize = 32 * 1024 * 1024;
 const MAX_D1_ADMIN_EXPORT_RESPONSE: usize = D1_MAX_TRANSFER_SQL_BYTES + 1024 * 1024;
@@ -66,6 +68,32 @@ pub struct D1AdminRestoreResponse {
     /// Count of user tables after restore.
     #[serde(default)]
     pub num_tables: u64,
+    /// Pre-restore SQL dump captured inside the exclusive D1 lock when requested.
+    #[serde(default)]
+    pub previous_sql: Option<String>,
+    /// Pre-restore database size in bytes when captured.
+    #[serde(default)]
+    pub previous_size_after: Option<u64>,
+    /// Pre-restore statement count when captured.
+    #[serde(default)]
+    pub previous_num_statements: Option<u64>,
+    /// Post-restore SQL dump captured inside the exclusive D1 lock when requested.
+    #[serde(default)]
+    pub result_sql: Option<String>,
+    /// Post-restore statement count when captured.
+    #[serde(default)]
+    pub result_num_statements: Option<u64>,
+}
+
+/// Optional server-side limits forwarded on `/internal/admin/d1/query` and `/raw`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct D1AdminQueryLimits {
+    /// Maximum total returned rows across all statements.
+    pub max_result_rows: Option<u64>,
+    /// Maximum encoded JSON response byte length.
+    pub max_result_bytes: Option<u64>,
+    /// Maximum reported database file size in bytes after execution.
+    pub max_database_bytes: Option<u64>,
 }
 
 /// Response returned by `POST /internal/admin/d1/stats`.
@@ -102,6 +130,22 @@ struct QueryStatementPayload<'a> {
 struct QueryBody<'a> {
     database: &'a str,
     statements: Vec<QueryStatementPayload<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_result_rows: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_result_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_database_bytes: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct RestoreJsonBody<'a> {
+    database: &'a str,
+    sql: &'a str,
+    capture_previous: bool,
+    capture_result: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_database_bytes: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -169,6 +213,25 @@ impl WorkerdTransport {
         raw: bool,
         timeout: Duration,
     ) -> Result<Vec<D1StatementResult>, PlatformError> {
+        self.d1_query_with_limits(
+            database,
+            statements,
+            raw,
+            timeout,
+            D1AdminQueryLimits::default(),
+        )
+        .await
+    }
+
+    /// Execute one or more D1 statements atomically with optional server-side limits.
+    pub async fn d1_query_with_limits(
+        &self,
+        database: &str,
+        statements: &[D1Statement],
+        raw: bool,
+        timeout: Duration,
+        limits: D1AdminQueryLimits,
+    ) -> Result<Vec<D1StatementResult>, PlatformError> {
         let mut encoded = Vec::with_capacity(statements.len());
         for statement in statements {
             let mut params = Vec::with_capacity(statement.params.len());
@@ -188,6 +251,9 @@ impl WorkerdTransport {
         let payload = QueryBody {
             database,
             statements: encoded,
+            max_result_rows: limits.max_result_rows,
+            max_result_bytes: limits.max_result_bytes,
+            max_database_bytes: limits.max_database_bytes,
         };
         let response: AdminQueryResponse = self
             .post_d1_admin_json(uri, &payload, MAX_D1_ADMIN_JSON_RESPONSE, timeout)
@@ -243,13 +309,31 @@ impl WorkerdTransport {
     }
 
     /// Import UTF-8 SQL into a live D1 DO via `/internal/admin/d1/import`.
+    #[cfg(test)]
     pub async fn d1_import(
         &self,
         database: &str,
         sql: Vec<u8>,
     ) -> Result<D1AdminImportResponse, PlatformError> {
-        self.post_d1_admin_sql(D1_ADMIN_IMPORT_URI, database, sql)
-            .await
+        self.d1_import_with_limit(database, sql, None, None).await
+    }
+
+    /// Import UTF-8 SQL into a live D1 DO via `/internal/admin/d1/import` with an optional size quota and idempotency session header.
+    pub async fn d1_import_with_limit(
+        &self,
+        database: &str,
+        sql: Vec<u8>,
+        max_database_bytes: Option<u64>,
+        import_session_id: Option<&str>,
+    ) -> Result<D1AdminImportResponse, PlatformError> {
+        self.post_d1_admin_sql(
+            D1_ADMIN_IMPORT_URI,
+            database,
+            sql,
+            max_database_bytes,
+            import_session_id,
+        )
+        .await
     }
 
     /// Atomically wipe user schema objects and replay a UTF-8 SQL snapshot via `/internal/admin/d1/restore`.
@@ -258,8 +342,44 @@ impl WorkerdTransport {
         database: &str,
         sql: Vec<u8>,
     ) -> Result<D1AdminRestoreResponse, PlatformError> {
-        self.post_d1_admin_sql(D1_ADMIN_RESTORE_URI, database, sql)
+        self.post_d1_admin_sql(D1_ADMIN_RESTORE_URI, database, sql, None, None)
             .await
+    }
+
+    /// Atomically restore via JSON `POST /internal/admin/d1/restore` under the runtime exclusive lock.
+    pub async fn d1_restore_atomic(
+        &self,
+        database: &str,
+        sql: &[u8],
+        capture_previous: bool,
+        capture_result: bool,
+        max_database_bytes: Option<u64>,
+    ) -> Result<D1AdminRestoreResponse, PlatformError> {
+        let sql_text = std::str::from_utf8(sql).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::D1SqlInvalid,
+                "D1 restore SQL payload must be valid UTF-8",
+            )
+        })?;
+        let payload = RestoreJsonBody {
+            database,
+            sql: sql_text,
+            capture_previous,
+            capture_result,
+            max_database_bytes,
+        };
+        let max_response_bytes = if capture_previous || capture_result {
+            MAX_D1_ADMIN_EXPORT_RESPONSE.saturating_mul(2)
+        } else {
+            MAX_D1_ADMIN_JSON_RESPONSE
+        };
+        self.post_d1_admin_json(
+            D1_ADMIN_RESTORE_URI,
+            &payload,
+            max_response_bytes,
+            D1_ADMIN_TRANSFER_TIMEOUT,
+        )
+        .await
     }
 
     /// Read table count and database size via `/internal/admin/d1/stats`.
@@ -289,14 +409,26 @@ impl WorkerdTransport {
         uri: &'static str,
         database: &str,
         sql: Vec<u8>,
+        max_database_bytes: Option<u64>,
+        import_session_id: Option<&str>,
     ) -> Result<Resp, PlatformError> {
         let endpoint = self.ensure_endpoint().await.map_err(|_| d1_unavailable())?;
         let db_header = HeaderValue::from_str(database).map_err(|_| d1_unavailable())?;
-        let request = hyper::Request::builder()
+        let mut builder = hyper::Request::builder()
             .method(Method::POST)
             .uri(uri)
             .header(header::CONTENT_TYPE, "application/sql; charset=utf-8")
-            .header(D1_DATABASE_HEADER, db_header)
+            .header(D1_DATABASE_HEADER, db_header);
+        if let Some(limit) = max_database_bytes {
+            builder = builder.header(D1_MAX_DATABASE_BYTES_HEADER, limit.to_string());
+        }
+        if let Some(session_id) = import_session_id {
+            let session_header = HeaderValue::from_str(session_id).map_err(|_| {
+                PlatformError::new(ErrorCode::D1SqlInvalid, "invalid D1 import session id")
+            })?;
+            builder = builder.header(D1_IMPORT_SESSION_HEADER, session_header);
+        }
+        let request = builder
             .body(Body::from(sql))
             .map_err(|_| d1_unavailable())?;
         let response = self
@@ -315,7 +447,7 @@ impl WorkerdTransport {
             .await?;
         serde_json::from_slice::<Resp>(&bytes).map_err(|_| {
             self.mark_d1_suspect(&endpoint, RuntimeFailureEvidence::MalformedInternalResponse);
-            d1_unavailable()
+            d1_result_unknown()
         })
     }
 
@@ -345,7 +477,7 @@ impl WorkerdTransport {
             .await?;
         serde_json::from_slice::<Resp>(&bytes).map_err(|_| {
             self.mark_d1_suspect(&endpoint, RuntimeFailureEvidence::MalformedInternalResponse);
-            d1_unavailable()
+            d1_result_unknown()
         })
     }
 
@@ -383,16 +515,15 @@ impl WorkerdTransport {
         .await
         {
             Ok(Ok(collected)) => Ok(collected.to_bytes()),
-            Ok(Err(_)) => Err(PlatformError::new(
-                ErrorCode::D1LimitError,
-                "D1 runtime admin response exceeded size limit",
-            )),
+            Ok(Err(_)) => {
+                // HTTP 2xx already arrived, so the mutation may have committed in workerd;
+                // never report a pre-commit `D1LimitError` for post-200 body read/size failures.
+                self.mark_d1_suspect(endpoint, RuntimeFailureEvidence::MalformedInternalResponse);
+                Err(d1_result_unknown())
+            }
             Err(_) => {
                 self.mark_d1_suspect(endpoint, RuntimeFailureEvidence::ResponseHeaderTimeout);
-                Err(PlatformError::new(
-                    ErrorCode::D1Timeout,
-                    "D1 runtime admin response body timed out",
-                ))
+                Err(d1_result_unknown())
             }
         }
     }
@@ -568,6 +699,13 @@ fn d1_unavailable() -> PlatformError {
     )
 }
 
+fn d1_result_unknown() -> PlatformError {
+    PlatformError::new(
+        ErrorCode::D1ResultUnknown,
+        "D1 runtime admin response body failed after HTTP success",
+    )
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -659,5 +797,54 @@ mod tests {
         let deleted = transport.d1_delete(&target).await.unwrap();
         assert!(deleted.success);
         assert_eq!(transport.d1_stats(&target).await.unwrap().num_tables, 0);
+    }
+
+    #[tokio::test]
+    async fn post_200_d1_restore_body_failure_maps_to_result_unknown_not_limit_error() {
+        use axum::Router;
+        use axum::routing::post;
+        use tokio::net::UnixListener;
+
+        let app = Router::new()
+            .route(
+                "/internal/admin/d1/restore",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        vec![b'x'; 2 * 1024 * 1024],
+                    )
+                }),
+            )
+            .route(
+                "/internal/admin/d1/import",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        "{truncated",
+                    )
+                }),
+            );
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("d1-post200.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let transport = WorkerdTransport::for_test_endpoint(&socket);
+        let db = d1_admin_database_name(InstanceId::generate(), ResourceId::generate());
+
+        let restore_err = transport
+            .d1_restore_atomic(&db, b"SELECT 1;", true, true, None)
+            .await
+            .unwrap_err();
+        assert_eq!(restore_err.code(), ErrorCode::D1ResultUnknown);
+
+        let import_err = transport
+            .d1_import_with_limit(&db, b"SELECT 1;".to_vec(), None, Some("sess-1"))
+            .await
+            .unwrap_err();
+        assert_eq!(import_err.code(), ErrorCode::D1ResultUnknown);
     }
 }

@@ -45,6 +45,7 @@ import {
   clearPostLoginPath,
   consumePostLoginPath,
   controlDaemonInstance,
+  listAllAccounts,
   listDaemonInstances,
   useAuth,
 } from "../../lib/operator-auth";
@@ -218,14 +219,13 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [paletteQuery, setPaletteQuery] = useState("");
 
   const accounts = useQuery({
-    queryKey: queryKeys.accounts(),
-    queryFn: async ({ signal }) =>
-      (await client!.accounts.list({}, { signal })).result,
+    queryKey: queryKeys.accounts(instanceId),
+    queryFn: ({ signal }) => listAllAccounts(client!, signal),
     enabled: client !== null,
   });
 
   const daemonInstances = useQuery({
-    queryKey: queryKeys.daemonInstances(),
+    queryKey: queryKeys.daemonInstances(instanceId),
     queryFn: ({ signal }) => listDaemonInstances(token!, signal),
     enabled: token !== null && instanceMenuOpen,
     retry: false,
@@ -242,15 +242,46 @@ export function AppShell({ children }: { children: ReactNode }) {
     onSuccess: async (_result, { targetId, action }) => {
       await Promise.all([
         queryClient.invalidateQueries({
-          queryKey: queryKeys.daemonInstances(),
+          queryKey: queryKeys.daemonInstances(instanceId),
         }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.accounts() }),
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.accounts(instanceId),
+        }),
       ]);
       feedback.success(`Requested ${action} for ${targetId}.`);
     },
     onError: (error) =>
       feedback.failure(error, "Unable to update instance state."),
   });
+
+  useEffect(() => {
+    if (!accounts.isSuccess || accounts.isFetching) return;
+    const list = accounts.data ?? [];
+    if (list.length === 0) {
+      if (instanceId !== null) {
+        void switchInstance(null, queryClient).then(() =>
+          navigate({ to: "/", replace: true }),
+        );
+      }
+      return;
+    }
+    if (instanceId && list.some((account) => account.id === instanceId)) {
+      return;
+    }
+    const fallback = list[0]?.id;
+    if (!fallback) return;
+    void switchInstance(fallback, queryClient).then(() =>
+      navigate({ to: "/", replace: true }),
+    );
+  }, [
+    accounts.data,
+    accounts.isFetching,
+    accounts.isSuccess,
+    instanceId,
+    navigate,
+    queryClient,
+    switchInstance,
+  ]);
 
   const selectedAccount = accounts.data?.find(
     (account) => account.id === instanceId,
@@ -881,7 +912,39 @@ export function AppShell({ children }: { children: ReactNode }) {
         </header>
 
         <main className="min-w-0 flex-1 px-4 py-6 sm:px-6 sm:py-8">
-          <div className="mx-auto w-full max-w-7xl">{children}</div>
+          <div className="mx-auto w-full max-w-7xl">
+            {accounts.isSuccess &&
+            !accounts.isFetching &&
+            (accounts.data?.length ?? 0) === 0 ? (
+              <div className="border-line bg-surface mx-auto grid max-w-lg gap-4 rounded-xl border p-6 text-center">
+                <div className="grid gap-1.5">
+                  <h1 className="text-fg text-lg font-semibold">
+                    No instances available
+                  </h1>
+                  <p className="text-fg-muted text-sm">
+                    No accessible open-compute instances were returned. Register
+                    or start an instance with the ocd CLI, then refresh.
+                  </p>
+                </div>
+                <CodeViewer
+                  code="ocd instance setup --name my-instance --config ./compute.toml --data-dir ./data --yes"
+                  language="bash"
+                  copy
+                />
+                <div className="flex justify-center">
+                  <Button
+                    variant="primary"
+                    onClick={() => void accounts.refetch()}
+                  >
+                    <IconRefresh size={15} />
+                    Refresh instances
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              children
+            )}
+          </div>
         </main>
       </div>
 

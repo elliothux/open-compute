@@ -309,3 +309,94 @@ test("DO admission awaits loading and rejects failed or malformed host validatio
     assert.doesNotMatch(body, /private tenant|secret|wrong nonce/);
   }
 });
+
+test("validateDurableObjectClass preserves snapshot preparation failures instead of reporting DO_CLASS_NOT_FOUND", async () => {
+  const key = `${instanceId}/${workerId}/${versionId}`;
+  const invoke = (factoryError) => {
+    const input = request(key);
+    input.headers.set("x-open-compute-entrypoint", "Named");
+    return validateDurableObjectClass(input, {
+      RUNTIME_SOURCE: {
+        fetch: async () =>
+          Response.json({
+            loaderKey: key,
+            workerCodeSha256: "a".repeat(64),
+            routeGeneration: 1,
+            contentKind: "worker",
+          }),
+      },
+      LOADER: {
+        get(_cacheKey, factory) {
+          return {
+            getEntrypoint() {
+              return {
+                async fetch() {
+                  await factory();
+                  throw factoryError;
+                },
+              };
+            },
+          };
+        },
+      },
+    });
+  };
+  const prepRes = await invoke(new Error("python snapshot prepare failed"));
+  assert.equal(prepRes.status, 500);
+  assert.equal((await prepRes.json()).error.code, "RUNTIME_INTERNAL");
+});
+
+test("observed handleDispatch preserves x-open-compute-wait-until-pending on caught and limit error responses", async () => {
+  const key = `${instanceId}/${workerId}/${versionId}`;
+  const ctx = {
+    exports: {
+      DispatchCompletion: () => ({
+        fetch: async () => new Response(null, { status: 204 }),
+      }),
+    },
+  };
+  const invoke = (fetch) =>
+    handleDispatch(
+      request(key),
+      {
+        RUNTIME_SOURCE: {
+          fetch: async () =>
+            Response.json({
+              loaderKey: key,
+              workerCodeSha256: "a".repeat(64),
+              routeGeneration: 1,
+              contentKind: "worker",
+            }),
+        },
+        LOADER: {
+          get() {
+            return {
+              getEntrypoint() {
+                return { fetch };
+              },
+            };
+          },
+        },
+      },
+      ctx,
+      false,
+    );
+
+  const subreqRes = await invoke(
+    async () =>
+      new Response("limit", {
+        status: 500,
+        headers: { "x-open-compute-resource-limit": "subrequests" },
+      }),
+  );
+  assert.equal(subreqRes.status, 500);
+  assert.equal(subreqRes.headers.get("x-open-compute-execution-started"), "1");
+  assert.equal(subreqRes.headers.get("x-open-compute-wait-until-pending"), "1");
+
+  const thrownRes = await invoke(async () => {
+    throw new Error("handler threw after waitUntil");
+  });
+  assert.equal(thrownRes.status, 500);
+  assert.equal(thrownRes.headers.get("x-open-compute-execution-started"), "1");
+  assert.equal(thrownRes.headers.get("x-open-compute-wait-until-pending"), "1");
+});

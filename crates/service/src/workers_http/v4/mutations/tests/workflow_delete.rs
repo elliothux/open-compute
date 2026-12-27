@@ -31,7 +31,10 @@ async fn drained_workflow_allows_worker_delete_and_leaves_a_deletable_inactive_d
             entered.notify_one(); finish.notified().await;
             axum::Json(serde_json::json!({"result":{"outcome":"complete","finalOrdinal":0,"outputBase64":"T0NEVgECAA=="},"loaderOutcome":"warm","drainIncomplete":false}))
         }}
-    })).route("/internal/worker-loaders/revoke", axum::routing::post(|| async { StatusCode::NO_CONTENT }));
+    })).route("/internal/worker-loaders/revoke", axum::routing::post(|| async { StatusCode::NO_CONTENT }))
+        .route("/internal/admin/cache/purge", axum::routing::post(|| async {
+            axum::Json(serde_json::json!({ "success": true, "deleted": 0 }))
+        }));
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         axum::serve(listener, runtime)

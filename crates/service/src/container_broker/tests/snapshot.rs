@@ -58,16 +58,40 @@ fn pivot_enospc_response() -> Vec<u8> {
 async fn assert_resource_probe_cleaned(broker: &RestartBroker, exported: bool) {
     assert!(broker.state.containers.lock().await.is_empty());
     let requests = broker.state.requests.lock().await;
+    let created_name = requests
+        .iter()
+        .find_map(|request| {
+            request
+                .strip_prefix("GET /containers/")
+                .and_then(|rest| rest.strip_suffix("/json"))
+                .filter(|name| name.starts_with("oc-qualification-"))
+        })
+        .expect("probe inspect request must exist");
+    // `recovery.rs` sends `DELETE /containers/<attested-docker-id>?force=true`;
+    // `MockEngine` records `method` + URI path without query string.
     let removed = requests
         .iter()
-        .position(|request| request.starts_with("DELETE /containers/oc-qualification-"))
+        .position(|request| {
+            request
+                .strip_prefix("DELETE /containers/")
+                .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .expect("probe delete must target the attested 64-hex Docker container ID");
+    let id = requests[removed]
+        .strip_prefix("DELETE /containers/")
         .unwrap();
-    let path = requests[removed].strip_prefix("DELETE ").unwrap();
+    let follow_ups: Vec<&str> = requests[removed + 1..]
+        .iter()
+        .filter(|request| request.starts_with("GET /containers/"))
+        .map(String::as_str)
+        .collect();
     assert_eq!(
-        requests[removed + 1..]
-            .iter()
-            .find(|request| request.starts_with("GET /containers/")),
-        Some(&format!("GET {path}/json"))
+        follow_ups.first().copied(),
+        Some(format!("GET /containers/{created_name}/json").as_str())
+    );
+    assert_eq!(
+        follow_ups.get(1).copied(),
+        Some(format!("GET /containers/{id}/json").as_str())
     );
     assert_eq!(
         requests.iter().any(|request| request.ends_with("/export")),

@@ -13,6 +13,7 @@ use open_compute_storage::d1::{
 use sha2::{Digest as _, Sha256};
 use std::io::{Read as _, Write as _};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 const D1_COMPLETED_HISTORY_POINTS: u32 = 8;
@@ -28,6 +29,15 @@ pub enum D1TimeTravelTarget {
     Bookmark(String),
     /// Nearest completed snapshot at or before this Unix millisecond.
     TimestampMs(i64),
+}
+
+/// Result of one coordinated Time Travel restore returning both bookmarks atomically.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct D1TimeTravelRestoreResult {
+    /// Sealed bookmark pointing to the newly restored state.
+    pub bookmark: String,
+    /// Sealed bookmark pointing to the state observed immediately before restore.
+    pub previous_bookmark: String,
 }
 
 /// One durable transfer session plus its reconstructable short-lived URL capability.
@@ -48,9 +58,10 @@ impl D1Coordinator {
         options: D1ExportOptions,
     ) -> Result<D1TransferGrant, PlatformError> {
         let timeout = Duration::from_millis(self.config.batch_timeout_ms);
-        let (_pin, _lane, catalog) = self.acquire_lane(instance_id, resource_id, timeout).await?;
+        let (pin, lane, catalog) = self.acquire_lane(instance_id, resource_id, timeout).await?;
+        let lease = Arc::new((pin, lane));
         let snapshot = self
-            .checkpoint_completed_history_preserving(&catalog, None)
+            .checkpoint_completed_history_preserving(&catalog, None, &lease)
             .await?;
         let session_id = uuid::Uuid::now_v7().hyphenated().to_string();
         let filename = format!("export-{resource_id}-{session_id}.sql");
@@ -66,7 +77,9 @@ impl D1Coordinator {
         let catalog_for_reserve = catalog.clone();
         let session_for_reserve = session_id.clone();
         let filename_for_reserve = filename.clone();
+        let lease_for_reserve = Arc::clone(&lease);
         let transfer = tokio::task::spawn_blocking(move || {
+            let _lease = lease_for_reserve;
             let paths = D1Paths::open(storage.data_dir().root())?;
             prune_expired_transfer_history(&storage, &paths, &catalog_for_reserve)?;
             let now_ms = checked_wall_now_ms();
@@ -109,7 +122,9 @@ impl D1Coordinator {
             let storage = self.storage.clone();
             let session = session_id.clone();
             let name = filename.clone();
+            let lease_for_write = Arc::clone(&lease);
             tokio::task::spawn_blocking(move || {
+                let _lease = lease_for_write;
                 let paths = D1Paths::open(storage.data_dir().root())?;
                 let key =
                     paths.write_transfer(instance_id, resource_id, &session, &name, &bytes)?;
@@ -158,21 +173,25 @@ impl D1Coordinator {
         etag_md5: [u8; 16],
     ) -> Result<D1TransferGrant, PlatformError> {
         let timeout = Duration::from_millis(self.config.query_timeout_ms);
-        let (_pin, _lane, catalog) = self.acquire_lane(instance_id, resource_id, timeout).await?;
-        let snapshot = self
-            .checkpoint_completed_history_preserving(&catalog, None)
-            .await?;
-        let storage = self.storage.clone();
-        tokio::task::spawn_blocking(move || {
-            let paths = D1Paths::open(storage.data_dir().root())?;
-            prune_expired_transfer_history(&storage, &paths, &catalog)?;
-            let repository = D1SnapshotRepository::new(storage.db());
-            let filename = format!("import-{resource_id}-{}.sql", hex::encode(etag_md5));
+        let (pin, lane, catalog) = self.acquire_lane(instance_id, resource_id, timeout).await?;
+        let lease = Arc::new((pin, lane));
+        let filename = format!("import-{resource_id}-{}.sql", hex::encode(etag_md5));
+        // Look up an existing session BEFORE taking a new checkpoint so polling/ingest retries
+        // never create an extra checkpoint that collides with `result_session_version`.
+        let storage_lookup = self.storage.clone();
+        let catalog_lookup = catalog.clone();
+        let filename_lookup = filename.clone();
+        let lease_for_lookup = Arc::clone(&lease);
+        if let Some(grant) = tokio::task::spawn_blocking(move || {
+            let _lease = lease_for_lookup;
+            let paths = D1Paths::open(storage_lookup.data_dir().root())?;
+            prune_expired_transfer_history(&storage_lookup, &paths, &catalog_lookup)?;
+            let repository = D1SnapshotRepository::new(storage_lookup.db());
             if let Some(existing) = repository.transfer_by_filename(
                 instance_id,
                 resource_id,
                 D1TransferKind::Import,
-                &filename,
+                &filename_lookup,
             )? {
                 if existing.etag_md5 != Some(etag_md5)
                     || matches!(
@@ -183,17 +202,33 @@ impl D1Coordinator {
                     return Err(idempotency_conflict());
                 }
                 let token = transfer_token(
-                    &storage,
+                    &storage_lookup,
                     instance_id,
                     resource_id,
                     &existing.id,
                     D1TransferAction::Upload,
                 );
-                return Ok(D1TransferGrant {
+                return Ok(Some(D1TransferGrant {
                     transfer: existing,
                     token,
-                });
+                }));
             }
+            Ok(None)
+        })
+        .await
+        .map_err(|_| protocol_error())??
+        {
+            return Ok(grant);
+        }
+
+        let snapshot = self
+            .checkpoint_completed_history_preserving(&catalog, None, &lease)
+            .await?;
+        let storage = self.storage.clone();
+        let lease_for_create = Arc::clone(&lease);
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease_for_create;
+            let repository = D1SnapshotRepository::new(storage.db());
             let now_ms = checked_wall_now_ms();
             let expires_at_ms = now_ms
                 .checked_add(D1_TRANSFER_TOKEN_TTL_MS)
@@ -267,9 +302,11 @@ impl D1Coordinator {
             return Err(limit_error());
         }
         let timeout = Duration::from_millis(self.config.batch_timeout_ms);
-        let (_pin, _lane, catalog) = self.acquire_lane(instance_id, resource_id, timeout).await?;
+        let (pin, lane, catalog) = self.acquire_lane(instance_id, resource_id, timeout).await?;
+        let lease = Arc::new((pin, lane));
         let storage = self.storage.clone();
         tokio::task::spawn_blocking(move || {
+            let _lease = lease;
             let paths = D1Paths::open(storage.data_dir().root())?;
             prune_expired_transfer_history(&storage, &paths, &catalog)?;
             let repository = D1SnapshotRepository::new(storage.db());
@@ -342,12 +379,15 @@ impl D1Coordinator {
         session_id: String,
     ) -> Result<D1TransferRecord, PlatformError> {
         let timeout = Duration::from_millis(self.config.batch_timeout_ms);
-        let (_pin, _lane, catalog) = self.acquire_lane(instance_id, resource_id, timeout).await?;
+        let (pin, lane, catalog) = self.acquire_lane(instance_id, resource_id, timeout).await?;
+        let lease = Arc::new((pin, lane));
 
         let storage = self.storage.clone();
         let session_for_read = session_id.clone();
         let catalog_for_read = catalog.clone();
+        let lease_for_read = Arc::clone(&lease);
         let prepared = tokio::task::spawn_blocking(move || {
+            let _lease = lease_for_read;
             let paths = D1Paths::open(storage.data_dir().root())?;
             prune_expired_transfer_history(&storage, &paths, &catalog_for_read)?;
             let repository = D1SnapshotRepository::new(storage.db());
@@ -389,13 +429,36 @@ impl D1Coordinator {
             return Ok(prepared.0);
         };
 
-        let result_version = transfer
-            .at_session_version
-            .checked_add(1)
-            .ok_or_else(history_invariant)?;
         let db_name = d1_admin_database_name(instance_id, resource_id);
-        let outcome: Result<D1TransferRecord, PlatformError> = async {
-            let imported = self.transport.d1_import(&db_name, sql_bytes).await?;
+        let num_queries = if transfer.state == D1TransferState::Uploaded {
+            let imported = match self
+                .transport
+                .d1_import_with_limit(
+                    &db_name,
+                    sql_bytes,
+                    Some(catalog.quota_bytes),
+                    Some(&session_id),
+                )
+                .await
+            {
+                Ok(imported) => imported,
+                Err(error) if is_definite_pre_commit_error(error.code()) => {
+                    let storage = self.storage.clone();
+                    let session = session_id.clone();
+                    let code = error.code();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        D1SnapshotRepository::new(storage.db()).fail_transfer(
+                            instance_id,
+                            &session,
+                            code,
+                            checked_wall_now_ms(),
+                        )
+                    })
+                    .await;
+                    return Err(error);
+                }
+                Err(_) => return Err(result_unknown_error()),
+            };
             let storage = self.storage.clone();
             let session = session_id.clone();
             let num_queries = imported.num_queries;
@@ -416,8 +479,17 @@ impl D1Coordinator {
                 )
             })
             .await
-            .map_err(|_| protocol_error())??;
+            .map_err(|_| result_unknown_error())??;
+            num_queries
+        } else {
+            let recorded = transfer.num_queries.ok_or_else(result_unknown_error)?;
+            if recorded == 0 {
+                return Err(result_unknown_error());
+            }
+            recorded
+        };
 
+        let outcome: Result<D1TransferRecord, PlatformError> = async {
             let exported = self
                 .transport
                 .d1_export(&db_name, &D1ExportOptions::default())
@@ -427,8 +499,14 @@ impl D1Coordinator {
             let storage = self.storage.clone();
             let session = session_id.clone();
             let catalog_for_complete = catalog.clone();
+            let lease_for_complete = Arc::clone(&lease);
             tokio::task::spawn_blocking(move || {
+                let _lease = lease_for_complete;
                 let paths = D1Paths::open(storage.data_dir().root())?;
+                let repository = D1SnapshotRepository::new(storage.db());
+                let result_version = repository
+                    .latest_snapshot(instance_id, resource_id)?
+                    .map_or(1, |latest| latest.session_version.saturating_add(1));
                 persist_sql_snapshot(
                     &storage,
                     &paths,
@@ -436,7 +514,7 @@ impl D1Coordinator {
                     result_version,
                     &snapshot_bytes,
                 )?;
-                let completed = D1SnapshotRepository::new(storage.db()).complete_import(
+                let completed = repository.complete_import(
                     instance_id,
                     &session,
                     result_version,
@@ -451,22 +529,6 @@ impl D1Coordinator {
         }
         .await;
 
-        if let Err(error) = &outcome
-            && error.code() != ErrorCode::D1ResultUnknown
-        {
-            let storage = self.storage.clone();
-            let session = session_id.clone();
-            let code = error.code();
-            let _ = tokio::task::spawn_blocking(move || {
-                D1SnapshotRepository::new(storage.db()).fail_transfer(
-                    instance_id,
-                    &session,
-                    code,
-                    checked_wall_now_ms(),
-                )
-            })
-            .await;
-        }
         outcome
     }
 
@@ -560,11 +622,14 @@ impl D1Coordinator {
         timestamp_ms: Option<i64>,
     ) -> Result<String, PlatformError> {
         let timeout = Duration::from_millis(self.config.query_timeout_ms);
-        let (_pin, _lane, catalog) = self.acquire_lane(instance_id, resource_id, timeout).await?;
+        let (pin, lane, catalog) = self.acquire_lane(instance_id, resource_id, timeout).await?;
+        let lease = Arc::new((pin, lane));
         let snapshot = match timestamp_ms {
             Some(timestamp) => {
                 let storage = self.storage.clone();
+                let lease_for_ts = Arc::clone(&lease);
                 tokio::task::spawn_blocking(move || {
+                    let _lease = lease_for_ts;
                     let paths = D1Paths::open(storage.data_dir().root())?;
                     prune_expired_transfer_history(&storage, &paths, &catalog)?;
                     D1SnapshotRepository::new(storage.db())
@@ -580,7 +645,7 @@ impl D1Coordinator {
                 .map_err(|_| protocol_error())??
             }
             None => {
-                self.checkpoint_completed_history_preserving(&catalog, None)
+                self.checkpoint_completed_history_preserving(&catalog, None, &lease)
                     .await?
             }
         };
@@ -622,23 +687,27 @@ impl D1Coordinator {
         instance_id: InstanceId,
         resource_id: ResourceId,
         target: D1TimeTravelTarget,
-    ) -> Result<String, PlatformError> {
+    ) -> Result<D1TimeTravelRestoreResult, PlatformError> {
         let timeout = Duration::from_millis(self.config.batch_timeout_ms);
-        let (_pin, _lane, catalog) = self.acquire_lane(instance_id, resource_id, timeout).await?;
+        let (pin, lane, catalog) = self.acquire_lane(instance_id, resource_id, timeout).await?;
+        let lease = Arc::new((pin, lane));
 
+        // Resolve any existing restore intent before creating or updating checkpoints (3B-F10 / 3B-R4 / 3B-R5).
         let storage = self.storage.clone();
         let catalog_for_lookup = catalog.clone();
-        let source = tokio::task::spawn_blocking(move || {
+        let lease_for_lookup = Arc::clone(&lease);
+        let (source, latest, resumed_completed) = tokio::task::spawn_blocking(move || {
+            let _lease = lease_for_lookup;
             let paths = D1Paths::open(storage.data_dir().root())?;
             prune_expired_transfer_history(&storage, &paths, &catalog_for_lookup)?;
             let repository = D1SnapshotRepository::new(storage.db());
-            match target {
+            let source = match target {
                 D1TimeTravelTarget::Bookmark(bookmark) => {
                     let version =
                         storage
                             .crypto()
                             .open_d1_bookmark(instance_id, resource_id, &bookmark)?;
-                    repository.snapshot(instance_id, resource_id, version)
+                    repository.snapshot(instance_id, resource_id, version)?
                 }
                 D1TimeTravelTarget::TimestampMs(timestamp) => repository
                     .snapshot_at_or_before(instance_id, resource_id, timestamp)?
@@ -647,20 +716,54 @@ impl D1Coordinator {
                             ErrorCode::ResourceNotFound,
                             "D1 completed history point was not found",
                         )
-                    }),
+                    })?,
+            };
+            if let Some(existing) = repository.active_restore(instance_id, resource_id)? {
+                if existing.source_session_version != source.session_version {
+                    return Err(idempotency_conflict());
+                }
+                if repository
+                    .snapshot(instance_id, resource_id, existing.result_session_version)
+                    .is_ok()
+                {
+                    repository.complete_restore(instance_id, resource_id, &existing.id)?;
+                    return Ok((source.clone(), source, Some(existing)));
+                }
+                return Err(result_unknown_error());
             }
+            let latest = repository
+                .latest_snapshot(instance_id, resource_id)?
+                .ok_or_else(history_invariant)?;
+            Ok((source, latest, None))
         })
         .await
         .map_err(|_| protocol_error())??;
 
-        let latest = self
-            .checkpoint_completed_history_preserving(&catalog, Some(source.session_version))
-            .await?;
+        if let Some(completed_intent) = resumed_completed {
+            let previous_bookmark = self.storage.crypto().seal_d1_bookmark(
+                instance_id,
+                resource_id,
+                completed_intent.previous_session_version,
+            )?;
+            let bookmark = self.storage.crypto().seal_d1_bookmark(
+                instance_id,
+                resource_id,
+                completed_intent.result_session_version,
+            )?;
+            return Ok(D1TimeTravelRestoreResult {
+                bookmark,
+                previous_bookmark,
+            });
+        }
 
         let storage = self.storage.clone();
         let source_for_prepare = source.clone();
-        let latest_version = latest.session_version;
+        let latest_for_prepare = latest.clone();
+        let latest_for_verify = latest;
+        let latest_version = latest_for_prepare.session_version;
+        let lease_for_prepare = Arc::clone(&lease);
         let (intent, restore_sql) = tokio::task::spawn_blocking(move || {
+            let _lease = lease_for_prepare;
             let paths = D1Paths::open(storage.data_dir().root())?;
             let repository = D1SnapshotRepository::new(storage.db());
             repository.ensure_completed_snapshot_capacity(
@@ -676,6 +779,10 @@ impl D1Coordinator {
             if source_for_prepare.session_version > latest_version {
                 return Err(history_invariant());
             }
+            // Ensure the base pre-restore checkpoint is verified and durable on disk
+            // before recording the restore intent or dispatching `d1_restore_atomic`.
+            let latest_path = verify_snapshot_file_hash(&paths, instance_id, &latest_for_verify)?;
+            sync_checkpoint_file_and_parent(&latest_path)?;
             let restore_sql = read_snapshot_as_sql(&paths, instance_id, &source_for_prepare)?;
             let canonical = format!(
                 "d1-time-travel-restore\0{instance_id}\0{resource_id}\0{}\0{}",
@@ -698,49 +805,136 @@ impl D1Coordinator {
         .map_err(|_| protocol_error())??;
 
         let db_name = d1_admin_database_name(instance_id, resource_id);
-        self.transport
-            .d1_restore(&db_name, restore_sql)
-            .await
-            .map_err(|_| result_unknown_error())?;
-
-        let exported = self
+        // Capture previous and result SQL strictly inside the exclusive actor restore lock (3B-R5)
+        // so intervening Worker writes are never lost from `previous_bookmark`.
+        let restored = match self
             .transport
-            .d1_export(&db_name, &D1ExportOptions::default())
+            .d1_restore_atomic(
+                &db_name,
+                &restore_sql,
+                true,
+                true,
+                Some(catalog.quota_bytes),
+            )
             .await
-            .map_err(|_| result_unknown_error())?;
-        let post_restore_sql = normalize_sql_bytes(exported.sql);
-        let result_version = intent.result_session_version;
-        let previous_version = intent.previous_session_version;
+        {
+            Ok(restored) => restored,
+            Err(error) => {
+                if is_definite_pre_commit_error(error.code()) {
+                    let storage = self.storage.clone();
+                    let intent_id = intent.id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        D1SnapshotRepository::new(storage.db()).abort_restore(
+                            instance_id,
+                            resource_id,
+                            &intent_id,
+                        )
+                    })
+                    .await;
+                    return Err(error);
+                }
+                return Err(result_unknown_error());
+            }
+        };
+
+        let previous_sql = normalize_sql_bytes(
+            restored
+                .previous_sql
+                .ok_or_else(result_unknown_error)?
+                .into_bytes(),
+        );
+        let post_restore_sql = normalize_sql_bytes(
+            restored
+                .result_sql
+                .ok_or_else(result_unknown_error)?
+                .into_bytes(),
+        );
+        let previous_sha256: [u8; 32] = Sha256::digest(&previous_sql).into();
+        let previous_size =
+            u64::try_from(previous_sql.len()).map_err(|_| result_unknown_error())?;
+        let base_result_version = intent.result_session_version;
+        let base_previous_version = intent.previous_session_version;
         let intent_id = intent.id.clone();
         let storage = self.storage.clone();
-        tokio::task::spawn_blocking(move || {
-            let paths = D1Paths::open(storage.data_dir().root())?;
-            persist_sql_snapshot(
-                &storage,
-                &paths,
-                &catalog,
-                result_version,
-                &post_restore_sql,
-            )
-            .map_err(|_| result_unknown_error())?;
-            D1SnapshotRepository::new(storage.db())
-                .complete_restore(instance_id, resource_id, &intent_id)
-                .map_err(|_| result_unknown_error())?;
-            prune_snapshot_history(&storage, &paths, &catalog, [Some(previous_version), None])
-                .map_err(|_| result_unknown_error())
-        })
-        .await
-        .map_err(|_| result_unknown_error())??;
+        let lease_for_publish = Arc::clone(&lease);
+        let (final_previous_version, final_result_version) =
+            tokio::task::spawn_blocking(move || {
+                let _lease = lease_for_publish;
+                let paths = D1Paths::open(storage.data_dir().root())?;
+                let previous_matches_latest = previous_sha256 == latest_for_prepare.sha256
+                    && previous_size == latest_for_prepare.size_bytes
+                    && verify_snapshot_file_hash(&paths, instance_id, &latest_for_prepare).is_ok();
+                let (previous_version, result_version) = if previous_matches_latest {
+                    persist_sql_snapshot(
+                        &storage,
+                        &paths,
+                        &catalog,
+                        base_result_version,
+                        &post_restore_sql,
+                    )
+                    .map_err(|_| result_unknown_error())?;
+                    D1SnapshotRepository::new(storage.db())
+                        .complete_restore(instance_id, resource_id, &intent_id)
+                        .map_err(|_| result_unknown_error())?;
+                    (base_previous_version, base_result_version)
+                } else {
+                    // Worker writes committed between the prior checkpoint and the actor restore lock.
+                    // Persist both captured snapshots monotonically before releasing the restore fence.
+                    let captured_prev_version = base_previous_version
+                        .checked_add(1)
+                        .ok_or_else(result_unknown_error)?;
+                    let captured_result_version = captured_prev_version
+                        .checked_add(1)
+                        .ok_or_else(result_unknown_error)?;
+                    persist_sql_snapshot(
+                        &storage,
+                        &paths,
+                        &catalog,
+                        captured_prev_version,
+                        &previous_sql,
+                    )
+                    .map_err(|_| result_unknown_error())?;
+                    persist_sql_snapshot(
+                        &storage,
+                        &paths,
+                        &catalog,
+                        captured_result_version,
+                        &post_restore_sql,
+                    )
+                    .map_err(|_| result_unknown_error())?;
+                    D1SnapshotRepository::new(storage.db())
+                        .abort_restore(instance_id, resource_id, &intent_id)
+                        .map_err(|_| result_unknown_error())?;
+                    (captured_prev_version, captured_result_version)
+                };
+                prune_snapshot_history(&storage, &paths, &catalog, [Some(previous_version), None])
+                    .map_err(|_| result_unknown_error())?;
+                Ok::<_, PlatformError>((previous_version, result_version))
+            })
+            .await
+            .map_err(|_| result_unknown_error())??;
 
-        self.storage
-            .crypto()
-            .seal_d1_bookmark(instance_id, resource_id, result_version)
+        let previous_bookmark = self.storage.crypto().seal_d1_bookmark(
+            instance_id,
+            resource_id,
+            final_previous_version,
+        )?;
+        let bookmark = self.storage.crypto().seal_d1_bookmark(
+            instance_id,
+            resource_id,
+            final_result_version,
+        )?;
+        Ok(D1TimeTravelRestoreResult {
+            bookmark,
+            previous_bookmark,
+        })
     }
 
     async fn checkpoint_completed_history_preserving(
         &self,
         catalog: &D1DatabaseRecord,
         protected_session_version: Option<u64>,
+        lease: &Arc<(super::ResourcePin, super::D1LaneLease)>,
     ) -> Result<D1SnapshotRecord, PlatformError> {
         let instance_id = catalog.resource.instance_id;
         let resource_id = catalog.resource.id;
@@ -755,10 +949,22 @@ impl D1Coordinator {
 
         let storage = self.storage.clone();
         let catalog = catalog.clone();
+        let lease_for_checkpoint = Arc::clone(lease);
         tokio::task::spawn_blocking(move || {
+            let _lease = lease_for_checkpoint;
             let paths = D1Paths::open(storage.data_dir().root())?;
             prune_expired_transfer_history(&storage, &paths, &catalog)?;
             let repository = D1SnapshotRepository::new(storage.db());
+            // Never allow ordinary checkpoints to occupy a version reserved by an active restore intent (3B-R4).
+            if repository
+                .active_restore(instance_id, resource_id)?
+                .is_some()
+            {
+                return Err(PlatformError::new(
+                    ErrorCode::D1Overloaded,
+                    "D1 database already has an active restore fence",
+                ));
+            }
             let latest = repository.latest_snapshot(instance_id, resource_id)?;
             if let Some(ref existing) = latest
                 && existing.sha256 == sha256
@@ -817,7 +1023,28 @@ fn persist_sql_snapshot(
     let resource_id = catalog.resource.id;
     let key = D1Paths::snapshot_key(instance_id, resource_id, version);
     let destination = paths.resolve_snapshot_key(&key, instance_id, resource_id, version)?;
-    if !destination.exists() {
+    let expected_sha256: [u8; 32] = Sha256::digest(sql_bytes).into();
+    let expected_size = u64::try_from(sql_bytes.len()).map_err(|_| history_invariant())?;
+    let repository = D1SnapshotRepository::new(storage.db());
+    let has_catalog_row = match repository.snapshot(instance_id, resource_id, version) {
+        Ok(_) => true,
+        Err(error) if error.code() == ErrorCode::ResourceNotFound => false,
+        Err(error) => return Err(error),
+    };
+    let needs_write = if !destination.exists() {
+        true
+    } else if !has_catalog_row {
+        // An unregistered orphan file left by an interrupted publication may be overwritten
+        // safely when its bytes do not match this attempt (3B-R18).
+        !matches!(
+            file_digest_and_size(&destination),
+            Ok((existing_sha, existing_size))
+                if existing_sha == expected_sha256 && existing_size == expected_size
+        )
+    } else {
+        false
+    };
+    if needs_write {
         let staging = paths.snapshot_staging_path(instance_id, resource_id, version)?;
         let write_result: Result<(), PlatformError> = (|| {
             let mut file = std::fs::OpenOptions::new()
@@ -828,7 +1055,16 @@ fn persist_sql_snapshot(
             file.write_all(sql_bytes).map_err(|_| history_invariant())?;
             file.sync_all().map_err(|_| history_invariant())?;
             drop(file);
-            paths.publish_snapshot(&staging, instance_id, resource_id, version)?;
+            if has_catalog_row {
+                paths.publish_snapshot(&staging, instance_id, resource_id, version)?;
+            } else {
+                paths.publish_snapshot_replacing_orphan(
+                    &staging,
+                    instance_id,
+                    resource_id,
+                    version,
+                )?;
+            }
             Ok(())
         })();
         if write_result.is_err() && staging.exists() {
@@ -837,7 +1073,9 @@ fn persist_sql_snapshot(
         write_result?;
     }
     let (sha256, size) = file_digest_and_size(&destination)?;
-    let repository = D1SnapshotRepository::new(storage.db());
+    if sha256 != expected_sha256 || size != expected_size {
+        return Err(history_invariant());
+    }
     let min_time = repository
         .latest_snapshot(instance_id, resource_id)?
         .map_or(0, |latest| latest.created_at_ms);
@@ -999,6 +1237,36 @@ fn verify_export_bytes(transfer: &D1TransferRecord, bytes: &[u8]) -> Result<(), 
     let sha256: [u8; 32] = Sha256::digest(bytes).into();
     if transfer.size_bytes != Some(size) || transfer.sha256 != Some(sha256) {
         return Err(transfer_integrity_error());
+    }
+    Ok(())
+}
+
+fn is_definite_pre_commit_error(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::D1SqlInvalid
+            | ErrorCode::D1AuthorizerDenied
+            | ErrorCode::D1LimitError
+            | ErrorCode::ResourceNotFound
+            | ErrorCode::BindingPermissionDenied
+            | ErrorCode::ConfigInvalid
+    )
+}
+
+/// Sync a verified checkpoint file (opening writable on Windows for `FlushFileBuffers`)
+/// and its parent directory to durable storage without following symlinks.
+pub(crate) fn sync_checkpoint_file_and_parent(path: &Path) -> Result<(), PlatformError> {
+    // Windows `FlushFileBuffers` requires write access even when no bytes are written.
+    open_compute_host::open_regular_nofollow(path, false, cfg!(windows), false)
+        .and_then(|file| file.sync_all())
+        .map_err(|_| history_invariant())?;
+    if let Some(parent) = path.parent() {
+        #[cfg(unix)]
+        std::fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| history_invariant())?;
+        #[cfg(windows)]
+        open_compute_host::sync_dir(parent).map_err(|_| history_invariant())?;
     }
     Ok(())
 }

@@ -58,6 +58,7 @@ const nativeOwnKeys = Reflect.ownKeys;
 const nativeDescriptor = Reflect.getOwnPropertyDescriptor;
 const nativeSet = Reflect.set;
 const nativeReflectDefine = Reflect.defineProperty;
+const emptyUserProps = Object.freeze({});
 const nativeDelete = Reflect.deleteProperty;
 
 const SCHEDULED_WORKFLOW_BINDING = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
@@ -83,8 +84,36 @@ interface NativeServiceContext {
   completion?: Fetcher;
   backgroundSignal?: Fetcher;
   rpcGetter?: boolean;
+  serviceBindings?: Record<string, Fetcher>;
 }
 const nativeServiceContexts = privateWeakMap<object, NativeServiceContext>();
+
+function overlayServiceBindings(
+  env: Environment,
+  serviceBindings: Record<string, Fetcher> | undefined,
+): Environment {
+  if (!serviceBindings) return env;
+  const keys = nativeOwnKeys(serviceBindings);
+  if (keys.length === 0) return env;
+  const next: Environment = {};
+  for (const key of nativeOwnKeys(env)) {
+    const descriptor = Object.getOwnPropertyDescriptor(env, key);
+    if (descriptor) Object.defineProperty(next, key, descriptor);
+  }
+  for (const key of keys) {
+    if (typeof key !== "string") continue;
+    const binding: unknown = nativeGet(serviceBindings, key, serviceBindings);
+    if (binding !== undefined) {
+      Object.defineProperty(next, key, {
+        value: binding,
+        enumerable: true,
+        configurable: true,
+        writable: false,
+      });
+    }
+  }
+  return next;
+}
 
 function copyCurrentEnvironment(): Environment {
   if (
@@ -120,19 +149,38 @@ function serviceContext(ctx: object): {
   const completion: unknown = nativeGet(native, "completion");
   const backgroundSignal: unknown = nativeGet(native, "backgroundSignal");
   const rpcGetter: unknown = nativeGet(native, "rpcGetter");
+  const rawServiceBindings: unknown = nativeGet(native, "serviceBindings");
   if (completion !== undefined && !isFetcherLike(completion))
     throw new Error("SERVICE_BINDING_DENIED");
   if (backgroundSignal !== undefined && !isFetcherLike(backgroundSignal))
     throw new Error("SERVICE_BINDING_DENIED");
+  let serviceBindings: Record<string, Fetcher> | undefined;
+  if (rawServiceBindings !== undefined) {
+    if (rawServiceBindings === null || typeof rawServiceBindings !== "object")
+      throw new Error("SERVICE_BINDING_DENIED");
+    serviceBindings = {};
+    for (const key of nativeOwnKeys(rawServiceBindings)) {
+      if (typeof key !== "string") continue;
+      const binding: unknown = nativeGet(
+        rawServiceBindings,
+        key,
+        rawServiceBindings,
+      );
+      if (!isFetcherLike(binding)) throw new Error("SERVICE_BINDING_DENIED");
+      serviceBindings[key] = binding;
+    }
+  }
   if (
     typeof nativeGet(native, "scopeId") !== "string" ||
     typeof nativeGet(native, "frame") !== "string"
   )
     throw new Error("SERVICE_BINDING_DENIED");
+  const rawUserProps: unknown = nativeGet(props, "userProps");
+  const userProps = rawUserProps === undefined ? emptyUserProps : rawUserProps;
   return {
     context: new NativeProxy(ctx, {
       get(target, property) {
-        if (property === "props") return nativeGet(props, "userProps");
+        if (property === "props") return userProps;
         const value: unknown = nativeGet(target, property, target);
         return callable(value)
           ? nativeApply(nativeBind, value, [target])
@@ -145,6 +193,7 @@ function serviceContext(ctx: object): {
       ...(completion === undefined ? {} : { completion }),
       ...(backgroundSignal === undefined ? {} : { backgroundSignal }),
       ...(typeof rpcGetter === "boolean" ? { rpcGetter } : {}),
+      ...(serviceBindings === undefined ? {} : { serviceBindings }),
     },
   };
 }
@@ -808,39 +857,57 @@ export function wrapEntrypoint(
         throw new Error("invalid execution context");
       const boundCache = cache?.bind();
       const trustedExports = trustedContextExports(ctx);
-      const wrapped = env;
       const service = serviceContext(ctx);
+      const wrapped = overlayServiceBindings(
+        env,
+        service.native?.serviceBindings,
+      );
       const tracked = trackExecutionContext(
         service.context as ExecutionContext,
         boundCache?.context,
         undefined,
         trustedExports,
       );
-      super(tracked.context, wrapped);
-      trackedInstances.set(this, tracked);
-      instanceEnvironments.set(this, wrapped);
-      if (service.native) nativeServiceContexts.set(this, service.native);
-      const methods = { ...hostMethods };
-      const scheduled = methods.scheduled;
-      if (callable(scheduled)) {
-        const observed: unknown = nativeGet(this, "scheduled", this);
-        const original =
-          observed === scheduled
-            ? nativeGet(Base.prototype, "scheduled", this)
-            : observed;
-        methods.scheduled = (event: unknown) =>
-          nativeApply(scheduled, this, [event, original]);
-      } else {
-        const original: unknown = nativeGet(this, "scheduled", this);
-        if (callable(original))
+      let initialized = false;
+      try {
+        super(tracked.context, wrapped);
+        trackedInstances.set(this, tracked);
+        instanceEnvironments.set(this, wrapped);
+        if (service.native) nativeServiceContexts.set(this, service.native);
+        const methods = { ...hostMethods };
+        const scheduled = methods.scheduled;
+        if (callable(scheduled)) {
+          const observed: unknown = nativeGet(this, "scheduled", this);
+          const original =
+            observed === scheduled
+              ? nativeGet(Base.prototype, "scheduled", this)
+              : observed;
           methods.scheduled = (event: unknown) =>
-            nativeApply(original, this, [
-              normalizedEvent("scheduled", event),
-              wrapped,
-              tracked.context,
-            ]);
+            nativeApply(scheduled, this, [event, original]);
+        } else {
+          const original: unknown = nativeGet(this, "scheduled", this);
+          if (callable(original))
+            methods.scheduled = (event: unknown) =>
+              nativeApply(original, this, [
+                normalizedEvent("scheduled", event),
+                wrapped,
+                tracked.context,
+              ]);
+        }
+        const instance = wrapInstance(
+          this,
+          wrapped,
+          tracked,
+          boundCache,
+          methods,
+        );
+        initialized = true;
+        return instance;
+      } finally {
+        if (!initialized && service.native?.backgroundSignal) {
+          notifyBackgroundDone(tracked, service.native.backgroundSignal);
+        }
       }
-      return wrapInstance(this, wrapped, tracked, boundCache, methods);
     }
   };
   const hostMethods: Record<string, unknown> = {};
@@ -898,8 +965,11 @@ export function wrapDefaultService(
         throw new Error("invalid execution context");
       const boundCache = cache?.bind();
       const trustedExports = trustedContextExports(ctx);
-      const wrapped = env;
       const service = serviceContext(ctx);
+      const wrapped = overlayServiceBindings(
+        env,
+        service.native?.serviceBindings,
+      );
       const tracked = trackExecutionContext(
         service.context as ExecutionContext,
         boundCache?.context,

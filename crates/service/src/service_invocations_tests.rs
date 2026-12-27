@@ -343,7 +343,7 @@ fn extension_admission_reuses_only_the_current_generation_session() {
         Some("local-files")
     );
 
-    registry.clear_after_child_exit();
+    registry.clear_after_child_exit(open_compute_core::StartupId::generate());
     assert!(registry.extension_for_session(&first_identity).is_none());
     let third = registry
         .resolve(&resolve_request(caller_version, "FILES", digest, None))
@@ -467,7 +467,7 @@ fn private_http_admission_rechecks_grants_reuses_sessions_and_allows_only_fetch(
             .code(),
         ErrorCode::ServiceBindingDenied
     );
-    registry.clear_after_child_exit();
+    registry.clear_after_child_exit(open_compute_core::StartupId::generate());
     assert!(registry.private_http_for_session(&first_identity).is_none());
 }
 
@@ -1222,7 +1222,7 @@ fn confirmed_generation_exit_invalidates_handles_and_releases_every_pin() {
         .unwrap();
     assert_eq!(registry.counts(), (1, 1, 1));
 
-    registry.clear_after_child_exit();
+    registry.clear_after_child_exit(open_compute_core::StartupId::generate());
 
     assert_eq!(registry.counts(), (0, 0, 0));
     assert_eq!(pins.count(fixture.caller_version), 0);
@@ -1246,11 +1246,11 @@ fn confirmed_generation_exit_invalidates_handles_and_releases_every_pin() {
             None,
         ))
         .unwrap();
-    registry.clear_after_child_exit();
+    registry.clear_after_child_exit(open_compute_core::StartupId::generate());
     assert_eq!(registry.counts(), (0, 0, 0));
     assert_eq!(pins.count(fixture.caller_version), 0);
     assert_eq!(pins.count(fixture.target_version), 0);
-    registry.clear_after_child_exit();
+    registry.clear_after_child_exit(open_compute_core::StartupId::generate());
     assert_eq!(registry.counts(), (0, 0, 0));
     assert_eq!(
         registry
@@ -1260,4 +1260,28 @@ fn confirmed_generation_exit_invalidates_handles_and_releases_every_pin() {
             .unwrap(),
         ()
     );
+}
+
+#[test]
+fn complete_dispatch_validates_request_id_and_is_idempotent() {
+    let fixture = fixture();
+    let registry = ServiceInvocationRegistry::new(fixture.storage, VersionPins::new());
+    assert_eq!(
+        registry
+            .complete_dispatch(&ServiceDispatchCompleteRequest {
+                request_id: "not-a-uuid".to_owned(),
+            })
+            .unwrap_err()
+            .code(),
+        ErrorCode::ServiceBindingDenied
+    );
+    let request_id = Uuid::now_v7().to_string();
+    registry
+        .complete_dispatch(&ServiceDispatchCompleteRequest {
+            request_id: request_id.clone(),
+        })
+        .unwrap();
+    registry
+        .complete_dispatch(&ServiceDispatchCompleteRequest { request_id })
+        .unwrap();
 }

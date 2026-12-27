@@ -279,6 +279,12 @@ async fn active_script_management_routes_project_and_mutate_day1_state() {
         .route(
             "/internal/worker-loaders/revoke",
             axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/internal/admin/cache/purge",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({ "success": true, "deleted": 0 }))
+            }),
         );
     let (shutdown, receiver) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {

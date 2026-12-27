@@ -20,6 +20,17 @@ const ERROR_HEADER: &str = "x-open-compute-error-code";
 const D1_DATABASE_HEADER: &str = "x-open-compute-d1-database";
 const D1_SIZE_AFTER_HEADER: &str = "x-open-compute-d1-size-after";
 const D1_NUM_STATEMENTS_HEADER: &str = "x-open-compute-d1-num-statements";
+const D1_IMPORT_SESSION_HEADER: &str = "x-open-compute-d1-import-session";
+const IMPORT_SESSIONS_TABLE: &str = "__open_compute_d1_import_sessions";
+const IMPORT_SESSIONS_DDL: &str = "\
+    CREATE TABLE IF NOT EXISTS __open_compute_d1_import_sessions (\
+      session_id TEXT PRIMARY KEY, \
+      num_queries INTEGER NOT NULL, \
+      duration_ms REAL NOT NULL, \
+      rows_read INTEGER NOT NULL, \
+      rows_written INTEGER NOT NULL, \
+      size_after INTEGER NOT NULL\
+    )";
 
 /// Spawn a faithful in-memory SQLite `/internal/admin/d1/*` mock server and return a bound `WorkerdTransport`.
 pub(crate) async fn spawn_mock_d1_admin_transport() -> (tempfile::TempDir, WorkerdTransport) {
@@ -77,8 +88,9 @@ fn user_table_count(conn: &Connection) -> u64 {
     let count: i64 = conn
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type = 'table' \
-             AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
-            [],
+             AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' \
+             AND name != ?1",
+            [IMPORT_SESSIONS_TABLE],
             |row| row.get(0),
         )
         .unwrap_or(0);
@@ -384,11 +396,12 @@ fn dump_sqlite(
         .prepare(
             "SELECT type, name, tbl_name, sql FROM sqlite_master \
              WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' \
+             AND name != ?1 AND tbl_name != ?1 \
              ORDER BY CASE type WHEN 'table' THEN 1 WHEN 'index' THEN 2 WHEN 'view' THEN 3 WHEN 'trigger' THEN 4 ELSE 5 END, rowid",
         )
         .map_err(|e| e.to_string())?;
     let objects: Vec<(String, String, String, String)> = stmt
-        .query_map([], |row| {
+        .query_map([IMPORT_SESSIONS_TABLE], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .map_err(|e| e.to_string())?
@@ -478,7 +491,32 @@ async fn export_db(
     }
 }
 
-async fn read_sql_request(request: Request) -> Result<(String, String), Response> {
+fn parse_import_session_header(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<String>, Response> {
+    let Some(value) = headers.get(D1_IMPORT_SESSION_HEADER) else {
+        return Ok(None);
+    };
+    let text = value.to_str().map_err(|_| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "D1_SQL_INVALID",
+            "invalid D1 import session id",
+        )
+    })?;
+    if text.is_empty() || text.len() > 128 || text.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "D1_SQL_INVALID",
+            "invalid D1 import session id",
+        ));
+    }
+    Ok(Some(text.to_owned()))
+}
+
+async fn read_sql_request(
+    request: Request,
+) -> Result<(String, String, bool, bool, Option<u64>, Option<String>), Response> {
     let is_json = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -489,6 +527,12 @@ async fn read_sql_request(request: Request) -> Result<(String, String), Response
         .get(D1_DATABASE_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let header_max = request
+        .headers()
+        .get("x-open-compute-d1-max-database-bytes")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let import_session_id = parse_import_session_header(request.headers())?;
     let bytes = to_bytes(request.into_body(), 64 * 1024 * 1024)
         .await
         .map_err(|_| {
@@ -499,7 +543,17 @@ async fn read_sql_request(request: Request) -> Result<(String, String), Response
             .map_err(|_| error_response(StatusCode::BAD_REQUEST, "D1_SQL_INVALID", "bad json"))?;
         let db = body["database"].as_str().unwrap_or_default().to_owned();
         let sql = body["sql"].as_str().unwrap_or_default().to_owned();
-        Ok((db, sql))
+        let capture_previous = body["capture_previous"].as_bool().unwrap_or(false);
+        let capture_result = body["capture_result"].as_bool().unwrap_or(false);
+        let max_db_bytes = body["max_database_bytes"].as_u64();
+        Ok((
+            db,
+            sql,
+            capture_previous,
+            capture_result,
+            max_db_bytes,
+            import_session_id,
+        ))
     } else {
         let db = header_db.ok_or_else(|| {
             error_response(
@@ -511,7 +565,7 @@ async fn read_sql_request(request: Request) -> Result<(String, String), Response
         let sql = String::from_utf8(bytes.to_vec()).map_err(|_| {
             error_response(StatusCode::BAD_REQUEST, "D1_SQL_INVALID", "invalid utf8")
         })?;
-        Ok((db, sql))
+        Ok((db, sql, false, false, header_max, import_session_id))
     }
 }
 
@@ -521,11 +575,12 @@ fn drop_all_user_objects(conn: &Connection) -> Result<u64, String> {
         let mut stmt = conn
             .prepare(
                 "SELECT name FROM sqlite_master WHERE type = ?1 \
-                 AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
+                 AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' \
+                 AND name != ?2 AND tbl_name != ?2",
             )
             .map_err(|e| e.to_string())?;
         let names: Vec<String> = stmt
-            .query_map([kind], |row| row.get(0))
+            .query_map([kind, IMPORT_SESSIONS_TABLE], |row| row.get(0))
             .map_err(|e| e.to_string())?
             .collect::<Result<_, _>>()
             .map_err(|e| e.to_string())?;
@@ -550,7 +605,7 @@ fn drop_all_user_objects(conn: &Connection) -> Result<u64, String> {
 }
 
 async fn import_db(State(store): State<MockD1Store>, request: Request) -> Response {
-    let (db, sql) = match read_sql_request(request).await {
+    let (db, sql, _, _, max_db_bytes, import_session_id) = match read_sql_request(request).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -559,6 +614,28 @@ async fn import_db(State(store): State<MockD1Store>, request: Request) -> Respon
         .filter(|s| !is_tx_control(s))
         .collect();
     let result = with_db(&store, &db, |conn| {
+        if let Some(session_id) = import_session_id.as_deref() {
+            conn.execute_batch(IMPORT_SESSIONS_DDL)
+                .map_err(|e| e.to_string())?;
+            if let Ok(existing) = conn.query_row(
+                "SELECT num_queries, duration_ms, rows_read, rows_written, size_after \
+                 FROM __open_compute_d1_import_sessions WHERE session_id = ?1",
+                [session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        row.get::<_, f64>(1)?,
+                        row.get::<_, u64>(2)?,
+                        row.get::<_, u64>(3)?,
+                        row.get::<_, u64>(4)?,
+                    ))
+                },
+            ) {
+                return Ok::<_, String>((
+                    existing.0, existing.1, existing.2, existing.3, existing.4,
+                ));
+            }
+        }
         conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE")
             .map_err(|e| e.to_string())?;
         let mut num_queries = 0_u64;
@@ -571,33 +648,61 @@ async fn import_db(State(store): State<MockD1Store>, request: Request) -> Respon
             num_queries += 1;
             rows_written = rows_written.saturating_add(conn.changes());
         }
+        let size_after = db_size(conn);
+        if let Some(session_id) = import_session_id.as_deref()
+            && let Err(err) = conn.execute(
+                "INSERT INTO __open_compute_d1_import_sessions \
+                 (session_id, num_queries, duration_ms, rows_read, rows_written, size_after) \
+                 VALUES (?1, ?2, 0.1, 0, ?3, ?4)",
+                rusqlite::params![session_id, num_queries, rows_written, size_after],
+            )
+        {
+            let _ = conn.execute_batch("ROLLBACK; PRAGMA foreign_keys = ON");
+            return Err(err.to_string());
+        }
         conn.execute_batch("COMMIT; PRAGMA foreign_keys = ON")
             .map_err(|e| e.to_string())?;
-        Ok::<_, String>((num_queries, rows_written, db_size(conn)))
+        Ok::<_, String>((num_queries, 0.1, 0, rows_written, size_after))
     });
     match result {
-        Ok((num_queries, rows_written, size_after)) => axum::Json(json!({
-            "num_queries": num_queries,
-            "duration_ms": 0.1,
-            "rows_read": 0,
-            "rows_written": rows_written,
-            "size_after": size_after
-        }))
-        .into_response(),
+        Ok((num_queries, duration_ms, rows_read, rows_written, size_after)) => {
+            if max_db_bytes.is_some_and(|limit| size_after > limit) {
+                return error_response(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "D1_DATABASE_FULL",
+                    "database exceeds max_database_bytes limit",
+                );
+            }
+            axum::Json(json!({
+                "num_queries": num_queries,
+                "duration_ms": duration_ms,
+                "rows_read": rows_read,
+                "rows_written": rows_written,
+                "size_after": size_after
+            }))
+            .into_response()
+        }
         Err(msg) => error_response(StatusCode::BAD_REQUEST, "D1_SQL_INVALID", &msg),
     }
 }
 
 async fn restore_db(State(store): State<MockD1Store>, request: Request) -> Response {
-    let (db, sql) = match read_sql_request(request).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+    let (db, sql, capture_previous, capture_result, max_db_bytes, _) =
+        match read_sql_request(request).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
     let statements: Vec<String> = split_sql_statements(&sql)
         .into_iter()
         .filter(|s| !is_tx_control(s))
         .collect();
     let result = with_db(&store, &db, |conn| {
+        let previous = if capture_previous {
+            let (prev_sql, prev_count) = dump_sqlite(conn, false, false, &BTreeSet::new())?;
+            Some((prev_sql, db_size(conn), prev_count))
+        } else {
+            None
+        };
         conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE")
             .map_err(|e| e.to_string())?;
         if let Err(err) = drop_all_user_objects(conn) {
@@ -612,15 +717,40 @@ async fn restore_db(State(store): State<MockD1Store>, request: Request) -> Respo
         }
         conn.execute_batch("COMMIT; PRAGMA foreign_keys = ON")
             .map_err(|e| e.to_string())?;
-        Ok::<_, String>((db_size(conn), user_table_count(conn)))
+        let size_after = db_size(conn);
+        let num_tables = user_table_count(conn);
+        let result_dump = if capture_result {
+            Some(dump_sqlite(conn, false, false, &BTreeSet::new())?)
+        } else {
+            None
+        };
+        Ok::<_, String>((size_after, num_tables, previous, result_dump))
     });
     match result {
-        Ok((size_after, num_tables)) => axum::Json(json!({
-            "success": true,
-            "size_after": size_after,
-            "num_tables": num_tables
-        }))
-        .into_response(),
+        Ok((size_after, num_tables, previous, result_dump)) => {
+            if max_db_bytes.is_some_and(|limit| size_after > limit) {
+                return error_response(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "D1_DATABASE_FULL",
+                    "database exceeds max_database_bytes limit",
+                );
+            }
+            let mut body = json!({
+                "success": true,
+                "size_after": size_after,
+                "num_tables": num_tables
+            });
+            if let Some((prev_sql, prev_size, prev_count)) = previous {
+                body["previous_sql"] = Value::String(prev_sql);
+                body["previous_size_after"] = Value::from(prev_size);
+                body["previous_num_statements"] = Value::from(prev_count);
+            }
+            if let Some((res_sql, res_count)) = result_dump {
+                body["result_sql"] = Value::String(res_sql);
+                body["result_num_statements"] = Value::from(res_count);
+            }
+            axum::Json(body).into_response()
+        }
         Err(msg) => error_response(StatusCode::BAD_REQUEST, "D1_SQL_INVALID", &msg),
     }
 }

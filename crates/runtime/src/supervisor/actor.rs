@@ -57,6 +57,8 @@ impl Actor {
                 }
             }
         }
+        let tick_interval = Duration::from_millis(20);
+        let mut next_tick = tokio::time::Instant::now() + tick_interval;
         loop {
             if let Some(mut flight) = self.in_flight.take() {
                 tokio::select! {
@@ -76,7 +78,8 @@ impl Actor {
                             break;
                         }
                     }
-                    () = tokio::time::sleep(Duration::from_millis(20)) => {
+                    () = tokio::time::sleep_until(next_tick) => {
+                        next_tick = tokio::time::Instant::now() + tick_interval;
                         self.in_flight = Some(flight);
                         self.on_tick().await;
                     }
@@ -90,10 +93,15 @@ impl Actor {
                             break;
                         }
                     }
-                    () = tokio::time::sleep(Duration::from_millis(20)) => {
+                    () = tokio::time::sleep_until(next_tick) => {
+                        next_tick = tokio::time::Instant::now() + tick_interval;
                         self.on_tick().await;
                     }
                 }
+            }
+            if tokio::time::Instant::now() >= next_tick {
+                next_tick = tokio::time::Instant::now() + tick_interval;
+                self.on_tick().await;
             }
         }
         self.force_stop().await;
@@ -204,8 +212,18 @@ impl Actor {
                             self.begin_attempt();
                         }
                     }
-                    SupervisorState::BackingOff
-                    | SupervisorState::Failed
+                    SupervisorState::BackingOff => {
+                        if let Some(at) = self.snap.next_retry_at
+                            && self.clock.now() >= at
+                            && self.in_flight.is_none()
+                        {
+                            self.pending_ensure_started.push(reply);
+                            self.begin_attempt();
+                        } else {
+                            let _ = reply.send(Err(runtime_unavailable()));
+                        }
+                    }
+                    SupervisorState::Failed
                     | SupervisorState::Draining
                     | SupervisorState::Stopping => {
                         let _ = reply.send(Err(runtime_unavailable()));
@@ -495,7 +513,7 @@ impl Actor {
             return;
         };
         let seq = self.drain.activity_seq();
-        if self.drain.active_count() > 0
+        if self.drain.workload_active_count() > 0
             || seq != self.last_activity_seq
             || !self.pending_ensure_started.is_empty()
             || self.probe_flight.is_some()

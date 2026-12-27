@@ -23,7 +23,6 @@ import {
   Section,
 } from "../../../components/ui/empty-state";
 import { LoadingState } from "../../../components/ui/spinner";
-import { Switch } from "../../../components/ui/switch";
 import {
   Table,
   TableBody,
@@ -34,8 +33,14 @@ import {
 } from "../../../components/ui/table";
 import { Tabs } from "../../../components/ui/tabs";
 import { formatDateTime } from "../../../lib/format";
+import { createV4HttpError } from "../../../lib/management-client";
 import { setDetailBreadcrumb } from "../../../lib/navigation-store";
-import { useAuth } from "../../../lib/operator-auth";
+import {
+  createAuthHeaders,
+  getInstanceGeneration,
+  notifyUnauthorized,
+  useAuth,
+} from "../../../lib/operator-auth";
 import { queryKeys } from "../../../lib/query-keys";
 import { useMutationFeedback } from "../../../lib/toast-store";
 
@@ -72,7 +77,7 @@ function AiSearchInstanceDetailPage() {
   const { tab: rawTab } = Route.useSearch();
   const tab: InstanceTab = rawTab ?? "overview";
 
-  const { client, instanceId: accountId } = useAuth();
+  const { client, token, instanceId: accountId } = useAuth();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const feedback = useMutationFeedback();
@@ -80,6 +85,7 @@ function AiSearchInstanceDetailPage() {
 
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [purgeOpen, setPurgeOpen] = useState(false);
 
   useEffect(() => {
     setDetailBreadcrumb({
@@ -165,39 +171,36 @@ function AiSearchInstanceDetailPage() {
     onError: (error) => feedback.failure(error, "Unable to start indexing."),
   });
 
-  const updateCache = useMutation({
-    mutationFn: (cache: boolean) =>
-      client!.aiSearch.namespaces.instances.update(instanceId, {
-        account_id: accountId!,
-        namespace: namespaceName,
-        cache,
-      }),
-    onSuccess: async (_res, cache) => {
-      await instance.refetch();
-      feedback.success(
-        cache
-          ? "Response cache enabled."
-          : "Response cache disabled and purged.",
-      );
-    },
-    onError: (error) =>
-      feedback.failure(error, "Unable to update cache settings."),
-  });
-
   const purgeCache = useMutation({
     mutationFn: async () => {
-      const currentCache = Boolean(instance.data?.[0]?.cache);
-      await client!.aiSearch.namespaces.instances.update(instanceId, {
-        account_id: accountId!,
-        namespace: namespaceName,
-        cache: false,
+      if (!token || !accountId) throw new Error("Authentication required.");
+      const url = `/client/v4/accounts/${encodeURIComponent(accountId)}/ai-search/namespaces/${encodeURIComponent(namespaceName)}/instances/${encodeURIComponent(instanceId)}/purge_cache`;
+      const generation = getInstanceGeneration();
+      const response = await fetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          ...createAuthHeaders(token),
+          "content-type": "application/json",
+        },
+        body: "{}",
       });
-      if (currentCache) {
-        await client!.aiSearch.namespaces.instances.update(instanceId, {
-          account_id: accountId!,
-          namespace: namespaceName,
-          cache: true,
-        });
+      if (!response.ok) {
+        if (response.status === 401) {
+          notifyUnauthorized(generation);
+        }
+        let payload: unknown;
+        try {
+          payload = await response.json();
+        } catch {
+          payload = undefined;
+        }
+        throw createV4HttpError(
+          response.status,
+          `Unable to purge cache (HTTP ${response.status}).`,
+          payload,
+          response.headers,
+        );
       }
     },
     onSuccess: async () => {
@@ -284,10 +287,6 @@ function AiSearchInstanceDetailPage() {
                     label: "Score threshold",
                     value: String(data?.score_threshold ?? 0.4),
                   },
-                  {
-                    label: "Cache",
-                    value: data?.cache ? "Enabled" : "Disabled",
-                  },
                 ]}
               />
             </CardContent>
@@ -297,6 +296,7 @@ function AiSearchInstanceDetailPage() {
 
       {tab === "playground" ? (
         <AiSearchPlayground
+          key={`${accountId ?? ""}\0${namespaceName}\0${instanceId}`}
           namespaceName={namespaceName}
           instanceId={instanceId}
           defaultMaxResults={data?.max_num_results ?? 10}
@@ -541,24 +541,16 @@ function AiSearchInstanceDetailPage() {
                 variant="secondary"
                 size="sm"
                 loading={purgeCache.isPending}
-                onClick={() => purgeCache.mutate()}
+                onClick={() => setPurgeOpen(true)}
               >
                 Purge cache
               </Button>
             </CardHeader>
-            <CardContent className="flex items-center justify-between gap-3">
-              <div>
-                <p className="text-fg text-sm font-medium">Response caching</p>
-                <p className="text-fg-muted text-xs">
-                  Cache semantically similar retrieval and chat responses.
-                </p>
-              </div>
-              <Switch
-                aria-label="Response caching"
-                checked={Boolean(data?.cache)}
-                disabled={updateCache.isPending}
-                onCheckedChange={(checked) => updateCache.mutate(checked)}
-              />
+            <CardContent>
+              <p className="text-fg-muted text-sm">
+                Local search results are not cached. Use purge to clear any
+                transient cache entries for this instance.
+              </p>
             </CardContent>
           </Card>
 
@@ -582,6 +574,19 @@ function AiSearchInstanceDetailPage() {
           </Card>
         </div>
       ) : null}
+
+      <ConfirmDialog
+        open={purgeOpen}
+        onOpenChange={setPurgeOpen}
+        title={`Purge cache for ${instanceId}`}
+        description="Send a purge request for this AI Search instance cache."
+        confirmLabel="Purge cache"
+        tone="primary"
+        loading={purgeCache.isPending}
+        onConfirm={async () => {
+          await purgeCache.mutateAsync();
+        }}
+      />
 
       <ConfirmDialog
         open={deleteOpen}

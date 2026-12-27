@@ -37,6 +37,7 @@ export {
   tenantGlobalOutbound,
 } from "./shared.js";
 export {
+  DispatchCompletion,
   DynamicServiceDispatcher,
   ExtensionCacheTransport,
   PrivateHttpTransport,

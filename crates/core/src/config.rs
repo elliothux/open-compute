@@ -153,9 +153,6 @@ pub struct PlatformConfig {
     /// Bounded metrics export.
     #[serde(default)]
     pub metrics: MetricsConfig,
-    /// Operator-facing structured logger level, format, and bounded rotation.
-    #[serde(default)]
-    pub logging: LoggingConfig,
     /// Workers Logs persistence, query, and realtime-tail capacity.
     #[serde(default)]
     pub observability: ObservabilityConfig,
@@ -311,7 +308,6 @@ impl PlatformConfig {
             containers.validate()?;
         }
         self.metrics.validate()?;
-        self.logging.validate()?;
         self.observability.validate()?;
         self.hardening.validate()?;
         if self.hardening.emergency_reserve_bytes >= self.data.free_space_hard_bytes {
@@ -424,7 +420,6 @@ impl PlatformConfig {
             browser: None,
             containers: None,
             metrics: MetricsConfig::default(),
-            logging: LoggingConfig::default(),
             observability: ObservabilityConfig::default(),
             hardening: HardeningConfig::default(),
             workers: WorkersConfig::default(),

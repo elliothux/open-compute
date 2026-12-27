@@ -9,6 +9,7 @@ pub mod executor;
 pub mod inspect;
 pub mod plan;
 pub mod publish;
+mod sql;
 
 use crate::http::HttpState;
 use inspect::DeployLanguage;
@@ -68,6 +69,12 @@ pub struct DeployPlanRequest {
     /// True when invoked from CLI (`ocd deploy`) where opt-in `local_build` is permitted.
     #[serde(skip)]
     pub allow_local_build: bool,
+    /// Optional connection-level build command overriding project manifest detection.
+    #[serde(skip)]
+    pub build_command_override: Option<String>,
+    /// Optional connection-level root directory for builds relative to the repository root.
+    #[serde(skip)]
+    pub root_dir: Option<String>,
 }
 
 /// Resource binding planned for reuse or creation.
@@ -160,6 +167,10 @@ pub struct DeployExecuteRequest {
     pub source_kind: Option<String>,
     #[serde(skip)]
     pub branch: Option<String>,
+    #[serde(skip)]
+    pub build_command_override: Option<String>,
+    #[serde(skip)]
+    pub root_dir: Option<String>,
 }
 
 /// Provably-created resource returned in a deploy execution result.
@@ -305,6 +316,8 @@ pub async fn execute_deploy(
         local_bare_repo: request.local_bare_repo.clone(),
         local_worktree: request.local_worktree.clone(),
         allow_local_build: request.allow_local_build,
+        build_command_override: request.build_command_override.clone(),
+        root_dir: request.root_dir.clone(),
     };
     let prepared = plan::prepare_plan(state, &plan_req).await?;
 
@@ -320,21 +333,34 @@ pub async fn execute_deploy(
 
     // Refuse execution when capability blockers exist (e.g. missing Broker, legacy Wrangler, unresolved fields).
     if let Some(blocker) = prepared.plan.capability_blockers.first() {
-        let (code, message) = match blocker.code.as_str() {
-            "BROKER_UNAVAILABLE" => (
-                ErrorCode::RuntimeUnavailable,
-                "BROKER_UNAVAILABLE: Container Broker is absent or unqualified",
-            ),
-            "LEGACY_WRANGLER_CONFIG" => (
-                ErrorCode::WranglerProjectUnsupported,
-                "legacy Wrangler configuration requires explicit cf migrate",
-            ),
-            _ => (
-                ErrorCode::ConfigInvalid,
-                "deployment blocked by unresolved configuration or capability requirements",
-            ),
+        let code = match blocker.code.as_str() {
+            "BROKER_UNAVAILABLE" | "BROKER_BUILD_IMAGE_REQUIRED" => ErrorCode::RuntimeUnavailable,
+            "LEGACY_WRANGLER_CONFIG" => ErrorCode::WranglerProjectUnsupported,
+            "ASSET_CONFIG_UNSUPPORTED" => ErrorCode::AssetConfigUnsupported,
+            "ASSETS_DIRECTORY_MISSING" => ErrorCode::ResourceNotFound,
+            _ => ErrorCode::ConfigInvalid,
         };
-        return Err(PlatformError::new(code, message));
+        return Err(PlatformError::new(
+            code,
+            match blocker.code.as_str() {
+                "BROKER_UNAVAILABLE" => {
+                    "BROKER_UNAVAILABLE: Container Broker is absent or unqualified"
+                }
+                "BROKER_BUILD_IMAGE_REQUIRED" => {
+                    "BROKER_BUILD_IMAGE_REQUIRED: isolated OCI build image is required for build commands"
+                }
+                "LEGACY_WRANGLER_CONFIG" => {
+                    "LEGACY_WRANGLER_CONFIG: legacy Wrangler configuration requires explicit cf migrate"
+                }
+                "ASSET_CONFIG_UNSUPPORTED" => {
+                    "ASSET_CONFIG_UNSUPPORTED: Static Assets _headers and _redirects are not supported"
+                }
+                "ASSETS_DIRECTORY_MISSING" => {
+                    "ASSETS_DIRECTORY_MISSING: declared assets.directory is missing or invalid"
+                }
+                _ => "deployment blocked by unresolved configuration or capability requirements",
+            },
+        ));
     }
 
     // Require explicit acknowledgment when applying D1 migrations to an existing database with data.

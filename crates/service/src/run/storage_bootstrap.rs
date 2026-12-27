@@ -11,14 +11,26 @@ use open_compute_workers::{
 };
 use std::sync::Arc;
 
+#[cfg(test)]
 pub(super) fn bootstrap(
     config: &PlatformConfig,
 ) -> Result<(Arc<PlatformStorage>, Arc<SchedulerStore>), PlatformError> {
-    let storage = Arc::new(PlatformStorage::bootstrap_with_hardening(
-        &config.data,
-        &config.hardening,
-        &SystemClock,
-    )?);
+    bootstrap_with_env(config, &crate::config_load::InstanceEnv::empty())
+}
+
+pub(super) fn bootstrap_with_env(
+    config: &PlatformConfig,
+    env: &crate::config_load::InstanceEnv,
+) -> Result<(Arc<PlatformStorage>, Arc<SchedulerStore>), PlatformError> {
+    let storage = Arc::new(
+        PlatformStorage::bootstrap_with_hardening_and_workerd_with_env(
+            &config.data,
+            &config.hardening,
+            &SystemClock,
+            None,
+            |name| env.get_or_process(name),
+        )?,
+    );
     let (_, total_bytes) = storage.filesystem_space()?;
     if config.durable_objects.disk_degraded_free_bytes > total_bytes {
         return Err(PlatformError::new(

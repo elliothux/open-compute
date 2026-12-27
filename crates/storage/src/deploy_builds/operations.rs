@@ -19,6 +19,9 @@ pub struct DeployOperationRepository<'a> {
 }
 
 impl<'a> DeployOperationRepository<'a> {
+    /// Sentinel `error_code` held while `state = 'running'` fences active cleanup against retries.
+    pub const CLEANUP_IN_PROGRESS_ERROR_CODE: &'static str = "CLEANUP_IN_PROGRESS";
+
     /// Bind the central control database.
     #[must_use]
     pub const fn new(db: &'a ControlDb) -> Self {
@@ -144,6 +147,63 @@ impl<'a> DeployOperationRepository<'a> {
         })
     }
 
+    /// List all deploy operations currently stranded in `running` for exclusive startup reconciliation.
+    pub fn list_running(
+        &self,
+        instance_id: InstanceId,
+    ) -> Result<Vec<DeployOperationRecord>, PlatformError> {
+        self.db.with_read(|conn| {
+            require_instance(conn, instance_id)?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT operation_id, instance_id, source_url, commit_oid, subdir, script_name,
+                            state, created_resources_json, version_id, error_code,
+                            created_at_ms, updated_at_ms
+                     FROM deploy_operations
+                     WHERE instance_id = ?1 AND state = 'running'
+                     ORDER BY updated_at_ms ASC, operation_id ASC",
+                )
+                .map_err(|_| db_error())?;
+            let rows = stmt
+                .query_map(params![instance_id], map_operation)
+                .map_err(|_| db_error())?;
+            collect_rows(rows)
+        })
+    }
+
+    /// List eligible stale failed deploy operations with created resources before applying `LIMIT`.
+    pub fn list_stale_failed_cleanup_candidates(
+        &self,
+        instance_id: InstanceId,
+        cutoff_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<DeployOperationRecord>, PlatformError> {
+        validate_non_negative_ms(cutoff_ms)?;
+        let limit = i64::try_from(normalize_limit(limit)).map_err(|_| db_error())?;
+        self.db.with_read(|conn| {
+            require_instance(conn, instance_id)?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT operation_id, instance_id, source_url, commit_oid, subdir, script_name,
+                            state, created_resources_json, version_id, error_code,
+                            created_at_ms, updated_at_ms
+                     FROM deploy_operations
+                     WHERE instance_id = ?1
+                       AND state = 'failed'
+                       AND version_id IS NULL
+                       AND created_resources_json != '[]'
+                       AND updated_at_ms <= ?2
+                     ORDER BY updated_at_ms ASC, operation_id ASC
+                     LIMIT ?3",
+                )
+                .map_err(|_| db_error())?;
+            let rows = stmt
+                .query_map(params![instance_id, cutoff_ms, limit], map_operation)
+                .map_err(|_| db_error())?;
+            collect_rows(rows)
+        })
+    }
+
     /// Record a created resource on an active deploy operation idempotently by `(kind, resource_id)`.
     pub fn record_created_resource(
         &self,
@@ -187,7 +247,10 @@ impl<'a> DeployOperationRepository<'a> {
         })
     }
 
-    /// Transition a `planned`, `running`, or retried `failed` deploy operation to `running`.
+    /// Atomically claim a `planned` or retried `failed` deploy operation into `running`.
+    ///
+    /// Rejects operations that are already `running` so concurrent retries cannot execute
+    /// the same operation twice.
     pub fn mark_running(
         &self,
         instance_id: InstanceId,
@@ -199,21 +262,72 @@ impl<'a> DeployOperationRepository<'a> {
         self.db.with_immediate(|tx| {
             require_instance(tx, instance_id)?;
             let record = require_operation(tx, instance_id, operation_id)?;
-            if !matches!(
-                record.state,
-                DeployOperationState::Planned
-                    | DeployOperationState::Running
-                    | DeployOperationState::Failed
-            ) {
+            match record.state {
+                DeployOperationState::Planned | DeployOperationState::Failed => {}
+                DeployOperationState::Running => {
+                    return Err(PlatformError::new(
+                        ErrorCode::IdempotencyConflict,
+                        "Deploy operation is already running",
+                    ));
+                }
+                DeployOperationState::Succeeded | DeployOperationState::CleanedUp => {
+                    return Err(invalid_state(
+                        "Deploy operation cannot transition to running from its current state",
+                    ));
+                }
+            }
+            let updated = tx
+                .execute(
+                    "UPDATE deploy_operations
+                     SET state = 'running', error_code = NULL, updated_at_ms = ?3
+                     WHERE operation_id = ?1 AND instance_id = ?2
+                       AND state IN ('planned', 'failed')",
+                    params![operation_id, instance_id, now_ms],
+                )
+                .map_err(|_| db_error())?;
+            if updated == 0 {
+                return Err(PlatformError::new(
+                    ErrorCode::IdempotencyConflict,
+                    "Deploy operation is already running",
+                ));
+            }
+            require_operation(tx, instance_id, operation_id)
+        })
+    }
+
+    /// Durably persist the created Worker `version_id` on an active `running` operation
+    /// before production promotion so retries reconcile the pointer instead of re-creating versions.
+    pub fn record_version_id(
+        &self,
+        instance_id: InstanceId,
+        operation_id: &str,
+        version_id: VersionId,
+        now_ms: i64,
+    ) -> Result<DeployOperationRecord, PlatformError> {
+        validate_non_empty(operation_id, 128, "Deploy operation ID is invalid")?;
+        validate_non_negative_ms(now_ms)?;
+        self.db.with_immediate(|tx| {
+            require_instance(tx, instance_id)?;
+            let record = require_operation(tx, instance_id, operation_id)?;
+            if record.version_id == Some(version_id) {
+                return Ok(record);
+            }
+            if record.version_id.is_some() {
+                return Err(PlatformError::new(
+                    ErrorCode::IdempotencyConflict,
+                    "Deploy operation already recorded a different version ID",
+                ));
+            }
+            if record.state != DeployOperationState::Running {
                 return Err(invalid_state(
-                    "Deploy operation cannot transition to running from its current state",
+                    "Deploy operation must be running to record its version ID",
                 ));
             }
             tx.execute(
                 "UPDATE deploy_operations
-                 SET state = 'running', error_code = NULL, updated_at_ms = ?3
-                 WHERE operation_id = ?1 AND instance_id = ?2",
-                params![operation_id, instance_id, now_ms],
+                 SET version_id = ?3, updated_at_ms = ?4
+                 WHERE operation_id = ?1 AND instance_id = ?2 AND state = 'running' AND version_id IS NULL",
+                params![operation_id, instance_id, version_id, now_ms],
             )
             .map_err(|_| db_error())?;
             require_operation(tx, instance_id, operation_id)
@@ -292,7 +406,106 @@ impl<'a> DeployOperationRepository<'a> {
         })
     }
 
-    /// Mark a failed deploy operation as `cleaned_up` after provably created resources were removed.
+    /// Atomically fence a `failed` deploy operation for cleanup so concurrent retries and
+    /// duplicate cleanup requests cannot run simultaneously.
+    ///
+    /// Returns the operation record along with its prior `error_code` (so [`Self::abort_cleanup`]
+    /// can restore it if resource deletion does not complete). Already `cleaned_up` operations
+    /// return `Ok((record, None))` without modifying state.
+    pub fn begin_cleanup(
+        &self,
+        instance_id: InstanceId,
+        operation_id: &str,
+        now_ms: i64,
+    ) -> Result<(DeployOperationRecord, Option<String>), PlatformError> {
+        validate_non_empty(operation_id, 128, "Deploy operation ID is invalid")?;
+        validate_non_negative_ms(now_ms)?;
+        self.db.with_immediate(|tx| {
+            require_instance(tx, instance_id)?;
+            let record = require_operation(tx, instance_id, operation_id)?;
+            if record.state == DeployOperationState::CleanedUp {
+                return Ok((record, None));
+            }
+            if record.state == DeployOperationState::Running
+                && record.error_code.as_deref() == Some(Self::CLEANUP_IN_PROGRESS_ERROR_CODE)
+            {
+                return Err(PlatformError::new(
+                    ErrorCode::IdempotencyConflict,
+                    "Deploy operation cleanup is already in progress",
+                ));
+            }
+            if record.state != DeployOperationState::Failed {
+                return Err(PlatformError::new(
+                    ErrorCode::ConfigInvalid,
+                    "only failed deploy operations can be cleaned up",
+                ));
+            }
+            let prior_error_code = record.error_code;
+            let updated = tx
+                .execute(
+                    "UPDATE deploy_operations
+                     SET state = 'running', error_code = ?3, updated_at_ms = ?4
+                     WHERE operation_id = ?1 AND instance_id = ?2 AND state = 'failed'",
+                    params![
+                        operation_id,
+                        instance_id,
+                        Self::CLEANUP_IN_PROGRESS_ERROR_CODE,
+                        now_ms,
+                    ],
+                )
+                .map_err(|_| db_error())?;
+            if updated == 0 {
+                return Err(PlatformError::new(
+                    ErrorCode::IdempotencyConflict,
+                    "Deploy operation cleanup is already in progress",
+                ));
+            }
+            let fenced = require_operation(tx, instance_id, operation_id)?;
+            Ok((fenced, prior_error_code))
+        })
+    }
+
+    /// Release an active cleanup fence back to `failed`, restoring `restore_error_code`.
+    pub fn abort_cleanup(
+        &self,
+        instance_id: InstanceId,
+        operation_id: &str,
+        restore_error_code: &str,
+        now_ms: i64,
+    ) -> Result<DeployOperationRecord, PlatformError> {
+        validate_non_empty(operation_id, 128, "Deploy operation ID is invalid")?;
+        validate_non_empty(restore_error_code, 128, "Deploy error code is invalid")?;
+        validate_non_negative_ms(now_ms)?;
+        self.db.with_immediate(|tx| {
+            require_instance(tx, instance_id)?;
+            let record = require_operation(tx, instance_id, operation_id)?;
+            if record.state != DeployOperationState::Running
+                || record.error_code.as_deref() != Some(Self::CLEANUP_IN_PROGRESS_ERROR_CODE)
+            {
+                return Err(invalid_state(
+                    "Deploy operation does not hold an active cleanup fence",
+                ));
+            }
+            tx.execute(
+                "UPDATE deploy_operations
+                 SET state = 'failed', error_code = ?3, updated_at_ms = ?4
+                 WHERE operation_id = ?1 AND instance_id = ?2
+                   AND state = 'running' AND error_code = ?5",
+                params![
+                    operation_id,
+                    instance_id,
+                    restore_error_code,
+                    now_ms,
+                    Self::CLEANUP_IN_PROGRESS_ERROR_CODE,
+                ],
+            )
+            .map_err(|_| db_error())?;
+            require_operation(tx, instance_id, operation_id)
+        })
+    }
+
+    /// Mark a failed or cleanup-fenced deploy operation as `cleaned_up` after provably created
+    /// resources were removed.
     pub fn mark_cleaned_up(
         &self,
         instance_id: InstanceId,
@@ -307,16 +520,25 @@ impl<'a> DeployOperationRepository<'a> {
             if record.state == DeployOperationState::CleanedUp {
                 return Ok(record);
             }
-            if record.state != DeployOperationState::Failed {
+            let holds_cleanup_fence = record.state == DeployOperationState::Running
+                && record.error_code.as_deref() == Some(Self::CLEANUP_IN_PROGRESS_ERROR_CODE);
+            if record.state != DeployOperationState::Failed && !holds_cleanup_fence {
                 return Err(invalid_state(
                     "Only failed deploy operations can be marked cleaned up",
                 ));
             }
             tx.execute(
                 "UPDATE deploy_operations
-                 SET state = 'cleaned_up', updated_at_ms = ?3
+                 SET state = 'cleaned_up',
+                     error_code = CASE WHEN error_code = ?4 THEN NULL ELSE error_code END,
+                     updated_at_ms = ?3
                  WHERE operation_id = ?1 AND instance_id = ?2",
-                params![operation_id, instance_id, now_ms],
+                params![
+                    operation_id,
+                    instance_id,
+                    now_ms,
+                    Self::CLEANUP_IN_PROGRESS_ERROR_CODE,
+                ],
             )
             .map_err(|_| db_error())?;
             require_operation(tx, instance_id, operation_id)

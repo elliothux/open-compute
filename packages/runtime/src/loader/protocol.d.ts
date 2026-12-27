@@ -132,6 +132,11 @@ interface RuntimeBindingBase {
   descriptorSha256: string;
   capabilityVersion: number;
 }
+export interface RuntimeD1Limits {
+  maxResultRows?: number;
+  maxResultBytes?: number;
+  maxDatabaseBytes?: number;
+}
 export interface RuntimeResourceBinding extends RuntimeBindingBase {
   kind:
     | "kv_namespace"
@@ -147,6 +152,7 @@ export interface RuntimeResourceBinding extends RuntimeBindingBase {
   permissions: { read: boolean; write: boolean };
   namespacePrefix?: string;
   namespaceNameKey?: string;
+  limits?: RuntimeD1Limits;
 }
 export interface RuntimeQueueBinding extends RuntimeBindingBase {
   kind: "queue_producer";

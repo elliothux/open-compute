@@ -178,6 +178,7 @@ export async function handleDispatch(
   const requestId =
     request.headers.get("x-open-compute-request-id") || crypto.randomUUID();
   let executionStarted = false;
+  let completion: Fetcher | undefined;
   try {
     const entrypoint =
       request.headers.get("x-open-compute-entrypoint") || undefined;
@@ -271,6 +272,19 @@ export async function handleDispatch(
       });
       return code;
     });
+    const dispatchExports = ctx.exports as
+      | {
+          DispatchCompletion?: (options: {
+            props: Readonly<{ requestId: string }>;
+          }) => Fetcher;
+        }
+      | undefined;
+    completion =
+      !validation && typeof dispatchExports?.DispatchCompletion === "function"
+        ? dispatchExports.DispatchCompletion({
+            props: Object.freeze({ requestId }),
+          })
+        : undefined;
     const target = validation
       ? stub.getEntrypoint()
       : observedEntrypoint(
@@ -278,7 +292,21 @@ export async function handleDispatch(
           env.WORKER_LOADER_FACTORY,
           ctx,
           snapshot.observability,
-          entrypoint,
+          entrypoint ??
+            (completion === undefined
+              ? undefined
+              : "__OpenComputeDefaultService"),
+          completion === undefined
+            ? undefined
+            : {
+                props: {
+                  __OPEN_COMPUTE_SERVICE_CONTEXT: Object.freeze({
+                    scopeId: crypto.randomUUID(),
+                    frame: requestId,
+                    completion,
+                  }),
+                },
+              },
         );
     executionStarted = !validation;
     const response = await target.fetch(
@@ -293,6 +321,9 @@ export async function handleDispatch(
         outcome: "exception",
       });
       failure.headers.set("x-open-compute-execution-started", "1");
+      if (completion !== undefined) {
+        failure.headers.set("x-open-compute-wait-until-pending", "1");
+      }
       return failure;
     }
     if (validation) {
@@ -317,6 +348,9 @@ export async function handleDispatch(
     headers.set("x-open-compute-request-id", requestId);
     headers.set("x-open-compute-loader-outcome", cold ? "cold" : "warm");
     if (executionStarted) headers.set("x-open-compute-execution-started", "1");
+    if (completion !== undefined && !response.webSocket) {
+      headers.set("x-open-compute-wait-until-pending", "1");
+    }
     if (serviceWebSocketHandoffs.length > 0) {
       headers.set(
         SERVICE_WEBSOCKET_HANDOFF_HEADER,
@@ -334,8 +368,12 @@ export async function handleDispatch(
     if (stable) {
       const status = STABLE_ERROR_STATUS.get(stable) ?? 500;
       const response = stableError(stable, status, requestId);
-      if (executionStarted)
+      if (executionStarted) {
         response.headers.set("x-open-compute-execution-started", "1");
+        if (completion !== undefined) {
+          response.headers.set("x-open-compute-wait-until-pending", "1");
+        }
+      }
       return response;
     }
     const [code, status, cloudflare] = classify(error, validation);
@@ -346,8 +384,12 @@ export async function handleDispatch(
             outcome: cloudflare?.outcome ?? "exception",
           })
         : stableError(code, status, requestId, cloudflare);
-    if (executionStarted)
+    if (executionStarted) {
       response.headers.set("x-open-compute-execution-started", "1");
+      if (completion !== undefined) {
+        response.headers.set("x-open-compute-wait-until-pending", "1");
+      }
+    }
     return response;
   }
 }
@@ -623,19 +665,27 @@ export async function validateDurableObjectClass(
 ) {
   const className = request.headers.get("x-open-compute-entrypoint") || "";
   const envelope = assertEnvelope(request, true, className);
-  const snapshot = await resolveSnapshot(env, envelope, "validation");
+  // Promote checks externally referenced DO classes on already-ready versions,
+  // so use the uncached secret-free `probe` scope (matching `handleDispatch`).
+  const snapshot = await resolveSnapshot(env, envelope, "probe");
+  let preparationError: { error: unknown } | undefined;
   try {
     const loaded = env.LOADER.get(
       `validate-do/${envelope.runtimeKey}`,
       async () => {
-        const built = modulesFor(snapshot, true, className, true);
-        return {
-          ...(await snapshotWorkerCode(env, snapshot, "validation")),
-          mainModule: built.mainModule,
-          modules: built.modules,
-          ...validationEnv(snapshot, built.policy, env.WORKER_LOADER_FACTORY),
-          globalOutbound: null,
-        };
+        try {
+          const built = modulesFor(snapshot, true, className, true);
+          return {
+            ...(await snapshotWorkerCode(env, snapshot, "probe")),
+            mainModule: built.mainModule,
+            modules: built.modules,
+            ...validationEnv(snapshot, built.policy, env.WORKER_LOADER_FACTORY),
+            globalOutbound: null,
+          };
+        } catch (error) {
+          preparationError = { error };
+          throw error;
+        }
       },
     );
     // WorkerLoader class handles are lazy; a host probe must complete loading.
@@ -648,7 +698,22 @@ export async function validateDurableObjectClass(
     )
       throw new Error("validation nonce mismatch");
     return new Response(null, { status: 204 });
-  } catch {
+  } catch (error) {
+    if (preparationError !== undefined) {
+      const stable = stableCode(preparationError.error);
+      if (stable) {
+        return stableError(
+          stable,
+          STABLE_ERROR_STATUS.get(stable) ?? 503,
+          null,
+        );
+      }
+      return stableError("RUNTIME_INTERNAL", 500, null);
+    }
+    const stable = stableCode(error);
+    if (stable && stable !== "DO_CLASS_NOT_FOUND") {
+      return stableError(stable, STABLE_ERROR_STATUS.get(stable) ?? 503, null);
+    }
     return stableError("DO_CLASS_NOT_FOUND", 422, null);
   }
 }

@@ -148,6 +148,7 @@ fn compose_scheduler(
 fn compose_browser(
     storage: &Arc<PlatformStorage>,
     config: &open_compute_core::PlatformConfig,
+    env: &InstanceEnv,
     transport: &WorkerdTransport,
     control_address: SocketAddr,
     metrics: &Arc<MetricsRegistry>,
@@ -166,13 +167,14 @@ fn compose_browser(
         .browser
         .clone()
         .map(|browser| {
-            crate::browser::BrowserService::new(
+            crate::browser::BrowserService::new_with_env(
                 storage.clone(),
                 browser,
                 Some(transport.clone()),
                 config.ai.clone(),
                 Some(control_address),
                 metrics.clone(),
+                env.clone(),
             )
         })
         .transpose()
@@ -342,6 +344,7 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
     let browser = compose_browser(
         &storage,
         &loaded.config,
+        &loaded.env,
         &transport,
         admin_addr.unwrap_or(public_addr),
         &metrics,
@@ -399,6 +402,7 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
             document_parser.clone(),
         )?
         .with_r2_source_backing(r2_objects.clone(), loaded.config.r2.clone())
+        .with_env(loaded.env.clone())
         .with_metrics(metrics.clone()),
     );
     let pending_cache_purges = recover_force_delete_intents(&storage)?;
@@ -425,6 +429,11 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         version_pins.clone(),
         bundle_limits,
         Duration::from_millis(loaded.config.workers.delete_drain_timeout_ms),
+    )
+    .with_version_retention(
+        loaded.config.workers.version_min_retention_ms,
+        loaded.config.workers.retain_ready_versions,
+        loaded.config.workers.retain_rejected_versions,
     )
     .with_browser(browser.clone())
     .with_containers(containers.clone())
@@ -504,6 +513,10 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
     state.validate_composed()?;
     let _ =
         crate::builds::scheduler::reconcile_push_intents(&state, storage.identity().instance_id)?;
+    let _ = crate::builds::scheduler::reconcile_running_deploy_operations(
+        &state,
+        storage.identity().instance_id,
+    )?;
 
     Ok(ComposedPlatform {
         browser,

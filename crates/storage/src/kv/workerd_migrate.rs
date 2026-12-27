@@ -421,13 +421,12 @@ pub(crate) fn copy_workerd_kv_namespace_to_staging(
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|_| migration_err("failed to create staged workerd KV DO database"))?;
-        {
-            let backup = rusqlite::backup::Backup::new(&src_snapshot, &mut dst_conn)
-                .map_err(|_| migration_err("failed to initialize workerd KV DO backup"))?;
-            backup
-                .run_to_completion(256, Duration::from_millis(5), None)
-                .map_err(|_| migration_err("failed to copy workerd KV DO database"))?;
-        }
+        crate::upgrade_preflight::run_sqlite_backup_with_deadline(
+            &src_snapshot,
+            &mut dst_conn,
+            Duration::from_secs(120),
+            "failed to copy workerd KV DO database",
+        )?;
         dst_conn
             .pragma_update(None, "journal_mode", "WAL")
             .and_then(|()| dst_conn.pragma_update(None, "synchronous", "FULL"))
@@ -576,13 +575,12 @@ fn snapshot_sqlite_readonly_in_memory(
 
     let mut snapshot = Connection::open_in_memory()
         .map_err(|_| migration_err("failed to open in-memory SQLite snapshot for KV migration"))?;
-    {
-        let backup = rusqlite::backup::Backup::new(&source_conn, &mut snapshot)
-            .map_err(|_| migration_err("failed to start SQLite online backup for KV migration"))?;
-        backup
-            .run_to_completion(256, Duration::from_millis(5), None)
-            .map_err(|_| migration_err("SQLite online backup failed during KV migration"))?;
-    }
+    crate::upgrade_preflight::run_sqlite_backup_with_deadline(
+        &source_conn,
+        &mut snapshot,
+        Duration::from_secs(120),
+        "SQLite online backup failed during KV migration",
+    )?;
     drop(source_conn);
 
     snapshot

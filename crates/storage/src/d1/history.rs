@@ -606,11 +606,10 @@ impl<'a> D1SnapshotRepository<'a> {
             }
             if current.state != D1TransferState::Ingesting
                 || current.num_queries != Some(num_queries)
-                || result_session_version
-                    != current
-                        .at_session_version
-                        .checked_add(1)
-                        .ok_or_else(invariant)?
+                || result_session_version <= current.at_session_version
+                || current
+                    .result_session_version
+                    .is_some_and(|existing| existing != result_session_version)
             {
                 return Err(invariant());
             }

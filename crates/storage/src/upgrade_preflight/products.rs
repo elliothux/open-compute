@@ -14,7 +14,76 @@ use std::time::{Duration, Instant};
 
 const BACKUP_PAGES_PER_STEP: i32 = 256;
 const BACKUP_RETRY_SLEEP: Duration = Duration::from_millis(5);
+const DISK_SPILL_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 const OBSERVABILITY_DATA_FORMAT: &str = "open-compute-observability-v1";
+
+struct SpillDirGuard(std::path::PathBuf);
+
+impl Drop for SpillDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Consistent read-only SQLite snapshot backed by memory (`<= 64 MiB`) or a private
+/// auto-cleaned temp file on disk (`> 64 MiB`).
+///
+/// Field declaration order guarantees `conn` closes before `_spill_guard` deletes the directory.
+pub(super) struct PreflightSnapshot {
+    conn: Connection,
+    _spill_guard: Option<SpillDirGuard>,
+}
+
+impl std::ops::Deref for PreflightSnapshot {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for PreflightSnapshot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
+
+/// Step a SQLite online backup to completion with a hard wall-clock deadline.
+pub(crate) fn run_sqlite_backup_with_deadline(
+    source: &Connection,
+    destination: &mut Connection,
+    timeout: Duration,
+    error_msg: &'static str,
+) -> Result<(), open_compute_core::PlatformError> {
+    let deadline = Instant::now() + timeout;
+    let backup = rusqlite::backup::Backup::new(source, destination).map_err(|_| {
+        open_compute_core::PlatformError::new(
+            open_compute_core::ErrorCode::MigrationFailed,
+            error_msg,
+        )
+    })?;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(open_compute_core::PlatformError::new(
+                open_compute_core::ErrorCode::PlatformUnavailable,
+                error_msg,
+            ));
+        }
+        match backup.step(BACKUP_PAGES_PER_STEP) {
+            Ok(StepResult::Done) => return Ok(()),
+            Ok(StepResult::More) => {}
+            Ok(StepResult::Busy | StepResult::Locked) => {
+                std::thread::sleep(BACKUP_RETRY_SLEEP);
+            }
+            Ok(_) | Err(_) => {
+                return Err(open_compute_core::PlatformError::new(
+                    open_compute_core::ErrorCode::MigrationFailed,
+                    error_msg,
+                ));
+            }
+        }
+    }
+}
 
 pub(super) struct PreflightBudget {
     pub(super) limits: PreflightLimits,
@@ -72,27 +141,43 @@ impl PreflightBudget {
         path: &Path,
         db_kind: PreflightDatabaseKind,
         logical_id: Option<&str>,
-    ) -> Result<u64, Box<PreflightFinding>> {
+    ) -> Result<(u64, bool), Box<PreflightFinding>> {
         let mut size = std::fs::metadata(path).map_or(0, |m| m.len());
         let mut wal = path.as_os_str().to_owned();
         wal.push("-wal");
         if let Ok(wal_meta) = std::fs::metadata(Path::new(&wal)) {
             size = size.saturating_add(wal_meta.len());
         }
-        let next_total = self.copied_bytes.saturating_add(size);
-        if size > self.limits.max_sqlite_bytes || next_total > self.limits.max_total_bytes {
+        let spill_to_disk = size > DISK_SPILL_THRESHOLD_BYTES;
+        if size > self.limits.max_sqlite_bytes {
             let mut finding = PreflightFinding::new(
                 PreflightFindingCategory::DiskSpaceInsufficient,
                 db_kind,
                 "snapshot",
-                "SQLite database size exceeds the bounded preflight copy budget",
-                "ensure adequate memory/disk headroom or migrate large instances offline",
+                "SQLite database size exceeds the bounded preflight single-database limit",
+                "ensure adequate disk headroom or migrate large instances offline",
             );
             finding.logical_id = logical_id.map(str::to_owned);
             return Err(Box::new(finding));
         }
-        self.copied_bytes = next_total;
-        Ok(size)
+        // Only in-memory snapshots accumulate simultaneously against the RAM/total budget;
+        // disk-spilled snapshots are dropped sequentially after checking each database.
+        if !spill_to_disk {
+            let next_total = self.copied_bytes.saturating_add(size);
+            if next_total > self.limits.max_total_bytes {
+                let mut finding = PreflightFinding::new(
+                    PreflightFindingCategory::DiskSpaceInsufficient,
+                    db_kind,
+                    "snapshot",
+                    "SQLite database size exceeds the bounded preflight copy budget",
+                    "ensure adequate memory/disk headroom or migrate large instances offline",
+                );
+                finding.logical_id = logical_id.map(str::to_owned);
+                return Err(Box::new(finding));
+            }
+            self.copied_bytes = next_total;
+        }
+        Ok((size, spill_to_disk))
     }
 }
 
@@ -104,8 +189,10 @@ pub(super) enum SnapshotError {
     Unreadable,
 }
 
-/// Create a bounded, consistent in-memory copy of an existing SQLite file using Online Backup.
+/// Create a bounded, consistent copy of an existing SQLite file using Online Backup.
 ///
+/// Databases `<= 64 MiB` stay in memory; larger databases spill to a private temp directory
+/// checked against free disk space and removed automatically when dropped.
 /// The source file is opened read-only and is never modified.
 pub(super) fn snapshot_sqlite_in_memory(
     path: &Path,
@@ -113,7 +200,7 @@ pub(super) fn snapshot_sqlite_in_memory(
     db_kind: PreflightDatabaseKind,
     logical_id: Option<&str>,
     budget: &mut PreflightBudget,
-) -> Result<Connection, SnapshotError> {
+) -> Result<PreflightSnapshot, SnapshotError> {
     let Some(deadline) = budget.database_deadline() else {
         return Err(SnapshotError::Timeout);
     };
@@ -128,7 +215,7 @@ pub(super) fn snapshot_sqlite_in_memory(
     if crate::fs::validate_owned_file(path).is_err() {
         return Err(SnapshotError::Unreadable);
     }
-    budget
+    let (size, spill_to_disk) = budget
         .reserve_sqlite_bytes(path, db_kind, logical_id)
         .map_err(SnapshotError::Space)?;
     let open_path =
@@ -140,7 +227,40 @@ pub(super) fn snapshot_sqlite_in_memory(
     .map_err(classify_sqlite_error)?;
     let _ = source.busy_timeout(Duration::from_millis(busy_timeout_ms.min(5_000)));
 
-    let mut snapshot = Connection::open_in_memory().map_err(|_| SnapshotError::Unreadable)?;
+    let (mut snapshot, spill_guard) = if spill_to_disk {
+        let spill_parent = std::env::temp_dir();
+        if let Ok((free, _)) = open_compute_host::filesystem_space(&spill_parent)
+            && free < size.saturating_add(budget.limits.min_free_bytes)
+        {
+            let mut finding = PreflightFinding::new(
+                PreflightFindingCategory::DiskSpaceInsufficient,
+                db_kind,
+                "snapshot",
+                "available temporary disk space is insufficient to snapshot this large SQLite database",
+                "free temporary disk space before retrying upgrade preflight",
+            );
+            finding.logical_id = logical_id.map(str::to_owned);
+            return Err(SnapshotError::Space(Box::new(finding)));
+        }
+        let spill_dir = spill_parent.join(format!(
+            "open-compute-preflight-{}",
+            uuid::Uuid::now_v7().hyphenated()
+        ));
+        crate::fs::ensure_dir_secure(&spill_dir).map_err(|_| SnapshotError::Unreadable)?;
+        let guard = SpillDirGuard(spill_dir.clone());
+        let spill_db = spill_dir.join("snapshot.sqlite");
+        let conn = Connection::open_with_flags(
+            spill_db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| SnapshotError::Unreadable)?;
+        (conn, Some(guard))
+    } else {
+        let conn = Connection::open_in_memory().map_err(|_| SnapshotError::Unreadable)?;
+        (conn, None)
+    };
     {
         let backup =
             rusqlite::backup::Backup::new(&source, &mut snapshot).map_err(classify_sqlite_error)?;
@@ -169,7 +289,10 @@ pub(super) fn snapshot_sqlite_in_memory(
     if quick != "ok" {
         return Err(SnapshotError::Corrupt);
     }
-    Ok(snapshot)
+    Ok(PreflightSnapshot {
+        conn: snapshot,
+        _spill_guard: spill_guard,
+    })
 }
 
 fn classify_sqlite_error(err: rusqlite::Error) -> SnapshotError {
@@ -788,8 +911,22 @@ pub(super) fn check_product_databases(
                         }
                     }
                 }
-                if db_kind == PreflightDatabaseKind::AiSearch {
-                    collect_ai_search_refs(&snapshot, &mut inventory.immutable_references);
+                if db_kind == PreflightDatabaseKind::AiSearch
+                    && let Err(finding) = collect_ai_search_refs(
+                        &snapshot,
+                        &resource_id.to_string(),
+                        &mut inventory.immutable_references,
+                    )
+                {
+                    databases.push(PreflightDatabaseSummary {
+                        kind: db_kind,
+                        logical_id: resource_id.to_string(),
+                        current_version: Some(applied),
+                        target_version: Some(target),
+                        status: "corrupt".to_owned(),
+                    });
+                    findings.push(*finding);
+                    continue;
                 }
                 databases.push(PreflightDatabaseSummary {
                     kind: db_kind,
@@ -1216,157 +1353,55 @@ fn verify_product_identity(
 
 fn collect_ai_search_refs(
     snapshot: &Connection,
+    logical_id: &str,
     references: &mut Vec<SnapshotImmutableReferenceV1>,
-) {
-    if !schema_migrations::table_exists(snapshot, "source_objects").unwrap_or(false) {
-        return;
-    }
-    let Ok(mut stmt) = snapshot.prepare(
-        "SELECT object_key, object_sha256, object_size FROM source_objects ORDER BY object_key",
-    ) else {
-        return;
+) -> Result<(), Box<PreflightFinding>> {
+    let fail = |summary: &'static str| {
+        let mut finding = PreflightFinding::new(
+            PreflightFindingCategory::Corruption,
+            PreflightDatabaseKind::AiSearch,
+            "ai_search_object_refs",
+            summary,
+            "retain the original installation and restore the AI Search database from a verified backup",
+        );
+        finding.logical_id = Some(logical_id.to_owned());
+        finding.affected_resources = 1;
+        Box::new(finding)
     };
-    let Ok(rows) = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Vec<u8>>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    }) else {
-        return;
-    };
-    for row in rows.flatten() {
-        let (object_key, sha, size) = row;
-        if sha.len() == 32
-            && let Ok(size) = u64::try_from(size)
-        {
-            references.push(SnapshotImmutableReferenceV1 {
-                role: "ai_search_object".to_owned(),
-                object_key,
-                sha256: hex::encode(sha),
-                size,
-            });
-        }
-    }
-}
-
-/// Check Durable Object local storage format (`do/format.json` and `do/workerd`).
-pub(super) fn check_durable_objects(
-    root: &Path,
-    instance_id: Option<InstanceId>,
-    expected_workerd_version: Option<&str>,
-    findings: &mut Vec<PreflightFinding>,
-) {
-    let do_root = root.join("do");
-    if std::fs::symlink_metadata(&do_root).is_err() {
-        return;
-    }
-    let Some(instance) = instance_id else {
-        return;
-    };
-    let marker_path = do_root.join("format.json");
-    let workerd_dir = do_root.join("workerd");
-    if let Some(workerd_version) = expected_workerd_version {
-        if crate::data_dir::inspect_durable_object_storage(
-            root,
-            &instance.to_string(),
-            workerd_version,
+    let mut stmt = snapshot
+        .prepare(
+            "SELECT DISTINCT g.object_key, g.object_sha256, g.object_size
+             FROM items i JOIN item_generations g ON g.item_id = i.id
+             WHERE g.generation IN (i.active_generation, i.desired_generation)
+               AND g.object_key IS NOT NULL
+             ORDER BY g.object_key, g.object_sha256, g.object_size",
         )
-        .is_err()
-        {
-            findings.push(PreflightFinding::new(
-                PreflightFindingCategory::DurableObjectFormatMismatch,
-                PreflightDatabaseKind::DurableObjects,
-                "do_verify",
-                "Durable Object local storage format marker or directory is invalid or incompatible with this workerd release",
-                "verify Durable Object storage ownership and format.json before upgrading",
+        .map_err(|_| fail("failed to query AI Search immutable object references"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|_| fail("failed to enumerate AI Search immutable object references"))?;
+    for row in rows {
+        let (object_key, sha, size) =
+            row.map_err(|_| fail("failed to decode AI Search immutable object reference"))?;
+        if sha.len() != 32 {
+            return Err(fail(
+                "AI Search object reference has an invalid SHA-256 digest",
             ));
         }
-        return;
+        let size = u64::try_from(size)
+            .map_err(|_| fail("AI Search object reference has a negative size"))?;
+        references.push(SnapshotImmutableReferenceV1 {
+            role: "ai_search_object".to_owned(),
+            object_key,
+            sha256: hex::encode(sha),
+            size,
+        });
     }
-    // Without an expected workerd version (storage-only check), verify structure & instance binding.
-    let valid = crate::fs::validate_owned_dir(&do_root).is_ok()
-        && crate::fs::validate_owned_dir(&workerd_dir).is_ok()
-        && crate::fs::validate_owned_file(&marker_path).is_ok()
-        && std::fs::read(&marker_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .is_some_and(|value| {
-                value
-                    .get("schemaVersion")
-                    .and_then(serde_json::Value::as_u64)
-                    == Some(u64::from(
-                        crate::data_dir::DURABLE_OBJECT_DATA_FORMAT_VERSION,
-                    ))
-                    && value.get("instanceId").and_then(serde_json::Value::as_str)
-                        == Some(instance.as_str())
-                    && value.get("uniqueKey").and_then(serde_json::Value::as_str)
-                        == Some(crate::data_dir::DURABLE_OBJECT_UNIQUE_KEY)
-            });
-    if !valid {
-        findings.push(PreflightFinding::new(
-            PreflightFindingCategory::DurableObjectFormatMismatch,
-            PreflightDatabaseKind::DurableObjects,
-            "do_verify",
-            "Durable Object local storage format marker or directory is invalid",
-            "verify Durable Object storage ownership and format.json before upgrading",
-        ));
-    }
-}
-
-/// Check cataloged Cloudflare Artifacts bare Git repositories under `artifacts/git/`.
-pub(super) fn check_artifact_repositories(
-    root: &Path,
-    control_snapshot: &Connection,
-    findings: &mut Vec<PreflightFinding>,
-) {
-    if !schema_migrations::table_exists(control_snapshot, "artifact_repositories").unwrap_or(false)
-    {
-        return;
-    }
-    let Ok(mut stmt) = control_snapshot
-        .prepare("SELECT id FROM artifact_repositories WHERE state = 'ready' ORDER BY id")
-    else {
-        return;
-    };
-    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
-        return;
-    };
-    let git_root = root.join("artifacts").join("git");
-    for repo_id in rows.flatten() {
-        let repo_dir = git_root.join(format!("{repo_id}.git"));
-        if !repo_dir.exists() {
-            let mut finding = PreflightFinding::new(
-                PreflightFindingCategory::ArtifactRepositoryMissing,
-                PreflightDatabaseKind::Artifacts,
-                "artifacts_verify",
-                "cataloged Cloudflare Artifacts Git repository directory is missing",
-                "restore the missing Artifacts repository from backup before upgrading",
-            );
-            finding.logical_id = Some(repo_id);
-            finding.affected_resources = 1;
-            findings.push(finding);
-            continue;
-        }
-        let structure_ok = crate::fs::validate_contained(root, &repo_dir).is_ok()
-            && crate::fs::validate_owned_dir(&repo_dir).is_ok()
-            && ["HEAD", "config", "description"]
-                .iter()
-                .all(|file| crate::fs::validate_owned_file(&repo_dir.join(file)).is_ok())
-            && ["objects", "refs"]
-                .iter()
-                .all(|dir| crate::fs::validate_owned_dir(&repo_dir.join(dir)).is_ok());
-        if !structure_ok {
-            let mut finding = PreflightFinding::new(
-                PreflightFindingCategory::ArtifactRepositoryCorrupt,
-                PreflightDatabaseKind::Artifacts,
-                "artifacts_verify",
-                "cataloged Cloudflare Artifacts Git repository metadata is incomplete or corrupt",
-                "retain the original installation and restore the repository from a verified backup",
-            );
-            finding.logical_id = Some(repo_id);
-            finding.affected_resources = 1;
-            findings.push(finding);
-        }
-    }
+    Ok(())
 }

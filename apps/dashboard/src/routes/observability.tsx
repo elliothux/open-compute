@@ -40,34 +40,38 @@ function ObservabilityPage() {
   const enabled = client !== null && instanceId !== null;
   const [hours, setHours] = useState(1);
   const [search, setSearch] = useState("");
-  const [rangeEnd, setRangeEnd] = useState(() => Date.now());
-  const from = rangeEnd - hours * 60 * 60 * 1_000;
 
   const usage = useQuery({
-    queryKey: queryKeys.observability(instanceId, "usage", hours, rangeEnd),
-    queryFn: ({ signal }) =>
-      client!.openCompute.workers.observability.usage(instanceId!, {
+    queryKey: queryKeys.observability(instanceId, "usage", hours),
+    queryFn: ({ signal }) => {
+      const to = Date.now();
+      const from = to - hours * 60 * 60 * 1_000;
+      return client!.openCompute.workers.observability.usage(instanceId!, {
         signal,
-        query: { from, to: rangeEnd },
-      }),
+        query: { from, to },
+      });
+    },
     enabled,
     refetchInterval: 30_000,
   });
 
   const logs = useQuery({
-    queryKey: queryKeys.observability(instanceId, "events", hours, rangeEnd),
-    queryFn: ({ signal }) =>
-      client!.workers.observability.telemetry.query(
+    queryKey: queryKeys.observability(instanceId, "events", hours),
+    queryFn: ({ signal }) => {
+      const to = Date.now();
+      const from = to - hours * 60 * 60 * 1_000;
+      return client!.workers.observability.telemetry.query(
         {
           account_id: instanceId!,
           queryId: "dashboard-account-observability",
-          timeframe: { from, to: rangeEnd },
+          timeframe: { from, to },
           view: "events",
           limit: 100,
           parameters: { datasets: ["cloudflare-workers"], filters: [] },
         },
         { signal },
-      ),
+      );
+    },
     enabled,
     refetchInterval: 10_000,
   });
@@ -97,7 +101,6 @@ function ObservabilityPage() {
         value={search}
         onChange={setSearch}
         onRefresh={() => {
-          setRangeEnd(Date.now());
           void usage.refetch();
           void logs.refetch();
         }}
@@ -112,7 +115,6 @@ function ObservabilityPage() {
                 variant={hours === value ? "primary" : "secondary"}
                 onClick={() => {
                   setHours(value);
-                  setRangeEnd(Date.now());
                 }}
               >
                 Last {value}h

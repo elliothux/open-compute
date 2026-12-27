@@ -124,11 +124,26 @@ impl DocumentParserBindingService {
         config: DocumentParserConfig,
         ai: &AiConfig,
     ) -> Result<Self, PlatformError> {
+        Self::new_with_env(
+            storage,
+            config,
+            ai,
+            &crate::config_load::InstanceEnv::empty(),
+        )
+    }
+
+    /// Compose the binding service preferring explicit instance `.env` values.
+    pub fn new_with_env(
+        storage: Arc<PlatformStorage>,
+        config: DocumentParserConfig,
+        ai: &AiConfig,
+        env: &crate::config_load::InstanceEnv,
+    ) -> Result<Self, PlatformError> {
         let executable = std::env::current_exe().map_err(|_| unavailable())?;
         if !executable.is_absolute() {
             return Err(unavailable());
         }
-        Self::with_executable(storage, config, ai, executable)
+        Self::with_executable_with_env(storage, config, ai, executable, env)
     }
 
     /// Compose a service with an explicit executable, primarily for real-process fixtures.
@@ -138,6 +153,23 @@ impl DocumentParserBindingService {
         ai: &AiConfig,
         executable: PathBuf,
     ) -> Result<Self, PlatformError> {
+        Self::with_executable_with_env(
+            storage,
+            config,
+            ai,
+            executable,
+            &crate::config_load::InstanceEnv::empty(),
+        )
+    }
+
+    /// Compose a service with an explicit executable and instance `.env` overlay.
+    pub fn with_executable_with_env(
+        storage: Arc<PlatformStorage>,
+        config: DocumentParserConfig,
+        ai: &AiConfig,
+        executable: PathBuf,
+        env: &crate::config_load::InstanceEnv,
+    ) -> Result<Self, PlatformError> {
         let executable = std::fs::File::open(executable).map_err(|_| unavailable())?;
         let tmp_root = storage.data_dir().prepare_tmp_dir()?;
         crate::task_workspace::recover(&tmp_root, &["document-parser-"], "child.lease")?;
@@ -146,7 +178,7 @@ impl DocumentParserBindingService {
         let vlm_contract = ai.resolve_default_vlm_model()?;
         let vlm = vlm_contract
             .as_ref()
-            .map(|contract| OpenAiVisionClient::new(ai, contract))
+            .map(|contract| OpenAiVisionClient::new_with_env(ai, contract, env))
             .transpose()
             .map_err(|_| unavailable())?;
         let max_vlm_in_flight = usize::from(ai.max_vlm_in_flight);

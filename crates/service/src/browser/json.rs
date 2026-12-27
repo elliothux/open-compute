@@ -182,13 +182,17 @@ impl BrowserService {
             return Err(limit());
         }
         let client = match authorization {
-            Some(authorization) => {
-                OpenAiChatClient::with_request_authorization(&self.ai, alias, authorization)
-            }
-            None => OpenAiChatClient::new(
+            Some(authorization) => OpenAiChatClient::with_request_authorization_with_env(
+                &self.ai,
+                alias,
+                authorization,
+                &self.env,
+            ),
+            None => OpenAiChatClient::new_with_env(
                 &self.ai,
                 alias,
                 open_compute_core::AiGenerationCapability::Chat,
+                &self.env,
             ),
         }
         .map_err(provider_error)?;

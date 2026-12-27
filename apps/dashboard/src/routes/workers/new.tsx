@@ -15,7 +15,11 @@ import { CodeViewer } from "../../components/ui/code-viewer";
 import { CreateStepper } from "../../components/ui/empty-state";
 import { Input } from "../../components/ui/input";
 import { latestCompatibilityDate } from "../../lib/format";
-import { useAuth } from "../../lib/operator-auth";
+import {
+  getInstanceGeneration,
+  isCurrentInstanceGeneration,
+  useAuth,
+} from "../../lib/operator-auth";
 import { capabilityQuery, queryKeys } from "../../lib/query-keys";
 
 export const Route = createFileRoute("/workers/new")({
@@ -55,6 +59,7 @@ function CreateWorkerPage() {
 
   const deploy = useMutation({
     mutationFn: async () => {
+      const generation = getInstanceGeneration();
       if (!client || !instanceId || !method || !validName) {
         throw new Error("Enter a valid Worker name.");
       }
@@ -82,14 +87,17 @@ function CreateWorkerPage() {
         },
         files: [moduleFile],
       });
+      return { generation, targetName: trimmedName };
     },
-    onSuccess: async () => {
+    onSuccess: async ({ generation, targetName }) => {
+      if (!isCurrentInstanceGeneration(generation)) return;
       await queryClient.invalidateQueries({
         queryKey: queryKeys.workers(instanceId),
       });
+      if (!isCurrentInstanceGeneration(generation)) return;
       await navigate({
         to: "/workers/$workerId",
-        params: { workerId: trimmedName },
+        params: { workerId: targetName },
       });
     },
   });

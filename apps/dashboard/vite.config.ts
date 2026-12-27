@@ -11,80 +11,16 @@ import tailwindcss from "@tailwindcss/vite";
 import { tanstackRouter } from "@tanstack/router-plugin/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+import { buildCompactOpenApiCatalogData } from "./openapi-catalog-projection";
 
 const stagedDist = resolve(import.meta.dirname, "../../.temp/dashboard-build");
 const dist = resolve(import.meta.dirname, "dist");
-const openapiSpecPath = resolve(
-  import.meta.dirname,
-  "../../openapi/open-compute-sdk.json",
-);
 const OPENAPI_VIRTUAL_ID = "virtual:openapi-catalog";
 const RESOLVED_OPENAPI_VIRTUAL_ID = `\0${OPENAPI_VIRTUAL_ID}`;
 
-interface RawOpenApiParameter {
-  name?: string;
-  in?: string;
-  required?: boolean;
-  description?: string;
-}
-
-interface RawOpenApiOperation {
-  operationId?: string;
-  summary?: string;
-  description?: string;
-  tags?: string[];
-  parameters?: RawOpenApiParameter[];
-  requestBody?: { required?: boolean };
-}
-
 function buildCompactOpenApiCatalog(): string {
-  const raw = JSON.parse(readFileSync(openapiSpecPath, "utf8")) as {
-    info?: { version?: string; title?: string };
-    paths?: Record<string, Record<string, RawOpenApiOperation>>;
-  };
-  const operations: {
-    id: string;
-    method: string;
-    path: string;
-    summary: string;
-    tag: string;
-    pathParams: string[];
-    queryParams: { name: string; required: boolean }[];
-    hasBody: boolean;
-  }[] = [];
-
-  for (const [path, methods] of Object.entries(raw.paths ?? {})) {
-    for (const [method, op] of Object.entries(methods)) {
-      const upper = method.toUpperCase();
-      if (!["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"].includes(upper)) {
-        continue;
-      }
-      const params = Array.isArray(op.parameters) ? op.parameters : [];
-      const pathParams = [
-        ...new Set([
-          ...params
-            .filter((p) => p.in === "path" && typeof p.name === "string")
-            .map((p) => p.name!),
-          ...[...path.matchAll(/\{([^}]+)\}/g)].map((m) => m[1]!),
-        ]),
-      ];
-      const queryParams = params
-        .filter((p) => p.in === "query" && typeof p.name === "string")
-        .map((p) => ({ name: p.name!, required: Boolean(p.required) }));
-      operations.push({
-        id: op.operationId || `${upper} ${path}`,
-        method: upper,
-        path,
-        summary: op.summary || op.description?.split("\n")[0] || "",
-        tag: op.tags?.[0] ?? "",
-        pathParams,
-        queryParams,
-        hasBody: Boolean(op.requestBody),
-      });
-    }
-  }
-
-  return `export const openApiVersion = ${JSON.stringify(raw.info?.version ?? "")};\nexport const openApiOperations = ${JSON.stringify(operations)};\n`;
+  const { version, operations } = buildCompactOpenApiCatalogData();
+  return `export const openApiVersion = ${JSON.stringify(version)};\nexport const openApiOperations = ${JSON.stringify(operations)};\n`;
 }
 
 const devApiOrigin = process.env.OPEN_COMPUTE_DASHBOARD_DEV_API_ORIGIN;

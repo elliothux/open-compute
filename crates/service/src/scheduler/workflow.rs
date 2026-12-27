@@ -10,13 +10,8 @@ use open_compute_workers::WorkflowController;
 impl SchedulerService {
     /// Resume a bounded validation page; transport Unknown leaves its durable target unchanged.
     pub async fn reconcile_workflow_versions(&self, limit: u32) -> Result<(), PlatformError> {
-        // Runtime probes are deferred while startup or quarantine prevents
-        // dispatch. Durable catalog/saga reconciliation remains available; no
-        // validating version becomes ready and no infrastructure failure is
-        // charged for a probe that could not start.
-        if self.transport.ensure_workflow_admission().is_err() {
-            return Ok(());
-        }
+        // Check durable pending work before acquiring runtime admission so idle
+        // instances without Workflow work never touch the runtime lease.
         let versions = {
             let mut cursor = self
                 .workflow_version_cursor
@@ -29,12 +24,6 @@ impl SchedulerService {
                 .map(|version| version.target.workflow_version_id);
             versions
         };
-        for version in versions {
-            crate::workflow_http::validate_version(self.storage.clone(), &self.transport, version)
-                .await?;
-        }
-        // A separate cursor also checks old versions pinned by live instances. The normal
-        // RuntimeSource path revalidates immutable artifact bytes even with a warm loader.
         let instances = {
             let mut cursor = self
                 .workflow_artifact_cursor
@@ -44,6 +33,22 @@ impl SchedulerService {
             *cursor = ids.last().copied();
             ids
         };
+        if versions.is_empty() && instances.is_empty() {
+            return Ok(());
+        }
+        // Runtime probes are deferred while startup or quarantine prevents
+        // dispatch. Durable catalog/saga reconciliation remains available; no
+        // validating version becomes ready and no infrastructure failure is
+        // charged for a probe that could not start.
+        if self.transport.ensure_workflow_admission().is_err() {
+            return Ok(());
+        }
+        for version in versions {
+            crate::workflow_http::validate_version(self.storage.clone(), &self.transport, version)
+                .await?;
+        }
+        // A separate cursor also checks old versions pinned by live instances. The normal
+        // RuntimeSource path revalidates immutable artifact bytes even with a warm loader.
         for id in instances {
             let record = self
                 .store

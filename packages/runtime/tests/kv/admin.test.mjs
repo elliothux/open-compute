@@ -369,3 +369,222 @@ test("KV admin CRUD, metadata without blob read, special keys, bulk, export/impo
   );
   assert.equal(afterDel.status, 404);
 });
+
+test("KV admin export returns mutation_version/as_of_ms, filters by as_of_ms, and rejects mid-export writes", async () => {
+  const env = createFakeKvEnv();
+  const ns =
+    "019c0000-0000-7000-8000-000000000001:019c0000-0000-7000-8000-0000000000aa";
+  const nowSec = Math.floor(Date.now() / 1000);
+  await handleKvAdmin(
+    postJson("/internal/admin/kv/bulk/put", {
+      namespace: ns,
+      items: [
+        {
+          key: "k1",
+          value_base64: Buffer.from("v1").toString("base64"),
+          expiration: nowSec + 120,
+        },
+        {
+          key: "k2",
+          value_base64: Buffer.from("v2").toString("base64"),
+        },
+      ],
+    }),
+    env,
+  );
+
+  const page1Res = await handleKvAdmin(
+    postJson("/internal/admin/kv/export", { namespace: ns, limit: 1 }),
+    env,
+  );
+  assert.equal(page1Res.status, 200);
+  const page1 = await page1Res.json();
+  assert.equal(page1.mutation_version, 2);
+  assert.ok(Number.isSafeInteger(page1.as_of_ms));
+  assert.equal(page1.list_complete, false);
+
+  // Mid-export mutation causes next page with expected_mutation_version to fail loudly with 409.
+  await handleKvAdmin(
+    postJson("/internal/admin/kv/bulk/put", {
+      namespace: ns,
+      items: [
+        { key: "k2", value_base64: Buffer.from("v2-new").toString("base64") },
+      ],
+    }),
+    env,
+  );
+  const driftRes = await handleKvAdmin(
+    postJson("/internal/admin/kv/export", {
+      namespace: ns,
+      limit: 1,
+      cursor: page1.cursor,
+      expected_mutation_version: page1.mutation_version,
+      as_of_ms: page1.as_of_ms,
+    }),
+    env,
+  );
+  assert.equal(driftRes.status, 409);
+  assert.equal(
+    driftRes.headers.get("x-open-compute-error-code"),
+    "KV_EXPORT_CONFLICT",
+  );
+
+  // Consistent as_of_ms cutoff skips keys expiring at or before as_of_ms.
+  const futureCutoffMs = (nowSec + 120) * 1000;
+  const filteredRes = await handleKvAdmin(
+    postJson("/internal/admin/kv/export", {
+      namespace: ns,
+      as_of_ms: futureCutoffMs,
+    }),
+    env,
+  );
+  assert.equal(filteredRes.status, 200);
+  const filtered = await filteredRes.json();
+  assert.deepEqual(
+    filtered.entries.map((entry) => entry.key),
+    ["k2"],
+  );
+  assert.equal(filtered.mutation_version, 3);
+  assert.equal(filtered.as_of_ms, futureCutoffMs);
+
+  // Mid-page write between pre-list read([]) and post-list read(keys) returns 409.
+  let readCalls = 0;
+  const racingEnv = {
+    ...env,
+    SHARD: {
+      idFromName: env.SHARD.idFromName,
+      get(id) {
+        const inner = env.SHARD.get(id);
+        return {
+          ...inner,
+          async read(keys) {
+            readCalls += 1;
+            const res = await inner.read(keys);
+            if (readCalls === 2) {
+              return { ...res, version: res.version + 1 };
+            }
+            return res;
+          },
+        };
+      },
+    },
+  };
+  const midPageRes = await handleKvAdmin(
+    postJson("/internal/admin/kv/export", { namespace: ns }),
+    racingEnv,
+  );
+  assert.equal(midPageRes.status, 409);
+  assert.equal(
+    midPageRes.headers.get("x-open-compute-error-code"),
+    "KV_EXPORT_CONFLICT",
+  );
+});
+
+test("KV /export detects empty-page clock drift and enforces pinned as_of_ms", async () => {
+  const env = createFakeKvEnv();
+  const ns = "inst-exp-drift";
+  const nowMs = Date.now();
+  const expiringSoon = nowMs + 60_000;
+  const shard = env.SHARD.get(env.SHARD.idFromName(ns));
+  await shard.write(
+    "a-expired",
+    new TextEncoder().encode("old"),
+    null,
+    expiringSoon,
+    null,
+  );
+  await shard.write(
+    "b-live",
+    new TextEncoder().encode("live"),
+    null,
+    expiringSoon + 60_000,
+    null,
+  );
+
+  // Empty-page mutation drift between initial read([]) and final read([]).
+  let driftReads = 0;
+  const emptyDriftEnv = {
+    ...env,
+    SHARD: {
+      idFromName: env.SHARD.idFromName,
+      get(id) {
+        const inner = env.SHARD.get(id);
+        return {
+          ...inner,
+          async list() {
+            return [];
+          },
+          async read(keys) {
+            driftReads += 1;
+            const res = await inner.read(keys);
+            if (driftReads === 2) {
+              return { ...res, version: res.version + 1 };
+            }
+            return res;
+          },
+        };
+      },
+    },
+  };
+  const emptyDriftRes = await handleKvAdmin(
+    postJson("/internal/admin/kv/export", { namespace: ns }),
+    emptyDriftEnv,
+  );
+  assert.equal(emptyDriftRes.status, 409);
+  assert.equal(
+    emptyDriftRes.headers.get("x-open-compute-error-code"),
+    "KV_EXPORT_CONFLICT",
+  );
+
+  // Pinned as_of_ms skips keys expired at or before as_of_ms even when not yet expired at wall clock.
+  const pinnedRes = await handleKvAdmin(
+    postJson("/internal/admin/kv/export", {
+      namespace: ns,
+      as_of_ms: expiringSoon,
+    }),
+    env,
+  );
+  assert.equal(pinnedRes.status, 200);
+  const pinnedBody = await pinnedRes.json();
+  assert.deepEqual(
+    pinnedBody.entries.map((e) => e.key),
+    ["b-live"],
+  );
+  assert.equal(pinnedBody.as_of_ms, expiringSoon);
+
+  // If a key listed with expiration > as_of_ms disappears before read() without a version bump, reject.
+  const disappearingEnv = {
+    ...env,
+    SHARD: {
+      idFromName: env.SHARD.idFromName,
+      get(id) {
+        const inner = env.SHARD.get(id);
+        return {
+          ...inner,
+          async read(keys) {
+            const res = await inner.read(keys);
+            if (keys.includes("b-live")) {
+              const idx = keys.indexOf("b-live");
+              const nextRows = [...res.rows];
+              nextRows[idx] = null;
+              return { ...res, rows: nextRows };
+            }
+            return res;
+          },
+        };
+      },
+    },
+  };
+  const vanishRes = await handleKvAdmin(
+    postJson("/internal/admin/kv/export", {
+      namespace: ns,
+      as_of_ms: nowMs,
+    }),
+    disappearingEnv,
+  );
+  assert.equal(vanishRes.status, 409);
+  assert.equal(
+    vanishRes.headers.get("x-open-compute-error-code"),
+    "KV_EXPORT_CONFLICT",
+  );
+});

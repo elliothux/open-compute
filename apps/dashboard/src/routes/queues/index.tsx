@@ -2,7 +2,7 @@ import { Menu } from "@base-ui/react/menu";
 import { IconDotsVertical, IconPlus, IconTrash } from "@tabler/icons-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { useDeferredValue, useMemo, useState } from "react";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { Card } from "../../components/ui/card";
@@ -22,7 +22,7 @@ import {
   TableHeader,
   TableRow,
 } from "../../components/ui/table";
-import { formatDateTime } from "../../lib/format";
+import { formatDateTime, readPaginationInfo } from "../../lib/format";
 import { useAuth } from "../../lib/operator-auth";
 import { queryKeys } from "../../lib/query-keys";
 import { useMutationFeedback } from "../../lib/toast-store";
@@ -37,6 +37,8 @@ function QueuesIndexPage() {
   const queryClient = useQueryClient();
   const feedback = useMutationFeedback();
   const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search.trim());
+  const [page, setPage] = useState(1);
   const [deleteTarget, setDeleteTarget] = useState<{
     id: string;
     name: string;
@@ -44,22 +46,71 @@ function QueuesIndexPage() {
 
   const enabled = client !== null && instanceId !== null;
   const queues = useQuery({
-    queryKey: queryKeys.queues(instanceId, "list"),
-    queryFn: ({ signal }) =>
-      client!.queues.list({ account_id: instanceId! }, { signal }),
+    queryKey: queryKeys.queues(instanceId, "list", deferredSearch, page),
+    queryFn: async ({ signal }) => {
+      if (!deferredSearch) {
+        const res = await client!.queues.list(
+          { account_id: instanceId!, page },
+          { signal },
+        );
+        const info = readPaginationInfo(res, res.result.length);
+        if (page > info.totalPages) {
+          const clampedPage = Math.max(1, info.totalPages);
+          const clamped = await client!.queues.list(
+            { account_id: instanceId!, page: clampedPage },
+            { signal },
+          );
+          const clampedInfo = readPaginationInfo(
+            clamped,
+            clamped.result.length,
+          );
+          return {
+            items: clamped.result,
+            effectivePage: clampedPage,
+            totalPages: clampedInfo.totalPages,
+            totalCount: clampedInfo.totalCount,
+          };
+        }
+        return {
+          items: res.result,
+          effectivePage: page,
+          totalPages: info.totalPages,
+          totalCount: info.totalCount,
+        };
+      }
+      const all = [];
+      for (let p = 1; p <= 100; p += 1) {
+        const res = await client!.queues.list(
+          { account_id: instanceId!, page: p },
+          { signal },
+        );
+        all.push(...res.result);
+        const { totalPages } = readPaginationInfo(res, all.length);
+        if (p >= totalPages || res.result.length === 0) break;
+      }
+      return {
+        items: all,
+        effectivePage: 1,
+        totalPages: 1,
+        totalCount: all.length,
+      };
+    },
     enabled,
   });
 
   const rows = useMemo(() => {
-    const items = queues.data?.result ?? [];
-    const term = search.trim().toLowerCase();
+    const items = queues.data?.items ?? [];
+    const term = deferredSearch.toLowerCase();
     if (!term) return items;
     return items.filter(
-      (item) =>
-        (item.queue_name ?? "").toLowerCase().includes(term) ||
-        (item.queue_id ?? "").toLowerCase().includes(term),
+      (queue) =>
+        (queue.queue_name ?? "").toLowerCase().includes(term) ||
+        (queue.queue_id ?? "").toLowerCase().includes(term),
     );
-  }, [queues.data, search]);
+  }, [deferredSearch, queues.data]);
+  const currentPage = queues.data?.effectivePage ?? page;
+  const totalPages = queues.data?.totalPages ?? 1;
+  const totalCount = queues.data?.totalCount ?? rows.length;
 
   return (
     <div>
@@ -79,7 +130,10 @@ function QueuesIndexPage() {
 
       <CatalogToolbar
         value={search}
-        onChange={setSearch}
+        onChange={(next) => {
+          setSearch(next);
+          setPage(1);
+        }}
         placeholder="Search queues"
         onRefresh={() => void queues.refetch()}
         refreshing={queues.isFetching}
@@ -197,6 +251,33 @@ function QueuesIndexPage() {
         </Card>
       )}
 
+      {!deferredSearch && (totalPages > 1 || currentPage > 1) ? (
+        <div className="text-fg-muted mt-4 flex items-center justify-between gap-3 text-sm">
+          <span>
+            Page {currentPage} of {totalPages} · {totalCount.toLocaleString()}{" "}
+            total
+          </span>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={currentPage <= 1 || queues.isFetching}
+              onClick={() => setPage(Math.max(1, currentPage - 1))}
+            >
+              Previous page
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={currentPage >= totalPages || queues.isFetching}
+              onClick={() => setPage(Math.min(totalPages, currentPage + 1))}
+            >
+              Next page
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
       <ConfirmDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => {
@@ -217,6 +298,9 @@ function QueuesIndexPage() {
           } catch (error) {
             feedback.failure(error, "Unable to delete the queue.");
             throw error;
+          }
+          if (!deferredSearch && rows.length === 1 && currentPage > 1) {
+            setPage(currentPage - 1);
           }
           await queryClient.invalidateQueries({
             queryKey: queryKeys.queues(instanceId),

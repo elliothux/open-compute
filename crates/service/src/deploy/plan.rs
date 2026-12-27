@@ -51,7 +51,16 @@ pub(crate) async fn prepare_plan(
     let broker_available = state.container_service().is_some();
 
     let resolved = resolve_source_checkout(state, request).await?;
-    let inspection = inspect_project_static(&resolved.project_root)?;
+    let mut inspection = inspect_project_static(&resolved.project_root)?;
+    if let Some(cmd) = request
+        .build_command_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        inspection.has_build_command = true;
+        inspection.build_command = Some(cmd.to_owned());
+    }
 
     let script_name = request
         .script_name
@@ -120,8 +129,15 @@ pub(crate) async fn prepare_plan(
         &mut warnings,
     );
 
-    let (bindings, required_caps, d1_migrations) =
-        plan_resources(state, instance_id, &inspection, &mut warnings)?;
+    let (bindings, required_caps, d1_migrations) = plan_resources(
+        state,
+        instance_id,
+        &script_name,
+        &resolved.project_root,
+        &inspection,
+        &mut blockers,
+        &mut warnings,
+    )?;
 
     if !broker_available && build_mode == DeployBuildMode::BrokerBuild {
         // Blocker already added by select_build_mode.
@@ -214,6 +230,14 @@ fn select_build_mode(
                     remediation: "Configure and qualify Container Broker, or run the `ocd deploy` CLI locally.".to_owned(),
                 });
                 (DeployBuildMode::BrokerBuild, false)
+            } else if !direct_eligible {
+                blockers.push(CapabilityBlocker {
+                    code: "BROKER_BUILD_IMAGE_REQUIRED".to_owned(),
+                    capability: "containers".to_owned(),
+                    message: "Declared build command or non-JS compilation requires an isolated OCI build image, which is not yet configured.".to_owned(),
+                    remediation: "Configure a verified OCI build image or run the generated `ocd deploy` CLI command locally.".to_owned(),
+                });
+                (DeployBuildMode::BrokerBuild, false)
             } else {
                 (DeployBuildMode::BrokerBuild, true)
             }
@@ -222,7 +246,13 @@ fn select_build_mode(
             if direct_eligible {
                 (DeployBuildMode::DirectUpload, true)
             } else if broker_available {
-                (DeployBuildMode::BrokerBuild, true)
+                blockers.push(CapabilityBlocker {
+                    code: "BROKER_BUILD_IMAGE_REQUIRED".to_owned(),
+                    capability: "containers".to_owned(),
+                    message: "This project requires a build command or compilation step, and no verified OCI build image is configured for Broker builds.".to_owned(),
+                    remediation: "Configure a verified OCI build image or run the generated `ocd deploy` CLI command locally.".to_owned(),
+                });
+                (DeployBuildMode::BrokerBuild, false)
             } else if allow_local_build {
                 warnings.push(
                     "Container Broker is unavailable; selected opt-in local_build in an isolated temporary workspace."
@@ -255,7 +285,23 @@ async fn resolve_source_checkout(
     state: &HttpState,
     request: &DeployPlanRequest,
 ) -> Result<ResolvedSource, PlatformError> {
-    let subdir = normalize_subdir(request.subdir.as_deref())?;
+    if request.template_id.is_some()
+        && (request.source_url.is_some()
+            || request.local_worktree.is_some()
+            || request.local_bare_repo.is_some())
+    {
+        return Err(PlatformError::new(
+            ErrorCode::ConfigInvalid,
+            "provide either template_id or a repository source, not both",
+        ));
+    }
+    let subdir_req = normalize_subdir(request.subdir.as_deref())?;
+    let root_dir_req = normalize_subdir(request.root_dir.as_deref())?;
+    let subdir = if subdir_req == "." && root_dir_req != "." {
+        root_dir_req
+    } else {
+        subdir_req
+    };
 
     // 1. Explicit template_id resolution (offline-first embedded starter templates!).
     if let Some(template_id) = request.template_id.as_deref() {
@@ -272,7 +318,7 @@ async fn resolve_source_checkout(
                 "failed to create deploy staging directory",
             )
         })?;
-        if materialize_embedded_template(&entry.id, tempdir.path())? {
+        if materialize_embedded_template(&entry.id, &entry.commit_oid, tempdir.path())? {
             return Ok(ResolvedSource {
                 source_url: entry.source_url,
                 git_ref: entry.commit_oid.clone(),
@@ -421,7 +467,7 @@ async fn checkout_remote_https(
         let temp_repo_id = ArtifactRepoId::generate();
         let branch_hint = git_ref_owned
             .as_deref()
-            .filter(|r| !is_hex_oid(r) && !r.starts_with("refs/"));
+            .filter(|r| !is_hex_oid(r) && !r.starts_with("refs/") && *r != "HEAD");
         store.import_public_https(
             temp_repo_id,
             &remote,
@@ -431,7 +477,21 @@ async fn checkout_remote_https(
             PLAN_IMPORT_TIMEOUT,
         )?;
         let bare_path = store.path(temp_repo_id);
-        let commit_oid = resolve_commit_oid(&bare_path, git_ref_owned.as_deref())?;
+        let commit_oid = match resolve_commit_oid(&bare_path, git_ref_owned.as_deref()) {
+            Ok(oid) => oid,
+            Err(error)
+                if git_ref_owned
+                    .as_deref()
+                    .is_some_and(|r| is_hex_oid(r) || (r != "HEAD" && !r.starts_with("refs/"))) =>
+            {
+                let _ = error;
+                return Err(PlatformError::new(
+                    ErrorCode::ResourceNotFound,
+                    "requested commit is absent from the shallow depth-1 remote fetch; arbitrary-depth remote deepening is not supported",
+                ));
+            }
+            Err(error) => return Err(error),
+        };
         let checkout_dir = tempfile::tempdir().map_err(|_| {
             PlatformError::new(
                 ErrorCode::ResourceUnavailable,
@@ -461,7 +521,10 @@ async fn checkout_remote_https(
 fn plan_resources(
     state: &HttpState,
     instance_id: InstanceId,
+    script_name: &str,
+    project_root: &Path,
     inspection: &StaticProjectInspection,
+    blockers: &mut Vec<CapabilityBlocker>,
     warnings: &mut Vec<String>,
 ) -> Result<(Vec<PlannedBinding>, Vec<String>, Vec<PlannedD1Migration>), PlatformError> {
     let db = state.platform_storage().db();
@@ -471,24 +534,88 @@ fn plan_resources(
     let r2_list = R2BucketRepository::new(db).list(instance_id)?;
     let queue_list = QueueRepository::new(db).list_instance(instance_id)?;
     let all_resources = ResourceRepository::new(db).list(instance_id, None)?;
+    let do_repo = open_compute_storage::durable_objects::DurableObjectRepository::new(
+        state.platform_storage(),
+    );
+    let wf_repo = open_compute_storage::workflows::WorkflowRepository::new(db);
 
     let mut planned = Vec::new();
     let mut caps = BTreeSet::new();
     caps.insert("workers".to_owned());
 
+    if inspection.assets_has_unsupported_config {
+        blockers.push(CapabilityBlocker {
+            code: "ASSET_CONFIG_UNSUPPORTED".to_owned(),
+            capability: "assets".to_owned(),
+            message: "Static Assets _headers and _redirects are not supported by this release."
+                .to_owned(),
+            remediation: "Remove _headers and _redirects from assets config before deploying."
+                .to_owned(),
+        });
+    }
+    if let Some(assets_dir) = inspection.assets_directory.as_deref() {
+        caps.insert("assets".to_owned());
+        let invalid_path = assets_dir.is_empty()
+            || assets_dir.starts_with('/')
+            || assets_dir.contains('\\')
+            || assets_dir.bytes().any(|b| b == 0)
+            || assets_dir.split('/').any(|seg| seg == "..");
+        let full = project_root.join(assets_dir);
+        let dir_ok = !invalid_path
+            && std::fs::symlink_metadata(&full)
+                .is_ok_and(|meta| meta.is_dir() && !open_compute_host::is_reparse_point(&meta));
+        if !dir_ok {
+            blockers.push(CapabilityBlocker {
+                code: "ASSETS_DIRECTORY_MISSING".to_owned(),
+                capability: "assets".to_owned(),
+                message: format!(
+                    "Declared assets.directory '{assets_dir}' is invalid or missing."
+                ),
+                remediation: "Ensure assets.directory points to an existing relative directory inside the project.".to_owned(),
+            });
+        }
+    }
+    if inspection.assets_binding.is_some() && inspection.assets_directory.is_none() {
+        blockers.push(CapabilityBlocker {
+            code: "ASSETS_DIRECTORY_MISSING".to_owned(),
+            capability: "assets".to_owned(),
+            message: "Declared assets.binding requires assets.directory.".to_owned(),
+            remediation: "Set assets.directory to an existing relative directory inside the project, or remove assets.binding.".to_owned(),
+        });
+    }
+    if let Some(binding_name) = inspection.assets_binding.as_deref() {
+        planned.push(PlannedBinding {
+            name: binding_name.to_owned(),
+            kind: "assets".to_owned(),
+            resource_name: inspection
+                .assets_directory
+                .clone()
+                .unwrap_or_else(|| "assets".to_owned()),
+            action: "reuse".to_owned(),
+            existing_id: None,
+            resolved: true,
+        });
+    }
+
+    let mut d1_existing_by_binding = BTreeSet::new();
+
     for decl in &inspection.bindings {
         match decl.kind.as_str() {
             "kv_namespace" => {
                 caps.insert("kv".to_owned());
-                let existing = kv_list.iter().find(|r| {
-                    r.resource.name == decl.resource_name
-                        || decl.existing_id.as_deref().is_some_and(|id| {
-                            authority.public_resource_id(
-                                crate::cloudflare_v4::V4ResourceKind::KvNamespace,
-                                r.resource.id,
-                            ) == id
-                        })
-                });
+                let existing = resolve_existing_id_or_name(
+                    decl.existing_id.as_deref(),
+                    &decl.resource_name,
+                    &kv_list,
+                    |r| {
+                        authority.public_resource_id(
+                            crate::cloudflare_v4::V4ResourceKind::KvNamespace,
+                            r.resource.id,
+                        )
+                    },
+                    |r| r.resource.name.as_str(),
+                    "KV namespace",
+                )?;
                 let existing_id = existing.map(|r| {
                     authority.public_resource_id(
                         crate::cloudflare_v4::V4ResourceKind::KvNamespace,
@@ -511,16 +638,21 @@ fn plan_resources(
             }
             "d1_database" => {
                 caps.insert("d1".to_owned());
-                let existing = d1_list.iter().find(|r| {
-                    r.resource.name == decl.resource_name
-                        || decl.existing_id.as_deref().is_some_and(|id| {
-                            authority.public_resource_id(
-                                crate::cloudflare_v4::V4ResourceKind::D1Database,
-                                r.resource.id,
-                            ) == id
-                        })
-                });
+                let existing = resolve_existing_id_or_name(
+                    decl.existing_id.as_deref(),
+                    &decl.resource_name,
+                    &d1_list,
+                    |r| {
+                        authority.public_resource_id(
+                            crate::cloudflare_v4::V4ResourceKind::D1Database,
+                            r.resource.id,
+                        )
+                    },
+                    |r| r.resource.name.as_str(),
+                    "D1 database",
+                )?;
                 let existing_id = existing.map(|r| {
+                    d1_existing_by_binding.insert(decl.binding_name.clone());
                     authority.public_resource_id(
                         crate::cloudflare_v4::V4ResourceKind::D1Database,
                         r.resource.id,
@@ -579,37 +711,160 @@ fn plan_resources(
             }
             "vectorize" => {
                 caps.insert("vectorize".to_owned());
+                let target_index = decl.index_name.as_deref().unwrap_or(&decl.resource_name);
                 let existing = all_resources.iter().find(|r| {
                     r.kind == open_compute_core::BindingKind::VectorizeIndex
-                        && r.name == decl.resource_name
+                        && r.state == open_compute_core::ResourceState::Ready
+                        && r.name == target_index
                 });
+                if existing.is_none() {
+                    blockers.push(CapabilityBlocker {
+                        code: "VECTORIZE_INDEX_MISSING".to_owned(),
+                        capability: "vectorize".to_owned(),
+                        message: format!(
+                            "Vectorize index '{target_index}' does not exist and cannot be auto-created without dimensions and metric."
+                        ),
+                        remediation: "Create the Vectorize index before deploying.".to_owned(),
+                    });
+                }
                 planned.push(PlannedBinding {
                     name: decl.binding_name.clone(),
                     kind: decl.kind.clone(),
-                    resource_name: decl.resource_name.clone(),
+                    resource_name: target_index.to_owned(),
+                    action: if existing.is_some() {
+                        "reuse"
+                    } else {
+                        "missing"
+                    }
+                    .to_owned(),
+                    existing_id: existing.map(|r| r.id.to_string()),
+                    resolved: decl.resolved && existing.is_some(),
+                });
+            }
+            "durable_object_namespace" => {
+                caps.insert("durable_objects".to_owned());
+                let class_name = decl.class_name.as_deref().unwrap_or(&decl.resource_name);
+                let target_script = decl.script_name.as_deref().unwrap_or(script_name);
+                let existing_id = crate::workers_http::v4::domain::worker_by_name(
+                    state.worker_api(),
+                    instance_id,
+                    target_script,
+                )
+                .ok()
+                .and_then(|worker| {
+                    do_repo
+                        .namespace_for_worker_upload(instance_id, worker.id, class_name, None)
+                        .ok()
+                        .map(|ns| ns.resource.id.to_string())
+                });
+                if existing_id.is_none() {
+                    blockers.push(CapabilityBlocker {
+                        code: "DURABLE_OBJECT_CLASS_MISSING".to_owned(),
+                        capability: "durable_objects".to_owned(),
+                        message: format!(
+                            "Durable Object namespace for class '{class_name}' on script '{target_script}' does not exist."
+                        ),
+                        remediation: "Deploy the owning Worker with Durable Object migrations first via `cf deploy`.".to_owned(),
+                    });
+                }
+                planned.push(PlannedBinding {
+                    name: decl.binding_name.clone(),
+                    kind: decl.kind.clone(),
+                    resource_name: class_name.to_owned(),
+                    action: if existing_id.is_some() {
+                        "reuse"
+                    } else {
+                        "missing"
+                    }
+                    .to_owned(),
+                    existing_id,
+                    resolved: decl.resolved,
+                });
+            }
+            "workflow" => {
+                caps.insert("workflows".to_owned());
+                let workflow_name = decl.workflow_name.as_deref().unwrap_or(&decl.resource_name);
+                let existing = wf_repo
+                    .definitions(
+                        instance_id,
+                        Some(workflow_name),
+                        None,
+                        open_compute_storage::catalog_page::CatalogSort::Name,
+                        open_compute_storage::catalog_page::CatalogDirection::Asc,
+                        None,
+                        100,
+                    )?
+                    .items
+                    .into_iter()
+                    .find(|d| d.name == workflow_name);
+                let is_cross_script = decl
+                    .script_name
+                    .as_deref()
+                    .is_some_and(|s| s != script_name);
+                if is_cross_script {
+                    let target_ok = decl.script_name.as_deref().is_some_and(|s| {
+                        crate::workers_http::v4::domain::worker_by_name(
+                            state.worker_api(),
+                            instance_id,
+                            s,
+                        )
+                        .is_ok()
+                    }) && existing.is_some();
+                    if !target_ok {
+                        blockers.push(CapabilityBlocker {
+                            code: "WORKFLOW_TARGET_MISSING".to_owned(),
+                            capability: "workflows".to_owned(),
+                            message: format!(
+                                "Cross-script Workflow '{workflow_name}' target script or definition does not exist."
+                            ),
+                            remediation: "Deploy the owning Workflow script first.".to_owned(),
+                        });
+                    }
+                } else if decl.class_name.as_deref().is_none_or(str::is_empty) {
+                    blockers.push(CapabilityBlocker {
+                        code: "WORKFLOW_CLASS_REQUIRED".to_owned(),
+                        capability: "workflows".to_owned(),
+                        message: format!(
+                            "Workflow binding '{}' must declare a static class_name.",
+                            decl.binding_name
+                        ),
+                        remediation:
+                            "Add class_name to the workflow entry in cloudflare.config.ts."
+                                .to_owned(),
+                    });
+                }
+                planned.push(PlannedBinding {
+                    name: decl.binding_name.clone(),
+                    kind: decl.kind.clone(),
+                    resource_name: workflow_name.to_owned(),
                     action: if existing.is_some() {
                         "reuse"
                     } else {
                         "create"
                     }
                     .to_owned(),
-                    existing_id: existing.map(|r| r.id.to_string()),
+                    existing_id: existing.map(|d| d.id.to_string()),
                     resolved: decl.resolved,
                 });
             }
             other => {
-                if other == "durable_object_namespace" {
-                    caps.insert("durable_objects".to_owned());
-                } else if other == "workflow" {
-                    caps.insert("workflows".to_owned());
-                }
+                blockers.push(CapabilityBlocker {
+                    code: "UNSUPPORTED_BINDING".to_owned(),
+                    capability: other.to_owned(),
+                    message: format!(
+                        "Binding '{}' uses unsupported kind '{other}'.",
+                        decl.binding_name
+                    ),
+                    remediation: "Remove this binding or deploy with `cf deploy` directly."
+                        .to_owned(),
+                });
                 planned.push(PlannedBinding {
                     name: decl.binding_name.clone(),
                     kind: decl.kind.clone(),
                     resource_name: decl.resource_name.clone(),
-                    action: "reuse".to_owned(),
+                    action: "unsupported".to_owned(),
                     existing_id: decl.existing_id.clone(),
-                    resolved: decl.resolved,
+                    resolved: false,
                 });
             }
         }
@@ -617,10 +872,7 @@ fn plan_resources(
 
     let mut migrations = Vec::new();
     for mig in &inspection.d1_migrations {
-        let existing_db = d1_list
-            .iter()
-            .find(|r| r.resource.name == mig.database_name);
-        let has_existing_data = existing_db.is_some();
+        let has_existing_data = d1_existing_by_binding.contains(&mig.binding_name);
         let warning = if has_existing_data {
             format!(
                 "D1 database '{}' already exists. Committed SQL migrations cannot be rolled back with a Worker version pointer; create a backup/restore point via `ocd backup create` before executing.",
@@ -646,6 +898,52 @@ fn plan_resources(
     }
 
     Ok((planned, caps.into_iter().collect(), migrations))
+}
+
+fn resolve_existing_id_or_name<'a, T, IdFn, NameFn>(
+    explicit_id: Option<&str>,
+    resource_name: &str,
+    items: &'a [T],
+    id_of: IdFn,
+    name_of: NameFn,
+    label: &str,
+) -> Result<Option<&'a T>, PlatformError>
+where
+    IdFn: Fn(&T) -> String,
+    NameFn: Fn(&T) -> &str,
+{
+    let by_name = items.iter().find(|item| name_of(item) == resource_name);
+    if let Some(target_id) = explicit_id {
+        let by_id = items.iter().find(|item| id_of(item) == target_id);
+        let Some(id_match) = by_id else {
+            return Err(PlatformError::new(
+                ErrorCode::ResourceNotFound,
+                match label {
+                    "KV namespace" => "KV namespace ID declared in config was not found",
+                    "D1 database" => "D1 database ID declared in config was not found",
+                    _ => "resource ID declared in config was not found",
+                },
+            ));
+        };
+        if let Some(name_match) = by_name
+            && id_of(name_match) != target_id
+        {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                match label {
+                    "KV namespace" => {
+                        "KV namespace ID conflicts with a different existing namespace with the same title"
+                    }
+                    "D1 database" => {
+                        "D1 database ID conflicts with a different existing database with the same name"
+                    }
+                    _ => "resource ID conflicts with a different existing resource",
+                },
+            ));
+        }
+        return Ok(Some(id_match));
+    }
+    Ok(by_name)
 }
 
 fn normalize_subdir(raw: Option<&str>) -> Result<String, PlatformError> {

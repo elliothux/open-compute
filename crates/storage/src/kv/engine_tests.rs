@@ -316,6 +316,70 @@ fn committed_kv_wal_survives_operation_close_and_backup_remains_standalone() {
 }
 
 #[test]
+fn put_backup_entry_accepts_sub_60s_ttl_and_canonicalizes_metadata() {
+    let (_dir, engine, _, _) = fixture();
+    let options = KvPutOptions {
+        expires_at_ms: Some(31_000),
+        metadata_json: Some(br#"{"z":1,"a":2}"#.to_vec()),
+    };
+    engine
+        .put_backup_entry("backup-key", b"payload", &options, 1_000)
+        .unwrap();
+    let entry = engine.get("backup-key", 1_000).unwrap().unwrap();
+    assert_eq!(entry.value, b"payload");
+    assert_eq!(entry.expires_at_ms, Some(31_000));
+    assert_eq!(entry.metadata_json, Some(br#"{"a":2,"z":1}"#.to_vec()));
+    assert!(engine.get("backup-key", 31_000).unwrap().is_none());
+
+    // Already-expired entry and invalid JSON metadata are still rejected.
+    assert_eq!(
+        engine
+            .put_backup_entry(
+                "expired",
+                b"x",
+                &KvPutOptions {
+                    expires_at_ms: Some(1_000),
+                    metadata_json: None,
+                },
+                1_000,
+            )
+            .unwrap_err()
+            .code(),
+        ErrorCode::KvInvalidOptions
+    );
+    assert_eq!(
+        engine
+            .put_backup_entry(
+                "bad-meta",
+                b"x",
+                &KvPutOptions {
+                    expires_at_ms: None,
+                    metadata_json: Some(b"{not-json".to_vec()),
+                },
+                1_000,
+            )
+            .unwrap_err()
+            .code(),
+        ErrorCode::KvMetadataInvalid
+    );
+    assert_eq!(
+        engine
+            .put_backup_entry(
+                "big-meta",
+                b"x",
+                &KvPutOptions {
+                    expires_at_ms: None,
+                    metadata_json: Some(format!(r#"{{"k":"{}"}}"#, "x".repeat(1024)).into_bytes()),
+                },
+                1_000,
+            )
+            .unwrap_err()
+            .code(),
+        ErrorCode::KvMetadataTooLarge
+    );
+}
+
+#[test]
 fn shared_connection_limit_evicts_idle_namespaces_and_rejects_replaced_files() {
     let (_dir, mut first, _, _) = fixture();
     let (_other_dir, mut other, _, _) = fixture();

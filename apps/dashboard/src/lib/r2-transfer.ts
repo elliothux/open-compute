@@ -1,5 +1,9 @@
-import type { ManagementClient } from "./management-client";
-import { createAuthHeaders } from "./operator-auth";
+import { createV4HttpError, type ManagementClient } from "./management-client";
+import {
+  createAuthHeaders,
+  getInstanceGeneration,
+  notifyUnauthorized,
+} from "./operator-auth";
 
 const R2_PART_SIZE = 10 * 1024 * 1024;
 const R2_MULTIPART_THRESHOLD = 100 * 1024 * 1024;
@@ -11,6 +15,7 @@ export interface R2UploadOptions {
   bucketId: string;
   key: string;
   file: File;
+  signal?: AbortSignal;
   onProgress?: (percent: number) => void;
 }
 
@@ -21,11 +26,13 @@ export async function uploadR2Object({
   bucketId,
   key,
   file,
+  signal,
   onProgress,
 }: R2UploadOptions): Promise<void> {
   if (file.size > R2_DASHBOARD_UPLOAD_LIMIT) {
     throw new Error("Files over 300 MB require the S3 API or a Worker.");
   }
+  signal?.throwIfAborted();
   const contentType = file.type || "application/octet-stream";
 
   if (file.size < R2_MULTIPART_THRESHOLD) {
@@ -33,7 +40,10 @@ export async function uploadR2Object({
       key,
       file,
       { account_id: instanceId, bucket_name: bucketId },
-      { headers: { "Content-Type": contentType } },
+      {
+        headers: { "Content-Type": contentType },
+        ...(signal ? { signal } : {}),
+      },
     );
     onProgress?.(100);
     return;
@@ -46,11 +56,13 @@ export async function uploadR2Object({
       key,
       options: { httpMetadata: { contentType } },
     },
+    signal ? { signal } : undefined,
   );
   try {
     const parts = [];
     const total = Math.ceil(file.size / R2_PART_SIZE);
     for (let index = 0; index < total; index += 1) {
+      signal?.throwIfAborted();
       const slice = file.slice(
         index * R2_PART_SIZE,
         Math.min(file.size, (index + 1) * R2_PART_SIZE),
@@ -62,16 +74,19 @@ export async function uploadR2Object({
         String(index + 1),
         key,
         slice,
+        signal ? { signal } : undefined,
       );
       parts.push(part);
       onProgress?.(Math.round(((index + 1) / total) * 100));
     }
+    signal?.throwIfAborted();
     await client.openCompute.r2.multipart.complete(
       instanceId,
       bucketId,
       created.uploadId,
       key,
       { parts },
+      signal ? { signal } : undefined,
     );
   } catch (error) {
     await client.openCompute.r2.multipart
@@ -96,6 +111,7 @@ export async function fetchR2ObjectBlob(options: {
   key: string;
   signal?: AbortSignal;
 }): Promise<{ blob: Blob; contentType: string }> {
+  const generation = getInstanceGeneration();
   const url = `/client/v4/accounts/${encodeURIComponent(options.instanceId)}/r2/buckets/${encodeURIComponent(options.bucketId)}/objects/${encodeR2ObjectKey(options.key)}`;
   const response = await fetch(url, {
     method: "GET",
@@ -104,7 +120,15 @@ export async function fetchR2ObjectBlob(options: {
     ...(options.signal ? { signal: options.signal } : {}),
   });
   if (!response.ok) {
-    throw new Error(`Unable to download object (${response.status}).`);
+    if (response.status === 401) {
+      notifyUnauthorized(generation);
+    }
+    throw createV4HttpError(
+      response.status,
+      `Unable to download object (${response.status}).`,
+      undefined,
+      response.headers,
+    );
   }
   const blob = await response.blob();
   const contentType =

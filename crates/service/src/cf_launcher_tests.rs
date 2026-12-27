@@ -1,4 +1,5 @@
 use super::*;
+use crate::config_load::load_platform_config_from;
 use crate::dashboard_auth::DashboardAuth;
 use crate::instance_control::{InstanceControl, build_descriptor, runtime_dir_for};
 use crate::instance_registry::ServiceScope;

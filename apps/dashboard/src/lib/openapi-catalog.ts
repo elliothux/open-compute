@@ -16,7 +16,7 @@ export type ExplorerProductGroup =
   | "Accounts";
 
 export type CapabilitySupport =
-  "supported" | "supported_with_deviation" | "unsupported";
+  "supported" | "supported_with_deviation" | "unsupported" | "unknown";
 
 export interface ExplorerOperation extends CompactOpenApiOperation {
   group: ExplorerProductGroup;
@@ -26,7 +26,7 @@ export interface ExplorerOperation extends CompactOpenApiOperation {
 }
 
 const SENSITIVE_KEY_PATTERN =
-  /(secret|token|password|passwd|private[_-]?key|api[_-]?key|credential|cookie|jwt|auth)/i;
+  /(secret|token|password|passwd|private[_-]?key|api[_-]?key|credential|cookie|jwt|auth|plaintext)/i;
 
 /** Recursively redact sensitive keys from JSON payloads before rendering or logging. */
 export function redactSensitiveValues(value: unknown): unknown {
@@ -91,20 +91,52 @@ export function resolveOperationSupport(
   op: CompactOpenApiOperation,
   capabilities: Capabilities | undefined,
 ): CapabilitySupport {
-  if (!capabilities) return "supported";
+  if (!capabilities) return "unknown";
   const endpoints = capabilities.endpoints;
+  const upperMethod = op.method.toUpperCase();
   const direct =
-    endpoints[normalizeEndpointKey(op.method, op.path)] ??
-    endpoints[`${op.method.toUpperCase()} ${op.path}`] ??
+    endpoints[op.id] ??
+    endpoints[`${upperMethod} ${op.path}`] ??
+    endpoints[normalizeEndpointKey(upperMethod, op.path)] ??
     endpoints[op.path];
-  if (direct) return direct;
+  if (direct === "unsupported") return "unsupported";
   if (
     op.path.includes("/ai-search/") &&
     !capabilities.configuration.ai_search
   ) {
     return "unsupported";
   }
-  return "supported";
+  return direct ?? "unknown";
+}
+
+/** Return whether an operation has confirmed runtime capability support for execution. */
+export function isExecutableSupportStatus(support: CapabilitySupport): boolean {
+  return support === "supported" || support === "supported_with_deviation";
+}
+
+const JSON_MEDIA_TYPES = new Set([
+  "application/json",
+  "application/merge-patch+json",
+]);
+
+/** Return whether an OpenAPI operation accepts a JSON body (or no body) that Explorer can send. */
+export function isJsonExecutableOperation(
+  op: CompactOpenApiOperation,
+): boolean {
+  if (!op.hasBody) return true;
+  if (op.contentTypes.length === 0) return false;
+  return op.contentTypes.some((media) =>
+    JSON_MEDIA_TYPES.has(media.toLowerCase()),
+  );
+}
+
+/** Describe why Explorer cannot execute an operation whose request body is not JSON. */
+export function nonJsonBodyReason(op: CompactOpenApiOperation): string | null {
+  if (isJsonExecutableOperation(op)) return null;
+  if (op.contentTypes.length === 0) {
+    return "This operation declares a request body without a JSON schema; use the product UI or SDK client instead.";
+  }
+  return `Explorer only executes JSON request bodies. This endpoint requires ${op.contentTypes.join(", ")}.`;
 }
 
 export function enrichOpenApiOperations(

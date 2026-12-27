@@ -351,3 +351,84 @@ fn database_catalog_pages_filter_sort_and_bind_cursors() {
         ErrorCode::ConfigInvalid
     );
 }
+
+#[test]
+fn public_id_lookup_rejects_creating_and_scopes_deleting_to_delete_helper() {
+    let (_temp, storage, creating) = fixture();
+    let repo = D1DatabaseRepository::new(storage.db());
+    let account = creating.instance_id;
+    repo.ensure_database(
+        &creating,
+        &super::super::D1Paths::storage_key(account, creating.id),
+        1,
+        QUOTA,
+    )
+    .unwrap();
+    let creating_public: String = storage
+        .db()
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT public_id FROM resources WHERE id = ?1",
+                [creating.id],
+                |row| row.get(0),
+            )
+            .map_err(|_| invariant())
+        })
+        .unwrap();
+    assert_eq!(
+        repo.get_by_public_id(account, &creating_public)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ResourceNotFound
+    );
+    assert_eq!(
+        repo.get_by_public_id_for_delete(account, &creating_public)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ResourceNotFound
+    );
+
+    let ready = ready_database(&storage, "ready-pub-db", 20);
+    let ready_public: String = storage
+        .db()
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT public_id FROM resources WHERE id = ?1",
+                [ready.id],
+                |row| row.get(0),
+            )
+            .map_err(|_| invariant())
+        })
+        .unwrap();
+    assert_eq!(
+        repo.get_by_public_id(account, &ready_public)
+            .unwrap()
+            .resource
+            .id,
+        ready.id
+    );
+    assert_eq!(
+        repo.get_by_public_id_for_delete(account, &ready_public)
+            .unwrap()
+            .resource
+            .id,
+        ready.id
+    );
+
+    ResourceRepository::new(storage.db())
+        .begin_delete(account, ready.id, 30)
+        .unwrap();
+    assert_eq!(
+        repo.get_by_public_id(account, &ready_public)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ResourceNotFound
+    );
+    assert_eq!(
+        repo.get_by_public_id_for_delete(account, &ready_public)
+            .unwrap()
+            .resource
+            .id,
+        ready.id
+    );
+}

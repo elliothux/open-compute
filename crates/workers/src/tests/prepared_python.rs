@@ -892,6 +892,24 @@ async fn prepared_publication_fences_the_sql_commit_after_upload_and_retained_re
     );
 }
 
+fn prepared_python_run_dir() -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    let raw =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.temp/prepared-python-run");
+    let mut normalized = PathBuf::new();
+    for component in raw.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 mod binding_lifecycle;
 mod publication;
 mod recovery;

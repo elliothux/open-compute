@@ -231,3 +231,45 @@ test("BuiltinD1Entrypoint enforces read/write permissions", async () => {
     /BINDING_PERMISSION_DENIED/,
   );
 });
+
+test("BuiltinD1Entrypoint enforces optional maxResultRows, maxResultBytes, and maxDatabaseBytes limits", async () => {
+  const rowLimited = makeEntrypoint({
+    database: "inst-1:db-lim",
+    permissions: { read: true, write: true },
+    limits: { maxResultRows: 1 },
+  });
+  await assert.rejects(
+    () =>
+      rowLimited.query({
+        queries: [{ sql: "SELECT 1" }, { sql: "SELECT 2" }],
+      }),
+    /D1_LIMIT_ERROR/,
+  );
+
+  const byteLimited = makeEntrypoint({
+    database: "inst-1:db-lim",
+    permissions: { read: true, write: true },
+    limits: { maxResultBytes: 10 },
+  });
+  const byteRes = await byteLimited.fetch(
+    new Request("http://d1/query", {
+      method: "POST",
+      body: JSON.stringify({ sql: "SELECT 1" }),
+    }),
+  );
+  assert.equal(byteRes.status, 400);
+  assert.deepEqual(await byteRes.json(), {
+    success: false,
+    error: "D1_LIMIT_ERROR",
+  });
+
+  const sizeLimited = makeEntrypoint({
+    database: "inst-1:db-lim",
+    permissions: { read: true, write: true },
+    limits: { maxDatabaseBytes: 1024 },
+  });
+  await assert.rejects(
+    () => sizeLimited.query({ queries: [{ sql: "SELECT 1" }] }),
+    /D1_DATABASE_FULL/,
+  );
+});

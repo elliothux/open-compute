@@ -1,7 +1,8 @@
 //! Authenticated loopback reader for exact manual AI Search revisions.
 
 use super::*;
-use crate::auth::resolve_bearer_auth;
+use crate::auth::resolve_bearer_auth_with_env;
+use crate::config_load::InstanceEnv;
 use crate::operator_http::OperatorHttpClient;
 use open_compute_core::{AiSourceProviderConfig, SecretString};
 use reqwest::{Method, Response, header};
@@ -62,13 +63,14 @@ pub struct ManualAiSearchResolvedSource {
 }
 
 impl ManualAiSearchSourceReader {
-    /// Bind one configured provider and resolve its credential once.
+    /// Bind one configured provider and resolve its credential once using the instance overlay.
     pub fn new(
         provider_id: String,
         config: AiSourceProviderConfig,
+        env: &InstanceEnv,
         timeout: Duration,
     ) -> Result<Self, PlatformError> {
-        let credential = resolve_bearer_auth(&config.credential)?;
+        let credential = resolve_bearer_auth_with_env(&config.credential, env)?;
         Ok(Self {
             provider_id,
             config,

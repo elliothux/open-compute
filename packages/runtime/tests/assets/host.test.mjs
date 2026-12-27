@@ -255,3 +255,39 @@ test("planAssetResponse handles SPA fallback and force/drop trailing slash", () 
   assert.equal(dropped.status, 307);
   assert.equal(dropped.headers.get("location"), "/docs");
 });
+
+test("planAssetResponse performs single-pass literal placeholder substitution", () => {
+  const { assets } = makeFixture();
+  const routing = {
+    ...assets.routing,
+    redirects: [
+      { from: "/users/:id/:id2", to: "/new/:id2/:id", status: 301 },
+      { from: "/old/*", to: "/new/:splat", status: 301 },
+      { from: "/lit/*", to: "/dest/:splat/:id", status: 301 },
+    ],
+  };
+
+  const prefixCollision = planAssetResponse(
+    assets.manifest,
+    routing,
+    new Request("https://blog.example.test/users/a/b"),
+  );
+  assert.equal(prefixCollision.status, 301);
+  assert.equal(prefixCollision.headers.get("location"), "/new/b/a");
+
+  const dollarSign = planAssetResponse(
+    assets.manifest,
+    routing,
+    new Request("https://blog.example.test/old/price$$"),
+  );
+  assert.equal(dollarSign.status, 301);
+  assert.equal(dollarSign.headers.get("location"), "/new/price$$");
+
+  const noRescan = planAssetResponse(
+    assets.manifest,
+    routing,
+    new Request("https://blog.example.test/lit/:id"),
+  );
+  assert.equal(noRescan.status, 301);
+  assert.equal(noRescan.headers.get("location"), "/dest/:id/:id");
+});

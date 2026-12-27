@@ -299,6 +299,7 @@ async function loadRowValue(
   space: Space,
   key: string,
   initialRow: KvShardRow | null,
+  expectedVersion?: number,
 ): Promise<{
   value: Uint8Array<ArrayBuffer>;
   expiration: number | null;
@@ -334,6 +335,13 @@ async function loadRowValue(
       );
     }
     const reread = await space.shard.read([key]);
+    if (expectedVersion !== undefined && reread.version !== expectedVersion) {
+      throw new AdminError(
+        409,
+        "KV_EXPORT_CONFLICT",
+        "KV namespace changed during export",
+      );
+    }
     row = reread.rows[0] ?? null;
   }
 }
@@ -705,7 +713,41 @@ async function handleExport(
       `export limit must be between 1 and ${MAX_LIST_LIMIT}`,
     );
   }
+  const expectedMutationVersion = parseOptionalInt(
+    body.expected_mutation_version,
+    "expected_mutation_version",
+  );
+  if (expectedMutationVersion !== undefined && expectedMutationVersion < 0) {
+    throw new AdminError(
+      400,
+      "KV_INVALID_OPTIONS",
+      "expected_mutation_version must be non-negative",
+    );
+  }
+  const requestedAsOfMs = parseOptionalInt(body.as_of_ms, "as_of_ms");
+  if (requestedAsOfMs !== undefined && requestedAsOfMs < 0) {
+    throw new AdminError(
+      400,
+      "KV_INVALID_OPTIONS",
+      "as_of_ms must be non-negative",
+    );
+  }
+  const asOfMs = requestedAsOfMs ?? Date.now();
   const after = decodeCursor(body.cursor);
+  // Capture the shard's persistent monotonic clock.v before listing so we
+  // detect both cross-page drift and mid-page writes.
+  const before = await space.shard.read([]);
+  const mutationVersion = before.version;
+  if (
+    expectedMutationVersion !== undefined &&
+    mutationVersion !== expectedMutationVersion
+  ) {
+    throw new AdminError(
+      409,
+      "KV_EXPORT_CONFLICT",
+      "KV namespace changed during export",
+    );
+  }
   const listed = await space.shard.list("", after, limit + 1);
   const hasMoreAfterPage = listed.length > limit;
   const candidates = listed.slice(0, limit);
@@ -719,39 +761,68 @@ async function handleExport(
   let lastProcessedKey: string | undefined;
   let truncatedBySize = false;
 
-  if (candidates.length > 0) {
-    const candidateKeys = candidates.map((row) => row.key);
-    const { rows } = await space.shard.read(candidateKeys);
-    for (let i = 0; i < candidates.length; i++) {
-      const key = candidates[i]!.key;
-      const loaded = await loadRowValue(env, space, key, rows[i] ?? null);
-      if (loaded === null) {
-        lastProcessedKey = key;
-        continue;
-      }
-      if (
-        entries.length > 0 &&
-        accumulatedBytes + loaded.value.byteLength > EXPORT_PAGE_TARGET_BYTES
-      ) {
-        truncatedBySize = true;
-        break;
-      }
-      accumulatedBytes += loaded.value.byteLength;
+  const candidateKeys = candidates.map((row) => row.key);
+  const { version: afterVersion, rows } = await space.shard.read(candidateKeys);
+  if (afterVersion !== mutationVersion) {
+    throw new AdminError(
+      409,
+      "KV_EXPORT_CONFLICT",
+      "KV namespace changed during export",
+    );
+  }
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i]!;
+    const key = candidate.key;
+    if (candidate.expiration !== null && candidate.expiration <= asOfMs) {
       lastProcessedKey = key;
-      entries.push({
-        key,
-        value_base64: encodeBase64(loaded.value),
-        ...(loaded.expiration !== null
-          ? { expiration_ms: loaded.expiration }
-          : {}),
-        ...(loaded.metadata !== null ? { metadata_json: loaded.metadata } : {}),
-      });
+      continue;
     }
+    const loaded = await loadRowValue(
+      env,
+      space,
+      key,
+      rows[i] ?? null,
+      mutationVersion,
+    );
+    if (loaded === null) {
+      if (candidate.expiration !== null && candidate.expiration > asOfMs) {
+        throw new AdminError(
+          409,
+          "KV_EXPORT_CONFLICT",
+          "KV key expired during export snapshot",
+        );
+      }
+      lastProcessedKey = key;
+      continue;
+    }
+    if (loaded.expiration !== null && loaded.expiration <= asOfMs) {
+      lastProcessedKey = key;
+      continue;
+    }
+    if (
+      entries.length > 0 &&
+      accumulatedBytes + loaded.value.byteLength > EXPORT_PAGE_TARGET_BYTES
+    ) {
+      truncatedBySize = true;
+      break;
+    }
+    accumulatedBytes += loaded.value.byteLength;
+    lastProcessedKey = key;
+    entries.push({
+      key,
+      value_base64: encodeBase64(loaded.value),
+      ...(loaded.expiration !== null
+        ? { expiration_ms: loaded.expiration }
+        : {}),
+      ...(loaded.metadata !== null ? { metadata_json: loaded.metadata } : {}),
+    });
   }
   const listComplete = !truncatedBySize && !hasMoreAfterPage;
   return Response.json({
     entries,
     list_complete: listComplete,
+    mutation_version: mutationVersion,
+    as_of_ms: asOfMs,
     ...(!listComplete && lastProcessedKey !== undefined
       ? { cursor: encodeCursor(lastProcessedKey) }
       : {}),

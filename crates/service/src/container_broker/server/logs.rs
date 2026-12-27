@@ -46,7 +46,11 @@ pub(super) async fn collect(
         params.append_pair("timestamps", "1");
         params.append_pair("follow", "0");
         if let Some(since) = query.since {
-            params.append_pair("since", &since.to_string());
+            let formatted = match query.since_ns.filter(|ns| *ns > 0) {
+                Some(ns) => format!("{since}.{ns:09}"),
+                None => since.to_string(),
+            };
+            params.append_pair("since", &formatted);
         }
         if let Some(tail) = query.tail {
             params.append_pair("tail", &tail.to_string());
@@ -92,6 +96,9 @@ fn parse_query(raw: Option<&str>) -> Result<BrokerLogsQuery, PlatformError> {
         match key.as_ref() {
             "since" => {
                 query.since = Some(value.parse::<i64>().map_err(|_| invalid())?);
+            }
+            "since_ns" => {
+                query.since_ns = Some(value.parse::<u32>().map_err(|_| invalid())?);
             }
             "tail" => {
                 query.tail = Some(value.parse::<u32>().map_err(|_| invalid())?);

@@ -91,10 +91,29 @@ pub async fn sync_catalog(
 }
 
 /// Materialize an embedded starter template's verified source files into `target_dir` for offline deploy.
+///
+/// Only materializes embedded files when the active catalog entry's `(id, commit_oid)` matches
+/// the embedded catalog snapshot's `(id, commit_oid)` so newer synced entries never execute stale
+/// embedded source files.
 pub fn materialize_embedded_template(
     template_id: &str,
+    commit_oid: &str,
     target_dir: &Path,
 ) -> Result<bool, PlatformError> {
+    let public_key = embedded_public_key()?;
+    let (embedded, _) = load_verified_catalog(
+        EMBEDDED_CATALOG_JSON,
+        EMBEDDED_CATALOG_SIG,
+        &public_key,
+        None,
+    )?;
+    let Some(entry) = embedded.find(template_id) else {
+        return Ok(false);
+    };
+    if !entry.commit_oid.eq_ignore_ascii_case(commit_oid) {
+        return Ok(false);
+    }
+
     let prefix = format!("{template_id}/");
     let mut written = 0_usize;
     for (relative, bytes) in EMBEDDED_TEMPLATE_FILES {
@@ -103,7 +122,11 @@ pub fn materialize_embedded_template(
         };
         if inner.is_empty()
             || inner.starts_with('/')
-            || inner.split('/').any(|part| part == ".." || part == ".")
+            || inner.contains('\\')
+            || inner.bytes().any(|b| b == 0)
+            || inner
+                .split('/')
+                .any(|part| part.is_empty() || part == ".." || part == ".")
         {
             return Err(PlatformError::new(
                 ErrorCode::ArtifactIntegrityError,
@@ -118,6 +141,14 @@ pub fn materialize_embedded_template(
                     "failed to create template workspace directory",
                 )
             })?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&destination)
+            && open_compute_host::is_reparse_point(&meta)
+        {
+            return Err(PlatformError::new(
+                ErrorCode::PathInvalid,
+                "embedded template destination contains a symlink",
+            ));
         }
         fs::write(&destination, bytes).map_err(|_| {
             PlatformError::new(

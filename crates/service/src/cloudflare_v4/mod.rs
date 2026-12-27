@@ -8,7 +8,7 @@ mod builds;
 mod container_instances;
 mod container_registry;
 mod containers;
-mod d1;
+pub(crate) mod d1;
 mod d1_transfer;
 mod extract;
 mod kv;

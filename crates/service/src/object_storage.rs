@@ -16,6 +16,7 @@ pub(crate) struct ConnectedObjectBackend {
     pub(crate) credentials: Option<S3Credentials>,
 }
 
+#[cfg(test)]
 pub(crate) async fn discover_snapshot_backend(
     config: &PlatformConfig,
     snapshot_id: &str,
@@ -49,6 +50,7 @@ pub(crate) async fn discover_snapshot_backend_with_env(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn connect_object_backend(
     config: &PlatformConfig,
     identity: &StableIdentity,

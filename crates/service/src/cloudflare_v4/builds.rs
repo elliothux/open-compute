@@ -9,11 +9,10 @@ use crate::builds::hooks::{
     trigger_deploy_hook,
 };
 use crate::builds::logs::instance_build_log_store;
-use crate::builds::previews;
 use crate::builds::webhooks::{WebhookEventAction, parse_provider, verify_and_parse_webhook};
 use crate::deploy::{
     DeployExecuteRequest, DeployPlanRequest, RequestedBuildMode, execute_deploy, get_operation,
-    list_operations, plan_deploy,
+    list_operations, plan_deploy, publish::cleanup_failed_operation,
 };
 use crate::http::HttpState;
 use crate::templates::catalog::TemplateFilter;
@@ -26,14 +25,16 @@ use axum::response::Response;
 use axum::routing::{delete, get, post};
 use open_compute_core::{ArtifactRepoId, RequestId, VersionId, WorkerId, wall_time_ms};
 use open_compute_storage::deploy_builds::{
-    BuildConnectionRecord, BuildJobRecord, BuildJobStatus, BuildTriggerKind, BuildsRepository,
-    DeployHookRecord, DeployHookRepository, NewBuildConnection, NewBuildJob, RepoSourceKind,
-    VersionProvenanceRecord, WorkerPreviewRouteRecord, sha256_hex,
+    ArtifactPushRepository, BuildConnectionRecord, BuildJobRecord, BuildJobStatus,
+    BuildTriggerKind, BuildsRepository, DeployHookRecord, DeployHookRepository, NewBuildConnection,
+    NewBuildJob, RepoSourceKind, VersionProvenanceRecord, WebhookProvider,
+    WorkerPreviewRouteRecord, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
 const MAX_WEBHOOK_BODY_BYTES: usize = 2 * 1024 * 1024;
+const HMAC_WEBHOOK_UNSUPPORTED_MESSAGE: &str = "HMAC webhook secret verification for GitHub, Gitea, and Forgejo requires encrypted secret persistence and is not yet supported";
 
 /// Authenticated P29 management routes mounted inside `/client/v4`.
 pub(super) fn router() -> Router<HttpState> {
@@ -54,6 +55,14 @@ pub(super) fn router() -> Router<HttpState> {
         .route(
             "/accounts/{account_id}/open-compute/deploy/operations/{operation_id}",
             get(deploy_operations_get),
+        )
+        .route(
+            "/accounts/{account_id}/open-compute/deploy/operations/{operation_id}/cleanup",
+            post(deploy_operations_cleanup),
+        )
+        .route(
+            "/accounts/{account_id}/builds/push-intents/resume",
+            post(resume_paused_push_ref),
         )
         // Signed Template Catalog
         .route(
@@ -182,6 +191,45 @@ async fn deploy_operations_get(
     Ok(success_response(req.context(), op))
 }
 
+async fn deploy_operations_cleanup(
+    State(state): State<HttpState>,
+    req: V4AccountNoQuery<ProductWrite>,
+    Path((_, operation_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let result =
+        cleanup_failed_operation(&state, req.account_id(), &operation_id, req.request_id())
+            .await
+            .map_err(|err| req.err(V4Error::from(&err)))?;
+    Ok(success_response(req.context(), result))
+}
+
+#[derive(Deserialize)]
+struct ResumePausedRefBody {
+    repo_id: String,
+    ref_name: String,
+}
+
+async fn resume_paused_push_ref(
+    State(state): State<HttpState>,
+    req: V4AccountNoQuery<ProductWrite>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let body = json_body::<ResumePausedRefBody>(request, req.request_id()).await?;
+    let repo_id = ArtifactRepoId::from_str(&body.repo_id)
+        .map_err(|_| req.err(V4Error::InvalidField("/repo_id")))?;
+    let cleared = ArtifactPushRepository::new(state.platform_storage().db())
+        .resume_paused_ref(req.account_id(), repo_id, &body.ref_name, wall_time_ms())
+        .map_err(|err| req.err(V4Error::from(&err)))?;
+    Ok(success_response(
+        req.context(),
+        serde_json::json!({
+            "repo_id": repo_id.to_string(),
+            "ref_name": body.ref_name,
+            "cleared_intents": cleared,
+        }),
+    ))
+}
+
 // ---------- Signed Templates Handlers ----------
 
 #[derive(Deserialize, Default)]
@@ -269,6 +317,7 @@ struct CreateConnectionBody {
     root_dir: String,
     #[serde(default = "default_true")]
     preview_enabled: bool,
+    webhook_provider: Option<String>,
     webhook_secret: Option<open_compute_core::SecretString>,
 }
 
@@ -347,10 +396,49 @@ async fn create_connection(
         .map(ArtifactRepoId::from_str)
         .transpose()
         .map_err(|_| req.err(V4Error::InvalidField("/repo_id")))?;
-    let secret_sha = body
-        .webhook_secret
-        .as_ref()
-        .map(|s| sha256_hex(s.expose().as_bytes()));
+    let canonical_repo_url = match (body.repo_source_kind, body.repo_url.as_deref()) {
+        (RepoSourceKind::External, Some(raw)) => Some(
+            open_compute_artifacts::validate_safe_remote_url(raw)
+                .map_err(|_| req.err(V4Error::InvalidField("/repo_url")))?,
+        ),
+        (RepoSourceKind::External, None) => {
+            return Err(req.err(V4Error::InvalidField("/repo_url")));
+        }
+        (RepoSourceKind::Artifact, Some(raw)) => Some(
+            open_compute_artifacts::validate_safe_remote_url(raw)
+                .map_err(|_| req.err(V4Error::InvalidField("/repo_url")))?,
+        ),
+        (RepoSourceKind::Artifact, None) => None,
+    };
+    let explicit_provider = body
+        .webhook_provider
+        .as_deref()
+        .map(parse_provider)
+        .transpose()
+        .map_err(|_| req.err(V4Error::InvalidField("/webhook_provider")))?;
+    if matches!(
+        explicit_provider,
+        Some(WebhookProvider::Github | WebhookProvider::Gitea | WebhookProvider::Forgejo)
+    ) {
+        return Ok(hmac_webhook_unsupported_response(req.request_id()));
+    }
+    let secret_sha = match body.webhook_secret.as_ref() {
+        Some(secret) => {
+            if secret.expose().trim().is_empty() {
+                return Err(req.err(V4Error::InvalidField("/webhook_secret")));
+            }
+            Some(sha256_hex(secret.expose().as_bytes()))
+        }
+        None => None,
+    };
+    if explicit_provider.is_none()
+        && secret_sha.is_some()
+        && canonical_repo_url
+            .as_deref()
+            .is_some_and(is_hmac_webhook_host)
+    {
+        return Ok(hmac_webhook_unsupported_response(req.request_id()));
+    }
     let conn_id = format!("bcon_{}", uuid::Uuid::now_v7());
     let record = BuildsRepository::new(state.platform_storage().db())
         .create_connection(NewBuildConnection {
@@ -359,7 +447,7 @@ async fn create_connection(
             worker_id,
             repo_source_kind: body.repo_source_kind,
             repo_id,
-            repo_url: body.repo_url.as_deref(),
+            repo_url: canonical_repo_url.as_deref(),
             branch: &body.branch,
             subdir: &body.subdir,
             build_command: body.build_command.as_deref(),
@@ -373,6 +461,48 @@ async fn create_connection(
         req.context(),
         ConnectionView::from(record),
     ))
+}
+
+fn is_hmac_webhook_host(repo_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(repo_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    ["github.com", "gitea.com", "forgejo.org"]
+        .iter()
+        .any(|domain| {
+            lower == *domain
+                || lower
+                    .strip_suffix(domain)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+}
+
+fn hmac_webhook_unsupported_response(request_id: RequestId) -> Response {
+    use axum::response::IntoResponse as _;
+
+    let mut response = (
+        axum::http::StatusCode::NOT_IMPLEMENTED,
+        axum::Json(serde_json::json!({
+            "success": false,
+            "result": null,
+            "errors": [{
+                "code": 9_100_007,
+                "message": HMAC_WEBHOOK_UNSUPPORTED_MESSAGE,
+            }],
+            "messages": [],
+        })),
+    )
+        .into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&request_id.to_string()) {
+        response
+            .headers_mut()
+            .insert(crate::http::REQUEST_ID_HEADER, value);
+    }
+    response
 }
 
 async fn get_connection(
@@ -667,6 +797,7 @@ struct CreateHookBody {
     worker_id: String,
     name: String,
     branch: String,
+    connection_id: Option<String>,
     #[serde(default = "default_hook_rate_limit")]
     rate_limit_per_min: i64,
 }
@@ -690,6 +821,7 @@ async fn create_hook(
         &body.name,
         &body.branch,
         body.rate_limit_per_min,
+        body.connection_id.as_deref(),
     )
     .map_err(|err| req.err(V4Error::from(&err)))?;
     Ok(success_response(
@@ -732,9 +864,17 @@ async fn revoke_hook(
     ))
 }
 
+#[derive(Deserialize, Default)]
+struct TriggerHookParams {
+    connection_id: Option<String>,
+    commit_oid: Option<String>,
+}
+
 async fn public_trigger_deploy_hook(
     State(state): State<HttpState>,
     Path(token): Path<String>,
+    Query(query): Query<TriggerHookParams>,
+    request: Request,
 ) -> Response {
     let request_id = RequestId::generate();
     let instance_id = state.v4_instance_context().instance_id();
@@ -742,13 +882,27 @@ async fn public_trigger_deploy_hook(
     let scrubbed_path = scrub_deploy_hook_path(&format!("/client/v4/deploy-hooks/{token}"));
     tracing::debug!(path = %scrubbed_path, "handling deploy hook trigger");
 
+    let Ok(body_bytes) = to_bytes(request.into_body(), 16 * 1024).await else {
+        return error_response(V4Error::InvalidRequest, request_id);
+    };
+    let body_params: TriggerHookParams = if body_bytes.is_empty() {
+        TriggerHookParams::default()
+    } else {
+        match serde_json::from_slice(&body_bytes) {
+            Ok(parsed) => parsed,
+            Err(_) => return error_response(V4Error::InvalidRequest, request_id),
+        }
+    };
+    let connection_id = query.connection_id.or(body_params.connection_id);
+    let commit_oid = query.commit_oid.or(body_params.commit_oid);
+
     match trigger_deploy_hook(
         state.platform_storage().db(),
         state.deploy_hook_limiter(),
         instance_id,
         &token,
-        None,
-        None,
+        connection_id.as_deref(),
+        commit_oid.as_deref(),
     ) {
         Ok(outcome) => {
             let ctx = super::wire::public_context(request_id);
@@ -756,6 +910,7 @@ async fn public_trigger_deploy_hook(
                 ctx,
                 serde_json::json!({
                     "build_uuid": outcome.job.build_uuid,
+                    "connection_id": outcome.job.connection_id,
                     "deduplicated": outcome.deduplicated,
                     "status": outcome.job.status,
                 }),
@@ -866,42 +1021,40 @@ async fn public_receive_webhook(
         Err(error) => return error_response(V4Error::from(&error), request_id),
     };
 
-    let is_new = match repo.record_external_delivery(
-        instance_id,
-        verified.provider,
-        &verified.delivery_id,
-        wall_time_ms(),
-    ) {
-        Ok(value) => value,
-        Err(error) => return error_response(V4Error::from(&error), request_id),
-    };
     let ctx = super::wire::public_context(request_id);
-    if !is_new {
-        return success_response(
-            ctx,
-            serde_json::json!({
-                "accepted": true,
-                "deduplicated": true,
-                "action": "ignored",
-                "build_uuid": serde_json::Value::Null,
-            }),
-        );
-    }
-
+    let now = wall_time_ms();
     match verified.action {
-        WebhookEventAction::Ignored => success_response(
-            ctx,
-            serde_json::json!({
-                "accepted": true,
-                "deduplicated": false,
-                "action": "ignored",
-                "build_uuid": serde_json::Value::Null,
-            }),
-        ),
+        WebhookEventAction::Ignored => {
+            let is_new = match repo.record_external_delivery(
+                instance_id,
+                verified.provider,
+                &verified.delivery_id,
+                now,
+            ) {
+                Ok(value) => value,
+                Err(error) => return error_response(V4Error::from(&error), request_id),
+            };
+            success_response(
+                ctx,
+                serde_json::json!({
+                    "accepted": true,
+                    "deduplicated": !is_new,
+                    "action": "ignored",
+                    "build_uuid": serde_json::Value::Null,
+                }),
+            )
+        }
         WebhookEventAction::BranchDelete { branch }
         | WebhookEventAction::PullRequestClosed { branch } => {
-            match previews::teardown_branch(&state, instance_id, connection.worker_id, &branch) {
-                Ok(teardown) => success_response(
+            match repo.record_external_delivery_and_teardown_branch(
+                instance_id,
+                verified.provider,
+                &verified.delivery_id,
+                connection.worker_id,
+                &branch,
+                now,
+            ) {
+                Ok(Some(teardown)) => success_response(
                     ctx,
                     serde_json::json!({
                         "accepted": true,
@@ -912,35 +1065,59 @@ async fn public_receive_webhook(
                         "build_uuid": serde_json::Value::Null,
                     }),
                 ),
+                Ok(None) => success_response(
+                    ctx,
+                    serde_json::json!({
+                        "accepted": true,
+                        "deduplicated": true,
+                        "action": "ignored",
+                        "build_uuid": serde_json::Value::Null,
+                    }),
+                ),
                 Err(error) => error_response(V4Error::from(&error), request_id),
             }
         }
         WebhookEventAction::Push { branch, commit_oid } => {
             let is_prod = branch == connection.branch;
             if !is_prod && !connection.preview_enabled {
+                let is_new = match repo.record_external_delivery(
+                    instance_id,
+                    verified.provider,
+                    &verified.delivery_id,
+                    now,
+                ) {
+                    Ok(value) => value,
+                    Err(error) => return error_response(V4Error::from(&error), request_id),
+                };
                 return success_response(
                     ctx,
                     serde_json::json!({
                         "accepted": true,
-                        "deduplicated": false,
+                        "deduplicated": !is_new,
                         "action": "ignored",
                         "build_uuid": serde_json::Value::Null,
                     }),
                 );
             }
             let build_uuid = format!("bld_{}", uuid::Uuid::now_v7());
-            match repo.enqueue_job(NewBuildJob {
-                build_uuid: &build_uuid,
+            match repo.record_external_delivery_and_enqueue_job(
                 instance_id,
-                connection_id: Some(&connection.id),
-                hook_id: None,
-                worker_id: connection.worker_id,
-                trigger_kind: BuildTriggerKind::Webhook,
-                commit_oid: Some(&commit_oid),
-                branch: &branch,
-                now_ms: wall_time_ms(),
-            }) {
-                Ok(job) => success_response(
+                verified.provider,
+                &verified.delivery_id,
+                NewBuildJob {
+                    build_uuid: &build_uuid,
+                    instance_id,
+                    connection_id: Some(&connection.id),
+                    hook_id: None,
+                    worker_id: connection.worker_id,
+                    trigger_kind: BuildTriggerKind::Webhook,
+                    commit_oid: Some(&commit_oid),
+                    branch: &branch,
+                    now_ms: now,
+                },
+                now,
+            ) {
+                Ok(Some(job)) => success_response(
                     ctx,
                     serde_json::json!({
                         "accepted": true,
@@ -948,6 +1125,15 @@ async fn public_receive_webhook(
                         "action": "triggered",
                         "build_uuid": job.build_uuid,
                         "is_external_pr": false,
+                    }),
+                ),
+                Ok(None) => success_response(
+                    ctx,
+                    serde_json::json!({
+                        "accepted": true,
+                        "deduplicated": true,
+                        "action": "ignored",
+                        "build_uuid": serde_json::Value::Null,
                     }),
                 ),
                 Err(error) => error_response(V4Error::from(&error), request_id),
@@ -959,29 +1145,46 @@ async fn public_receive_webhook(
             is_external_pr,
         } => {
             if !connection.preview_enabled {
+                let is_new = match repo.record_external_delivery(
+                    instance_id,
+                    verified.provider,
+                    &verified.delivery_id,
+                    now,
+                ) {
+                    Ok(value) => value,
+                    Err(error) => return error_response(V4Error::from(&error), request_id),
+                };
                 return success_response(
                     ctx,
                     serde_json::json!({
                         "accepted": true,
-                        "deduplicated": false,
+                        "deduplicated": !is_new,
                         "action": "ignored",
                         "build_uuid": serde_json::Value::Null,
                     }),
                 );
             }
-            let build_uuid = format!("bld_{}", uuid::Uuid::now_v7());
-            match repo.enqueue_job(NewBuildJob {
-                build_uuid: &build_uuid,
+            // Encode external PR policy durably in build_uuid prefix (zero schema change).
+            let prefix = if is_external_pr { "bld_extpr_" } else { "bld_" };
+            let build_uuid = format!("{prefix}{}", uuid::Uuid::now_v7());
+            match repo.record_external_delivery_and_enqueue_job(
                 instance_id,
-                connection_id: Some(&connection.id),
-                hook_id: None,
-                worker_id: connection.worker_id,
-                trigger_kind: BuildTriggerKind::Webhook,
-                commit_oid: Some(&commit_oid),
-                branch: &branch,
-                now_ms: wall_time_ms(),
-            }) {
-                Ok(job) => success_response(
+                verified.provider,
+                &verified.delivery_id,
+                NewBuildJob {
+                    build_uuid: &build_uuid,
+                    instance_id,
+                    connection_id: Some(&connection.id),
+                    hook_id: None,
+                    worker_id: connection.worker_id,
+                    trigger_kind: BuildTriggerKind::Webhook,
+                    commit_oid: Some(&commit_oid),
+                    branch: &branch,
+                    now_ms: now,
+                },
+                now,
+            ) {
+                Ok(Some(job)) => success_response(
                     ctx,
                     serde_json::json!({
                         "accepted": true,
@@ -990,6 +1193,15 @@ async fn public_receive_webhook(
                         "build_uuid": job.build_uuid,
                         "is_external_pr": is_external_pr,
                         "prod_secrets_blocked": is_external_pr,
+                    }),
+                ),
+                Ok(None) => success_response(
+                    ctx,
+                    serde_json::json!({
+                        "accepted": true,
+                        "deduplicated": true,
+                        "action": "ignored",
+                        "build_uuid": serde_json::Value::Null,
                     }),
                 ),
                 Err(error) => error_response(V4Error::from(&error), request_id),

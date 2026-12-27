@@ -39,7 +39,7 @@ pub(crate) const MAX_BODY_BYTES: usize =
 pub(crate) const DEFAULT_MAX_CONCURRENT_UPLOADS: usize = 4;
 /// Maximum cumulative bytes staged across concurrent Worker uploads before rejecting with 429.
 pub(crate) const DEFAULT_MAX_STAGED_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
-const UPLOAD_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const UPLOAD_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Pre-allocation concurrency and byte budget for streaming Worker multipart uploads.
 ///
@@ -229,6 +229,7 @@ pub(crate) struct ParsedWorkerUpload {
 }
 
 /// Stream a Worker multipart request to disk under pre-allocation concurrency and byte bounds.
+#[cfg(test)]
 pub(crate) async fn parse_worker_upload_staged(
     multipart: Multipart,
     limits: BundleLimits,
@@ -238,7 +239,7 @@ pub(crate) async fn parse_worker_upload_staged(
     let lease = admission.try_acquire()?;
     tokio::time::timeout(
         UPLOAD_STREAM_TIMEOUT,
-        parse_worker_upload_staged_inner(multipart, limits, staging_dir, lease),
+        parse_worker_upload_staged_with_lease(multipart, limits, staging_dir, lease),
     )
     .await
     .map_err(|_| {
@@ -247,6 +248,16 @@ pub(crate) async fn parse_worker_upload_staged(
             "Worker multipart upload timed out",
         )
     })?
+}
+
+/// Stream a Worker multipart request using an already-acquired upload lease and caller deadline.
+pub(crate) async fn parse_worker_upload_staged_with_lease(
+    multipart: Multipart,
+    limits: BundleLimits,
+    staging_dir: &Path,
+    lease: UploadLease,
+) -> Result<ReadyWorkerUpload, PlatformError> {
+    parse_worker_upload_staged_inner(multipart, limits, staging_dir, lease).await
 }
 
 async fn parse_worker_upload_staged_inner(
@@ -403,17 +414,29 @@ async fn parse_worker_upload_staged_inner(
         });
     }
 
-    // Account for temporary overlap while streaming parts into the canonical staged bundle.
-    lease.reserve(module_total)?;
+    // Account for temporary overlap (module bytes + 12-byte bundle header + tight manifest bound)
+    // while streaming parts into the canonical staged bundle.
+    let bundle_overhead =
+        estimated_bundle_overhead(&main_module, &modules, limits.max_manifest_bytes)?;
+    let overlap_bytes = module_total
+        .checked_add(bundle_overhead)
+        .ok_or_else(too_large)?;
+    lease.reserve(overlap_bytes)?;
     let staging_dir = staging_dir.to_path_buf();
-    let staged = tokio::task::spawn_blocking(move || {
-        StagedBundle::build_from_staged_blob(
+    // Move `lease` and `parts_dir` into the blocking task so request cancellation or timeout
+    // cannot release permits, byte reservations, or staging files before assembly stops.
+    let (staged, lease) = tokio::task::spawn_blocking(move || {
+        let mut lease = lease;
+        let staged = StagedBundle::build_from_staged_blob(
             &main_module,
             modules,
             parts_blob,
             limits,
             &staging_dir,
-        )
+        )?;
+        drop(parts_dir);
+        lease.shrink_to(usize::try_from(staged.size()).unwrap_or(usize::MAX));
+        Ok::<_, PlatformError>((staged, lease))
     })
     .await
     .map_err(|_| {
@@ -422,8 +445,6 @@ async fn parse_worker_upload_staged_inner(
             "failed to assemble staged Worker bundle",
         )
     })??;
-    drop(parts_dir);
-    lease.shrink_to(usize::try_from(staged.size()).unwrap_or(usize::MAX));
     Ok(ReadyWorkerUpload {
         metadata,
         bundle: Some(UploadedBundle::Staged(staged)),
@@ -649,6 +670,21 @@ fn parse_parts(
     })
 }
 
+fn estimated_bundle_overhead(
+    main_module: &str,
+    modules: &[StagedModuleInput],
+    max_manifest_bytes: usize,
+) -> Result<usize, PlatformError> {
+    let mut manifest_upper = main_module.len().saturating_mul(6).saturating_add(128);
+    for module in modules {
+        manifest_upper = manifest_upper
+            .saturating_add(module.name.len().saturating_mul(6))
+            .saturating_add(192);
+    }
+    let manifest_bound = manifest_upper.min(max_manifest_bytes);
+    12_usize.checked_add(manifest_bound).ok_or_else(too_large)
+}
+
 fn validate_metadata(metadata: &WorkerUploadMetadata) -> Result<(), PlatformError> {
     if metadata.compatibility_date.len() > 32
         || metadata.compatibility_flags.len() > 64
@@ -678,12 +714,6 @@ fn validate_metadata(metadata: &WorkerUploadMetadata) -> Result<(), PlatformErro
             } = export
             {
                 open_compute_core::workflow::validate_workflow_name(workflow_name)?;
-                if metadata.bindings.iter().any(|binding| matches!(binding,
-                    super::model::WorkerUploadBinding::Workflow { workflow_name: bound_name, class_name: Some(class), .. }
-                    if class == name && bound_name != workflow_name
-                )) {
-                    return Err(invalid());
-                }
             }
         }
     }

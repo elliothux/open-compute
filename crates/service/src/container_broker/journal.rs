@@ -135,11 +135,23 @@ impl Journal {
         let lock = InspectLock::try_acquire(&lock_path)?.ok_or_else(invalid)?;
         let mut pending = BTreeSet::new();
         let mut probe_pending = BTreeMap::new();
+        let mut removed_stale_temp = false;
         for entry in std::fs::read_dir(directory).map_err(|_| invalid())? {
             let entry = entry.map_err(|_| invalid())?;
             let name = entry.file_name();
             let name = name.to_str().ok_or_else(invalid)?;
             if name == "broker.lock" {
+                continue;
+            }
+            if is_atomic_temp_name(name) {
+                let path = entry.path();
+                let meta = std::fs::symlink_metadata(&path).map_err(|_| invalid())?;
+                if !meta.file_type().is_file() {
+                    return Err(invalid());
+                }
+                fs::validate_owned_file(&path)?;
+                std::fs::remove_file(&path).map_err(|_| invalid())?;
+                removed_stale_temp = true;
                 continue;
             }
             if let Some(probe_id) = name.strip_prefix("probe-pending-").filter(|id| opaque(id)) {
@@ -177,6 +189,9 @@ impl Journal {
                 return Err(invalid());
             }
             pending.insert(key.to_owned());
+        }
+        if removed_stale_temp {
+            sync(directory)?;
         }
         Ok(Self {
             directory: directory.to_owned(),
@@ -255,6 +270,19 @@ impl Journal {
         Ok(())
     }
 
+    pub(super) fn probe_age(&self, probe_id: &str) -> Result<std::time::Duration, PlatformError> {
+        if !opaque(probe_id) {
+            return Err(invalid());
+        }
+        let path = self.directory.join(format!("probe-pending-{probe_id}"));
+        let modified = std::fs::symlink_metadata(&path)
+            .and_then(|meta| meta.modified())
+            .map_err(|_| invalid())?;
+        Ok(std::time::SystemTime::now()
+            .duration_since(modified)
+            .unwrap_or_default())
+    }
+
     pub(super) fn clear_probe(&self, probe_id: &str) -> Result<(), PlatformError> {
         if !opaque(probe_id) {
             return Err(invalid());
@@ -290,6 +318,12 @@ fn open_regular_readonly(path: &Path) -> Result<File, PlatformError> {
         return Err(invalid());
     }
     Ok(file)
+}
+
+fn is_atomic_temp_name(name: &str) -> bool {
+    name.strip_prefix(".tmp-")
+        .and_then(|suffix| uuid::Uuid::parse_str(suffix).ok().map(|id| (suffix, id)))
+        .is_some_and(|(suffix, id)| id.hyphenated().to_string() == suffix)
 }
 
 fn compute_broker_id(directory: &Path) -> Result<String, PlatformError> {

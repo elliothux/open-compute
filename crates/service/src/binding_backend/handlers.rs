@@ -179,8 +179,9 @@ pub(crate) async fn handle_service_invocation(
     request: Request,
 ) -> Response {
     use crate::service_invocations::{
-        CapabilityBeginRequest, ServiceConnectFinalizeRequest, ServiceReleaseRequest,
-        ServiceResolveRequest, ServiceRetainRequest, ServiceRootCompleteRequest,
+        CapabilityBeginRequest, ServiceConnectFinalizeRequest, ServiceDispatchCompleteRequest,
+        ServiceReleaseRequest, ServiceResolveRequest, ServiceRetainRequest,
+        ServiceRootCompleteRequest,
     };
     let path = request.uri().path().to_owned();
     let Ok(bytes) = to_bytes(request.into_body(), 16 * 1024).await else {
@@ -243,6 +244,12 @@ pub(crate) async fn handle_service_invocation(
                 serde_json::from_slice::<ServiceRootCompleteRequest>(&bytes)
                     .map_err(|_| protocol_error())
                     .and_then(|value| registry.complete_root(&value))
+                    .and_then(|()| json_response(&serde_json::json!({ "ok": true })))
+            }
+            "/internal/services/v1/dispatch/complete" => {
+                serde_json::from_slice::<ServiceDispatchCompleteRequest>(&bytes)
+                    .map_err(|_| protocol_error())
+                    .and_then(|value| registry.complete_dispatch(&value))
                     .and_then(|()| json_response(&serde_json::json!({ "ok": true })))
             }
             "/internal/services/v1/connect/finalize" => {

@@ -25,8 +25,12 @@ pub async fn backup_restore(
             "fresh-host restore requires a recovery master key outside data_dir or via env",
         ));
     }
-    let key = inspect_master_key(&loaded.config.data)?;
-    let (backend, instance_id) = discover_snapshot_backend(&loaded.config, snapshot_id).await?;
+    let key =
+        open_compute_storage::master_key::inspect_existing_with_env(&loaded.config.data, |name| {
+            loaded.env.get_or_process(name)
+        })?;
+    let (backend, instance_id) =
+        discover_snapshot_backend_with_env(&loaded.config, snapshot_id, &loaded.env).await?;
     let objects = SnapshotObjectStore::new(backend, instance_id);
     let manifest = load_manifest(loaded, &objects, snapshot_id, &key).await?;
     let restored_id: InstanceId = manifest

@@ -114,12 +114,12 @@ Phase 6 批次 6A（`cf63938`）已在保留已发布 SQL 迁移不变的前提�
 
 **警告：** 目标实例开放外部写入后，操作员不应把数据目录直接指回旧根目录。直接切回旧根目录会静默丢弃切流后已确认的新写入数据。
 
-按 [R5 第 3 节](r5-upgrade-reliability.md#3-不能原地升级时的同机流程)，以下四个故障与回滚边界均已在 [r8_3_kv_assets_migration.rs](../crates/service/tests/r8_3_kv_assets_migration.rs) 与 [r8_3_d1_migration.rs](../crates/service/tests/r8_3_d1_migration.rs) 中实测验证通过（`d35fe10`）：
+按 [R5 第 3 节](r5-upgrade-reliability.md#3-不能原地升级时的同机流程)，以下四个故障与回滚边界在 [r8_3_kv_assets_migration.rs](../crates/service/tests/r8_3_kv_assets_migration.rs) 与 [r8_3_d1_migration.rs](../crates/service/tests/r8_3_d1_migration.rs) 中的现有覆盖范围如下（`d35fe10`）：
 
 1. **切换前异常**：预检发现 6 项 `UNION ALL` 视图或身份不匹配时阻断迁移，退出后原二进制、登记表、历史快照和原数据目录保持完好可服务。
-2. **切换中未开放写入前崩溃**：在写入持久切换阶段记录但尚未开放外部流量时终止进程，重启后按阶段记录幂等继续完成切换或安全恢复旧根。
+2. **切换中未开放写入前的模拟阶段恢复（真子进程重启待补）**：[r8_3_d1_migration.rs](../crates/service/tests/r8_3_d1_migration.rs) 使用非活动伪造服务管理器（`TestServiceManager::new(false)`），手动重命名目录并将操作记录改为 `Switching`，验证 `run_upgrade_recover` 能恢复原数据目录。该测试验证的是**模拟阶段恢复**而非真实子进程崩溃重启；它尚未实际终止/重启 `ocd` 进程，也未通过生产 daemon 启动路径拉起切换后的根目录，相关子进程重启资格验收仍待补充。
 3. **开放写入后的 Worker 版本回滚**：在目标平台写入新的 KV / D1 记录后将 Worker 从 `v2` 回滚到 `v1`，确认 `v1` 无需重建即可正常启动并读回新写入的数据。
-4. **开放写入后的平台回退护栏**：开放写入后的回退受保护护栏拦截，防止直接切回旧根静默丢失新增数据；确需回退时必须先停写并保存新增数据再反向同步或向前修复。
+4. **开放写入后的平台回退护栏**：在 `run_upgrade_switch` 返回 `Completed` 后验证 `run_upgrade_recover` 返回 `UPGRADE_RECOVERY_FROZEN`，防止直接切回旧根静默丢失新增数据（该断言同样未实际启动切换后的生产 daemon 接受外部写入）；确需回退时必须先停写并保存新增数据再反向同步或向前修复。
 
 ## 5. Phase 6 三批提交与保留边界汇总
 

@@ -219,11 +219,17 @@ export function parseDeploySearchParams(search: string): DeployParams {
   };
 }
 
+/** Return true when both a Git repository URL and a template ID are supplied. */
+export function hasConflictingSources(params: DeployParams): boolean {
+  return params.repo.trim().length > 0 && params.template.trim().length > 0;
+}
+
 /** Build a Dashboard deep link `<instance>/operator/deploy?...` with zero tokens or auto-deploy flags. */
 export function buildInstanceDeployUrl(
   instanceUrl: string,
   params: DeployParams,
 ): string | null {
+  if (hasConflictingSources(params)) return null;
   const normalizedInstance = normalizeInstanceUrl(instanceUrl);
   if (!normalizedInstance.ok) return null;
 
@@ -280,6 +286,7 @@ export function buildCliDeployCommand(
   params: DeployParams,
   dialect: ShellDialect,
 ): string | null {
+  if (hasConflictingSources(params)) return null;
   const q = (value: string) => quoteShellArg(value, dialect);
   const name = validateWorkerName(params.name);
   if (!name.ok) return null;
@@ -316,6 +323,7 @@ export function buildCliDeployCommand(
 
 /** Build a canonical shareable https://open-compute.dev/deploy/ URL for README badges. */
 export function buildShareableDeployLink(params: DeployParams): string | null {
+  if (hasConflictingSources(params)) return null;
   const query = new URLSearchParams();
   if (params.template.trim()) {
     const template = validateTemplateId(params.template);

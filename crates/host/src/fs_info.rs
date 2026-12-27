@@ -137,9 +137,102 @@ fn classify_unix_statfs(stat: &rustix::fs::StatFs) -> FilesystemDurability {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        classify_fstypename(&stat.f_fstypename)
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
     {
         let _ = stat;
         FilesystemDurability::Unclassified
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        unix,
+        any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )
+    )
+))]
+fn classify_fstypename(raw: &[std::ffi::c_char]) -> FilesystemDurability {
+    let bytes: Vec<u8> = raw
+        .iter()
+        .copied()
+        .take_while(|c| *c != 0)
+        .map(|c| c as u8)
+        .collect();
+    let name = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+    if name.contains("nfs")
+        || name.contains("smb")
+        || name.contains("afp")
+        || name.contains("fuse")
+        || name.contains("webdav")
+        || name.contains("cifs")
+    {
+        FilesystemDurability::NetworkOrRemote
+    } else if name.is_empty() {
+        FilesystemDurability::Unclassified
+    } else {
+        FilesystemDurability::ApparentlyLocal
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c_chars(value: &str) -> Vec<std::ffi::c_char> {
+        let mut chars: Vec<std::ffi::c_char> = value.bytes().map(|b| b as _).collect();
+        chars.push(0);
+        chars
+    }
+
+    #[test]
+    fn classify_fstypename_maps_local_remote_and_empty_names() {
+        for local in ["apfs", "hfs", "APFS", "ufs"] {
+            assert_eq!(
+                classify_fstypename(&c_chars(local)),
+                FilesystemDurability::ApparentlyLocal,
+                "{local}"
+            );
+        }
+        for remote in ["nfs", "smbfs", "afpfs", "macfuse", "webdav", "cifs"] {
+            assert_eq!(
+                classify_fstypename(&c_chars(remote)),
+                FilesystemDurability::NetworkOrRemote,
+                "{remote}"
+            );
+        }
+        assert_eq!(
+            classify_fstypename(&[0]),
+            FilesystemDurability::Unclassified
+        );
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            classify_durability(temp.path()),
+            FilesystemDurability::ApparentlyLocal
+        );
     }
 }

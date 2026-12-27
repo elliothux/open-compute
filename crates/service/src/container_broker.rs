@@ -26,6 +26,7 @@ pub use contract::{
     ProviderLeaseObservation,
 };
 pub use credentials::BrokerControlCredentials;
+pub(crate) use logs::{MAX_LOG_BYTES, MAX_LOG_LINES};
 pub use startup::{BrokerLabel, BrokerStartOptions};
 
 /// Run the explicitly selected Broker in the foreground without launching an engine.

@@ -119,6 +119,73 @@ impl<'a> ResourceRepository<'a> {
         })
     }
 
+    /// Atomically transition a creating resource to ready and complete its idempotency row.
+    ///
+    /// Prevents a crash or concurrent retry between `mark_ready` and `complete_create` from
+    /// re-running a restore import against an already-ready resource. Returns `Ok(Some(bytes))`
+    /// when an identical concurrent request already completed the reservation.
+    pub fn complete_create_and_mark_ready(
+        self,
+        instance_id: InstanceId,
+        key: &str,
+        fingerprint: &[u8; 32],
+        resource_id: ResourceId,
+        response: &[u8],
+        now_ms: i64,
+    ) -> Result<Option<Vec<u8>>, PlatformError> {
+        self.db.with_immediate(|tx| {
+            require_instance(tx, instance_id)?;
+            let resource_changed = tx
+                .execute(
+                    "UPDATE resources SET state = 'ready', updated_at_ms = ?1
+                     WHERE id = ?2 AND state = 'creating'",
+                    params![now_ms, resource_id],
+                )
+                .map_err(|_| db_error())?;
+            if resource_changed != 1 {
+                let current = read_resource_tx(tx, instance_id, resource_id)?;
+                if current.state != ResourceState::Ready {
+                    return Err(resource_not_ready());
+                }
+            }
+            let idem_changed = tx
+                .execute(
+                    "UPDATE control_idempotency
+                     SET state = 'complete', response_json = ?1
+                     WHERE scope = 'resource.create'
+                       AND idempotency_key = ?2 AND request_fingerprint = ?3
+                       AND resource_id = ?4 AND state = 'running'",
+                    params![response, key, fingerprint.as_slice(), resource_id],
+                )
+                .map_err(|_| db_error())?;
+            if idem_changed != 1 {
+                let existing: Option<(Vec<u8>, String, Option<Vec<u8>>, Option<String>)> = tx
+                    .query_row(
+                        "SELECT request_fingerprint, state, response_json, resource_id
+                         FROM control_idempotency
+                         WHERE scope = 'resource.create' AND idempotency_key = ?1",
+                        [key],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()
+                    .map_err(|_| db_error())?;
+                if let Some((stored_fp, state, Some(stored_response), Some(stored_resource))) =
+                    existing
+                    && state == "complete"
+                    && stored_fp.as_slice() == fingerprint.as_slice()
+                    && stored_resource == resource_id.to_string()
+                {
+                    return Ok(Some(stored_response));
+                }
+                return Err(PlatformError::new(
+                    ErrorCode::IdempotencyConflict,
+                    "resource idempotency reservation is no longer owned",
+                ));
+            }
+            Ok(None)
+        })
+    }
+
     /// Mark an owned resource-create idempotency row complete.
     pub fn complete_create(
         self,

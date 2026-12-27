@@ -19,11 +19,73 @@ import {
   TableHeader,
   TableRow,
 } from "../../components/ui/table";
-import { formatBytes } from "../../lib/format";
+import { formatBytes, readCursorInfo } from "../../lib/format";
+import {
+  createV4HttpError,
+  type ManagementClient,
+} from "../../lib/management-client";
 import { useAuth } from "../../lib/operator-auth";
 import { queryKeys } from "../../lib/query-keys";
 
-const PAGE_SIZE = 10;
+const PER_PAGE = 50;
+
+export interface R2BucketListPage {
+  buckets: Array<{ name?: string; creation_date?: string }>;
+  cursor: string | undefined;
+  totalCount: number | undefined;
+}
+
+/** Read the full v4 R2 bucket list envelope via .asResponse() so result_info.cursor is preserved. */
+export async function listR2BucketsPage(
+  client: ManagementClient,
+  params: {
+    account_id: string;
+    name_contains?: string;
+    cursor?: string;
+    per_page?: number;
+  },
+  signal?: AbortSignal,
+): Promise<R2BucketListPage> {
+  const response = await client.r2.buckets
+    .list(params, signal ? { signal } : undefined)
+    .asResponse();
+  const rawText = await response.text();
+  let parsed: unknown = null;
+  if (rawText.trim().length > 0) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
+    }
+  }
+  const envelope =
+    parsed !== null && typeof parsed === "object"
+      ? (parsed as {
+          success?: boolean;
+          errors?: Array<{ message?: string }>;
+          result?: {
+            buckets?: Array<{ name?: string; creation_date?: string }>;
+          };
+        })
+      : null;
+  if (!response.ok || envelope?.success === false) {
+    const message = envelope?.errors
+      ?.map((item) => item.message)
+      .filter((msg): msg is string => Boolean(msg && msg.trim()))
+      .join("; ");
+    throw createV4HttpError(
+      response.status,
+      message || `Unable to list R2 buckets (HTTP ${response.status}).`,
+      parsed ?? undefined,
+      response.headers,
+    );
+  }
+  const buckets = Array.isArray(envelope?.result?.buckets)
+    ? envelope.result.buckets
+    : [];
+  const { cursor, totalCount } = readCursorInfo(parsed);
+  return { buckets, cursor, totalCount };
+}
 
 export const Route = createFileRoute("/r2/")({
   component: R2IndexPage,
@@ -34,30 +96,31 @@ function R2IndexPage() {
   const navigate = useNavigate();
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search.trim());
-  const [pageIndex, setPageIndex] = useState(0);
+  const [cursor, setCursor] = useState<string | undefined>(undefined);
+  const [cursorHistory, setCursorHistory] = useState<Array<string | undefined>>(
+    [],
+  );
   const enabled = client !== null && instanceId !== null;
 
   const buckets = useQuery({
-    queryKey: queryKeys.r2(instanceId, "list", deferredSearch),
+    queryKey: queryKeys.r2(instanceId, "list", deferredSearch, cursor ?? ""),
     queryFn: ({ signal }) =>
-      client!.r2.buckets.list(
+      listR2BucketsPage(
+        client!,
         {
           account_id: instanceId!,
           ...(deferredSearch ? { name_contains: deferredSearch } : {}),
-          per_page: 100,
+          ...(cursor ? { cursor } : {}),
+          per_page: PER_PAGE,
         },
-        { signal },
+        signal,
       ),
     enabled,
   });
 
-  const allBuckets = buckets.data?.buckets ?? [];
-  const totalPages = Math.max(1, Math.ceil(allBuckets.length / PAGE_SIZE));
-  const safePage = Math.min(pageIndex, totalPages - 1);
-  const pageBuckets = allBuckets.slice(
-    safePage * PAGE_SIZE,
-    safePage * PAGE_SIZE + PAGE_SIZE,
-  );
+  const pageBuckets = buckets.data?.buckets ?? [];
+  const nextCursor = buckets.data?.cursor;
+  const totalCount = buckets.data?.totalCount;
 
   const usageQueries = useQueries({
     queries: pageBuckets.map((bucket) => ({
@@ -72,7 +135,8 @@ function R2IndexPage() {
 
   function handleSearchChange(next: string) {
     setSearch(next);
-    setPageIndex(0);
+    setCursor(undefined);
+    setCursorHistory([]);
   }
 
   return (
@@ -106,7 +170,7 @@ function R2IndexPage() {
           error={buckets.error}
           onRetry={() => void buckets.refetch()}
         />
-      ) : allBuckets.length === 0 ? (
+      ) : pageBuckets.length === 0 ? (
         <EmptyState
           title={deferredSearch ? "No matching buckets" : "No R2 buckets"}
           description={
@@ -166,27 +230,36 @@ function R2IndexPage() {
             </Table>
           </Card>
 
-          {allBuckets.length > PAGE_SIZE ? (
+          {cursorHistory.length > 0 || nextCursor ? (
             <div className="text-fg-muted flex items-center justify-between gap-3 text-sm">
               <span>
-                Page {safePage + 1} of {totalPages}
+                Page {cursorHistory.length + 1}
+                {typeof totalCount === "number"
+                  ? ` · ${totalCount.toLocaleString()} total`
+                  : ""}
               </span>
               <div className="flex items-center gap-2">
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={safePage === 0}
-                  onClick={() => setPageIndex(Math.max(0, safePage - 1))}
+                  disabled={cursorHistory.length === 0 || buckets.isFetching}
+                  onClick={() => {
+                    const prev = cursorHistory.at(-1);
+                    setCursorHistory((hist) => hist.slice(0, -1));
+                    setCursor(prev);
+                  }}
                 >
                   Previous page
                 </Button>
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={safePage >= totalPages - 1}
-                  onClick={() =>
-                    setPageIndex(Math.min(totalPages - 1, safePage + 1))
-                  }
+                  disabled={!nextCursor || buckets.isFetching}
+                  onClick={() => {
+                    if (!nextCursor) return;
+                    setCursorHistory((hist) => [...hist, cursor]);
+                    setCursor(nextCursor);
+                  }}
                 >
                   Next page
                 </Button>

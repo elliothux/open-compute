@@ -1067,3 +1067,108 @@ fn cross_script_binding_blocks_durable_object_class_retirement() {
         .unwrap();
     assert!(repository.list_namespaces(account).unwrap().is_empty());
 }
+
+#[test]
+fn cross_script_reference_blocks_class_rename_preparation() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage =
+        PlatformStorage::bootstrap(&storage_config(&temp.path().join("data")), &SystemClock)
+            .unwrap();
+    let account = storage.identity().instance_id;
+    let workers = WorkerRepository::new(storage.db());
+    let (owner, _) = workers
+        .create_worker(account, "do-owner-rename", RequestId::generate(), 1, 1)
+        .unwrap();
+    let (caller, _) = workers
+        .create_worker(account, "do-caller-rename", RequestId::generate(), 2, 2)
+        .unwrap();
+    let repository = DurableObjectRepository::new(&storage);
+    let create = DurableObjectMigrationPlan {
+        declarative: false,
+        old_tag: None,
+        new_tag: "v1".to_owned(),
+        new_sqlite_classes: vec!["Counter".to_owned()],
+        renamed_classes: Vec::new(),
+        deleted_classes: Vec::new(),
+    };
+    repository
+        .prepare_worker_migration(account, owner.id, &create, 3)
+        .unwrap();
+    let owner_v1 = insert_validating_version(&storage, account, owner.id, 4);
+    workers
+        .mark_ready_with_durable_object_migration(owner_v1, owner.id, &create, 4)
+        .unwrap();
+    let namespace = repository
+        .namespace_for_worker_upload(account, owner.id, "Counter", None)
+        .unwrap();
+    let caller_v1 = VersionId::generate();
+    workers
+        .insert_staging_version(
+            &NewVersion {
+                id: caller_v1,
+                instance_id: account,
+                worker_id: caller.id,
+                content_kind: crate::worker_repository::VersionContentKind::Worker,
+                artifact_sha256: Some([3; 32]),
+                artifact_size: Some(1),
+                artifact_schema_version: Some(1),
+                main_module: Some("index.js".to_owned()),
+                worker_code_sha256: [4; 32],
+                compatibility_date: "2026-09-08".to_owned(),
+                compatibility_flags: Vec::new(),
+                resource_limits: EffectiveResourceLimits::standard_defaults(),
+                vars: BTreeMap::new(),
+                secrets: BTreeMap::new(),
+                request_id: RequestId::generate(),
+                now_ms: 5,
+            },
+            &crate::worker_repository::NewVersionProducts {
+                bindings: &[crate::bindings::NewVersionBinding {
+                    id: BindingId::generate(),
+                    name: "COUNTER".to_owned(),
+                    kind: BindingKind::DoNamespace,
+                    resource_id: namespace.resource.id,
+                    resource_spec_generation: 1,
+                    capability_version: 1,
+                    permissions_json: br#"{"read":true,"write":true}"#.to_vec(),
+                    config_json: br#"{}"#.to_vec(),
+                    descriptor_sha256: [5; 32],
+                }],
+                ..crate::worker_repository::NewVersionProducts::default()
+            },
+            1_000_000,
+        )
+        .unwrap();
+    workers.begin_validation(caller_v1).unwrap();
+    workers.mark_ready(caller_v1, 6).unwrap();
+
+    let rename_plan = DurableObjectMigrationPlan {
+        declarative: false,
+        old_tag: Some("v1".to_owned()),
+        new_tag: "v2-rename".to_owned(),
+        new_sqlite_classes: Vec::new(),
+        renamed_classes: vec![DurableObjectClassRename {
+            from: "Counter".to_owned(),
+            to: "RenamedCounter".to_owned(),
+        }],
+        deleted_classes: Vec::new(),
+    };
+    assert_eq!(
+        repository
+            .prepare_worker_migration(account, owner.id, &rename_plan, 7)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ResourceReferenced
+    );
+    // Namespace must stay active under the original class name for live callers.
+    let still_active = repository
+        .namespace_for_worker_upload(account, owner.id, "Counter", None)
+        .unwrap();
+    assert_eq!(still_active.resource.id, namespace.resource.id);
+    assert_eq!(
+        repository
+            .externally_referenced_classes_for_owner(owner.id)
+            .unwrap(),
+        vec![(namespace.resource.id, "Counter".to_owned())]
+    );
+}

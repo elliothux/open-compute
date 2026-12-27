@@ -279,6 +279,47 @@ pub struct ValidationCandidate {
     pub worker_code_sha256: [u8; 32],
 }
 
+/// Generation proof and optional runtime work lease held across deployment commit.
+pub struct DeploymentAdmission {
+    startup_id: StartupId,
+    _lease: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for DeploymentAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeploymentAdmission")
+            .field("startup_id", &self.startup_id)
+            .field("has_lease", &self._lease.is_some())
+            .finish()
+    }
+}
+
+impl DeploymentAdmission {
+    /// Construct an admission token retaining a generation-scoped work lease.
+    #[must_use]
+    pub fn new(startup_id: StartupId, lease: Box<dyn std::any::Any + Send + Sync>) -> Self {
+        Self {
+            startup_id,
+            _lease: Some(lease),
+        }
+    }
+
+    /// Construct an unleased admission token for stateless/mock validators.
+    #[must_use]
+    pub const fn without_lease(startup_id: StartupId) -> Self {
+        Self {
+            startup_id,
+            _lease: None,
+        }
+    }
+
+    /// Running runtime generation observed during admission.
+    #[must_use]
+    pub const fn startup_id(&self) -> StartupId {
+        self.startup_id
+    }
+}
+
 /// Runtime validation boundary implemented by the workerd transport.
 pub trait RuntimeValidator: Send + Sync + 'static {
     /// Parse/link/initialize the candidate without invoking tenant fetch.
@@ -292,6 +333,18 @@ pub trait RuntimeValidator: Send + Sync + 'static {
         &self,
         candidate: ValidationCandidate,
     ) -> Pin<Box<dyn Future<Output = Result<StartupId, PlatformError>> + Send + '_>>;
+
+    /// Revalidate a deployment candidate while retaining a runtime work lease through commit.
+    fn validate_deployment_guarded(
+        &self,
+        candidate: ValidationCandidate,
+    ) -> Pin<Box<dyn Future<Output = Result<DeploymentAdmission, PlatformError>> + Send + '_>> {
+        Box::pin(async move {
+            self.validate_deployment(candidate)
+                .await
+                .map(DeploymentAdmission::without_lease)
+        })
+    }
 
     /// Current running generation, when the production validator is generation-aware.
     fn current_generation(&self) -> Option<StartupId>;

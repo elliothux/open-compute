@@ -4,6 +4,7 @@ import {
   buildInstanceDeployUrl,
   buildShareableDeployLink,
   DEFAULT_LOCAL_INSTANCE,
+  hasConflictingSources,
   normalizeInstanceUrl,
   parseDeploySearchParams,
   readSavedInstances,
@@ -49,6 +50,7 @@ export function DeployLauncher() {
   const validation = useMemo(() => {
     const hasRepo = params.repo.trim().length > 0;
     const hasTemplate = params.template.trim().length > 0;
+    const sourceConflict = hasConflictingSources(params);
     const repoCheck = hasRepo
       ? validateRepoUrl(params.repo)
       : { ok: true as const, value: "" };
@@ -61,6 +63,10 @@ export function DeployLauncher() {
     const instanceCheck = normalizeInstanceUrl(selectedUrl);
     return {
       hasSource: hasRepo || hasTemplate,
+      sourceConflict,
+      sourceConflictError: sourceConflict
+        ? "Choose either a Git repository URL or a template ID, not both."
+        : null,
       repoError: repoCheck.ok ? null : repoCheck.error,
       templateError: templateCheck.ok ? null : templateCheck.error,
       refError: refCheck.ok ? null : refCheck.error,
@@ -270,6 +276,11 @@ export function DeployLauncher() {
               ) : null}
             </label>
           </div>
+          {validation.sourceConflictError ? (
+            <p role="alert" className="deploy-error">
+              {validation.sourceConflictError}
+            </p>
+          ) : null}
         </div>
       </section>
 
@@ -393,7 +404,11 @@ export function DeployLauncher() {
           <div>
             <dt>Source</dt>
             <dd>
-              {params.repo.trim() ? (
+              {validation.sourceConflict ? (
+                <span role="alert" className="deploy-error">
+                  {validation.sourceConflictError}
+                </span>
+              ) : params.repo.trim() ? (
                 <code>{params.repo.trim()}</code>
               ) : params.template.trim() ? (
                 <code>template:{params.template.trim()}</code>

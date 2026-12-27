@@ -127,6 +127,7 @@ async fn open_storage(initial: InitialPlatform) -> Result<StoredPlatform, Platfo
         .map(|(lock, _)| lock.expected_version_output);
     let result = tokio::task::spawn_blocking({
         let config = initial.loaded.config.clone();
+        let env = initial.loaded.env.clone();
         move || {
             // Check existing DO workerd marker before storage_bootstrap runs its single
             // shared preflight_data_root + migration pass, avoiding a duplicate SQLite backup.
@@ -144,7 +145,7 @@ async fn open_storage(initial: InitialPlatform) -> Result<StoredPlatform, Platfo
                     )?;
                 }
             }
-            storage_bootstrap::bootstrap(&config)
+            storage_bootstrap::bootstrap_with_env(&config, &env)
         }
     })
     .await;
@@ -593,10 +594,11 @@ async fn open_cache(base: ObjectPlatform) -> Result<PreparedCache, PlatformError
         )
         .with_metrics(base.base.base.metrics.clone()),
     );
-    let document_parser = Arc::new(DocumentParserBindingService::new(
+    let document_parser = Arc::new(DocumentParserBindingService::new_with_env(
         base.base.base.storage.clone(),
         base.base.base.loaded.config.document_parser.clone(),
         &base.base.base.loaded.config.ai,
+        &base.base.base.loaded.env,
     )?);
     base.base
         .base

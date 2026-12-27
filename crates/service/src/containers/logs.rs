@@ -20,12 +20,28 @@ impl LogTimestamp {
         })
     }
 
-    fn since_seconds(self) -> i64 {
-        self.ms.div_euclid(1_000).max(0)
+    fn since_parts(self) -> (i64, u32) {
+        let total_ns = i128::from(self.ms)
+            .saturating_mul(1_000_000)
+            .saturating_add(i128::from(self.sub_ms_ns))
+            .max(0);
+        let secs = i64::try_from(total_ns.div_euclid(1_000_000_000)).unwrap_or(i64::MAX);
+        let ns = u32::try_from(total_ns.rem_euclid(1_000_000_000)).unwrap_or(0);
+        (secs, ns)
+    }
+
+    fn advance_past(self) -> Self {
+        let total_ns = i128::from(self.ms)
+            .saturating_mul(1_000_000)
+            .saturating_add(i128::from(self.sub_ms_ns))
+            .saturating_add(1);
+        let ms = i64::try_from(total_ns.div_euclid(1_000_000)).unwrap_or(self.ms);
+        let sub_ms_ns = u32::try_from(total_ns.rem_euclid(1_000_000)).unwrap_or(0);
+        Self { ms, sub_ms_ns }
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct LogCursor {
     last_timestamp: Option<LogTimestamp>,
     seen_at_last_timestamp: BTreeMap<(BrokerLogStream, [u8; 32]), usize>,
@@ -35,11 +51,23 @@ pub(super) struct LogCursor {
 
 impl LogCursor {
     fn query(&self) -> BrokerLogsQuery {
+        let (since, since_ns) = match self.last_timestamp.map(LogTimestamp::since_parts) {
+            Some((secs, ns)) => (Some(secs), (ns > 0).then_some(ns)),
+            None => (None, None),
+        };
         BrokerLogsQuery {
-            since: self.last_timestamp.map(LogTimestamp::since_seconds),
+            since,
+            since_ns,
             tail: None,
             max_bytes: None,
             max_lines: None,
+        }
+    }
+
+    fn advance_past_saturated_watermark(&mut self) {
+        if let Some(ts) = self.last_timestamp {
+            self.last_timestamp = Some(ts.advance_past());
+            self.seen_at_last_timestamp.clear();
         }
     }
 
@@ -101,6 +129,21 @@ fn line_digest(message: &str) -> [u8; 32] {
     Sha256::digest(message.as_bytes()).into()
 }
 
+fn build_lease_redactor(
+    base: &open_compute_core::Redactor,
+    environment_variables: &[String],
+) -> open_compute_core::Redactor {
+    let mut redactor = base.clone();
+    for entry in environment_variables {
+        if let Some((_, value)) = entry.split_once('=')
+            && !value.is_empty()
+        {
+            crate::config_load::register_secret_with_lines(&mut redactor, value);
+        }
+    }
+    redactor
+}
+
 impl ContainerService {
     /// Collect, scrub, and ingest stdout/stderr logs for one active or stopping lease.
     pub(crate) async fn collect_lease_logs(
@@ -114,25 +157,40 @@ impl ContainerService {
         if !options.observability_logs {
             return Ok(0);
         }
-        let query = {
+        let base_cursor = {
             let cursors = self.log_cursors.lock().await;
             cursors
                 .get(&lease.opaque_engine_key)
-                .map_or_else(BrokerLogsQuery::default, LogCursor::query)
+                .cloned()
+                .unwrap_or_default()
         };
-        let fetched = self
+        let mut query = base_cursor.query();
+        let mut fetched = self
             .provider
             .container_logs(&lease.opaque_engine_key, &query)
             .await?;
-        if fetched.entries.is_empty() {
-            return Ok(0);
+        let mut next_cursor = base_cursor.clone();
+        let mut fresh = next_cursor.filter_and_advance(fetched.entries);
+        // If a busy timestamp filled the default window with already-seen rows, escalate
+        // once to the broker ceiling and, if still stalled, advance past the saturated watermark.
+        if fresh.is_empty() && fetched.truncated {
+            query.max_lines = Some(crate::container_broker::MAX_LOG_LINES);
+            query.max_bytes = Some(crate::container_broker::MAX_LOG_BYTES);
+            fetched = self
+                .provider
+                .container_logs(&lease.opaque_engine_key, &query)
+                .await?;
+            next_cursor = base_cursor.clone();
+            fresh = next_cursor.filter_and_advance(fetched.entries);
+            if fresh.is_empty() && fetched.truncated {
+                next_cursor.advance_past_saturated_watermark();
+                self.log_cursors
+                    .lock()
+                    .await
+                    .insert(lease.opaque_engine_key.clone(), next_cursor);
+                return Ok(0);
+            }
         }
-        let (fresh, batch_sequence) = {
-            let mut cursors = self.log_cursors.lock().await;
-            let cursor = cursors.entry(lease.opaque_engine_key.clone()).or_default();
-            let fresh = cursor.filter_and_advance(fetched.entries);
-            (fresh, cursor.batch_sequence)
-        };
         if fresh.is_empty() {
             return Ok(0);
         }
@@ -146,8 +204,9 @@ impl ContainerService {
         let namespace = DurableObjectRepository::new(&self.storage)
             .get_namespace(self.instance_id(), app.namespace_resource_id)?;
         let container_instance_id = lease.identity.object_id.to_string();
-        let batch_id = format!("{}:{}", lease.opaque_engine_key, batch_sequence);
-        observability.ingest_container_logs(
+        let batch_id = format!("{}:{}", lease.opaque_engine_key, next_cursor.batch_sequence);
+        let lease_redactor = build_lease_redactor(&self.redactor, &options.environment_variables);
+        let ingested = observability.ingest_container_logs(
             &ContainerLogBatchMetadata {
                 instance_id: self.instance_id(),
                 worker_id: namespace.owner_worker_id,
@@ -158,8 +217,14 @@ impl ContainerService {
                 batch_id: &batch_id,
             },
             &fresh,
-            &self.redactor,
-        )
+            &lease_redactor,
+        )?;
+        // Commit cursor advancement only after ingestion succeeded.
+        self.log_cursors
+            .lock()
+            .await
+            .insert(lease.opaque_engine_key.clone(), next_cursor);
+        Ok(ingested)
     }
 
     /// Poll all active leases with `observability_logs == true` and prune stopped cursors.

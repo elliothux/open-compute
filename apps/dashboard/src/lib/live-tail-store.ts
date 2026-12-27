@@ -44,8 +44,13 @@ function createInitialState(
 let state: LiveTailState = createInitialState();
 const listeners = new Set<() => void>();
 
+const VALID_CLOSE_CODE = (code: number) =>
+  code === 1000 || (code >= 3000 && code <= 4999);
+const LIVE_TAIL_ERROR_CLOSE_CODE = 4000;
+
 let activeAbort: AbortController | null = null;
 let activeSocket: WebSocket | null = null;
+let activeSocketCleanup: (() => void) | null = null;
 let activeHeartbeat: ReturnType<typeof setInterval> | null = null;
 let activeReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let activeSessionId = 0;
@@ -72,11 +77,17 @@ function teardownTransport(code = 1000, reason = "Live Tail stopped"): void {
     clearTimeout(activeReconnectTimer);
     activeReconnectTimer = null;
   }
+  if (activeSocketCleanup !== null) {
+    const cleanup = activeSocketCleanup;
+    activeSocketCleanup = null;
+    cleanup();
+  }
   if (activeSocket !== null) {
     const socket = activeSocket;
     activeSocket = null;
+    const safeCode = VALID_CLOSE_CODE(code) ? code : LIVE_TAIL_ERROR_CLOSE_CODE;
     try {
-      socket.close(code, reason);
+      socket.close(safeCode, reason.slice(0, 120));
     } catch {
       // Ignore already-closed socket errors.
     }
@@ -216,7 +227,7 @@ export function startLiveTail(
 
     const handleDisconnect = (message: string, canRetry: boolean) => {
       if (sessionId !== activeSessionId) return;
-      teardownTransport(1011, message);
+      teardownTransport(LIVE_TAIL_ERROR_CLOSE_CODE, message);
       if (canRetry && attempt < MAX_RECONNECT_ATTEMPTS) {
         const nextAttempt = attempt + 1;
         setState({
@@ -233,17 +244,24 @@ export function startLiveTail(
       liveTailStore.fail(message, canRetry ? "disconnected" : "error");
     };
 
-    const beat = () =>
-      client.workers.observability.telemetry
+    const beat = () => {
+      const beatAbort = abort;
+      return client.workers.observability.telemetry
         .liveTailHeartbeat(
           { account_id: instanceId, scriptId: workerId },
-          { signal: abort.signal },
+          { signal: beatAbort.signal },
         )
         .catch(() => {
-          if (sessionId === activeSessionId) {
+          if (
+            sessionId === activeSessionId &&
+            activeAbort === beatAbort &&
+            !beatAbort.signal.aborted &&
+            state.enabled
+          ) {
             handleDisconnect("Live Tail heartbeat failed.", true);
           }
         });
+    };
 
     client.workers.observability.telemetry
       .liveTail(
@@ -262,12 +280,16 @@ export function startLiveTail(
         { signal: abort.signal },
       )
       .then((prepared) => {
-        if (sessionId !== activeSessionId) return;
+        if (sessionId !== activeSessionId || abort.signal.aborted) return;
         const socket = new WebSocket(prepared.wsUrl);
+        let detached = false;
         activeSocket = socket;
 
-        socket.addEventListener("open", () => {
-          if (sessionId !== activeSessionId) return;
+        const isActiveSocket = () =>
+          !detached && sessionId === activeSessionId && activeSocket === socket;
+
+        const onOpen = () => {
+          if (!isActiveSocket()) return;
           setState({
             ...state,
             status: "live",
@@ -278,30 +300,42 @@ export function startLiveTail(
           activeHeartbeat = setInterval(() => {
             void beat();
           }, HEARTBEAT_INTERVAL_MS);
-        });
+        };
 
-        socket.addEventListener("message", (event) => {
-          if (sessionId !== activeSessionId) return;
+        const onMessage = (event: MessageEvent) => {
+          if (!isActiveSocket()) return;
           try {
             const row = parseLiveTailEvent(JSON.parse(String(event.data)));
             if (row) liveTailStore.prependRow(row);
           } catch {
             handleDisconnect("Live Tail returned an invalid event.", false);
           }
-        });
+        };
 
-        socket.addEventListener("error", () => {
-          if (sessionId !== activeSessionId) return;
+        const onError = () => {
+          if (!isActiveSocket()) return;
           handleDisconnect("Live Tail connection failed.", true);
-        });
+        };
 
-        socket.addEventListener("close", () => {
-          if (sessionId !== activeSessionId) return;
+        const onClose = () => {
+          if (!isActiveSocket()) return;
           handleDisconnect("Live Tail connection closed.", true);
-        });
+        };
+
+        socket.addEventListener("open", onOpen);
+        socket.addEventListener("message", onMessage);
+        socket.addEventListener("error", onError);
+        socket.addEventListener("close", onClose);
+        activeSocketCleanup = () => {
+          detached = true;
+          socket.removeEventListener("open", onOpen);
+          socket.removeEventListener("message", onMessage);
+          socket.removeEventListener("error", onError);
+          socket.removeEventListener("close", onClose);
+        };
       })
       .catch(() => {
-        if (sessionId !== activeSessionId) return;
+        if (sessionId !== activeSessionId || abort.signal.aborted) return;
         handleDisconnect("Unable to start Live Tail.", false);
       });
   };

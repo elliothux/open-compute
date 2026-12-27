@@ -283,7 +283,51 @@ fn valid_file_role(file: &SnapshotFileV1, instance_id: &str) -> bool {
                 && segments[3] == "data.sqlite"
         }
         SnapshotFileRole::DurableObjectFile => {
-            segments.len() >= 2 && segments[0] == "do" && file.logical_id == instance_id
+            if segments.len() >= 2 && segments[0] == "do" {
+                file.logical_id == instance_id
+            } else if segments.len() == 4
+                && segments[0] == "kv"
+                && segments[1] == "workerd-do"
+                && segments[2] == "open-compute-kv-v1"
+            {
+                if segments[3] == "metadata.sqlite" {
+                    file.logical_id == instance_id
+                } else {
+                    segments[3].strip_suffix(".sqlite").is_some_and(is_sha256)
+                        && ResourceId::from_str(&file.logical_id).is_ok()
+                }
+            } else if segments.len() == 5
+                && segments[0] == "kv"
+                && segments[1] == "workerd-blobs"
+                && is_sha256(segments[2])
+                && segments[3] == "b"
+                && is_sha256(segments[4])
+            {
+                ResourceId::from_str(&file.logical_id).is_ok()
+            } else if segments.len() == 4
+                && segments[0] == "d1"
+                && segments[1] == "workerd-do"
+                && segments[2] == "open-compute-d1-v1"
+            {
+                if segments[3] == "metadata.sqlite" {
+                    file.logical_id == instance_id
+                } else {
+                    segments[3].strip_suffix(".sqlite").is_some_and(is_sha256)
+                        && ResourceId::from_str(&file.logical_id).is_ok()
+                }
+            } else if segments.len() == 5
+                && segments[0] == "d1"
+                && InstanceId::from_str(segments[1]).is_ok()
+                && ResourceId::from_str(segments[2]).is_ok()
+                && segments[2] == file.logical_id
+                && segments[3] == "history"
+            {
+                segments[4].strip_suffix(".sqlite").is_some_and(|v| {
+                    !v.is_empty() && !v.starts_with('0') && v.bytes().all(|b| b.is_ascii_digit())
+                })
+            } else {
+                false
+            }
         }
         SnapshotFileRole::ArtifactGitFile => {
             segments.len() >= 4

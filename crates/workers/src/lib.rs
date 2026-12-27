@@ -54,11 +54,11 @@ pub use environment::{MAX_VARIABLE_BYTES, MAX_VARIABLES, canonicalize_vars, vali
 pub use kv::KvResourceDriver;
 pub use pins::{VersionPin, VersionPins};
 pub use pipeline::{
-    CreateVersionOutcome, CreateVersionRequest, CreateVersionResult, ModuleBindingKind,
-    QueueConsumerInput, RuntimeValidator, ValidationCandidate, VersionAiInput, VersionBindingInput,
-    VersionBundle, VersionCacheInput, VersionCachePolicyInput, VersionContent, VersionController,
-    VersionImagesInput, VersionModuleBindingInput, VersionRuntimeFeatures, VersionServiceInput,
-    VersionVersionMetadataInput,
+    CreateVersionOutcome, CreateVersionRequest, CreateVersionResult, DeploymentAdmission,
+    ModuleBindingKind, QueueConsumerInput, RuntimeValidator, ValidationCandidate, VersionAiInput,
+    VersionBindingInput, VersionBundle, VersionCacheInput, VersionCachePolicyInput, VersionContent,
+    VersionController, VersionImagesInput, VersionModuleBindingInput, VersionRuntimeFeatures,
+    VersionServiceInput, VersionVersionMetadataInput,
 };
 pub use python_artifact::{PythonPreparedStatus, assess_python_prepared};
 pub use queue_lifecycle::{

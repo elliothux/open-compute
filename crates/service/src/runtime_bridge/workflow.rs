@@ -291,8 +291,10 @@ impl WorkerdTransport {
     }
 
     fn admit_running_workflow(&self) -> Result<open_compute_core::StartupId, PlatformError> {
-        // Admission requires a ready runtime generation.
-        let endpoint = self.endpoint().map_err(|_| workflow_unavailable())?;
+        // Admission requires a ready runtime generation without resetting its idle deadline.
+        let endpoint = self
+            .maintenance_endpoint()
+            .map_err(|_| workflow_unavailable())?;
         self.check_workflow_quarantine(endpoint.startup_id)
     }
 

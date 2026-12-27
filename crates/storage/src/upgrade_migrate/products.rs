@@ -55,13 +55,12 @@ pub(super) fn sqlite_online_backup_to_file(
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| migration_err("failed to create staged SQLite database"))?;
-    {
-        let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
-            .map_err(|_| migration_err("failed to initialize SQLite online backup"))?;
-        backup
-            .run_to_completion(256, Duration::from_millis(5), None)
-            .map_err(|_| migration_err("SQLite online backup failed during copy migration"))?;
-    }
+    crate::upgrade_preflight::run_sqlite_backup_with_deadline(
+        &src_conn,
+        &mut dst_conn,
+        Duration::from_secs(120),
+        "SQLite online backup failed during copy migration",
+    )?;
     dst_conn
         .pragma_update(None, "journal_mode", "WAL")
         .and_then(|()| dst_conn.pragma_update(None, "synchronous", "FULL"))
@@ -165,6 +164,7 @@ pub(super) fn copy_and_verify_product_databases(
             migrate_or_copy_d1_database(
                 source_root,
                 staged_root,
+                staged_control,
                 instance_id,
                 resource_id,
                 busy_timeout_ms,
@@ -285,6 +285,7 @@ fn migrate_or_copy_kv_namespace(
 fn migrate_or_copy_d1_database(
     source_root: &Path,
     staged_root: &Path,
+    staged_control: &Connection,
     instance_id: InstanceId,
     resource_id: ResourceId,
     busy_timeout_ms: u64,
@@ -351,6 +352,59 @@ fn migrate_or_copy_d1_database(
         crate::fs::validate_contained(staged_root, &dst_history)?;
         ensure_dir_tree_secure(&dst_db_dir)?;
         let _ = copy_tree_verified(&src_history, &dst_history, 0o600)?;
+    }
+
+    // Preserve referenced D1 transfer files (`d1/.transfers/<instance>/<resource>/<session>/<file>`).
+    if schema_migrations::table_exists(staged_control, "d1_transfer_sessions").unwrap_or(false) {
+        let mut stmt = staged_control
+            .prepare(
+                "SELECT id, state, filename, file_key FROM d1_transfer_sessions
+                 WHERE resource_id = ?1 AND file_key IS NOT NULL
+                   AND state NOT IN ('failed', 'expired')
+                 ORDER BY id",
+            )
+            .map_err(|_| migration_err("failed to inspect D1 transfer session files"))?;
+        let rows = stmt
+            .query_map([resource_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|_| migration_err("failed to query D1 transfer session files"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| migration_err("failed to collect D1 transfer session files"))?;
+        for (session_id, state, filename, file_key) in rows {
+            let expected_key =
+                crate::d1::D1Paths::transfer_key(instance_id, resource_id, &session_id, &filename);
+            if file_key != expected_key {
+                return Err(migration_err(
+                    "cataloged D1 transfer file_key does not match expected identity",
+                ));
+            }
+            let rel = format!("d1/.transfers/{instance_id}/{resource_id}/{session_id}/{filename}");
+            let src_file = source_root.join(&rel);
+            let dst_file = staged_root.join(&rel);
+            crate::fs::validate_contained(source_root, &src_file)?;
+            crate::fs::validate_contained(staged_root, &dst_file)?;
+            if !src_file.is_file() {
+                // `platform_snapshot.rs` omits `d1/.transfers/`; completed sessions may carry
+                // a dangling `file_key` after platform restore. Active sessions still require it.
+                if state == "complete" {
+                    continue;
+                }
+                return Err(migration_err(
+                    "cataloged D1 transfer file is missing from source root",
+                ));
+            }
+            crate::fs::validate_owned_file(&src_file)?;
+            if let Some(parent) = dst_file.parent() {
+                ensure_dir_tree_secure(parent)?;
+            }
+            copy_file_verified(&src_file, &dst_file, 0o600)?;
+        }
     }
 
     Ok(())

@@ -73,13 +73,29 @@ function makeBinding(
       });
     case "r2_bucket":
       return ctx.exports.R2Transport({ props });
-    case "d1_database":
+    case "d1_database": {
+      const limits =
+        descriptor.limits === undefined
+          ? undefined
+          : Object.freeze({
+              ...(descriptor.limits.maxResultRows === undefined
+                ? {}
+                : { maxResultRows: descriptor.limits.maxResultRows }),
+              ...(descriptor.limits.maxResultBytes === undefined
+                ? {}
+                : { maxResultBytes: descriptor.limits.maxResultBytes }),
+              ...(descriptor.limits.maxDatabaseBytes === undefined
+                ? {}
+                : { maxDatabaseBytes: descriptor.limits.maxDatabaseBytes }),
+            });
       return ctx.exports.BuiltinD1Entrypoint({
         props: Object.freeze({
           database: `${instanceId}:${descriptor.resourceId}`,
           permissions: props.permissions,
+          ...(limits === undefined ? {} : { limits }),
         }),
       });
+    }
     case "vectorize_index":
       return ctx.exports.VectorizeTransport({ props });
     case "ai_search_namespace":

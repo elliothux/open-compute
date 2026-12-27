@@ -31,7 +31,10 @@ use zeroize::Zeroize;
 /// Canonical operator daemon log filename inside each OCD scope root.
 pub const OPERATOR_LOG_FILE_NAME: &str = "ocd.log";
 const MAX_LOG_EVENT_BYTES: usize = 64 * 1024;
+const MAX_RAW_LOG_EVENT_BYTES: usize = 1024 * 1024;
 const TRUNCATED_SUFFIX: &[u8] = b"...[TRUNCATED]\n";
+const JSON_FALLBACK_EVENT: &[u8] =
+    br#"{"level":"WARN","fields":{"message":"operator log event truncated after redaction","truncated":true}}"#;
 
 static GLOBAL_REDACTOR: OnceLock<Arc<RwLock<Redactor>>> = OnceLock::new();
 static ROTATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -123,9 +126,10 @@ pub fn build_operator_subscriber(
         emit_stderr
     };
     let make_writer = OperatorLogMakeWriter {
-        redactor,
+        redactor: Arc::clone(&redactor),
         file: rotating,
         emit_stderr: mirror_stderr,
+        format: config.format,
     };
     let level = level_filter(config.level);
     let subscriber: Box<dyn Subscriber + Send + Sync> = match config.format {
@@ -143,6 +147,9 @@ pub fn build_operator_subscriber(
             tracing_subscriber::fmt()
                 .compact()
                 .with_max_level(level)
+                .fmt_fields(RedactingCompactFields {
+                    redactor: Arc::clone(&redactor),
+                })
                 .with_writer(make_writer)
                 .with_ansi(mirror_stderr && log_path.is_none() && io::stderr().is_terminal())
                 .finish(),
@@ -432,6 +439,74 @@ fn stderr_matches_path(_path: &Path) -> bool {
     false
 }
 
+struct RedactingCompactFields {
+    redactor: Arc<RwLock<Redactor>>,
+}
+
+impl<'writer> tracing_subscriber::fmt::FormatFields<'writer> for RedactingCompactFields {
+    fn format_fields<R: tracing_subscriber::field::RecordFields>(
+        &self,
+        writer: tracing_subscriber::fmt::format::Writer<'writer>,
+        fields: R,
+    ) -> std::fmt::Result {
+        let mut visitor = RedactingFieldVisitor {
+            writer,
+            redactor: &self.redactor,
+            wrote_any: false,
+            result: Ok(()),
+        };
+        fields.record(&mut visitor);
+        visitor.result
+    }
+}
+
+struct RedactingFieldVisitor<'a, 'writer> {
+    writer: tracing_subscriber::fmt::format::Writer<'writer>,
+    redactor: &'a Arc<RwLock<Redactor>>,
+    wrote_any: bool,
+    result: std::fmt::Result,
+}
+
+impl RedactingFieldVisitor<'_, '_> {
+    fn write_entry(&mut self, field: &tracing::field::Field, value: &str, quote: bool) {
+        if self.result.is_err() {
+            return;
+        }
+        let guard = self.redactor.read().unwrap_or_else(PoisonError::into_inner);
+        let safe_value = guard.redact(value);
+        let safe_name = if field.name() == "message" {
+            None
+        } else {
+            Some(guard.redact(field.name()))
+        };
+        drop(guard);
+        if self.wrote_any {
+            self.result = std::fmt::Write::write_char(&mut self.writer, ' ');
+            if self.result.is_err() {
+                return;
+            }
+        }
+        self.wrote_any = true;
+        self.result = match safe_name {
+            None => std::fmt::Write::write_str(&mut self.writer, &safe_value),
+            Some(name) if quote => write!(self.writer, "{name}={safe_value:?}"),
+            Some(name) => write!(self.writer, "{name}={safe_value}"),
+        };
+    }
+}
+
+impl tracing::field::Visit for RedactingFieldVisitor<'_, '_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.write_entry(field, value, field.name() != "message");
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let mut raw = format!("{value:?}");
+        self.write_entry(field, &raw, false);
+        raw.zeroize();
+    }
+}
+
 /// `tracing_subscriber` `MakeWriter` that buffers one event, scrubs registered secrets
 /// via [`Redactor`], zeroizes the raw buffer, and writes atomically to `ocd.log` and/or `stderr`.
 #[derive(Clone)]
@@ -439,6 +514,7 @@ pub struct OperatorLogMakeWriter {
     redactor: Arc<RwLock<Redactor>>,
     file: Option<Arc<RotatingLogFile>>,
     emit_stderr: bool,
+    format: LogFormat,
 }
 
 impl<'a> MakeWriter<'a> for OperatorLogMakeWriter {
@@ -449,8 +525,9 @@ impl<'a> MakeWriter<'a> for OperatorLogMakeWriter {
             redactor: Arc::clone(&self.redactor),
             file: self.file.clone(),
             emit_stderr: self.emit_stderr,
+            format: self.format,
             buffer: Vec::with_capacity(256),
-            truncated: false,
+            overflowed: false,
         }
     }
 }
@@ -460,25 +537,23 @@ pub struct OperatorLogEventWriter {
     redactor: Arc<RwLock<Redactor>>,
     file: Option<Arc<RotatingLogFile>>,
     emit_stderr: bool,
+    format: LogFormat,
     buffer: Vec<u8>,
-    truncated: bool,
+    overflowed: bool,
 }
 
 impl OperatorLogEventWriter {
     fn commit(&mut self) -> io::Result<()> {
-        if self.buffer.is_empty() {
+        if self.buffer.is_empty() && !self.overflowed {
             return Ok(());
-        }
-        if self.truncated {
-            self.buffer.extend_from_slice(TRUNCATED_SUFFIX);
         }
         let redacted = {
             let guard = self.redactor.read().unwrap_or_else(PoisonError::into_inner);
-            guard.redact_bytes(&self.buffer)
+            sanitize_operator_event(self.format, &self.buffer, self.overflowed, &guard)
         };
         self.buffer.zeroize();
         self.buffer.clear();
-        self.truncated = false;
+        self.overflowed = false;
 
         let file_result = match &self.file {
             Some(file) => file.write_event(&redacted),
@@ -497,13 +572,15 @@ impl Write for OperatorLogEventWriter {
         if buf.is_empty() {
             return Ok(0);
         }
-        if !self.truncated {
-            let remaining = MAX_LOG_EVENT_BYTES.saturating_sub(self.buffer.len());
+        if !self.overflowed {
+            let remaining = MAX_RAW_LOG_EVENT_BYTES.saturating_sub(self.buffer.len());
             if buf.len() <= remaining {
                 self.buffer.extend_from_slice(buf);
             } else {
-                self.buffer.extend_from_slice(&buf[..remaining]);
-                self.truncated = true;
+                // Never emit a partially buffered raw prefix when the safety cap trips.
+                self.buffer.zeroize();
+                self.buffer.clear();
+                self.overflowed = true;
             }
         }
         Ok(buf.len())
@@ -518,6 +595,81 @@ impl Drop for OperatorLogEventWriter {
     fn drop(&mut self) {
         let _ = self.commit();
         self.buffer.zeroize();
+    }
+}
+
+fn sanitize_operator_event(
+    format: LogFormat,
+    raw: &[u8],
+    overflowed: bool,
+    redactor: &Redactor,
+) -> Vec<u8> {
+    match format {
+        LogFormat::Json => {
+            if overflowed {
+                return json_fallback_line();
+            }
+            let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(raw) else {
+                return json_fallback_line();
+            };
+            redact_json_strings(&mut value, redactor);
+            let Ok(mut encoded) = serde_json::to_vec(&value) else {
+                return json_fallback_line();
+            };
+            encoded.push(b'\n');
+            if encoded.len() > MAX_LOG_EVENT_BYTES {
+                return json_fallback_line();
+            }
+            encoded
+        }
+        LogFormat::Text => {
+            if overflowed {
+                return b"[OPERATOR_LOG_EVENT_TRUNCATED]\n".to_vec();
+            }
+            let mut redacted = redactor.redact_bytes(raw);
+            if redacted.len() > MAX_LOG_EVENT_BYTES {
+                let mut end = MAX_LOG_EVENT_BYTES.saturating_sub(TRUNCATED_SUFFIX.len());
+                while end > 0 && (redacted[end] & 0b1100_0000) == 0b1000_0000 {
+                    end -= 1;
+                }
+                redacted.truncate(end);
+                redacted.extend_from_slice(TRUNCATED_SUFFIX);
+            }
+            redacted
+        }
+    }
+}
+
+fn json_fallback_line() -> Vec<u8> {
+    let mut out = Vec::with_capacity(JSON_FALLBACK_EVENT.len() + 1);
+    out.extend_from_slice(JSON_FALLBACK_EVENT);
+    out.push(b'\n');
+    out
+}
+
+fn redact_json_strings(value: &mut serde_json::Value, redactor: &Redactor) {
+    match value {
+        serde_json::Value::String(text) => {
+            let mut original = std::mem::take(text);
+            *text = redactor.redact(&original);
+            original.zeroize();
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_strings(item, redactor);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                if let Some(mut entry) = map.remove(&key) {
+                    redact_json_strings(&mut entry, redactor);
+                    let safe_key = redactor.redact(&key);
+                    map.insert(safe_key, entry);
+                }
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
     }
 }
 
@@ -577,12 +729,33 @@ mod tests {
         };
         let text_subscriber =
             build_operator_subscriber(&text_config, Some(&text_log), false, redactor).unwrap();
+        let escaped_secret = "tok\"with\\slash\nandline";
+        let escaped_redactor = Arc::new(RwLock::new(Redactor::new()));
+        escaped_redactor
+            .write()
+            .unwrap()
+            .register_str(escaped_secret);
+        let escaped_text_log = dir.path().join("text-escaped.log");
+        let escaped_subscriber = build_operator_subscriber(
+            &text_config,
+            Some(&escaped_text_log),
+            false,
+            escaped_redactor,
+        )
+        .unwrap();
         tracing::subscriber::with_default(text_subscriber, || {
             tracing::info!("plain text lifecycle event super-secret-env-token-987654");
+        });
+        tracing::subscriber::with_default(escaped_subscriber, || {
+            tracing::info!(credential = escaped_secret, "escaped structured field");
         });
         let text_contents = fs::read_to_string(&text_log).unwrap();
         assert!(text_contents.contains("plain text lifecycle event [REDACTED]"));
         assert!(!text_contents.contains("super-secret-env-token-987654"));
+        let escaped_contents = fs::read_to_string(&escaped_text_log).unwrap();
+        assert!(escaped_contents.contains("[REDACTED]"));
+        assert!(!escaped_contents.contains("tok"));
+        assert!(!escaped_contents.contains("andline"));
     }
 
     #[test]
@@ -692,5 +865,52 @@ mod tests {
             read_recent_log_lines(&link, 10, 1024).unwrap_err().code(),
             ErrorCode::PlatformUnavailable
         );
+    }
+
+    #[test]
+    fn operator_logger_redacts_json_escaped_boundary_and_preserves_numeric_fields() {
+        let escaped_secret = "tok\"en\\with\nnewline";
+        let boundary_secret = "BOUNDARY_SECRET_TOKEN_0123456789";
+        let mut redactor = Redactor::new();
+        redactor.register_str(escaped_secret);
+        redactor.register_str(boundary_secret);
+        redactor.register_str("42");
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("ocd.log");
+        let shared = Arc::new(RwLock::new(redactor.clone()));
+        let config = LoggingConfig {
+            level: LogLevel::Info,
+            format: LogFormat::Json,
+            max_file_bytes: 1024 * 1024,
+            max_rotated_files: 1,
+        };
+        let subscriber =
+            build_operator_subscriber(&config, Some(&log_path), false, shared).unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                status = 42_u64,
+                token = "42",
+                escaped = escaped_secret,
+                "structured redaction test"
+            );
+            let padding = "a".repeat(MAX_LOG_EVENT_BYTES - 80);
+            tracing::info!(pad = %padding, leak = boundary_secret, "boundary test");
+        });
+
+        let contents = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["fields"]["status"], 42);
+        assert_eq!(first["fields"]["token"], "[REDACTED]");
+        assert_eq!(first["fields"]["escaped"], "[REDACTED]");
+        assert!(!lines[0].contains("tok\\\"en"));
+
+        let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(second["fields"]["truncated"], true);
+        assert!(!lines[1].contains("BOUNDARY_SECRET"));
+        assert!(lines[1].len() <= MAX_LOG_EVENT_BYTES);
     }
 }

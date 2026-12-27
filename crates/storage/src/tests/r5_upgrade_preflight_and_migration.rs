@@ -565,7 +565,7 @@ fn v18_loader_v2_with_active_inactive_workers_kv_d1_converts_and_preserves_histo
     assert_eq!(verified.preserved_kv_namespaces, 1);
     assert_eq!(verified.preserved_kv_keys, 1);
     assert_eq!(verified.preserved_d1_databases, 1);
-    assert_eq!(verified.preserved_d1_tables, 1);
+    assert_eq!(verified.preserved_d1_tables, 2);
     assert_eq!(verified.preserved_d1_rows, 2);
 
     // Verify reopened storage preserves legacy digests, exact deployment IDs, KV, and D1.
@@ -599,12 +599,21 @@ fn v18_loader_v2_with_active_inactive_workers_kv_d1_converts_and_preserves_histo
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master
              WHERE type = 'table'
-               AND name IN ('__open_compute_meta', '__open_compute_migrations', 'refinery_schema_history')",
+               AND name IN ('__open_compute_meta', 'refinery_schema_history')",
             [],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(legacy_tables, 0);
+    let migrations_kept: i64 = d1_conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name = '__open_compute_migrations'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(migrations_kept, 1);
     let kv_namespace_name = crate::kv::workerd_kv_namespace_name(instance_id, kv_id);
     let kv_actor_hex =
         crate::kv::workerd_actor_id_hex(crate::kv::KV_DO_UNIQUE_KEY, &kv_namespace_name);
@@ -1052,4 +1061,253 @@ fn pre_v22_copy_migration_applies_v20_idempotency_and_v22_queue_cron_transforms(
 
     let reopened = PlatformStorage::bootstrap(&storage_config(&staged_root), &SystemClock).unwrap();
     assert_eq!(reopened.identity().instance_id, instance_id);
+    drop(reopened);
+
+    // 1-F14: A second copy migration from the already-migrated root MUST preserve version_legacy_digests.
+    let legacy_before: Vec<(String, i64, Vec<u8>)> = target_conn
+        .prepare(
+            "SELECT version_id, source_loader_schema_version, source_worker_code_sha256
+             FROM version_legacy_digests ORDER BY version_id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(legacy_before.len(), 2);
+    drop(target_conn);
+
+    let staged_root_2 = staged_temp.path().join("staged-second");
+    let verified_2 = migrate_data_root_to_staging(&CopyMigrationRequest {
+        source_data_dir: staged_root.clone(),
+        staged_target_dir: staged_root_2.clone(),
+        master_key_file: staged_root.join("keys/master.key"),
+        master_key_env: None,
+        busy_timeout_ms: 5_000,
+        min_free_bytes: 0,
+        expected_workerd_version: None,
+        version_conversions: std::collections::HashMap::new(),
+        now_ms: 900,
+    })
+    .unwrap();
+    assert_eq!(verified_2.converted_tenant_versions, 0);
+    let conn2 = Connection::open(staged_root_2.join("control.sqlite")).unwrap();
+    let legacy_after: Vec<(String, i64, Vec<u8>)> = conn2
+        .prepare(
+            "SELECT version_id, source_loader_schema_version, source_worker_code_sha256
+             FROM version_legacy_digests ORDER BY version_id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(legacy_after, legacy_before);
+}
+
+#[test]
+fn direct_bootstrap_refuses_missing_master_key_without_generating_replacement() {
+    let (_tmp, root) = unique_root();
+    let config = storage_config(&root);
+    let storage = PlatformStorage::bootstrap(&config, &SystemClock).unwrap();
+    drop(storage);
+
+    fs::remove_file(&config.master_key_file).unwrap();
+    assert!(!config.master_key_file.exists());
+    let err = PlatformStorage::bootstrap(&config, &SystemClock).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::MasterKeyMismatch);
+    assert!(
+        !config.master_key_file.exists(),
+        "bootstrap must not generate a replacement master key for an existing root"
+    );
+}
+
+#[test]
+fn direct_bootstrap_rejects_missing_master_key_id_without_generating_key() {
+    let (_tmp, root) = unique_root();
+    let config = storage_config(&root);
+    let storage = PlatformStorage::bootstrap(&config, &SystemClock).unwrap();
+    drop(storage);
+
+    let conn = Connection::open(root.join("control.sqlite")).unwrap();
+    conn.execute("DELETE FROM platform_meta WHERE key = 'master_key_id'", [])
+        .unwrap();
+    drop(conn);
+    fs::remove_file(&config.master_key_file).unwrap();
+
+    let err = PlatformStorage::bootstrap(&config, &SystemClock).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::ConfigInvalid);
+    assert!(
+        !config.master_key_file.exists(),
+        "1-R11: bootstrap must not generate a replacement key when master_key_id is missing"
+    );
+}
+
+#[test]
+fn preflight_inventory_collects_ai_search_items_and_backup_manifests() {
+    let (_tmp, root) = unique_root();
+    let config = storage_config(&root);
+    let storage = PlatformStorage::bootstrap(&config, &SystemClock).unwrap();
+    let instance_id = storage.identity().instance_id;
+
+    let ns_id = ResourceId::generate();
+    let ai_id = ResourceId::generate();
+    let kv_id = ResourceId::generate();
+    let d1_id = ResourceId::generate();
+    let kv_bk_id = uuid::Uuid::now_v7().hyphenated().to_string();
+    let d1_bk_id = uuid::Uuid::now_v7().hyphenated().to_string();
+    let kv_key = format!("sys/kv-backups/{kv_id}/{kv_bk_id}/data.sqlite");
+    let d1_key = format!("sys/d1-backups/{d1_id}/{d1_bk_id}/data.sqlite");
+    let digest = [0x42_u8; 32];
+    let ai_digest = [0x77_u8; 32];
+
+    storage
+        .db()
+        .with_immediate(|tx| {
+            tx.execute(
+                "INSERT INTO resources(id,kind,name,state,availability,spec_generation,driver_schema_version,created_at_ms,updated_at_ms)
+                 VALUES(?1,'ai_search_namespace','ai-ns','creating','healthy',1,1,1,1)",
+                [ns_id],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO ai_search_namespaces(resource_id,created_at_ms) VALUES(?1,1)",
+                [ns_id],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE resources SET state = 'ready' WHERE id = ?1",
+                [ns_id],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO resources(id,kind,name,state,availability,spec_generation,driver_schema_version,created_at_ms,updated_at_ms)
+                 VALUES(?1,'ai_search_instance','ai-inst','creating','healthy',1,2,1,1)",
+                [ai_id],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO ai_search_instances(resource_id,namespace_resource_id,instance_key,storage_key,schema_version,model_contract_sha256,created_at_ms)
+                 VALUES(?1,?2,'inst-1',?3,2,?4,1)",
+                rusqlite::params![
+                    ai_id,
+                    ns_id,
+                    format!("v1/{instance_id}/{ai_id}/data.sqlite"),
+                    ai_digest.as_slice(),
+                ],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE resources SET state = 'ready' WHERE id = ?1",
+                [ai_id],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO resources(id,kind,name,state,availability,spec_generation,driver_schema_version,created_at_ms,updated_at_ms)
+                 VALUES(?1,'kv_namespace','kv-1','creating','healthy',1,1,1,1)",
+                [kv_id],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO kv_namespaces(resource_id,storage_key,schema_version,quota_bytes,created_at_ms)
+                 VALUES(?1,?2,1,268435456,1)",
+                rusqlite::params![kv_id, format!("v1/{instance_id}/{kv_id}/data.sqlite")],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE resources SET state = 'ready' WHERE id = ?1",
+                [kv_id],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO kv_backups(id,source_resource_id,state,object_key,sha256,size_bytes,kv_schema_version,created_at_ms,completed_at_ms,idempotency_key,request_fingerprint)
+                 VALUES(?1,?2,'ready',?3,?4,128,1,1,2,'idem-kv',?4)",
+                rusqlite::params![kv_bk_id, kv_id, kv_key, digest.as_slice()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO resources(id,kind,name,state,availability,spec_generation,driver_schema_version,created_at_ms,updated_at_ms)
+                 VALUES(?1,'d1_database','d1-1','creating','healthy',1,1,1,1)",
+                [d1_id],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO d1_databases(resource_id,storage_key,schema_version,quota_bytes,created_at_ms)
+                 VALUES(?1,?2,1,67108864,1)",
+                rusqlite::params![d1_id, format!("v1/{instance_id}/{d1_id}/data.sqlite")],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE resources SET state = 'ready' WHERE id = ?1",
+                [d1_id],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO d1_backups(id,source_resource_id,state,object_key,sha256,size_bytes,d1_schema_version,sqlite_user_version,created_at_ms,completed_at_ms,idempotency_key,request_fingerprint)
+                 VALUES(?1,?2,'ready',?3,?4,256,1,0,1,2,'idem-d1',?4)",
+                rusqlite::params![d1_bk_id, d1_id, d1_key, digest.as_slice()],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    drop(storage);
+
+    let ai_dir = root
+        .join("ai-search")
+        .join(instance_id.to_string())
+        .join(ai_id.to_string());
+    fs::create_dir_all(&ai_dir).unwrap();
+    let mut ai_conn = Connection::open(ai_dir.join("data.sqlite")).unwrap();
+    schema_migrations::migrate(&mut ai_conn, DatabaseKind::AiSearch).unwrap();
+    ai_conn
+        .execute(
+            "INSERT INTO instance_meta(singleton,resource_id,model_contract_sha256,model_contract_json,public_config_json,dimensions,vector_enabled,keyword_enabled,active_index_generation,active_epoch,config_generation,created_at_ms,updated_at_ms)
+             VALUES(1,?1,?2,CAST('{}' AS BLOB),CAST('{}' AS BLOB),0,0,1,1,1,1,1,1)",
+            rusqlite::params![ai_id.to_string(), ai_digest.as_slice()],
+        )
+        .unwrap();
+    ai_conn
+        .execute(
+            "INSERT INTO items(id,source,key,status,active_generation,desired_generation,metadata_json,created_at_ms,updated_at_ms)
+             VALUES('item-1','builtin','doc.txt','completed',1,1,CAST('{}' AS BLOB),1,1)",
+            [],
+        )
+        .unwrap();
+    ai_conn
+        .execute(
+            "INSERT INTO item_generations(item_id,generation,index_generation,state,object_key,object_sha256,object_size,content_type,created_at_ms,completed_at_ms)
+             VALUES('item-1',1,1,'completed','sys/ai-search/doc.txt',?1,512,'text/plain',1,2)",
+            [ai_digest.as_slice()],
+        )
+        .unwrap();
+    drop(ai_conn);
+
+    let report = PlatformStorage::preflight_upgrade_report(
+        &config,
+        PreflightLimits {
+            require_initialized: true,
+            min_free_bytes: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let refs = &report.inventory.unwrap().immutable_references;
+    assert!(
+        refs.iter()
+            .any(|r| r.role == "ai_search_object" && r.object_key == "sys/ai-search/doc.txt"),
+        "1-R8: AI Search item_generations object ref must be collected: {refs:?}"
+    );
+    assert!(
+        refs.iter().any(|r| r.role == "kv_backup_manifest"
+            && r.object_key
+                .ends_with(&format!("/{kv_bk_id}/manifest.json"))),
+        "1-R8: KV backup manifest must be collected: {refs:?}"
+    );
+    assert!(
+        refs.iter().any(|r| r.role == "d1_backup_manifest"
+            && r.object_key
+                .ends_with(&format!("/{d1_bk_id}/manifest.json"))),
+        "1-R8: D1 backup manifest must be collected: {refs:?}"
+    );
 }

@@ -60,7 +60,15 @@ pub(super) async fn run() {
             "target-v1",
             &target_source("v1"),
             WorkerRequestOptions {
-                assets: Some(single_asset(&artifacts, "/asset.txt", b"asset-v1").await),
+                assets: Some(
+                    single_asset(
+                        &artifacts,
+                        storage.data_dir().root(),
+                        "/asset.txt",
+                        b"asset-v1",
+                    )
+                    .await,
+                ),
                 vars: BTreeMap::from([("OWNER".to_owned(), serde_json::json!("target-v1"))]),
                 bindings: BTreeMap::from([(
                     "SOCKETS".to_owned(),
@@ -84,7 +92,13 @@ pub(super) async fn run() {
             account,
             asset_only.id,
             "asset-only",
-            single_asset(&artifacts, "/only.txt", b"only-asset").await,
+            single_asset(
+                &artifacts,
+                storage.data_dir().root(),
+                "/only.txt",
+                b"only-asset",
+            )
+            .await,
             11,
         ),
     )
@@ -446,7 +460,15 @@ pub(super) async fn run() {
             "target-v2",
             &target_source("v2"),
             WorkerRequestOptions {
-                assets: Some(single_asset(&artifacts, "/asset.txt", b"asset-v2").await),
+                assets: Some(
+                    single_asset(
+                        &artifacts,
+                        storage.data_dir().root(),
+                        "/asset.txt",
+                        b"asset-v2",
+                    )
+                    .await,
+                ),
                 vars: BTreeMap::from([("OWNER".to_owned(), serde_json::json!("target-v2"))]),
                 bindings: BTreeMap::from([(
                     "SOCKETS".to_owned(),

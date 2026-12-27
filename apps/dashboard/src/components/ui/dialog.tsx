@@ -22,6 +22,7 @@ export interface DialogProps {
   size?: DialogSize;
   role?: "dialog" | "alertdialog";
   hideClose?: boolean;
+  closeDisabled?: boolean;
   className?: string;
   bodyClassName?: string;
   footer?: ReactNode;
@@ -36,14 +37,20 @@ export function Dialog({
   size = "md",
   role = "dialog",
   hideClose = false,
+  closeDisabled = false,
   className,
   bodyClassName,
   footer,
   children,
 }: DialogProps) {
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && closeDisabled) return;
+    onOpenChange(nextOpen);
+  };
+
   if (role === "alertdialog") {
     return (
-      <BaseAlertDialog.Root open={open} onOpenChange={onOpenChange}>
+      <BaseAlertDialog.Root open={open} onOpenChange={handleOpenChange}>
         <BaseAlertDialog.Portal>
           <BaseAlertDialog.Backdrop className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px]" />
           <BaseAlertDialog.Popup
@@ -73,7 +80,8 @@ export function Dialog({
                   variant="ghost"
                   size="icon"
                   aria-label="Close"
-                  onClick={() => onOpenChange(false)}
+                  disabled={closeDisabled}
+                  onClick={() => handleOpenChange(false)}
                 >
                   <IconX size={16} />
                 </Button>
@@ -99,7 +107,7 @@ export function Dialog({
   }
 
   return (
-    <BaseDialog.Root open={open} onOpenChange={onOpenChange}>
+    <BaseDialog.Root open={open} onOpenChange={handleOpenChange}>
       <BaseDialog.Portal>
         <BaseDialog.Backdrop className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px]" />
         <BaseDialog.Popup
@@ -129,7 +137,8 @@ export function Dialog({
                 variant="ghost"
                 size="icon"
                 aria-label="Close"
-                onClick={() => onOpenChange(false)}
+                disabled={closeDisabled}
+                onClick={() => handleOpenChange(false)}
               >
                 <IconX size={16} />
               </Button>

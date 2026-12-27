@@ -654,7 +654,8 @@ async fn r8_3_d1_scenarios_1_2_3_preflight_wal_timetravel_and_v2_to_v1_rollback(
     .await;
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
     let db_info: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(db_info["result"]["num_tables"], 1);
+    // `items` plus the preserved `__open_compute_migrations` ledger (3B-F5).
+    assert_eq!(db_info["result"]["num_tables"], 2);
     assert!(db_info["result"]["file_size"].as_u64().unwrap_or(0) > 0);
 
     // Existing v1 Worker reads BOTH checkpointed row 1, uncheckpointed WAL row 2, AND 5-term view v5!
@@ -1153,6 +1154,7 @@ max_artifact_bytes = 65536
     let op = run_upgrade_prepare(
         &PrepareOptions {
             config_path: Some(canon_config.clone()),
+            env_file: None,
             startup_cwd: root.clone(),
             staging_dir: None,
             json: false,
@@ -1213,6 +1215,7 @@ max_artifact_bytes = 65536
     let op2 = run_upgrade_prepare(
         &PrepareOptions {
             config_path: Some(canon_config.clone()),
+            env_file: None,
             startup_cwd: root.clone(),
             staging_dir: None,
             json: false,

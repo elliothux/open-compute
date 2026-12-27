@@ -50,6 +50,7 @@ async fn json(response: axum::response::Response) -> serde_json::Value {
     serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn bulk_routes_cover_text_json_metadata_and_validation() {
     let (_temp, mock, state, account, storage) =

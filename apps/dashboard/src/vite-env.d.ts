@@ -11,6 +11,7 @@ declare module "virtual:openapi-catalog" {
       readonly required: boolean;
     }[];
     readonly hasBody: boolean;
+    readonly contentTypes: readonly string[];
   }
 
   export const openApiVersion: string;

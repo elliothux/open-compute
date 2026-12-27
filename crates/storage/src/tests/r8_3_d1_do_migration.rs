@@ -215,9 +215,10 @@ fn offline_d1_migration_merges_uncheckpointed_wal_strips_legacy_tables_and_is_id
             outcome.actor_hex,
             workerd_actor_id_hex(D1_DO_UNIQUE_KEY, &outcome.database_name)
         );
-        // 4 user tables: _cf_KV (1), audit_log (2), d1_migrations (1), items (2) => 6 rows.
+        // 4 non-_cf_ tables: __open_compute_migrations (0), audit_log (2), d1_migrations (1), items (2) => 5 rows.
+        // (`_cf_KV` is physically preserved in the actor SQLite file but excluded from user parity counts per 3B-F14.)
         assert_eq!(outcome.migrated_tables, 4);
-        assert_eq!(outcome.migrated_rows, 6);
+        assert_eq!(outcome.migrated_rows, 5);
 
         let actor_db = workerd_d1_actor_sqlite_path(&d1_do_root, &outcome.actor_hex);
         assert!(actor_db.is_file());
@@ -237,17 +238,26 @@ fn offline_d1_migration_merges_uncheckpointed_wal_strips_legacy_tables_and_is_id
         assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
         assert_eq!(quick_check, "ok");
 
-        // Legacy platform-internal tables must be completely removed.
+        // Legacy platform-internal metadata tables must be removed while `__open_compute_migrations` is kept (3B-F5).
         let legacy_table_count: i64 = target
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
                  WHERE type = 'table'
-                   AND name IN ('__open_compute_meta', '__open_compute_migrations', 'refinery_schema_history')",
+                   AND name IN ('__open_compute_meta', 'refinery_schema_history')",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
         assert_eq!(legacy_table_count, 0);
+        let migrations_table_count: i64 = target
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = '__open_compute_migrations'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(migrations_table_count, 1);
 
         // User tables, rows from uncheckpointed WAL, _cf_KV, d1_migrations, index, trigger, 5-term view intact.
         let items: Vec<(String, Vec<u8>)> = target
@@ -502,7 +512,9 @@ fn instance_d1_migration_preserves_time_travel_passes_hybrid_preflight_and_suppo
     )
     .unwrap();
     assert!(exported_sql.contains("CREATE TABLE users"));
-    assert!(!exported_sql.contains("__open_compute_"));
+    assert!(!exported_sql.contains("__open_compute_meta"));
+    assert!(!exported_sql.contains("refinery_schema_history"));
+    assert!(exported_sql.contains("__open_compute_migrations"));
     assert!(!exported_sql.contains("PRAGMA user_version"));
     let replay_conn = Connection::open_in_memory().unwrap();
     replay_conn.execute_batch(&exported_sql).unwrap();
@@ -548,7 +560,7 @@ fn instance_d1_migration_preserves_time_travel_passes_hybrid_preflight_and_suppo
     assert_eq!(first.migrated_databases, 2);
     assert_eq!(first.skipped_existing_databases, 0);
     assert_eq!(first.skipped_missing_legacy_databases, 1);
-    assert_eq!(first.migrated_tables, 2);
+    assert_eq!(first.migrated_tables, 4);
     assert_eq!(first.migrated_rows, 3);
 
     // Time Travel metadata & snapshot file are preserved untouched.
@@ -590,7 +602,7 @@ fn instance_d1_migration_preserves_time_travel_passes_hybrid_preflight_and_suppo
     })
     .unwrap();
     assert_eq!(verified.preserved_d1_databases, 3);
-    assert_eq!(verified.preserved_d1_tables, 2);
+    assert_eq!(verified.preserved_d1_tables, 4);
     assert_eq!(verified.preserved_d1_rows, 3);
 
     let staged_do_root = workerd_d1_do_storage_root(&staged_root);
@@ -692,4 +704,143 @@ fn offline_d1_migration_rejects_identity_mismatch_without_publishing_partial_do_
 
     let ns_dir = d1_do_root.join(D1_DO_UNIQUE_KEY);
     assert_eq!(fs::read_dir(&ns_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn copy_migration_skips_missing_failed_expired_and_complete_transfer_files_but_requires_active() {
+    let (_temp, root) = unique_root();
+    let config = storage_config(&root);
+    let storage = PlatformStorage::bootstrap(&config, &SystemClock).unwrap();
+    let instance_id = storage.identity().instance_id;
+    let (db_id, _) = create_ready_d1_resource(&storage, "transfers-db", false);
+    let d1_do_root = workerd_d1_do_storage_root(&root);
+    fs::create_dir_all(d1_do_root.join(D1_DO_UNIQUE_KEY)).unwrap();
+    let paths = D1Paths::open(&root).unwrap();
+    let snap_stage = paths.snapshot_staging_path(instance_id, db_id, 1).unwrap();
+    let snap_bytes = b"SELECT 1;\n";
+    fs::write(&snap_stage, snap_bytes).unwrap();
+    crate::fs::chmod(&snap_stage, 0o600).unwrap();
+    let _ = paths
+        .publish_snapshot(&snap_stage, instance_id, db_id, 1)
+        .unwrap();
+    let snap_key = D1Paths::snapshot_key(instance_id, db_id, 1);
+    let snap_sha: [u8; 32] = Sha256::digest(snap_bytes).into();
+    D1SnapshotRepository::new(storage.db())
+        .record_completed_snapshot(
+            instance_id,
+            db_id,
+            1,
+            &snap_key,
+            &snap_sha,
+            snap_bytes.len() as u64,
+            10,
+        )
+        .unwrap();
+
+    let insert_transfer = |storage: &PlatformStorage,
+                           id: &str,
+                           kind: &str,
+                           state: &str,
+                           filename: &str| {
+        let key = D1Paths::transfer_key(instance_id, db_id, id, filename);
+        let action = if kind == "import" {
+            "upload"
+        } else {
+            "download"
+        };
+        let etag = (kind == "import").then_some([3_u8; 16]);
+        let completed_at = matches!(state, "complete" | "failed" | "expired").then_some(20_i64);
+        let error_code = (state == "failed").then_some("RESOURCE_UNAVAILABLE");
+        storage
+            .db()
+            .with_immediate(|tx| {
+                tx.execute(
+                    "INSERT INTO d1_transfer_sessions
+                     (id, resource_id, kind, state, at_session_version, filename, file_key, etag_md5,
+                      sha256, size_bytes, token_fingerprint, token_action, token_expires_at_ms,
+                      created_at_ms, updated_at_ms, completed_at_ms, error_code)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, 12, ?9, ?10, 99999, 10, 20, ?11, ?12)",
+                    rusqlite::params![
+                        id,
+                        db_id,
+                        kind,
+                        state,
+                        filename,
+                        key,
+                        etag.as_ref().map(<[u8; 16]>::as_slice),
+                        [5_u8; 32].as_slice(),
+                        [7_u8; 32].as_slice(),
+                        action,
+                        completed_at,
+                        error_code,
+                    ],
+                )
+                .map_err(|_| open_compute_core::PlatformError::new(ErrorCode::Internal, "failed to insert transfer fixture"))?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    insert_transfer(
+        &storage,
+        "00000000-0000-7000-8000-000000000001",
+        "export",
+        "failed",
+        "f.sql",
+    );
+    insert_transfer(
+        &storage,
+        "00000000-0000-7000-8000-000000000002",
+        "export",
+        "expired",
+        "e.sql",
+    );
+    insert_transfer(
+        &storage,
+        "00000000-0000-7000-8000-000000000003",
+        "export",
+        "complete",
+        "c.sql",
+    );
+    drop(storage);
+
+    let staged_temp = tempfile::tempdir().unwrap();
+    let staged_root = staged_temp.path().join("staged");
+    let verified = migrate_data_root_to_staging(&CopyMigrationRequest {
+        source_data_dir: root.clone(),
+        staged_target_dir: staged_root,
+        master_key_file: config.master_key_file.clone(),
+        master_key_env: None,
+        busy_timeout_ms: 5_000,
+        min_free_bytes: 0,
+        expected_workerd_version: None,
+        version_conversions: std::collections::HashMap::new(),
+        now_ms: 2_000,
+    })
+    .unwrap();
+    assert_eq!(verified.preserved_d1_databases, 1);
+
+    // An active uploaded transfer with a missing body must still fail migration.
+    let storage = PlatformStorage::bootstrap(&config, &SystemClock).unwrap();
+    insert_transfer(
+        &storage,
+        "00000000-0000-7000-8000-000000000004",
+        "import",
+        "uploaded",
+        "u.sql",
+    );
+    drop(storage);
+    let staged_temp_2 = tempfile::tempdir().unwrap();
+    let err = migrate_data_root_to_staging(&CopyMigrationRequest {
+        source_data_dir: root,
+        staged_target_dir: staged_temp_2.path().join("staged"),
+        master_key_file: config.master_key_file,
+        master_key_env: None,
+        busy_timeout_ms: 5_000,
+        min_free_bytes: 0,
+        expected_workerd_version: None,
+        version_conversions: std::collections::HashMap::new(),
+        now_ms: 2_000,
+    })
+    .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::MigrationFailed);
 }

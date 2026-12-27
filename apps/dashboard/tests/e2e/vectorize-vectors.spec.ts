@@ -259,6 +259,13 @@ test("Vectorize vector upload, query, inspect and delete", async ({ page }) => {
     await page.goto(`./vectorize/${name}?tab=metadata`);
     await expect(page.getByText("category")).toBeVisible();
     await page.getByRole("button", { name: "Delete" }).last().click();
+    const deleteDialog = page.getByRole("alertdialog");
+    await expect(deleteDialog).toBeVisible();
+    await deleteDialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(page.getByText("category")).toBeVisible();
+    await page.getByRole("button", { name: "Delete" }).last().click();
+    await expect(deleteDialog).toBeVisible();
+    await deleteDialog.getByRole("button", { name: "Delete" }).click();
     await expect(page.getByText("No metadata indexes")).toBeVisible();
   } finally {
     await api.vectorize.indexes.delete(name, { account_id: accountId });

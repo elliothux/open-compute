@@ -7,6 +7,7 @@ mod vision;
 pub use rerank::{RerankClient, RerankResult};
 pub use vision::OpenAiVisionClient;
 
+use crate::config_load::InstanceEnv;
 pub(crate) use headers::request_authorization_token;
 use headers::resolve_backend_headers;
 use hyper::StatusCode;
@@ -156,6 +157,15 @@ impl OpenAiProviderClient {
         config: &AiConfig,
         contract: &ResolvedEmbeddingModelContract,
     ) -> Result<Self, AiProviderError> {
+        Self::new_with_env(config, contract, &InstanceEnv::empty())
+    }
+
+    /// Resolve the frozen contract preferring explicit instance `.env` values.
+    pub fn new_with_env(
+        config: &AiConfig,
+        contract: &ResolvedEmbeddingModelContract,
+        env: &InstanceEnv,
+    ) -> Result<Self, AiProviderError> {
         crate::tls::install_default_provider();
         let resolved = config
             .resolve_embedding_model(Some(&contract.embedding_alias))
@@ -171,7 +181,7 @@ impl OpenAiProviderClient {
             .endpoint
             .parse::<url::Url>()
             .map_err(|_| AiProviderError::ContractMismatch)?;
-        let headers = resolve_backend_headers(backend, None)?;
+        let headers = resolve_backend_headers(backend, None, env)?;
         Ok(Self {
             transport: ProviderTransport::from_process_env()
                 .map_err(|_| AiProviderError::ContractMismatch)?,
@@ -346,11 +356,22 @@ impl OpenAiChatClient {
         alias: &str,
         capability: AiGenerationCapability,
     ) -> Result<Self, AiProviderError> {
-        Self::from_config(config, alias, capability, None)
+        Self::from_config(config, alias, capability, None, &InstanceEnv::empty())
+    }
+
+    /// Resolve one generation alias preferring explicit instance `.env` values.
+    pub fn new_with_env(
+        config: &AiConfig,
+        alias: &str,
+        capability: AiGenerationCapability,
+        env: &InstanceEnv,
+    ) -> Result<Self, AiProviderError> {
+        Self::from_config(config, alias, capability, None, env)
     }
 
     /// Use a request credential for one configured chat model without resolving
     /// the operator credential or changing the shared catalog.
+    #[cfg(test)]
     pub(crate) fn with_request_authorization(
         config: &AiConfig,
         alias: &str,
@@ -361,6 +382,24 @@ impl OpenAiChatClient {
             alias,
             AiGenerationCapability::Chat,
             Some(authorization),
+            &InstanceEnv::empty(),
+        )
+    }
+
+    /// Use a request credential for one configured chat model, preferring explicit
+    /// instance `.env` values for any remaining provider metadata resolution.
+    pub(crate) fn with_request_authorization_with_env(
+        config: &AiConfig,
+        alias: &str,
+        authorization: &str,
+        env: &InstanceEnv,
+    ) -> Result<Self, AiProviderError> {
+        Self::from_config(
+            config,
+            alias,
+            AiGenerationCapability::Chat,
+            Some(authorization),
+            env,
         )
     }
 
@@ -369,6 +408,7 @@ impl OpenAiChatClient {
         alias: &str,
         capability: AiGenerationCapability,
         authorization: Option<&str>,
+        env: &InstanceEnv,
     ) -> Result<Self, AiProviderError> {
         crate::tls::install_default_provider();
         config
@@ -387,7 +427,7 @@ impl OpenAiChatClient {
             .endpoint
             .parse::<url::Url>()
             .map_err(|_| AiProviderError::ContractMismatch)?;
-        let headers = resolve_backend_headers(backend, authorization)?;
+        let headers = resolve_backend_headers(backend, authorization, env)?;
         Ok(Self {
             transport: ProviderTransport::from_process_env()
                 .map_err(|_| AiProviderError::ContractMismatch)?,

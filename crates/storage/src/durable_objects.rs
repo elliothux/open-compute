@@ -27,7 +27,8 @@ pub use worker_migrations::{
     DurableObjectMigrationPreparation,
 };
 pub(crate) use worker_migrations::{
-    publish_worker_migration_tx, validate_worker_migration_version_conn,
+    externally_referenced_classes_for_owner_conn, publish_worker_migration_tx,
+    validate_worker_migration_version_conn,
 };
 
 mod helpers;

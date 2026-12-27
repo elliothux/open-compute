@@ -106,6 +106,8 @@ pub(in crate::container_broker) async fn reconcile_qualification_probes(
     Ok(())
 }
 
+const PROBE_UNKNOWN_CREATE_GRACE: std::time::Duration = std::time::Duration::from_secs(125);
+
 pub(in crate::container_broker) async fn reconcile_qualification_probe(
     engine: &Engine,
     journal: &super::super::journal::Journal,
@@ -121,7 +123,11 @@ pub(in crate::container_broker) async fn reconcile_qualification_probe(
         )
         .await?;
     if status == 404 {
-        journal.clear_probe(&entry.probe_id)?;
+        // Keep unresolved create intent until the bounded grace window expires so an
+        // in-flight Docker create becoming visible right after a `404` is still fenced.
+        if journal.probe_age(&entry.probe_id)? >= PROBE_UNKNOWN_CREATE_GRACE {
+            journal.clear_probe(&entry.probe_id)?;
+        }
         return Ok(());
     }
     if status != 200 {
@@ -131,7 +137,7 @@ pub(in crate::container_broker) async fn reconcile_qualification_probe(
     let (removed, _) = engine
         .json(
             Method::DELETE,
-            &format!("/containers/{name}?force=true"),
+            &format!("/containers/{id}?force=true"),
             Value::Null,
         )
         .await?;

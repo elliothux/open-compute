@@ -1,7 +1,7 @@
 import { IconEdit, IconPlus, IconTrash } from "@tabler/icons-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { useDeferredValue, useMemo, useState } from "react";
 import { Button } from "../../components/ui/button";
 import { Card } from "../../components/ui/card";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
@@ -22,7 +22,11 @@ import {
   TableHeader,
   TableRow,
 } from "../../components/ui/table";
-import { formatBytes, formatDateTime } from "../../lib/format";
+import {
+  formatBytes,
+  formatDateTime,
+  readPaginationInfo,
+} from "../../lib/format";
 import { useAuth } from "../../lib/operator-auth";
 import { queryKeys } from "../../lib/query-keys";
 import { useMutationFeedback } from "../../lib/toast-store";
@@ -37,6 +41,8 @@ function D1IndexPage() {
   const queryClient = useQueryClient();
   const feedback = useMutationFeedback();
   const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search.trim());
+  const [page, setPage] = useState(1);
   const [renameTarget, setRenameTarget] = useState<{
     id: string;
     name: string;
@@ -49,25 +55,71 @@ function D1IndexPage() {
 
   const enabled = client !== null && instanceId !== null;
   const databases = useQuery({
-    queryKey: queryKeys.d1(instanceId, "list"),
-    queryFn: ({ signal }) =>
-      client!.d1.database.list(
-        { account_id: instanceId!, per_page: 100 },
-        { signal },
-      ),
+    queryKey: queryKeys.d1(instanceId, "list", deferredSearch, page),
+    queryFn: async ({ signal }) => {
+      if (!deferredSearch) {
+        const res = await client!.d1.database.list(
+          { account_id: instanceId!, page, per_page: 100 },
+          { signal },
+        );
+        const info = readPaginationInfo(res, res.result.length);
+        if (page > info.totalPages) {
+          const clampedPage = Math.max(1, info.totalPages);
+          const clamped = await client!.d1.database.list(
+            { account_id: instanceId!, page: clampedPage, per_page: 100 },
+            { signal },
+          );
+          const clampedInfo = readPaginationInfo(
+            clamped,
+            clamped.result.length,
+          );
+          return {
+            items: clamped.result,
+            effectivePage: clampedPage,
+            totalPages: clampedInfo.totalPages,
+            totalCount: clampedInfo.totalCount,
+          };
+        }
+        return {
+          items: res.result,
+          effectivePage: page,
+          totalPages: info.totalPages,
+          totalCount: info.totalCount,
+        };
+      }
+      const all = [];
+      for (let p = 1; p <= 100; p += 1) {
+        const res = await client!.d1.database.list(
+          { account_id: instanceId!, page: p, per_page: 100 },
+          { signal },
+        );
+        all.push(...res.result);
+        const { totalPages } = readPaginationInfo(res, all.length);
+        if (p >= totalPages || res.result.length < 100) break;
+      }
+      return {
+        items: all,
+        effectivePage: 1,
+        totalPages: 1,
+        totalCount: all.length,
+      };
+    },
     enabled,
   });
 
   const rows = useMemo(() => {
-    const items = databases.data?.result ?? [];
-    const term = search.trim().toLowerCase();
+    const items = databases.data?.items ?? [];
+    const term = deferredSearch.toLowerCase();
     if (!term) return items;
     return items.filter(
-      (item) =>
-        (item.name ?? "").toLowerCase().includes(term) ||
-        (item.uuid ?? "").toLowerCase().includes(term),
+      (database) =>
+        (database.name ?? "").toLowerCase().includes(term) ||
+        (database.uuid ?? "").toLowerCase().includes(term),
     );
-  }, [databases.data, search]);
+  }, [databases.data, deferredSearch]);
+  const currentPage = databases.data?.effectivePage ?? page;
+  const totalPages = databases.data?.totalPages ?? 1;
+  const totalCount = databases.data?.totalCount ?? rows.length;
 
   const renameDatabase = useMutation({
     mutationFn: () =>
@@ -104,7 +156,10 @@ function D1IndexPage() {
 
       <CatalogToolbar
         value={search}
-        onChange={setSearch}
+        onChange={(next) => {
+          setSearch(next);
+          setPage(1);
+        }}
         placeholder="Search databases"
         onRefresh={() => void databases.refetch()}
         refreshing={databases.isFetching}
@@ -205,6 +260,33 @@ function D1IndexPage() {
         </Card>
       )}
 
+      {!deferredSearch && (totalPages > 1 || currentPage > 1) ? (
+        <div className="text-fg-muted mt-4 flex items-center justify-between gap-3 text-sm">
+          <span>
+            Page {currentPage} of {totalPages} · {totalCount.toLocaleString()}{" "}
+            total
+          </span>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={currentPage <= 1 || databases.isFetching}
+              onClick={() => setPage(Math.max(1, currentPage - 1))}
+            >
+              Previous page
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={currentPage >= totalPages || databases.isFetching}
+              onClick={() => setPage(Math.min(totalPages, currentPage + 1))}
+            >
+              Next page
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
       <Dialog
         open={renameTarget !== null}
         onOpenChange={(open) => {
@@ -278,6 +360,9 @@ function D1IndexPage() {
           } catch (error) {
             feedback.failure(error, "Unable to delete the D1 database.");
             throw error;
+          }
+          if (!deferredSearch && rows.length === 1 && currentPage > 1) {
+            setPage(currentPage - 1);
           }
           await queryClient.invalidateQueries({
             queryKey: queryKeys.d1(instanceId),

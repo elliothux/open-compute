@@ -330,3 +330,42 @@ fn restore_intent_is_deferred_and_cannot_fall_back_to_empty_create() {
         ErrorCode::ResourceNotFound
     );
 }
+
+#[test]
+fn d1_begin_delete_defers_while_hybrid_actor_still_has_objects() {
+    let (_tmp, storage) = storage();
+    let account = storage.identity().instance_id;
+    let resource_id = create(&storage, "hybrid-del");
+    let root = storage.data_dir().root();
+    let db_name = open_compute_storage::d1::workerd_d1_database_name(account, resource_id);
+    let actor_hex = open_compute_storage::d1::workerd_actor_id_hex(
+        open_compute_storage::d1::D1_DO_UNIQUE_KEY,
+        &db_name,
+    );
+    let do_root = open_compute_storage::d1::workerd_d1_do_storage_root(root);
+    let actor_db = open_compute_storage::d1::workerd_d1_actor_sqlite_path(&do_root, &actor_hex);
+    std::fs::create_dir_all(actor_db.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&actor_db).unwrap();
+    conn.execute_batch("CREATE TABLE __open_compute_d1_import_sessions (id TEXT PRIMARY KEY);")
+        .unwrap();
+    drop(conn);
+
+    ResourceRepository::new(storage.db())
+        .begin_delete(account, resource_id, 100)
+        .unwrap();
+    let driver = D1ResourceDriver::new(&storage, QUOTA);
+    let deleting = ResourceRepository::new(storage.db())
+        .get(account, resource_id)
+        .unwrap();
+    assert_eq!(
+        driver.begin_delete(&deleting).unwrap_err().code(),
+        ErrorCode::ResourceNotReady,
+        "3B-R16: must not tombstone while actor still contains import marker or user tables"
+    );
+
+    let conn = rusqlite::Connection::open(&actor_db).unwrap();
+    conn.execute_batch("DROP TABLE __open_compute_d1_import_sessions;")
+        .unwrap();
+    drop(conn);
+    driver.begin_delete(&deleting).unwrap();
+}

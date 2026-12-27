@@ -246,6 +246,285 @@ async fn real_ocd_deploys_all_three_verified_templates_and_serves_live_traffic()
     assert_eq!(get_resp.status(), 200);
     assert_eq!(get_resp.text().await.unwrap(), "hello from r2 template");
 
+    // 5. 5-F2: Re-deploying `d1-tasks` with a new operation_id skips already-applied migrations via `__open_compute_migrations`!
+    let d1_redeploy = post_json(
+        &client,
+        &format!("{api_base}/accounts/{account}/open-compute/deploy/execute"),
+        &admin_token,
+        serde_json::json!({
+            "template_id": "d1-tasks",
+            "operation_id": "op-d1-redeploy-2",
+            "acknowledge_d1_migrations": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        d1_redeploy["success"], true,
+        "d1 redeploy failed: {d1_redeploy}"
+    );
+
+    // 6. 5-F17: Cleanup endpoint is reachable (404 for unknown op, 400 for succeeded op).
+    let cleanup_missing = client
+        .post(format!(
+            "{api_base}/accounts/{account}/open-compute/deploy/operations/op-does-not-exist/cleanup"
+        ))
+        .header(AUTHORIZATION, format!("Bearer {admin_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleanup_missing.status(), 404);
+    let cleanup_succeeded = client
+        .post(format!(
+            "{api_base}/accounts/{account}/open-compute/deploy/operations/op-kv-idempotent-1/cleanup"
+        ))
+        .header(AUTHORIZATION, format!("Bearer {admin_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleanup_succeeded.status(), 400);
+
+    // 7. 5-F6: CLI local_build runs in sanitized env (zero token leak) and publishes through v4 API!
+    let local_app = temp.path().join("cli-local-app");
+    fs::create_dir_all(&local_app).unwrap();
+    fs::write(
+        local_app.join("cloudflare.config.ts"),
+        r#"export default {
+  name: "cli-built-app",
+  main: "dist/index.js",
+  compatibility_date: "2026-01-01",
+  build: {
+    command: "mkdir -p dist && printf 'export default { fetch() { return new Response(\"token-len=%s\"); } };\n' \"${#OPEN_COMPUTE_API_TOKEN}\" > dist/index.js"
+  }
+};
+"#,
+    )
+    .unwrap();
+    // Local build commands must fail closed without explicit `--build-mode local_build`.
+    for extra_args in [vec![], vec!["--build-mode", "direct_upload"]] {
+        let mut args = vec![
+            "deploy",
+            local_app.to_str().unwrap(),
+            "--api-url",
+            &origin,
+            "--account-id",
+            &account,
+            "--yes",
+            "--json",
+        ];
+        args.extend(extra_args.iter().copied());
+        let rejected = Command::new(env!("CARGO_BIN_EXE_ocd"))
+            .args(&args)
+            .env("OPEN_COMPUTE_API_TOKEN", &admin_token)
+            .output()
+            .expect("run ocd deploy without explicit local_build");
+        assert!(
+            !rejected.status.success(),
+            "expected rejection without --build-mode local_build for {extra_args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            stderr.contains("--build-mode local_build"),
+            "expected actionable error mentioning --build-mode local_build, got: {stderr}"
+        );
+    }
+
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_ocd"))
+        .args([
+            "deploy",
+            local_app.to_str().unwrap(),
+            "--api-url",
+            &origin,
+            "--account-id",
+            &account,
+            "--build-mode",
+            "local_build",
+            "--yes",
+            "--json",
+        ])
+        .env("OPEN_COMPUTE_API_TOKEN", &admin_token)
+        .output()
+        .expect("run ocd deploy local_build");
+    assert!(
+        cli_out.status.success(),
+        "cli local_build failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_host = format!("cli-built-app.{account}.localhost:{port}");
+    let cli_live = client
+        .get(format!("{origin}/"))
+        .header(HOST, &cli_host)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cli_live.status(), 200);
+    assert_eq!(cli_live.text().await.unwrap(), "token-len=0");
+
+    // 8. 5-F1: Real-daemon background build scheduler executes a triggered build job automatically
+    // without calling scheduler functions directly!
+    let ns_resp = post_json(
+        &client,
+        &format!("{api_base}/accounts/{account}/artifacts/namespaces"),
+        &admin_token,
+        serde_json::json!({ "namespace": "p29-auto" }),
+    )
+    .await;
+    assert_eq!(ns_resp["success"], true, "create namespace: {ns_resp}");
+    let repo_resp = post_json(
+        &client,
+        &format!("{api_base}/accounts/{account}/artifacts/namespaces/p29-auto/repos"),
+        &admin_token,
+        serde_json::json!({ "name": "auto-worker", "description": "scheduler e2e" }),
+    )
+    .await;
+    assert_eq!(repo_resp["success"], true, "create repo: {repo_resp}");
+    let repo_id = repo_resp["result"]["id"]
+        .as_str()
+        .expect("repo id")
+        .to_owned();
+    let repo_token = repo_resp["result"]["token"]
+        .as_str()
+        .expect("repo token")
+        .to_owned();
+
+    // Seed a real ESM Worker commit directly via Git Smart HTTP push!
+    let seed_dir = temp.path().join("auto-worker-src");
+    fs::create_dir_all(seed_dir.join("src")).unwrap();
+    fs::write(
+        seed_dir.join("cloudflare.config.ts"),
+        "export default { name: \"auto-built-worker\", main: \"src/index.js\", compatibility_date: \"2026-01-01\" };\n",
+    )
+    .unwrap();
+    fs::write(
+        seed_dir.join("src/index.js"),
+        "export default { fetch() { return new Response('auto-scheduler-ok'); } };\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@open-compute.dev"][..],
+        &["config", "user.name", "Test"][..],
+        &["add", "."][..],
+        &["commit", "-m", "initial"][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&seed_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let git_url = format!("{origin}/git/{account}/p29-auto/auto-worker.git");
+    let push_auth = format!(
+        "Authorization: Basic {}",
+        base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            format!("git:{repo_token}")
+        )
+    );
+    let push_status = Command::new("git")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+        .env("GIT_CONFIG_VALUE_0", &push_auth)
+        .args(["push", &git_url, "HEAD:refs/heads/main"])
+        .current_dir(&seed_dir)
+        .status()
+        .expect("git push to artifacts repo");
+    assert!(push_status.success(), "git push to {git_url} failed");
+
+    // Seed `auto-built-worker` through deploy/execute so we obtain its exact WorkerId UUIDv7.
+    let seed_exec = post_json(
+        &client,
+        &format!("{api_base}/accounts/{account}/open-compute/deploy/execute"),
+        &admin_token,
+        serde_json::json!({
+            "template_id": "kv-counter",
+            "script_name": "auto-built-worker"
+        }),
+    )
+    .await;
+    assert_eq!(seed_exec["success"], true, "seed auto worker: {seed_exec}");
+    let auto_worker_id = seed_exec["result"]["worker_id"]
+        .as_str()
+        .expect("seeded worker_id")
+        .to_owned();
+
+    let conn_resp = post_json(
+        &client,
+        &format!("{api_base}/accounts/{account}/builds/connections"),
+        &admin_token,
+        serde_json::json!({
+            "worker_id": auto_worker_id,
+            "repo_source_kind": "artifact",
+            "repo_id": repo_id,
+            "branch": "main",
+            "subdir": ".",
+            "preview_enabled": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        conn_resp["success"], true,
+        "create build connection: {conn_resp}"
+    );
+    let conn_id = conn_resp["result"]["id"].as_str().expect("conn id");
+
+    let job_resp = post_json(
+        &client,
+        &format!("{api_base}/accounts/{account}/builds/jobs"),
+        &admin_token,
+        serde_json::json!({
+            "worker_id": auto_worker_id,
+            "connection_id": conn_id,
+            "branch": "main"
+        }),
+    )
+    .await;
+    assert_eq!(job_resp["success"], true, "trigger build job: {job_resp}");
+    let build_uuid = job_resp["result"]["build_uuid"]
+        .as_str()
+        .expect("build_uuid")
+        .to_owned();
+
+    // Poll until the background scheduler completes the job automatically!
+    let mut final_status = String::new();
+    for _ in 0..80 {
+        let poll = client
+            .get(format!(
+                "{api_base}/accounts/{account}/builds/jobs/{build_uuid}"
+            ))
+            .header(AUTHORIZATION, format!("Bearer {admin_token}"))
+            .send()
+            .await
+            .unwrap();
+        let poll_json: Value = serde_json::from_slice(&poll.bytes().await.unwrap()).unwrap();
+        final_status = poll_json["result"]["status"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        if matches!(final_status.as_str(), "succeeded" | "failed" | "canceled") {
+            assert_eq!(final_status, "succeeded", "build job failed: {poll_json}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        final_status, "succeeded",
+        "background scheduler did not complete build job"
+    );
+
+    let auto_host = format!("auto-built-worker.{account}.localhost:{port}");
+    let auto_live = client
+        .get(format!("{origin}/"))
+        .header(HOST, &auto_host)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auto_live.status(), 200);
+    assert_eq!(auto_live.text().await.unwrap(), "auto-scheduler-ok");
+
     // Shut down portable ocd cleanly by closing stdin.
     drop(_stdin_guard);
     let _ = child.wait();

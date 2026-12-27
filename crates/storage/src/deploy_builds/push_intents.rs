@@ -1,9 +1,9 @@
 //! P29.2 durable Artifacts push intents, transactional outbox events, and startup reconciliation.
 
 use super::model::{
-    ArtifactOutboxEventRecord, ArtifactPushIntentRecord, NewOutboxEvent, NewPushIntent,
-    OutboxEventState, OutboxTargetKind, PendingIntentResolution, PushIntentReconcileSummary,
-    PushIntentState,
+    ArtifactOutboxEventRecord, ArtifactPushIntentRecord, NewBuildJob, NewOutboxEvent,
+    NewPushIntent, OutboxEventState, OutboxTargetKind, PendingIntentResolution,
+    PushIntentReconcileSummary, PushIntentState,
 };
 use super::{
     collect_rows, db_error, invalid_state, normalize_limit, not_found, validate_branch_or_ref,
@@ -236,6 +236,76 @@ impl<'a> ArtifactPushRepository<'a> {
         })
     }
 
+    /// Atomically verify that a `build` outbox event is still `pending`, mark it `delivered`,
+    /// and enqueue the corresponding build job inside one immediate SQLite transaction.
+    ///
+    /// Returns `Ok(true)` if the event transitioned from `pending` to `delivered`, or `Ok(false)`
+    /// if the event was already delivered or dead-lettered (inserting zero job rows).
+    pub fn enqueue_build_job_from_outbox_event(
+        &self,
+        instance_id: InstanceId,
+        event_id: &str,
+        job: NewBuildJob<'_>,
+        now_ms: i64,
+    ) -> Result<bool, PlatformError> {
+        validate_non_empty(event_id, 128, "Outbox event ID is invalid")?;
+        validate_non_empty(job.build_uuid, 128, "Build UUID is invalid")?;
+        if let Some(connection_id) = job.connection_id {
+            validate_non_empty(connection_id, 128, "Build connection ID is invalid")?;
+        }
+        if let Some(hook_id) = job.hook_id {
+            validate_non_empty(hook_id, 128, "Deploy hook ID is invalid")?;
+        }
+        if let Some(commit_oid) = job.commit_oid {
+            validate_oid(commit_oid)?;
+        }
+        validate_branch_or_ref(job.branch)?;
+        validate_non_negative_ms(now_ms)?;
+        validate_non_negative_ms(job.now_ms)?;
+        if job.instance_id != instance_id {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "Build job instance does not match outbox event instance",
+            ));
+        }
+        self.db.with_immediate(|tx| {
+            require_instance(tx, instance_id)?;
+            let updated = tx
+                .execute(
+                    "UPDATE artifact_outbox_events
+                     SET state = 'delivered', updated_at_ms = ?3
+                     WHERE event_id = ?1 AND instance_id = ?2
+                       AND target_kind = 'build' AND state = 'pending'",
+                    params![event_id, instance_id, now_ms],
+                )
+                .map_err(|_| db_error())?;
+            if updated == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO build_jobs
+                 (build_uuid, instance_id, connection_id, hook_id, worker_id, trigger_kind,
+                  commit_oid, branch, status, lease_owner, lease_expires_at_ms, version_id,
+                  preview_route_id, log_artifact_sha256, error_code, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', NULL, NULL, NULL,
+                         NULL, NULL, NULL, ?9, ?9)",
+                params![
+                    job.build_uuid,
+                    job.instance_id,
+                    job.connection_id,
+                    job.hook_id,
+                    job.worker_id,
+                    job.trigger_kind.as_str(),
+                    job.commit_oid,
+                    job.branch,
+                    job.now_ms,
+                ],
+            )
+            .map_err(|_| db_error())?;
+            Ok(true)
+        })
+    }
+
     /// Mark an outbox event as `delivered` idempotently. Returns `true` if newly transitioned.
     pub fn mark_outbox_delivered(
         &self,
@@ -256,6 +326,50 @@ impl<'a> ArtifactPushRepository<'a> {
                 )
                 .map_err(|_| db_error())?;
             Ok(updated > 0)
+        })
+    }
+
+    /// Supersede pending `build` outbox events from push intents older than `delete_intent_id`
+    /// on `(repo_id, ref_name)` so a branch deletion prevents stale queued pushes from recreating previews.
+    pub fn cancel_pending_build_outbox_for_ref(
+        &self,
+        instance_id: InstanceId,
+        repo_id: ArtifactRepoId,
+        ref_name: &str,
+        delete_intent_id: &str,
+        delete_created_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<usize, PlatformError> {
+        validate_branch_or_ref(ref_name)?;
+        validate_non_empty(delete_intent_id, 128, "Push intent ID is invalid")?;
+        validate_non_negative_ms(delete_created_at_ms)?;
+        validate_non_negative_ms(now_ms)?;
+        self.db.with_immediate(|tx| {
+            require_instance(tx, instance_id)?;
+            tx.execute(
+                "UPDATE artifact_outbox_events
+                 SET state = 'delivered', updated_at_ms = ?4
+                 WHERE instance_id = ?1
+                   AND state = 'pending'
+                   AND target_kind = 'build'
+                   AND push_intent_id IN (
+                       SELECT id FROM artifact_push_intents
+                       WHERE instance_id = ?1
+                         AND repo_id = ?2
+                         AND ref_name = ?3
+                         AND id != ?5
+                         AND (created_at_ms < ?6 OR (created_at_ms = ?6 AND id < ?5))
+                   )",
+                params![
+                    instance_id,
+                    repo_id,
+                    ref_name,
+                    now_ms,
+                    delete_intent_id,
+                    delete_created_at_ms,
+                ],
+            )
+            .map_err(|_| db_error())
         })
     }
 

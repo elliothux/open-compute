@@ -136,7 +136,7 @@ async fn broker_startup_reconciles_crashed_resource_and_sidecar_probes_independe
     // 1) an execution-lease fence (`pending-<lease_fence_key>`),
     // 2) an orphaned resource probe + its durable `probe-pending-*` file,
     // 3) an orphaned sidecar probe + its durable `probe-pending-*` file.
-    {
+    let (resource_id, sidecar_id) = {
         let journal = Journal::open(&broker.config.state_dir, broker.config.max_leases).unwrap();
         journal.begin(&lease_fence_key).unwrap();
 
@@ -168,16 +168,16 @@ async fn broker_startup_reconciles_crashed_resource_and_sidecar_probes_independe
         assert!(journal.contains(&lease_fence_key).unwrap());
         assert!(!journal.contains(&resource_entry.probe_id).unwrap());
 
+        let resource_container =
+            synthetic_resource_probe_container(&resource_entry, &broker.config.exec_helper_volume);
+        let sidecar_container = synthetic_sidecar_probe_container(&sidecar_entry);
+        let resource_id = resource_container["Id"].as_str().unwrap().to_owned();
+        let sidecar_id = sidecar_container["Id"].as_str().unwrap().to_owned();
         let mut containers = broker.state.containers.lock().await;
-        containers.insert(
-            resource_name.clone(),
-            synthetic_resource_probe_container(&resource_entry, &broker.config.exec_helper_volume),
-        );
-        containers.insert(
-            sidecar_name.clone(),
-            synthetic_sidecar_probe_container(&sidecar_entry),
-        );
-    }
+        containers.insert(resource_name.clone(), resource_container);
+        containers.insert(sidecar_name.clone(), sidecar_container);
+        (resource_id, sidecar_id)
+    };
 
     // Starting the Broker must reconcile both orphan probes BEFORE qualify(), verify 404,
     // clear both probe journal files, and leave the execution-lease fence intact.
@@ -191,12 +191,12 @@ async fn broker_startup_reconciles_crashed_resource_and_sidecar_probes_independe
         .expect("qualify must run after probe reconciliation");
     let resource_delete = requests
         .iter()
-        .position(|req| req == &format!("DELETE /containers/{resource_name}"))
-        .expect("orphan resource probe must be deleted");
+        .position(|req| req == &format!("DELETE /containers/{resource_id}"))
+        .expect("orphan resource probe must be deleted by attested Docker ID");
     let sidecar_delete = requests
         .iter()
-        .position(|req| req == &format!("DELETE /containers/{sidecar_name}"))
-        .expect("orphan sidecar probe must be deleted");
+        .position(|req| req == &format!("DELETE /containers/{sidecar_id}"))
+        .expect("orphan sidecar probe must be deleted by attested Docker ID");
     assert!(
         resource_delete < first_info && sidecar_delete < first_info,
         "orphan qualification probes must be reconciled before qualify() runs"
@@ -451,4 +451,75 @@ async fn qualification_probe_recovery_refuses_to_delete_non_matching_or_unlabele
         .unwrap();
     assert!(broker.state.containers.lock().await.is_empty());
     assert!(journal.probe_entries().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn reconcile_deletes_by_attested_id_and_retains_recent_404_during_grace() {
+    let broker = RestartBroker::new().await;
+    let engine = Engine::new(&broker.config.engine_socket, "/_ping")
+        .await
+        .unwrap();
+    let journal = Journal::open(&broker.config.state_dir, broker.config.max_leases).unwrap();
+    let probe_id = "c".repeat(64);
+    let container_name = format!("oc-qualification-{}", uuid::Uuid::new_v4());
+    let entry = ProbeJournalEntry {
+        version: 1,
+        probe_id: probe_id.clone(),
+        broker_id: journal.broker_id().to_owned(),
+        role: QualificationProbeRole::Resource,
+        container_name: container_name.clone(),
+        image: broker.config.qualification_image.clone(),
+        resources: RESOURCE_PROBE_RESOURCES,
+        helper_volume: Some(broker.config.exec_helper_volume.clone()),
+    };
+    journal.begin_probe(&entry).unwrap();
+
+    // Immediate 404 keeps the journal intent alive during the unknown-create grace window.
+    reconcile_qualification_probes(&engine, &journal)
+        .await
+        .unwrap();
+    assert_eq!(journal.probe_entries().unwrap().len(), 1);
+
+    // When the container becomes visible, DELETE targets its attested Docker ID, not its mutable name.
+    let valid = synthetic_resource_probe_container(&entry, &broker.config.exec_helper_volume);
+    let expected_id = valid["Id"].as_str().unwrap().to_owned();
+    broker
+        .state
+        .containers
+        .lock()
+        .await
+        .insert(container_name.clone(), valid);
+    broker.state.requests.lock().await.clear();
+    reconcile_qualification_probes(&engine, &journal)
+        .await
+        .unwrap();
+    let requests = broker.state.requests.lock().await.clone();
+    assert!(
+        requests
+            .iter()
+            .any(|req| req == &format!("DELETE /containers/{expected_id}")),
+        "expected DELETE by immutable Docker ID, got {requests:?}"
+    );
+    assert!(journal.probe_entries().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn journal_open_cleans_stale_atomic_temp_file_and_rejects_unrelated_files() {
+    let broker = RestartBroker::new().await;
+    let state_dir = &broker.config.state_dir;
+    let temp_name = format!(".tmp-{}", uuid::Uuid::now_v7().as_hyphenated());
+    let temp_path = state_dir.join(&temp_name);
+    std::fs::write(&temp_path, b"partial").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let _journal = Journal::open(state_dir, broker.config.max_leases).unwrap();
+    assert!(!temp_path.exists());
+    drop(_journal);
+
+    let junk = state_dir.join(".tmp-not-a-uuid");
+    std::fs::write(&junk, b"junk").unwrap();
+    assert!(Journal::open(state_dir, broker.config.max_leases).is_err());
 }

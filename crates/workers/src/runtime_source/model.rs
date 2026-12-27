@@ -36,6 +36,21 @@ pub struct RuntimeModuleBinding {
     pub bytes: Vec<u8>,
 }
 
+/// Configured runtime limits forwarded to the D1 binding host without altering the Worker digest.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeD1Limits {
+    /// Maximum returned rows across one call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_result_rows: Option<u64>,
+    /// Maximum serialized response bytes across one call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_result_bytes: Option<u64>,
+    /// Frozen maximum database size in bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_database_bytes: Option<u64>,
+}
+
 /// One verified binding descriptor and its persisted canonical digest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeBinding {
@@ -45,6 +60,8 @@ pub struct RuntimeBinding {
     pub descriptor_sha256: String,
     /// Namespace-local synchronous ID material, present only for Durable Objects.
     pub durable_object_identity: Option<DurableObjectFacadeIdentity>,
+    /// Runtime D1 limits forwarded alongside the binding payload, never hashed into `worker_code_sha256`.
+    pub limits: Option<RuntimeD1Limits>,
 }
 
 /// One verified immutable Queue producer binding.

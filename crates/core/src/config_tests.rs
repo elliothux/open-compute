@@ -1453,49 +1453,62 @@ fn instance_env_file_validates_strict_explicit_paths_without_ambient_discovery()
 
 #[test]
 fn logging_config_defaults_and_bounds_validate() {
-    let default_cfg = parse_ok("");
-    assert_eq!(default_cfg.logging.level, LogLevel::Info);
-    assert_eq!(default_cfg.logging.format, LogFormat::Json);
-    assert_eq!(default_cfg.logging.max_file_bytes, DEFAULT_LOG_FILE_BYTES);
-    assert_eq!(
-        default_cfg.logging.max_rotated_files,
-        DEFAULT_LOG_ROTATED_FILES
-    );
+    let default_cfg = LoggingConfig::default();
+    assert_eq!(default_cfg.level, LogLevel::Info);
+    assert_eq!(default_cfg.format, LogFormat::Json);
+    assert_eq!(default_cfg.max_file_bytes, DEFAULT_LOG_FILE_BYTES);
+    assert_eq!(default_cfg.max_rotated_files, DEFAULT_LOG_ROTATED_FILES);
+    assert!(default_cfg.validate().is_ok());
 
-    let custom = parse_ok(
-        "[logging]\nlevel = \"debug\"\nformat = \"text\"\nmax_file_bytes = 4096\nmax_rotated_files = 0\n",
-    );
-    assert_eq!(custom.logging.level, LogLevel::Debug);
-    assert_eq!(custom.logging.format, LogFormat::Text);
-    assert_eq!(custom.logging.max_file_bytes, 4096);
-    assert_eq!(custom.logging.max_rotated_files, 0);
+    let custom: LoggingConfig = toml::from_str(
+        "level = \"debug\"\nformat = \"text\"\nmax_file_bytes = 4096\nmax_rotated_files = 0\n",
+    )
+    .unwrap();
+    assert_eq!(custom.level, LogLevel::Debug);
+    assert_eq!(custom.format, LogFormat::Text);
+    assert_eq!(custom.max_file_bytes, 4096);
+    assert_eq!(custom.max_rotated_files, 0);
+    assert!(custom.validate().is_ok());
 
+    assert!(toml::from_str::<LoggingConfig>("level = \"verbose\"\n").is_err());
+    assert!(toml::from_str::<LoggingConfig>("format = \"yaml\"\n").is_err());
     assert_eq!(
-        parse_err("[logging]\nlevel = \"verbose\"\n").code(),
-        ErrorCode::ConfigParseFailed
-    );
-    assert_eq!(
-        parse_err("[logging]\nformat = \"yaml\"\n").code(),
-        ErrorCode::ConfigParseFailed
-    );
-    assert_eq!(
-        parse_err("[logging]\nmax_file_bytes = 0\n").code(),
+        toml::from_str::<LoggingConfig>("max_file_bytes = 0\n")
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .code(),
         ErrorCode::LimitInvalid
     );
     assert_eq!(
-        parse_err("[logging]\nmax_file_bytes = 512\n").code(),
+        toml::from_str::<LoggingConfig>("max_file_bytes = 512\n")
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .code(),
         ErrorCode::LimitInvalid
     );
     assert_eq!(
-        parse_err("[logging]\nmax_file_bytes = 536870912\n").code(),
+        toml::from_str::<LoggingConfig>("max_file_bytes = 536870912\n")
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .code(),
         ErrorCode::LimitInvalid
     );
     assert_eq!(
-        parse_err("[logging]\nmax_rotated_files = 51\n").code(),
+        toml::from_str::<LoggingConfig>("max_rotated_files = 51\n")
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .code(),
         ErrorCode::LimitInvalid
     );
+    assert!(toml::from_str::<LoggingConfig>("unknown = true\n").is_err());
+
+    // Instance configs must reject `[logging]` so the daemon manifest remains the sole authority.
     assert_eq!(
-        parse_err("[logging]\nunknown = true\n").code(),
+        parse_err("[logging]\nlevel = \"debug\"\n").code(),
         ErrorCode::ConfigParseFailed
     );
 }

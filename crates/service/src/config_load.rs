@@ -88,8 +88,39 @@ impl InstanceEnv {
     /// Register every loaded secret value with `redactor` so it never reaches logs or errors.
     pub fn register_with_redactor(&self, redactor: &mut Redactor) {
         for value in self.values.values() {
-            redactor.register_secret_string(value);
+            register_secret_with_lines(redactor, value.expose());
         }
+    }
+}
+
+/// Register a secret and its LF-split line segments (`>= 4` bytes) after stripping
+/// only a single trailing `\r` per line so embedded `\r` characters are preserved.
+pub(crate) fn register_secret_with_lines(redactor: &mut Redactor, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    redactor.register_str(value);
+    if !value.contains('\n') {
+        if let Some(trimmed) = value.strip_suffix('\r')
+            && trimmed.len() >= 4
+        {
+            redactor.register_str(trimmed);
+        }
+        return;
+    }
+    let mut normalized = Zeroizing::new(String::with_capacity(value.len()));
+    for (idx, raw_segment) in value.split('\n').enumerate() {
+        if idx > 0 {
+            normalized.push('\n');
+        }
+        let segment = raw_segment.strip_suffix('\r').unwrap_or(raw_segment);
+        normalized.push_str(segment);
+        if segment.len() >= 4 {
+            redactor.register_str(segment);
+        }
+    }
+    if normalized.as_str() != value && !normalized.is_empty() {
+        redactor.register_str(&normalized);
     }
 }
 
@@ -174,6 +205,29 @@ pub fn load_platform_config_with_env_from(
     env_file_override: Option<&Path>,
     startup_cwd: &Path,
 ) -> Result<LoadedConfig, PlatformError> {
+    load_platform_config_with_env_for_scope_from(
+        path,
+        env_file_override,
+        startup_cwd,
+        crate::instance_registry::ServiceScope::User,
+    )
+}
+
+/// Load a config scoped to `ServiceScope` so Windows system-service `.env` ACLs match `auth.rs`.
+pub(crate) fn load_platform_config_for_scope_from(
+    path: &Path,
+    startup_cwd: &Path,
+    scope: crate::instance_registry::ServiceScope,
+) -> Result<LoadedConfig, PlatformError> {
+    load_platform_config_with_env_for_scope_from(path, None, startup_cwd, scope)
+}
+
+pub(crate) fn load_platform_config_with_env_for_scope_from(
+    path: &Path,
+    env_file_override: Option<&Path>,
+    startup_cwd: &Path,
+    scope: crate::instance_registry::ServiceScope,
+) -> Result<LoadedConfig, PlatformError> {
     validate_bootstrap_config_path(path)?;
     if let Some(env_path) = env_file_override {
         validate_bootstrap_env_file_path(env_path)?;
@@ -247,9 +301,11 @@ pub fn load_platform_config_with_env_from(
     let config = PlatformConfig::from_toml_str_at(text, &config_base)?;
     let _ = AiTokenizerRegistry::load(&config.ai)?;
     let env = match env_file_override {
-        Some(override_path) => load_instance_env_file(override_path, startup_cwd)?,
+        Some(override_path) => load_instance_env_file_for_scope(override_path, startup_cwd, scope)?,
         None => match &config.instance.env_file {
-            Some(configured_path) => load_instance_env_file(configured_path, &config_base)?,
+            Some(configured_path) => {
+                load_instance_env_file_for_scope(configured_path, &config_base, scope)?
+            }
             None => InstanceEnv::empty(),
         },
     };
@@ -264,6 +320,14 @@ pub fn load_platform_config_with_env_from(
 /// (Windows) permissions and conservative size bounds, and strictly parse `KEY=VALUE` lines
 /// into zeroizing [`SecretString`] entries without mutating process env.
 pub fn load_instance_env_file(path: &Path, base_dir: &Path) -> Result<InstanceEnv, PlatformError> {
+    load_instance_env_file_for_scope(path, base_dir, crate::instance_registry::ServiceScope::User)
+}
+
+fn load_instance_env_file_for_scope(
+    path: &Path,
+    base_dir: &Path,
+    scope: crate::instance_registry::ServiceScope,
+) -> Result<InstanceEnv, PlatformError> {
     validate_bootstrap_env_file_path(path)?;
     if !base_dir.is_absolute() {
         return Err(PlatformError::new(
@@ -304,14 +368,15 @@ pub fn load_instance_env_file(path: &Path, base_dir: &Path) -> Result<InstanceEn
             "instance .env path must be a regular file",
         ));
     }
-    validate_env_file_permissions(&opened_path, &meta)?;
+    validate_env_file_permissions(&opened_path, &meta, scope)?;
     if meta.len() > MAX_ENV_FILE_BYTES {
         return Err(PlatformError::new(
             ErrorCode::SecretRefInvalid,
             "instance .env file exceeds the conservative size limit",
         ));
     }
-    let mut raw_bytes = Zeroizing::new(Vec::new());
+    let capacity = usize::try_from(MAX_ENV_FILE_BYTES.saturating_add(1)).unwrap_or(64 * 1024);
+    let mut raw_bytes = Zeroizing::new(Vec::with_capacity(capacity));
     file.take(MAX_ENV_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut raw_bytes)
         .map_err(|_| {
@@ -396,7 +461,7 @@ fn is_valid_env_key(key: &str) -> bool {
 fn parse_strict_env_value(raw_value: &str) -> Result<SecretString, PlatformError> {
     let trimmed_start = raw_value.trim_start_matches([' ', '\t']);
     if let Some(after_open) = trimmed_start.strip_prefix('"') {
-        let mut out = Zeroizing::new(String::new());
+        let mut out = Zeroizing::new(String::with_capacity(after_open.len()));
         let mut chars = after_open.chars();
         let mut closed = false;
         while let Some(ch) = chars.next() {
@@ -538,6 +603,7 @@ fn open_env_file_nofollow(
 fn validate_env_file_permissions(
     _path: &Path,
     meta: &std::fs::Metadata,
+    _scope: crate::instance_registry::ServiceScope,
 ) -> Result<(), PlatformError> {
     if meta.permissions().mode() & 0o777 != 0o600 {
         return Err(PlatformError::new(
@@ -552,8 +618,23 @@ fn validate_env_file_permissions(
 fn validate_env_file_permissions(
     path: &Path,
     _meta: &std::fs::Metadata,
+    scope: crate::instance_registry::ServiceScope,
 ) -> Result<(), PlatformError> {
-    if !open_compute_host::is_private_permissions(path).unwrap_or(false) {
+    let is_private = if scope == crate::instance_registry::ServiceScope::System {
+        match crate::service_manager::system_service_user() {
+            Ok(user) => open_compute_host::is_private_service_permissions(path, &user.name),
+            Err(_) => {
+                return Err(PlatformError::new(
+                    ErrorCode::SecretRefInvalid,
+                    "instance .env file service account could not be resolved",
+                ));
+            }
+        }
+    } else {
+        open_compute_host::is_private_permissions(path)
+    }
+    .unwrap_or(false);
+    if !is_private {
         return Err(PlatformError::new(
             ErrorCode::SecretRefInvalid,
             "instance .env file must have private owner permissions",
@@ -1067,5 +1148,46 @@ mod tests {
         let log_contents = std::fs::read_to_string(&log_path).unwrap();
         assert!(!log_contents.contains("env-secret-canary-xyz987"));
         assert!(log_contents.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn register_secret_with_lines_matches_lf_split_single_trailing_cr_and_4_byte_floor() {
+        let mut lf = Redactor::new();
+        register_secret_with_lines(&mut lf, "alpha\nbeta1");
+        assert_eq!(lf.redact("alpha"), "[REDACTED]");
+        assert_eq!(lf.redact("beta1"), "[REDACTED]");
+        assert_eq!(lf.redact("alpha\nbeta1"), "[REDACTED]");
+
+        let mut crlf = Redactor::new();
+        register_secret_with_lines(&mut crlf, "sec01\r\nsec02\r\n");
+        assert_eq!(crlf.redact("sec01"), "[REDACTED]");
+        assert_eq!(crlf.redact("sec02"), "[REDACTED]");
+        assert_eq!(crlf.redact("sec01\nsec02\n"), "[REDACTED]");
+        assert_eq!(crlf.redact("sec01\r\nsec02\r\n"), "[REDACTED]");
+
+        // Strip only a single trailing \r per line; preserve embedded/extra \r.
+        let mut double_cr = Redactor::new();
+        register_secret_with_lines(&mut double_cr, "line1\r\r\nline2");
+        assert_eq!(double_cr.redact("line1\r"), "[REDACTED]");
+        assert_eq!(double_cr.redact("line1"), "line1");
+        assert_eq!(double_cr.redact("line2"), "[REDACTED]");
+
+        let mut embedded_cr = Redactor::new();
+        register_secret_with_lines(&mut embedded_cr, "ab\rcd\nefghi");
+        assert_eq!(embedded_cr.redact("ab\rcd"), "[REDACTED]");
+        assert_eq!(embedded_cr.redact("abcd"), "abcd");
+        assert_eq!(embedded_cr.redact("efghi"), "[REDACTED]");
+
+        let mut single_embedded = Redactor::new();
+        register_secret_with_lines(&mut single_embedded, "xy\rzw");
+        assert_eq!(single_embedded.redact("xy\rzw"), "[REDACTED]");
+        assert_eq!(single_embedded.redact("xyzw"), "xyzw");
+
+        // Enforce 4-byte floor for standalone multiline segments.
+        let mut short_seg = Redactor::new();
+        register_secret_with_lines(&mut short_seg, "abc\nabcd");
+        assert_eq!(short_seg.redact("abc"), "abc");
+        assert_eq!(short_seg.redact("abcd"), "[REDACTED]");
+        assert_eq!(short_seg.redact("abc\nabcd"), "[REDACTED]");
     }
 }

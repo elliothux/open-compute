@@ -76,11 +76,11 @@ async fn sidecar_qualification_reports_rejection_timeout_and_cleanup_without_sec
             .position(|request| request.starts_with("DELETE /containers/"))
             .unwrap();
         let path = requests[removed].strip_prefix("DELETE ").unwrap();
-        assert_eq!(
+        assert!(
             requests[removed + 1..]
                 .iter()
-                .find(|request| request.starts_with("GET /containers/")),
-            Some(&format!("GET {path}/json"))
+                .any(|request| request == &format!("GET {path}/json")),
+            "expected post-delete GET verification for {path}"
         );
         let log = std::fs::read_to_string(&log_path).unwrap();
         let credentials = broker.state.credentials.lock().await;

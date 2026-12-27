@@ -200,6 +200,7 @@ impl<'a> VersionController<'a> {
                 Ok(CreateVersionOutcome::Applied(result))
             }
             Err(error) => {
+                self.release_unused_workflow_reservations(&request);
                 repo.fail_idempotency(
                     request.instance_id,
                     "version.create",
@@ -536,20 +537,44 @@ impl<'a> VersionController<'a> {
                 ));
             }
         }
+        let staged_workflows = if version.state == VersionState::Validating {
+            self.stage_and_validate_reserved_workflows(request, &version, &repo)
+                .await?
+        } else {
+            Vec::new()
+        };
         if version.state == VersionState::Validating {
-            self.publish_reserved_workflows(request, &version, &repo)
-                .await?;
-        }
-        if version.state == VersionState::Validating {
-            if let Some(plan) = &self.durable_object_migration {
-                repo.mark_ready_with_durable_object_migration(
+            let mut seen = HashSet::with_capacity(staged_workflows.len());
+            let validating_ids: Vec<_> = staged_workflows
+                .iter()
+                .filter(|workflow| workflow.state == VersionState::Validating)
+                .map(|workflow| workflow.target.workflow_version_id)
+                .filter(|id| seen.insert(*id))
+                .collect();
+            if let Err(error) = repo.mark_ready_with_publications(
+                request.instance_id,
+                version.id,
+                request.worker_id,
+                self.durable_object_migration.as_ref(),
+                &validating_ids,
+                request.now_ms,
+            ) {
+                if !staged_workflows.is_empty() || !self.workflow_reservations.is_empty() {
+                    let workflows = WorkflowRepository::new(self.storage.db());
+                    self.reject_and_release_workflows(
+                        request,
+                        &version,
+                        &staged_workflows,
+                        workflows,
+                    );
+                }
+                let _ = repo.mark_rejected(
                     version.id,
-                    request.worker_id,
-                    plan,
+                    VersionState::Validating,
+                    error.code(),
                     request.now_ms,
-                )?;
-            } else {
-                repo.mark_ready(version.id, request.now_ms)?;
+                );
+                return Err(error);
             }
             version.state = VersionState::Ready;
             version.ready_at_ms = Some(request.now_ms);
@@ -617,20 +642,40 @@ impl<'a> VersionController<'a> {
         let repo = WorkerRepository::new(self.storage.db());
         let worker = repo.get_worker(instance_id, worker_id)?;
         let version = repo.get_version(instance_id, worker_id, version_id)?;
-        let admitted_generation = self
+        let candidate = ValidationCandidate {
+            instance_id,
+            worker_id,
+            version_id,
+            worker_code_sha256: version.worker_code_sha256,
+        };
+        let admission = self
             .validator
-            .validate_deployment(ValidationCandidate {
-                instance_id,
-                worker_id,
-                version_id,
-                worker_code_sha256: version.worker_code_sha256,
-            })
+            .validate_deployment_guarded(candidate.clone())
             .await?;
+        let admitted_generation = admission.startup_id();
         if self.validator.current_generation() != Some(admitted_generation) {
             return Err(PlatformError::new(
                 ErrorCode::RuntimeUnavailable,
                 "workerd generation changed before deployment commit",
             ));
+        }
+        let referenced_do_classes = DurableObjectRepository::new(self.storage)
+            .externally_referenced_classes_for_owner(worker_id)?;
+        for (_, class_name) in &referenced_do_classes {
+            self.validator
+                .validate_durable_object_class(candidate.clone(), class_name.clone())
+                .await
+                .map_err(|error| {
+                    let code = if error.code() == ErrorCode::DoClassNotFound {
+                        ErrorCode::DoClassNotFound
+                    } else {
+                        stable_validation_code(&error)
+                    };
+                    PlatformError::new(
+                        code,
+                        "deployment target does not satisfy externally referenced Durable Object classes",
+                    )
+                })?;
         }
         if worker.active_version_id == Some(version_id) && observability.is_none() {
             return repo.get_worker_deployment(
@@ -657,18 +702,25 @@ impl<'a> VersionController<'a> {
                 )
                 .await?;
         }
-        let committed = repo.create_deployment_checked(
-            instance_id,
-            worker_id,
+        let splits = [open_compute_storage::worker_repository::DeploymentSplit {
             version_id,
-            None,
-            Some(worker.route_generation),
-            source,
-            annotations,
-            observability,
-            request_id,
-            now_ms,
-            admitted_generation,
+            weight_percent: 100,
+        }];
+        let committed = repo.publish_deployment_with_do_refs(
+            &open_compute_storage::worker_repository::PublishDeploymentInput {
+                instance_id,
+                worker_id,
+                splits: &splits,
+                expected_active: None,
+                expected_route_generation: Some(worker.route_generation),
+                source,
+                annotations,
+                observability,
+                request_id,
+                now_ms,
+                runtime_startup_id: admitted_generation,
+            },
+            Some(&referenced_do_classes),
         );
         let (_, deployment) = match committed {
             Ok(value) => value,
@@ -693,6 +745,7 @@ impl<'a> VersionController<'a> {
                 "workerd generation changed while deployment admission committed",
             ));
         }
+        drop(admission);
 
         Ok(deployment)
     }

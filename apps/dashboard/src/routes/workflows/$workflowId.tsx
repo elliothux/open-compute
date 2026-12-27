@@ -94,6 +94,7 @@ function WorkflowDetailPage() {
   const [editScriptName, setEditScriptName] = useState("");
   const [editClassName, setEditClassName] = useState("");
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [terminateOpen, setTerminateOpen] = useState(false);
 
   const workflow = useQuery(workflowQuery(client, instanceId, workflowId));
   const settings = useQuery({
@@ -104,7 +105,12 @@ function WorkflowDetailPage() {
   });
 
   const instances = useQuery({
-    queryKey: queryKeys.workflows(instanceId, workflowId, "instances"),
+    queryKey: queryKeys.workflows(
+      instanceId,
+      "detail",
+      workflowId,
+      "instances",
+    ),
     queryFn: ({ signal }) =>
       client!.workflows.instances.list(
         workflowId,
@@ -117,6 +123,7 @@ function WorkflowDetailPage() {
   const instanceDetail = useQuery({
     queryKey: queryKeys.workflows(
       instanceId,
+      "detail",
       workflowId,
       "instance",
       selectedInstanceId,
@@ -131,7 +138,7 @@ function WorkflowDetailPage() {
   });
 
   const versions = useQuery({
-    queryKey: queryKeys.workflows(instanceId, workflowId, "versions"),
+    queryKey: queryKeys.workflows(instanceId, "detail", workflowId, "versions"),
     queryFn: ({ signal }) =>
       client!.workflows.versions.list(
         workflowId,
@@ -144,6 +151,7 @@ function WorkflowDetailPage() {
   const versionDetail = useQuery({
     queryKey: queryKeys.workflows(
       instanceId,
+      "detail",
       workflowId,
       "version",
       selectedVersionId,
@@ -315,7 +323,7 @@ function WorkflowDetailPage() {
             size="sm"
             onClick={() =>
               void queryClient.invalidateQueries({
-                queryKey: queryKeys.workflows(instanceId, workflowId),
+                queryKey: queryKeys.workflows(instanceId, "detail", workflowId),
               })
             }
           >
@@ -438,7 +446,13 @@ function WorkflowDetailPage() {
                       variant={action === "terminate" ? "danger" : "secondary"}
                       size="sm"
                       disabled={editStatus.isPending}
-                      onClick={() => editStatus.mutate(action)}
+                      onClick={() => {
+                        if (action === "terminate") {
+                          setTerminateOpen(true);
+                        } else {
+                          editStatus.mutate(action);
+                        }
+                      }}
                     >
                       <Icon size={14} />
                       {label}
@@ -809,6 +823,19 @@ function WorkflowDetailPage() {
           />
         </div>
       </Dialog>
+
+      <ConfirmDialog
+        open={terminateOpen}
+        onOpenChange={setTerminateOpen}
+        title={`Terminate ${selectedInstanceId ?? "instance"}`}
+        description={`Terminating workflow instance "${selectedInstanceId ?? ""}" stops its execution permanently.`}
+        confirmLabel="Terminate"
+        tone="danger"
+        loading={editStatus.isPending}
+        onConfirm={async () => {
+          await editStatus.mutateAsync("terminate");
+        }}
+      />
 
       <ConfirmDialog
         open={deleteOpen}

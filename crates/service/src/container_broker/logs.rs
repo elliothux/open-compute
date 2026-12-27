@@ -9,9 +9,9 @@ use open_compute_core::PlatformError;
 use std::time::Duration;
 
 pub(super) const DEFAULT_MAX_LOG_BYTES: usize = 256 * 1024;
-pub(super) const MAX_LOG_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_LOG_BYTES: usize = 512 * 1024;
 pub(super) const DEFAULT_MAX_LOG_LINES: usize = 512;
-pub(super) const MAX_LOG_LINES: usize = 1_024;
+pub(crate) const MAX_LOG_LINES: usize = 1_024;
 pub(super) const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
 pub(super) const LOG_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -271,19 +271,38 @@ impl DockerLogDemuxer {
                     return Err(invalid());
                 }
             }
+            self.stdout.flush(
+                BrokerLogStream::Stdout,
+                self.max_lines,
+                &mut self.entries,
+                &mut self.truncated,
+            );
+            self.stderr.flush(
+                BrokerLogStream::Stderr,
+                self.max_lines,
+                &mut self.entries,
+                &mut self.truncated,
+            );
+        } else {
+            // When the aggregate byte/line budget cut reading short, never emit an
+            // incomplete buffered tail as a complete (`truncated: false`) log entry.
+            if self.stdout.truncated {
+                self.stdout.flush(
+                    BrokerLogStream::Stdout,
+                    self.max_lines,
+                    &mut self.entries,
+                    &mut self.truncated,
+                );
+            }
+            if self.stderr.truncated {
+                self.stderr.flush(
+                    BrokerLogStream::Stderr,
+                    self.max_lines,
+                    &mut self.entries,
+                    &mut self.truncated,
+                );
+            }
         }
-        self.stdout.flush(
-            BrokerLogStream::Stdout,
-            self.max_lines,
-            &mut self.entries,
-            &mut self.truncated,
-        );
-        self.stderr.flush(
-            BrokerLogStream::Stderr,
-            self.max_lines,
-            &mut self.entries,
-            &mut self.truncated,
-        );
         if self.entries.iter().any(|entry| entry.truncated) {
             self.truncated = true;
         }
@@ -298,7 +317,7 @@ pub(super) async fn demux_engine_response(
     let max_bytes = query.max_bytes.unwrap_or(DEFAULT_MAX_LOG_BYTES);
     let max_lines = query.max_lines.unwrap_or(DEFAULT_MAX_LOG_LINES);
     let mut demuxer = DockerLogDemuxer::new(max_bytes, max_lines, MAX_LOG_LINE_BYTES);
-    let mut stream = response.bytes_stream();
+    let mut stream = std::pin::pin!(response.bytes_stream());
     let deadline = tokio::time::Instant::now() + LOG_READ_TIMEOUT;
     loop {
         let next = tokio::time::timeout_at(deadline, stream.next())

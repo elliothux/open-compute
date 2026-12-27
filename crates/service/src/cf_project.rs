@@ -306,7 +306,7 @@ fn scan_child_entrypoints(project: &Path) -> Vec<String> {
 
 fn probe_local_tools(project: &Path, check_rust: bool, check_python: bool) -> ToolStatus {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    let wasm32_target = check_rust && has_wasm32_target();
+    let wasm32_target = check_rust && has_wasm32_target(project);
     let worker_build = check_rust && has_worker_build(&path_var);
     let uv = check_python && has_project_or_path_tool(project, &path_var, "uv");
     let pywrangler = check_python && has_project_or_path_tool(project, &path_var, "pywrangler");
@@ -318,14 +318,49 @@ fn probe_local_tools(project: &Path, check_rust: bool, check_python: bool) -> To
     }
 }
 
-fn has_wasm32_target() -> bool {
-    let Ok(output) = Command::new("rustc").args(["--print", "sysroot"]).output() else {
+fn has_wasm32_target(project: &Path) -> bool {
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let Ok(mut child) = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .current_dir(project)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
         return false;
     };
-    if !output.status.success() {
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::with_capacity(256);
+        if let Some(out) = stdout {
+            let _ = out.take(16 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let raw = reader.join().unwrap_or_default();
+    let Some(status) = status else {
+        return false;
+    };
+    if !status.success() {
         return false;
     }
-    let Ok(sysroot) = std::str::from_utf8(&output.stdout) else {
+    let Ok(sysroot) = std::str::from_utf8(&raw) else {
         return false;
     };
     let sysroot = sysroot.trim();

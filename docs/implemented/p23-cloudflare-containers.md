@@ -55,7 +55,7 @@ Owner、client 与 attachment grant 分别撤销所属回调，不把 native Own
   外层运行器因依赖文件描述符检查以退出码 1 结束，独立补查确认输入摘要一致。报告：`.temp/gate-run/20261023T175731-7f3ea228/report.json`。
 - 三宿主发行包、十项安装范围和 x64 压力恢复检查通过。
 - 2026-10-24 正式 tag 资格失败，公开发布未执行。
-- 主进程日志采集仍未实现，见 [P28](p28-platform-follow-ups.md)。
+- 历史状态（2026-10-25，P28 之前）：当时主进程日志采集尚未实现。此后 [P28.4](p28-platform-follow-ups.md#4-containers-应用主进程-stdoutstderr-日志采集p284) 已实现受控 Docker `json-file` 轮转配置、有界 8 字节多路复用解帧与 `ObservabilityService::ingest_container_logs` 接入；但完整真实 rootful Docker Engine 宿主上的实机日志流转资格验收仍待执行。
 
 ### 4.1 CF 兼容性复核
 
@@ -69,13 +69,13 @@ Owner、client 与 attachment grant 分别撤销所属回调，不把 native Own
 本次复核未发现这些路径中的新确定性 mismatch；结论只覆盖基础 13 family 与原版 SDK HTTP 场景。
 该结论不声明管理 API 全量 parity，也不将 Provider 资源上限等同于 Cloudflare plan quota。
 
-| 未完成范围                            | 状态与边界                                                   |
-| ------------------------------------- | ------------------------------------------------------------ |
-| 完整 64 个稳定成员资格                | blocked；未逐成员完成验收，已测路径不自动提升 inventory 状态 |
-| TCP、WebSocket、HTTPS 拦截            | unverified；HTTP Fetcher 和 exec 证明不能替代这些协议        |
-| Snapshot、startup snapshot options    | blocked；稳定 API 仍为目标，不改标 experimental              |
-| 原生 inactivity timeout、主进程日志   | blocked；SDK alarm 和 logs 请求意图不证明对应能力生效        |
-| Stock／hosted Cloudflare differential | unverified；本轮没有该执行对照，不把证据缺口写成 mismatch    |
+| 未完成范围                            | 状态与边界                                                                                                                                                                                                                                                                |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 完整 64 个稳定成员资格                | blocked；未逐成员完成验收，已测路径不自动提升 inventory 状态                                                                                                                                                                                                              |
+| TCP、WebSocket、HTTPS 拦截            | unverified；HTTP Fetcher 和 exec 证明不能替代这些协议                                                                                                                                                                                                                     |
+| Snapshot、startup snapshot options    | blocked；稳定 API 仍为目标，不改标 experimental                                                                                                                                                                                                                           |
+| 原生 inactivity timeout、主进程日志   | 历史 R9 状态为 blocked（SDK alarm 和 logs 请求意图不证明对应能力生效）；主进程日志采集随后已在 [P28.4](p28-platform-follow-ups.md#4-containers-应用主进程-stdoutstderr-日志采集p284) 实现，但真实 rootful Docker Engine 宿主资格仍待完成；inactivity timeout 仍为 blocked |
+| Stock／hosted Cloudflare differential | unverified；本轮没有该执行对照，不把证据缺口写成 mismatch                                                                                                                                                                                                                 |
 
 ## 5. cf 配置、Build Output 与 upload contract
 

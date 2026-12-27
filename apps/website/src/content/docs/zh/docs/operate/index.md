@@ -49,7 +49,7 @@ secret 必须引用环境变量或 owner-only 文件，不能内联。Local obje
 运行 `ocd upgrade` 前先备份各实例的持久数据目录，并阅读 [v0.4.1 发布说明](https://github.com/elliothux/open-compute/blob/main/docs/releases/0.4.1.md#before-you-upgrade)：
 
 1. **移除旧版 Durable Object 百分比键：** 检查每个活动实例 `compute.toml` 的 `[durable_objects]`，若存在 `disk_high_watermark_percent` 或 `disk_stop_writes_percent` 则先移除（v0.4.0 `ocd setup` 默认会写入这两个键；v0.4.1 拒绝它们，改用默认 10 GiB 降级 / 2 GiB 停止写入的可用空间预留，升级后可通过 `disk_degraded_free_bytes` 和 `disk_stop_writes_free_bytes` 按字节调整，见 [Durable Object 磁盘预留空间](/zh/docs/ocd/configuration/#durable-object-磁盘预留空间)）。移除旧键是存在时的必要步骤，**但不会让保留的可执行 Worker 版本兼容 v0.4.1**。
-2. **保留 Worker 版本阻塞：** v0.4.1 变更了不可变 Worker loader schema（Loader 格式 2 → 3）。没有不兼容保留可执行 Worker 版本的实例（例如仅含 D1/KV 数据而无旧版保留 Worker 版本的实例）在预检通过后可原地升级；保留了 v0.4.0（或更早如 0.3.0 / 0.2.x）可执行 Worker 版本的实例，会在替换已安装二进制前被预检拒绝。
+2. **保留 Worker 版本阻塞：** v0.4.1 变更了不可变 Worker loader schema（Loader 格式 2 → 3）。没有不兼容保留可执行 Worker 版本的实例（例如仅含 D1/KV 数据而无旧版保留 Worker 版本的实例）在预检通过后可原地升级；仅当 daemon 处于**运行中**时，v0.4.0 的 `ocd upgrade` 调用端才会在替换已安装二进制前拒绝保留的 v0.4.0（或更早如 0.3.0 / 0.2.x）可执行 Worker 版本。若 daemon 处于**已停止**状态，已发布的 v0.4.0 调用端会跳过目标兼容性预检：其 `--dry-run` 会在不替换二进制的情况下直接返回（因此可能误报成功），而随后的正式 `ocd upgrade` 仍可能在存在不兼容保留版本的情况下继续替换二进制（该问题仅在后续版本调用端修复，不影响已发布的 v0.4.0）。升级前请勿将停止态 v0.4.0 的 `--dry-run` 当作安全证明：应保持 daemon 运行以执行预检，或在替换二进制前先使用目标二进制对每个已登记实例执行目标端校验。
 3. **预检拒绝后的保留与恢复：** 预检拒绝时保留原安装、配置和数据不动，不要为绕过检查而重置或删除旧数据。另行安装独立的全新 v0.4.1 实例，转移应用数据、重新部署 Worker 并验证后再切换流量。覆盖所有旧版本的同机保数据迁移流程计划在 [R5](https://github.com/elliothux/open-compute/blob/main/docs/r5-upgrade-reliability.md)（[#159](https://github.com/elliothux/open-compute/issues/159)）中交付。
 
 确认满足上述条件后，对由 receipt 管理的安装先预览再执行升级：

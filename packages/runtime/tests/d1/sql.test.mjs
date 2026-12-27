@@ -7,6 +7,8 @@ const {
   isReadOnlySql,
   isTransactionControlStatement,
   splitSqlStatements,
+  withD1ExclusiveLock,
+  withD1SharedLock,
 } = await importRuntime("d1/sql.ts");
 
 test("splitSqlStatements handles strings, comments, triggers, and CASE expressions", () => {
@@ -80,4 +82,64 @@ test("isTransactionControlStatement detects standalone BEGIN/COMMIT/END wrappers
 
 test("escapeIdentifier doubles embedded double quotes", () => {
   assert.equal(escapeIdentifier('Quoted "T"'), '"Quoted ""T"""');
+});
+
+test("splitSqlStatements preserves semicolons inside line comments and splits newline-terminated comments", () => {
+  assert.deepEqual(
+    splitSqlStatements("SELECT 1 -- note; not a terminator\n+ 2;"),
+    ["SELECT 1 -- note; not a terminator\n+ 2"],
+  );
+  assert.deepEqual(
+    splitSqlStatements(
+      "CREATE TABLE t (id INTEGER PRIMARY KEY) -- trailing comment\n;\nINSERT INTO m VALUES (1);",
+    ),
+    [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY) -- trailing comment",
+      "INSERT INTO m VALUES (1)",
+    ],
+  );
+  assert.deepEqual(
+    splitSqlStatements(
+      "CREATE TABLE t (id INTEGER PRIMARY KEY) -- eof comment",
+    ),
+    ["CREATE TABLE t (id INTEGER PRIMARY KEY) -- eof comment"],
+  );
+});
+
+test("D1 barrier prevents a second exclusive caller from splitting woken shared readers", async () => {
+  const events = [];
+  const ex1Gate = Promise.withResolvers();
+  const sharedGate = Promise.withResolvers();
+
+  const ex1 = withD1ExclusiveLock("inst:barrier-race", async () => {
+    events.push("ex1-start");
+    await ex1Gate.promise;
+    events.push("ex1-end");
+  });
+
+  const shared = withD1SharedLock("inst:barrier-race", async () => {
+    events.push("shared-start");
+    await sharedGate.promise;
+    events.push("shared-end");
+  });
+
+  // Release ex1 and synchronously enqueue ex2 before shared's microtask runs.
+  ex1Gate.resolve();
+  await ex1;
+  const ex2 = withD1ExclusiveLock("inst:barrier-race", async () => {
+    events.push("ex2-start");
+    events.push("ex2-end");
+  });
+  await Promise.resolve();
+  sharedGate.resolve();
+  await Promise.all([shared, ex2]);
+
+  assert.deepEqual(events, [
+    "ex1-start",
+    "ex1-end",
+    "shared-start",
+    "shared-end",
+    "ex2-start",
+    "ex2-end",
+  ]);
 });

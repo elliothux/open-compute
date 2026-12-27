@@ -38,20 +38,27 @@ pub(super) fn resolve_loaded_config(
     })?;
     let loaded = if let Some(selector) = instance {
         let record = registry.get_scope(scope, selector)?;
-        crate::config_load::load_platform_config_with_env_from(
+        crate::config_load::load_platform_config_with_env_for_scope_from(
             record.config_path(),
             env_file,
             startup_cwd,
+            scope,
         )
     } else if let Some(path) = config {
-        crate::config_load::load_platform_config_with_env_from(path, env_file, startup_cwd)
+        crate::config_load::load_platform_config_with_env_for_scope_from(
+            path,
+            env_file,
+            startup_cwd,
+            scope,
+        )
     } else {
         let records = registry.list_scope(scope)?;
         match records.as_slice() {
-            [only] => crate::config_load::load_platform_config_with_env_from(
+            [only] => crate::config_load::load_platform_config_with_env_for_scope_from(
                 only.config_path(),
                 env_file,
                 startup_cwd,
+                scope,
             ),
             [] => Err(PlatformError::new(
                 ErrorCode::InstanceNotFound,

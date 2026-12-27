@@ -14,7 +14,11 @@ import {
 import { PageHeader } from "../../components/ui/empty-state";
 import { Input } from "../../components/ui/input";
 import { formatApiError } from "../../lib/management-client";
-import { useAuth } from "../../lib/operator-auth";
+import {
+  getInstanceGeneration,
+  isCurrentInstanceGeneration,
+  useAuth,
+} from "../../lib/operator-auth";
 import { queryKeys } from "../../lib/query-keys";
 import { useMutationFeedback } from "../../lib/toast-store";
 
@@ -34,17 +38,22 @@ function CreateWorkflowPage() {
   const [className, setClassName] = useState("");
 
   const create = useMutation({
-    mutationFn: () =>
-      client!.workflows.update(workflowName.trim(), {
+    mutationFn: async () => {
+      const generation = getInstanceGeneration();
+      const targetName = workflowName.trim();
+      await client!.workflows.update(targetName, {
         account_id: instanceId!,
         script_name: scriptName.trim(),
         class_name: className.trim(),
-      }),
-    onSuccess: async () => {
-      const targetName = workflowName.trim();
+      });
+      return { generation, targetName };
+    },
+    onSuccess: async ({ generation, targetName }) => {
+      if (!isCurrentInstanceGeneration(generation)) return;
       await queryClient.invalidateQueries({
         queryKey: queryKeys.workflows(instanceId),
       });
+      if (!isCurrentInstanceGeneration(generation)) return;
       feedback.success("Workflow created.");
       await navigate({
         to: "/workflows/$workflowId",

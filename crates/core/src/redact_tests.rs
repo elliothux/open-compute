@@ -55,3 +55,26 @@ fn empty_and_typed_secrets_are_handled_without_duplicate_registration() {
     );
     assert_eq!(redactor.redact_bytes(b""), Vec::<u8>::new());
 }
+
+#[test]
+fn debug_does_not_reveal_registered_secrets() {
+    let mut redactor = Redactor::new();
+    redactor.register_str("ultra-sensitive-debug-canary");
+    let rendered = format!("{redactor:?}");
+    assert!(!rendered.contains("ultra-sensitive-debug-canary"));
+    assert!(rendered.contains("count: 1"));
+}
+
+#[test]
+fn redact_conservative_strips_truncated_secret_prefix() {
+    let mut redactor = Redactor::new();
+    redactor.register_str("sk-live-secret-99887766");
+    assert_eq!(
+        redactor.redact_conservative("auth=sk-live-", true),
+        "auth=[REDACTED]"
+    );
+    assert_eq!(
+        redactor.redact_conservative("auth=sk-live-", false),
+        "auth=sk-live-"
+    );
+}

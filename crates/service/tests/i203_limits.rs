@@ -803,6 +803,7 @@ export default {
 
     // 14. Concurrent uploads stay bounded (200 or 429 AdmissionBusy, zero 5xx, zero leaked staging files).
     {
+        let log_offset = fs::metadata(&env.log_path).map_or(0, |m| m.len());
         let metadata = r#"{"main_module":"index.js","compatibility_date":"2026-09-08"}"#;
         let payload = vec![0x33_u8; 8 * MIB];
         let mut tasks = Vec::new();
@@ -819,7 +820,7 @@ export default {
                 ],
             );
             tasks.push(tokio::spawn(async move {
-                let resp = client
+                let result = client
                     .put(format!(
                         "http://{admin}/client/v4/accounts/{account}/workers/scripts/conc-{idx}"
                     ))
@@ -830,21 +831,121 @@ export default {
                     )
                     .body(body)
                     .send()
-                    .await
-                    .expect("concurrent put");
-                resp.status().as_u16()
+                    .await;
+                match result {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let text = resp.text().await.unwrap_or_else(|err| {
+                            format!("<failed reading response body: {err:?}>")
+                        });
+                        if status != 200 && status != 429 {
+                            eprintln!("[conc-{idx}] unexpected HTTP {status}; body={text}");
+                        }
+                        (idx, Ok((status, text)))
+                    }
+                    Err(err) => {
+                        let detail = format!("{err:?}");
+                        let is_early_close = detail.contains("BrokenPipe")
+                            || detail.contains("IncompleteMessage")
+                            || detail.contains("ConnectionReset");
+                        eprintln!("[conc-{idx}] reqwest send error: {detail}");
+                        (idx, Err((is_early_close, detail)))
+                    }
+                }
             }));
         }
-        let mut ok_count = 0_usize;
+        let mut results = Vec::new();
         for task in tasks {
-            let status = task.await.expect("join concurrent upload");
-            assert!(
-                status == 200 || status == 429,
-                "concurrent upload must succeed (200) or fail closed with AdmissionBusy (429), got {status}"
+            results.push(task.await.expect("join concurrent upload"));
+        }
+        let full_log = fs::read_to_string(&env.log_path).unwrap_or_default();
+        let batch_log = full_log
+            .get(log_offset as usize..)
+            .unwrap_or(full_log.as_str());
+        let dump_daemon_log = || {
+            let interesting: Vec<&str> = full_log
+                .lines()
+                .filter(|line| {
+                    line.contains("ERROR")
+                        || line.contains("error")
+                        || line.contains("500")
+                        || line.contains("ADMISSION_BUSY")
+                        || line.contains("AdmissionBusy")
+                        || line.contains("STORAGE_PRESSURE")
+                        || line.contains("conc-")
+                        || line.contains("busy")
+                        || line.contains("timeout")
+                })
+                .collect();
+            eprintln!(
+                "--- daemon log interesting lines ({} matched) ---",
+                interesting.len()
             );
-            if status == 200 {
-                ok_count += 1;
+            for line in interesting {
+                eprintln!("{line}");
             }
+            let lines: Vec<&str> = full_log.lines().collect();
+            let tail_start = lines.len().saturating_sub(100);
+            eprintln!(
+                "--- daemon log tail ({} of {} lines) ---",
+                lines.len() - tail_start,
+                lines.len()
+            );
+            for line in &lines[tail_start..] {
+                eprintln!("{line}");
+            }
+        };
+        let admission_busy_count = batch_log
+            .lines()
+            .filter(|line| line.contains("\"platform_error_code\":\"ADMISSION_BUSY\""))
+            .count();
+        let has_5xx_or_pressure = batch_log
+            .lines()
+            .any(|line| line.contains("\"status\":5") || line.contains("\"STORAGE_PRESSURE\""));
+        let mut ok_count = 0_usize;
+        let mut rejected_429_count = 0_usize;
+        let mut early_close_count = 0_usize;
+        let mut failure = None::<String>;
+        for (idx, outcome) in results {
+            match outcome {
+                Ok((status, text)) => {
+                    if status == 200 {
+                        ok_count += 1;
+                    } else if status == 429 {
+                        rejected_429_count += 1;
+                    } else if failure.is_none() {
+                        failure = Some(format!(
+                            "conc-{idx}: concurrent upload must succeed (200) or fail closed with AdmissionBusy (429), got {status}; body={text}"
+                        ));
+                    }
+                }
+                Err((is_early_close, err)) => {
+                    if is_early_close {
+                        early_close_count += 1;
+                    } else if failure.is_none() {
+                        failure = Some(format!(
+                            "conc-{idx}: concurrent upload transport error: {err}"
+                        ));
+                    }
+                }
+            }
+        }
+        if failure.is_none() && has_5xx_or_pressure {
+            failure = Some(
+                "concurrent upload batch logged 5xx or STORAGE_PRESSURE in daemon log".to_owned(),
+            );
+        }
+        if failure.is_none() && early_close_count > 0 {
+            let expected_busy = rejected_429_count + early_close_count;
+            if admission_busy_count < expected_busy {
+                failure = Some(format!(
+                    "saw {early_close_count} early socket close(s) and {rejected_429_count} HTTP 429(s), but daemon log only recorded {admission_busy_count} ADMISSION_BUSY error(s)"
+                ));
+            }
+        }
+        if let Some(msg) = failure {
+            dump_daemon_log();
+            panic!("{msg}");
         }
         assert!(ok_count >= 1, "at least one concurrent upload must succeed");
     }

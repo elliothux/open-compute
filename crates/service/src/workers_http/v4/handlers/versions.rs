@@ -310,8 +310,15 @@ pub(super) async fn delete_beta_version(
     let storage = api.storage.clone();
     let worker_id = worker.id;
     let version_id = version.id;
+    let delete_now_ms = now_ms();
+    let rollback_policy = api.version_rollback_policy(delete_now_ms);
     let begin = tokio::task::spawn_blocking(move || {
-        WorkerRepository::new(storage.db()).begin_version_delete(account, worker_id, version_id)
+        WorkerRepository::new(storage.db()).begin_version_delete_checked(
+            account,
+            worker_id,
+            version_id,
+            Some(rollback_policy),
+        )
     })
     .await;
     match begin {
@@ -329,13 +336,16 @@ pub(super) async fn delete_beta_version(
         return platform_error(context.request_id(), &error);
     }
     let storage = api.storage.clone();
+    let finish_now_ms = now_ms();
+    let finish_policy = api.version_rollback_policy(finish_now_ms);
     let finish = tokio::task::spawn_blocking(move || {
-        WorkerRepository::new(storage.db()).finalize_version_delete(
+        WorkerRepository::new(storage.db()).finalize_version_delete_checked(
             account,
             worker_id,
             version_id,
+            Some(finish_policy),
             context.request_id(),
-            now_ms(),
+            finish_now_ms,
         )
     })
     .await;

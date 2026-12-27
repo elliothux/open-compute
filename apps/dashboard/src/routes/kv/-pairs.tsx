@@ -16,6 +16,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { Fragment, useDeferredValue, useRef, useState } from "react";
+import { APIError } from "@open-compute/sdk";
 import { Alert } from "../../components/ui/alert";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
@@ -49,6 +50,107 @@ interface KvPairRow {
   expiration?: number;
   metadata?: unknown;
   preview?: string | null;
+  previewUnavailable?: boolean;
+}
+
+interface DecodedKvValue {
+  isBinary: boolean;
+  bytes: Uint8Array;
+  text: string | null;
+}
+
+const utf8StrictDecoder = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
+
+/** Decode raw KV bytes strictly as UTF-8, flagging binary values instead of throwing. */
+export function decodeKvValueBytes(buffer: ArrayBuffer): DecodedKvValue {
+  const bytes = new Uint8Array(buffer);
+  try {
+    return {
+      isBinary: false,
+      bytes,
+      text: utf8StrictDecoder.decode(bytes),
+    };
+  } catch {
+    return {
+      isBinary: true,
+      bytes,
+      text: null,
+    };
+  }
+}
+
+/** Format a bounded hex preview for binary KV values. */
+export function formatBinaryPreview(bytes: Uint8Array, maxBytes = 64): string {
+  const slice = bytes.subarray(0, maxBytes);
+  const hex = Array.from(slice, (b) => b.toString(16).padStart(2, "0")).join(
+    " ",
+  );
+  return bytes.byteLength > maxBytes ? `${hex} …` : hex;
+}
+
+/** Resolve the KV value payload for save, preserving original bytes whenever the value is unchanged. */
+export function resolveKvEditPayloadValue(
+  decoded: DecodedKvValue | undefined,
+  editedValue: string,
+  editedFile: File | null,
+  options?: { preserveBinaryOnMetadataOnly?: boolean },
+): string | File | null {
+  if (editedFile) return editedFile;
+  if (!decoded) return null;
+  if (decoded.isBinary || decoded.text === null) {
+    if (options?.preserveBinaryOnMetadataOnly) {
+      return new File([decoded.bytes.slice()], "value.bin", {
+        type: "application/octet-stream",
+      });
+    }
+    return null;
+  }
+  if (editedValue === decoded.text) {
+    return new File([decoded.bytes.slice()], "value.bin", {
+      type: "application/octet-stream",
+    });
+  }
+  return editedValue;
+}
+
+/** Return whether a KV bulk text preview error is safe to fall back to per-key binary reads. */
+export function isKvPreviewFallbackError(error: unknown): boolean {
+  if (error instanceof DOMException && error.name === "AbortError") {
+    return false;
+  }
+  if (error instanceof APIError) {
+    return error.status === 400 || error.status === 422;
+  }
+  return error instanceof SyntaxError || error instanceof TypeError;
+}
+
+/** Summarize KV bulk write/delete responses so partial failures are never reported as full success. */
+export function summarizeBulkKvResult(
+  response: {
+    successful_key_count?: number;
+    unsuccessful_keys?: string[];
+  } | null,
+  submittedCount: number,
+): {
+  successfulCount: number;
+  unsuccessfulKeys: string[];
+  isPartial: boolean;
+} {
+  const unsuccessfulKeys = Array.isArray(response?.unsuccessful_keys)
+    ? response.unsuccessful_keys
+    : [];
+  const successfulCount =
+    typeof response?.successful_key_count === "number"
+      ? response.successful_key_count
+      : Math.max(0, submittedCount - unsuccessfulKeys.length);
+  return {
+    successfulCount,
+    unsuccessfulKeys,
+    isPartial: unsuccessfulKeys.length > 0,
+  };
 }
 
 function parseOptionalJson(text: string): Record<string, unknown> | undefined {
@@ -91,6 +193,9 @@ export function KvPairsSection({ namespaceId }: { namespaceId: string }) {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [editedValue, setEditedValue] = useState("");
+  const [editedFile, setEditedFile] = useState<File | null>(null);
+  const [readingFile, setReadingFile] = useState(false);
+  const fileReadSeqRef = useRef(0);
   const [editedTtl, setEditedTtl] = useState("");
   const [editedMetadata, setEditedMetadata] = useState("");
   const [deleteKeyTarget, setDeleteKeyTarget] = useState<string | null>(null);
@@ -111,25 +216,38 @@ export function KvPairsSection({ namespaceId }: { namespaceId: string }) {
         { signal },
       );
       const names = page.result.map((item) => item.name);
-      const bulk = names.length
-        ? await client!.kv.namespaces.bulkGet(
+      let values: Record<string, string | null | undefined> = {};
+      let previewUnavailable = false;
+      if (names.length > 0) {
+        try {
+          const bulk = await client!.kv.namespaces.bulkGet(
             namespaceId,
             { account_id: instanceId!, keys: names, type: "text" },
             { signal },
-          )
-        : null;
-      const values =
-        bulk &&
-        "values" in bulk &&
-        bulk.values &&
-        typeof bulk.values === "object"
-          ? (bulk.values as Record<string, string | null | undefined>)
-          : {};
+          );
+          if (
+            bulk &&
+            "values" in bulk &&
+            bulk.values &&
+            typeof bulk.values === "object"
+          ) {
+            values = bulk.values as Record<string, string | null | undefined>;
+          }
+        } catch (error) {
+          if (signal.aborted || !isKvPreviewFallbackError(error)) {
+            throw error;
+          }
+          // Bulk text reads fail if any key contains non-UTF-8 binary bytes.
+          // Keep key enumeration working and fall back to per-key binary reads.
+          previewUnavailable = true;
+        }
+      }
       const rows: KvPairRow[] = page.result.map((key) => ({
         name: key.name,
         ...(key.expiration !== undefined ? { expiration: key.expiration } : {}),
         ...(key.metadata !== undefined ? { metadata: key.metadata } : {}),
-        preview: values[key.name] ?? null,
+        preview: previewUnavailable ? null : (values[key.name] ?? null),
+        previewUnavailable,
       }));
       return {
         rows,
@@ -151,7 +269,7 @@ export function KvPairsSection({ namespaceId }: { namespaceId: string }) {
         { account_id: instanceId!, namespace_id: namespaceId },
         { signal },
       );
-      return response.text();
+      return decodeKvValueBytes(await response.arrayBuffer());
     },
     enabled: enabled && selectedKey !== null,
   });
@@ -181,14 +299,37 @@ export function KvPairsSection({ namespaceId }: { namespaceId: string }) {
     onError: (error) => feedback.failure(error, "Unable to save the KV pair."),
   });
 
+  const initialMetadataText =
+    selectedRow?.metadata !== undefined
+      ? JSON.stringify(selectedRow.metadata, null, 2)
+      : "";
+  const isSelectedBinary = Boolean(
+    selectedValue.data?.isBinary || selectedValue.data?.text === null,
+  );
+  const binaryMetadataOrTtlChanged =
+    editedTtl.trim().length > 0 || editedMetadata !== initialMetadataText;
+  const selectedReadReady =
+    selectedValue.isSuccess && !selectedValue.isFetching;
+
   const saveEdit = useMutation({
     mutationFn: async () => {
       const ttl = parseOptionalPositiveInt(editedTtl, "Expiration TTL");
       const metadata = parseOptionalJson(editedMetadata);
+      const payloadValue = resolveKvEditPayloadValue(
+        selectedValue.data,
+        editedValue,
+        editedFile,
+        { preserveBinaryOnMetadataOnly: binaryMetadataOrTtlChanged },
+      );
+      if (payloadValue === null) {
+        throw new Error(
+          "Upload a replacement file to replace a binary KV value.",
+        );
+      }
       return client!.kv.namespaces.values.update(selectedKey!, {
         account_id: instanceId!,
         namespace_id: namespaceId,
-        value: editedValue,
+        value: payloadValue,
         ...(ttl !== undefined
           ? { expiration_ttl: ttl }
           : selectedRow?.expiration !== undefined
@@ -199,6 +340,7 @@ export function KvPairsSection({ namespaceId }: { namespaceId: string }) {
     },
     onSuccess: async () => {
       setEditing(false);
+      setEditedFile(null);
       await queryClient.invalidateQueries({
         queryKey: queryKeys.kv(instanceId, namespaceId),
       });
@@ -208,34 +350,57 @@ export function KvPairsSection({ namespaceId }: { namespaceId: string }) {
       feedback.failure(error, "Unable to update the KV pair."),
   });
 
+  const canSaveEdit =
+    editing &&
+    selectedReadReady &&
+    !readingFile &&
+    !saveEdit.isPending &&
+    (!isSelectedBinary || editedFile !== null || binaryMetadataOrTtlChanged);
+
   function startEdit() {
-    setEditedValue(selectedValue.data ?? selectedRow?.preview ?? "");
+    if (!selectedReadReady || !selectedValue.data) return;
+    fileReadSeqRef.current += 1;
+    setReadingFile(false);
+    setEditedFile(null);
+    setEditedValue(selectedValue.data.text ?? "");
     setEditedTtl("");
-    setEditedMetadata(
-      selectedRow?.metadata !== undefined
-        ? JSON.stringify(selectedRow.metadata, null, 2)
-        : "",
-    );
+    setEditedMetadata(initialMetadataText);
     setEditing(true);
   }
 
   function toggleRow(keyName: string) {
+    fileReadSeqRef.current += 1;
+    setReadingFile(false);
     if (selectedKey === keyName) {
       setSelectedKey(null);
       setEditing(false);
+      setEditedFile(null);
     } else {
       setSelectedKey(keyName);
       setEditing(false);
+      setEditedFile(null);
     }
   }
 
-  function downloadSelected(keyName: string, content: string) {
-    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+  function downloadSelected(
+    keyName: string,
+    decoded: DecodedKvValue | undefined,
+  ) {
+    if (!decoded) return;
+    const blob = new Blob([decoded.bytes.slice()], {
+      type: decoded.isBinary
+        ? "application/octet-stream"
+        : "text/plain;charset=utf-8",
+    });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
     const base = keyName.split("/").filter(Boolean).at(-1) ?? "value";
-    anchor.download = base.includes(".") ? base : `${base}.txt`;
+    anchor.download = decoded.isBinary
+      ? base
+      : base.includes(".")
+        ? base
+        : `${base}.txt`;
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
@@ -394,7 +559,11 @@ export function KvPairsSection({ namespaceId }: { namespaceId: string }) {
                         {row.name}
                       </TableCell>
                       <TableCell className="text-fg-muted max-w-md truncate font-mono text-xs">
-                        {row.preview ?? "—"}
+                        {row.previewUnavailable ? (
+                          <Badge tone="neutral">Binary / expand to view</Badge>
+                        ) : (
+                          (row.preview ?? "—")
+                        )}
                       </TableCell>
                       <TableCell className="text-fg-muted text-xs">
                         {row.expiration
@@ -460,12 +629,11 @@ export function KvPairsSection({ namespaceId }: { namespaceId: string }) {
                                     <Button
                                       variant="secondary"
                                       size="sm"
+                                      disabled={!selectedReadReady}
                                       onClick={() =>
                                         downloadSelected(
                                           row.name,
-                                          selectedValue.data ??
-                                            row.preview ??
-                                            "",
+                                          selectedValue.data,
                                         )
                                       }
                                     >
@@ -475,17 +643,24 @@ export function KvPairsSection({ namespaceId }: { namespaceId: string }) {
                                     <Button
                                       variant="secondary"
                                       size="sm"
+                                      disabled={!selectedReadReady}
                                       onClick={startEdit}
                                     >
                                       <IconEdit size={14} />
-                                      Edit
+                                      {selectedValue.data?.isBinary
+                                        ? "Replace"
+                                        : "Edit"}
                                     </Button>
                                   </>
                                 ) : (
                                   <>
                                     <label className="border-line-strong bg-surface text-fg hover:bg-subtle inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium">
                                       <IconUpload size={14} />
-                                      <span>Upload value</span>
+                                      <span>
+                                        {readingFile
+                                          ? "Reading…"
+                                          : "Upload value"}
+                                      </span>
                                       <input
                                         ref={uploadInput}
                                         type="file"
@@ -493,9 +668,38 @@ export function KvPairsSection({ namespaceId }: { namespaceId: string }) {
                                         className="sr-only"
                                         onChange={async (event) => {
                                           const file = event.target.files?.[0];
-                                          if (!file) return;
-                                          setEditedValue(await file.text());
                                           event.target.value = "";
+                                          if (!file) return;
+                                          const seq =
+                                            (fileReadSeqRef.current += 1);
+                                          setReadingFile(true);
+                                          try {
+                                            const decoded = decodeKvValueBytes(
+                                              await file.arrayBuffer(),
+                                            );
+                                            if (
+                                              fileReadSeqRef.current !== seq
+                                            ) {
+                                              return;
+                                            }
+                                            setEditedFile(file);
+                                            setEditedValue(decoded.text ?? "");
+                                          } catch (error) {
+                                            if (
+                                              fileReadSeqRef.current === seq
+                                            ) {
+                                              feedback.failure(
+                                                error,
+                                                "Unable to read selected file.",
+                                              );
+                                            }
+                                          } finally {
+                                            if (
+                                              fileReadSeqRef.current === seq
+                                            ) {
+                                              setReadingFile(false);
+                                            }
+                                          }
                                         }}
                                       />
                                     </label>
@@ -504,7 +708,10 @@ export function KvPairsSection({ namespaceId }: { namespaceId: string }) {
                                       size="sm"
                                       disabled={saveEdit.isPending}
                                       onClick={() => {
+                                        fileReadSeqRef.current += 1;
+                                        setReadingFile(false);
                                         setEditing(false);
+                                        setEditedFile(null);
                                         setSelectedKey(null);
                                       }}
                                     >
@@ -513,7 +720,7 @@ export function KvPairsSection({ namespaceId }: { namespaceId: string }) {
                                     <Button
                                       variant="primary"
                                       size="sm"
-                                      disabled={saveEdit.isPending}
+                                      disabled={!canSaveEdit}
                                       loading={saveEdit.isPending}
                                       onClick={() => saveEdit.mutate()}
                                     >
@@ -530,23 +737,51 @@ export function KvPairsSection({ namespaceId }: { namespaceId: string }) {
                               <ErrorState error={selectedValue.error} />
                             ) : (
                               <div className="grid gap-3">
-                                <Textarea
-                                  label="Selected value"
-                                  aria-label="Selected value"
-                                  rows={5}
-                                  className="font-mono text-xs"
-                                  readOnly={!editing}
-                                  value={
-                                    editing
-                                      ? editedValue
-                                      : (selectedValue.data ??
-                                        row.preview ??
-                                        "")
-                                  }
-                                  onChange={(event) =>
-                                    setEditedValue(event.target.value)
-                                  }
-                                />
+                                {editing && editedFile ? (
+                                  <Alert tone="info">
+                                    Ready to upload raw file{" "}
+                                    <code className="font-mono text-xs">
+                                      {editedFile.name}
+                                    </code>{" "}
+                                    ({editedFile.size.toLocaleString()} bytes).
+                                  </Alert>
+                                ) : selectedValue.data?.isBinary ? (
+                                  <div className="grid gap-2">
+                                    <Alert tone="warning">
+                                      Binary value (
+                                      {selectedValue.data.bytes.byteLength.toLocaleString()}{" "}
+                                      bytes, non-UTF-8).{" "}
+                                      {editing
+                                        ? "Text editing is disabled for binary values. Upload a replacement file, or update TTL/metadata to preserve the existing bytes."
+                                        : "Download preserves raw bytes; click Replace to upload a new file."}
+                                    </Alert>
+                                    <CodeViewer
+                                      code={formatBinaryPreview(
+                                        selectedValue.data.bytes,
+                                      )}
+                                      maxHeightClassName="max-h-32"
+                                    />
+                                  </div>
+                                ) : (
+                                  <Textarea
+                                    label="Selected value"
+                                    aria-label="Selected value"
+                                    rows={5}
+                                    className="font-mono text-xs"
+                                    readOnly={!editing}
+                                    value={
+                                      editing
+                                        ? editedValue
+                                        : (selectedValue.data?.text ??
+                                          row.preview ??
+                                          "")
+                                    }
+                                    onChange={(event) => {
+                                      setEditedFile(null);
+                                      setEditedValue(event.target.value);
+                                    }}
+                                  />
+                                )}
                                 {editing ? (
                                   <div className="grid gap-3 md:grid-cols-2">
                                     <Input
@@ -657,7 +892,11 @@ export function KvBulkSection({ namespaceId }: { namespaceId: string }) {
     '[\n  { "key": "example:1", "value": "hello" }\n]',
   );
   const [deleteKeysInput, setDeleteKeysInput] = useState("");
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [bulkError, setBulkError] = useState<string | null>(null);
+  const [bulkPartialWarning, setBulkPartialWarning] = useState<string | null>(
+    null,
+  );
 
   const parseKeyLines = (input: string) =>
     input
@@ -665,9 +904,12 @@ export function KvBulkSection({ namespaceId }: { namespaceId: string }) {
       .map((item) => item.trim())
       .filter(Boolean);
 
+  const pendingDeleteKeys = parseKeyLines(deleteKeysInput);
+
   const bulkGet = useMutation({
     mutationFn: async () => {
       setBulkError(null);
+      setBulkPartialWarning(null);
       const keys = parseKeyLines(getKeysInput);
       if (!keys.length) throw new Error("Enter at least one key.");
       return client!.kv.namespaces.bulkGet(namespaceId, {
@@ -685,26 +927,41 @@ export function KvBulkSection({ namespaceId }: { namespaceId: string }) {
   const bulkWrite = useMutation({
     mutationFn: async () => {
       setBulkError(null);
+      setBulkPartialWarning(null);
       const parsed: unknown = JSON.parse(writeJson);
       if (!Array.isArray(parsed) || parsed.length === 0) {
         throw new Error("Provide a non-empty JSON array of KV entries.");
       }
-      return client!.kv.namespaces.bulkUpdate(namespaceId, {
+      const entries = parsed as Array<{
+        key: string;
+        value: string;
+        expiration?: number;
+        expiration_ttl?: number;
+        metadata?: unknown;
+      }>;
+      const result = await client!.kv.namespaces.bulkUpdate(namespaceId, {
         account_id: instanceId!,
-        body: parsed as Array<{
-          key: string;
-          value: string;
-          expiration?: number;
-          expiration_ttl?: number;
-          metadata?: unknown;
-        }>,
+        body: entries,
       });
+      return { result, entries };
     },
-    onSuccess: async () => {
+    onSuccess: async ({ result, entries }) => {
       await queryClient.invalidateQueries({
         queryKey: queryKeys.kv(instanceId, namespaceId),
       });
-      feedback.success("Bulk KV pairs written.");
+      const summary = summarizeBulkKvResult(result, entries.length);
+      if (summary.isPartial) {
+        const failedSet = new Set(summary.unsuccessfulKeys);
+        const failedEntries = entries.filter((item) => failedSet.has(item.key));
+        if (failedEntries.length > 0) {
+          setWriteJson(JSON.stringify(failedEntries, null, 2));
+        }
+        const message = `Wrote ${summary.successfulCount} keys; ${summary.unsuccessfulKeys.length} failed (${summary.unsuccessfulKeys.join(", ")}). Failed entries remain in the editor for retry.`;
+        setBulkPartialWarning(message);
+        feedback.info(message);
+      } else {
+        feedback.success(`Wrote ${summary.successfulCount} KV pairs.`);
+      }
     },
     onError: (error) =>
       setBulkError(formatApiError(error, "Bulk write failed.")),
@@ -713,19 +970,29 @@ export function KvBulkSection({ namespaceId }: { namespaceId: string }) {
   const bulkDelete = useMutation({
     mutationFn: async () => {
       setBulkError(null);
+      setBulkPartialWarning(null);
       const keys = parseKeyLines(deleteKeysInput);
       if (!keys.length) throw new Error("Enter at least one key to delete.");
-      return client!.kv.namespaces.bulkDelete(namespaceId, {
+      const result = await client!.kv.namespaces.bulkDelete(namespaceId, {
         account_id: instanceId!,
         body: keys,
       });
+      return { result, keys };
     },
-    onSuccess: async () => {
-      setDeleteKeysInput("");
+    onSuccess: async ({ result, keys }) => {
       await queryClient.invalidateQueries({
         queryKey: queryKeys.kv(instanceId, namespaceId),
       });
-      feedback.success("Bulk KV keys deleted.");
+      const summary = summarizeBulkKvResult(result, keys.length);
+      if (summary.isPartial) {
+        setDeleteKeysInput(summary.unsuccessfulKeys.join("\n"));
+        const message = `Deleted ${summary.successfulCount} keys; ${summary.unsuccessfulKeys.length} failed (${summary.unsuccessfulKeys.join(", ")}). Failed keys remain listed for retry.`;
+        setBulkPartialWarning(message);
+        feedback.info(message);
+      } else {
+        setDeleteKeysInput("");
+        feedback.success(`Deleted ${summary.successfulCount} KV keys.`);
+      }
     },
     onError: (error) =>
       setBulkError(formatApiError(error, "Bulk delete failed.")),
@@ -734,6 +1001,9 @@ export function KvBulkSection({ namespaceId }: { namespaceId: string }) {
   return (
     <div className="grid gap-5">
       {bulkError ? <Alert tone="danger">{bulkError}</Alert> : null}
+      {bulkPartialWarning ? (
+        <Alert tone="warning">{bulkPartialWarning}</Alert>
+      ) : null}
 
       <Card>
         <CardHeader>
@@ -799,14 +1069,28 @@ export function KvBulkSection({ namespaceId }: { namespaceId: string }) {
           <div>
             <Button
               variant="danger"
+              disabled={pendingDeleteKeys.length === 0 || bulkDelete.isPending}
               loading={bulkDelete.isPending}
-              onClick={() => bulkDelete.mutate()}
+              onClick={() => setConfirmDeleteOpen(true)}
             >
               Delete keys
             </Button>
           </div>
         </CardContent>
       </Card>
+
+      <ConfirmDialog
+        open={confirmDeleteOpen}
+        onOpenChange={setConfirmDeleteOpen}
+        title={`Delete ${pendingDeleteKeys.length} KV key${pendingDeleteKeys.length === 1 ? "" : "s"}`}
+        description={`Deleting ${pendingDeleteKeys.length} key${pendingDeleteKeys.length === 1 ? "" : "s"} immediately removes them from this namespace.`}
+        confirmLabel="Delete keys"
+        tone="danger"
+        loading={bulkDelete.isPending}
+        onConfirm={async () => {
+          await bulkDelete.mutateAsync();
+        }}
+      />
     </div>
   );
 }

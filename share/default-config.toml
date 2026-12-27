@@ -155,11 +155,7 @@ query_timeout_ms = 15000
 enabled = true
 max_label_value_bytes = 64
 
-[logging]
-level = "info"
-format = "json"
-max_file_bytes = 10485760
-max_rotated_files = 5
+# Operator logging is configured once in the daemon manifest (`ocd.toml` under the OCD root).
 
 [observability]
 retention_ms = 604800000

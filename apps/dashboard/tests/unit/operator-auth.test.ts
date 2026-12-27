@@ -1,10 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import type { ManagementClient } from "../../src/lib/management-client";
 import {
   AUTH_SESSION_KEY,
   clearAuthSession,
   controlDaemonInstance,
   createAuthHeaders,
   exchangeLoginCode,
+  getInstanceGeneration,
+  isCurrentInstanceGeneration,
+  listAllAccounts,
   listDaemonInstances,
   mintSessionFromAdmin,
   readAuthSession,
@@ -188,5 +192,45 @@ describe("operator-auth", () => {
 
     await controlDaemonInstance("tok", "inst-1", "stop");
     expect(seenUrl).toBe("/operator/api/instances/inst-1/stop");
+  });
+
+  test("listAllAccounts paginates with per_page 50 across multiple pages", async () => {
+    const requestedPages: Array<{ page?: number; per_page?: number }> = [];
+    const fakeClient = {
+      accounts: {
+        list: async (params: { page?: number; per_page?: number }) => {
+          requestedPages.push(params);
+          if (params.page === 1) {
+            return {
+              result: Array.from({ length: 50 }, (_, idx) => ({
+                id: `acc-${idx + 1}`,
+                name: `Account ${idx + 1}`,
+              })),
+              result_info: { total_pages: 2, total_count: 52 },
+            };
+          }
+          return {
+            result: [
+              { id: "acc-51", name: "Account 51" },
+              { id: "acc-52", name: "Account 52" },
+            ],
+            result_info: { total_pages: 2, total_count: 52 },
+          };
+        },
+      },
+    } as unknown as ManagementClient;
+
+    const all = await listAllAccounts(fakeClient);
+    expect(all).toHaveLength(52);
+    expect(requestedPages).toEqual([
+      { page: 1, per_page: 50 },
+      { page: 2, per_page: 50 },
+    ]);
+  });
+
+  test("instance generation helper tracks current generation", () => {
+    const gen = getInstanceGeneration();
+    expect(isCurrentInstanceGeneration(gen)).toBe(true);
+    expect(isCurrentInstanceGeneration(gen + 1)).toBe(false);
   });
 });

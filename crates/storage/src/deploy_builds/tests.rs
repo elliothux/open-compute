@@ -182,6 +182,17 @@ fn deploy_operations_support_idempotent_retry_conflict_and_provable_cleanup() {
     let running = repo.mark_running(instance_id, "op-1", 110).unwrap();
     assert_eq!(running.state, DeployOperationState::Running);
 
+    // Concurrent claim of an already-running operation must be rejected (5-F3).
+    let concurrent = repo.mark_running(instance_id, "op-1", 111).unwrap_err();
+    assert_eq!(concurrent.code(), ErrorCode::IdempotencyConflict);
+
+    // Persist created version_id before promotion and verify it survives mark_failed -> retry (5-F4).
+    let op_ver = VersionId::generate();
+    let with_ver = repo
+        .record_version_id(instance_id, "op-1", op_ver, 111)
+        .unwrap();
+    assert_eq!(with_ver.version_id, Some(op_ver));
+
     let created_kv = CreatedResourceRecord {
         kind: "kv_namespace".to_owned(),
         resource_id: "kv-1".to_owned(),
@@ -445,12 +456,41 @@ fn deploy_hooks_store_digests_only_dedupe_queued_and_initializing_and_respect_ro
         1
     );
 
-    // First trigger creates a new queued build.
+    // First trigger WITHOUT a build connection must be rejected before enqueueing (5-F12).
+    assert_eq!(
+        hooks
+            .trigger_or_dedupe_build(instance_id, &digest_v1, "build-missing", None, None, 1_050)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ConfigInvalid
+    );
+
+    // Create one compatible build connection for this Worker so the hook resolves it uniquely.
+    builds
+        .create_connection(NewBuildConnection {
+            id: "conn-hook-1",
+            instance_id,
+            worker_id,
+            repo_source_kind: RepoSourceKind::External,
+            repo_id: None,
+            repo_url: Some("https://github.com/acme/hook-app.git"),
+            branch: "main",
+            subdir: ".",
+            build_command: None,
+            root_dir: ".",
+            preview_enabled: true,
+            webhook_secret_sha256: None,
+            now_ms: 1_000,
+        })
+        .unwrap();
+
+    // First trigger creates a new queued build with the resolved connection_id persisted.
     let first = hooks
         .trigger_or_dedupe_build(instance_id, &digest_v1, "build-1", None, None, 1_100)
         .unwrap();
     assert!(!first.deduplicated);
     assert_eq!(first.job.build_uuid, "build-1");
+    assert_eq!(first.job.connection_id.as_deref(), Some("conn-hook-1"));
     assert_eq!(first.job.status, BuildJobStatus::Queued);
 
     // Second trigger while queued returns the EXACT same build_uuid!
@@ -770,4 +810,225 @@ fn builds_lease_fences_block_late_promotion_after_cancel_or_expiry_and_teardown_
             .code(),
         ErrorCode::InstanceNotFound
     );
+}
+
+#[test]
+fn atomic_webhook_delivery_preview_completion_and_ambiguous_hook_connection() {
+    let (_temp, storage) = bootstrap_storage();
+    let instance_id = storage.identity().instance_id;
+    let (worker_id, v1) = create_worker_and_version(&storage, "atomic-worker");
+    let builds = BuildsRepository::new(storage.db());
+    let hooks = DeployHookRepository::new(storage.db());
+
+    for cid in ["conn-a", "conn-b"] {
+        builds
+            .create_connection(NewBuildConnection {
+                id: cid,
+                instance_id,
+                worker_id,
+                repo_source_kind: RepoSourceKind::External,
+                repo_id: None,
+                repo_url: Some("https://github.com/acme/atomic.git"),
+                branch: "main",
+                subdir: ".",
+                build_command: None,
+                root_dir: ".",
+                preview_enabled: true,
+                webhook_secret_sha256: None,
+                now_ms: 1_000,
+            })
+            .unwrap();
+    }
+
+    // Ambiguous connections require explicit connection_id (5-F12).
+    let digest = sha256_hex(b"ambig-hook-token");
+    hooks
+        .create(NewDeployHook {
+            id: "hook-ambig",
+            instance_id,
+            worker_id,
+            name: "ambig",
+            branch: "main",
+            token_sha256: &digest,
+            rate_limit_per_min: 10,
+            now_ms: 1_000,
+        })
+        .unwrap();
+    assert_eq!(
+        hooks
+            .trigger_or_dedupe_build(instance_id, &digest, "b-ambig", None, None, 1_100)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ConfigInvalid
+    );
+    let explicit = hooks
+        .trigger_or_dedupe_build(
+            instance_id,
+            &digest,
+            "b-explicit",
+            Some("conn-b"),
+            None,
+            1_100,
+        )
+        .unwrap();
+    assert_eq!(explicit.job.connection_id.as_deref(), Some("conn-b"));
+
+    // Atomic webhook delivery + enqueue job (5-F11).
+    let enqueued = builds
+        .record_external_delivery_and_enqueue_job(
+            instance_id,
+            WebhookProvider::Github,
+            "gh-atomic-1",
+            NewBuildJob {
+                build_uuid: "bld-atomic-1",
+                instance_id,
+                connection_id: Some("conn-a"),
+                hook_id: None,
+                worker_id,
+                trigger_kind: BuildTriggerKind::Webhook,
+                commit_oid: Some("1111111111111111111111111111111111111111"),
+                branch: "feat/atomic",
+                now_ms: 1_200,
+            },
+            1_200,
+        )
+        .unwrap();
+    assert!(enqueued.is_some());
+    let dup = builds
+        .record_external_delivery_and_enqueue_job(
+            instance_id,
+            WebhookProvider::Github,
+            "gh-atomic-1",
+            NewBuildJob {
+                build_uuid: "bld-atomic-dup",
+                instance_id,
+                connection_id: Some("conn-a"),
+                hook_id: None,
+                worker_id,
+                trigger_kind: BuildTriggerKind::Webhook,
+                commit_oid: Some("1111111111111111111111111111111111111111"),
+                branch: "feat/atomic",
+                now_ms: 1_201,
+            },
+            1_201,
+        )
+        .unwrap();
+    assert!(dup.is_none());
+    assert!(
+        builds
+            .get_job(instance_id, "bld-atomic-dup")
+            .unwrap()
+            .is_none()
+    );
+
+    // Atomic preview upsert + job completion rejects canceled job without leaving orphan route (5-F13).
+    builds
+        .cancel_job(instance_id, "b-explicit", Some("TEST"), 1_250)
+        .unwrap();
+    let claim = builds
+        .claim_next_job(instance_id, "runner-atomic", 10_000, 1_300)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.build_uuid, "bld-atomic-1");
+    builds
+        .cancel_job(instance_id, "bld-atomic-1", Some("BRANCH_DELETED"), 1_350)
+        .unwrap();
+    assert!(
+        builds
+            .upsert_preview_and_complete_job_succeeded(
+                instance_id,
+                "bld-atomic-1",
+                "runner-atomic",
+                UpsertPreviewRoute {
+                    id: "prv-orphan",
+                    instance_id,
+                    worker_id,
+                    branch: "feat/atomic",
+                    hostname: "feat-atomic.atomic-worker.localhost",
+                    version_id: v1,
+                    now_ms: 1_400,
+                },
+                None,
+            )
+            .is_err()
+    );
+    assert!(
+        builds
+            .get_preview_route_by_hostname(instance_id, "feat-atomic.atomic-worker.localhost")
+            .unwrap()
+            .is_none()
+    );
+
+    // Atomic webhook delivery + branch teardown (5-F11).
+    let td = builds
+        .record_external_delivery_and_teardown_branch(
+            instance_id,
+            WebhookProvider::Github,
+            "gh-atomic-del-1",
+            worker_id,
+            "feat/atomic",
+            1_500,
+        )
+        .unwrap();
+    assert!(td.is_some());
+    assert!(
+        builds
+            .record_external_delivery_and_teardown_branch(
+                instance_id,
+                WebhookProvider::Github,
+                "gh-atomic-del-1",
+                worker_id,
+                "feat/atomic",
+                1_501,
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    // Publishing version record + expired published job reconciliation (5-F13).
+    builds
+        .enqueue_job(NewBuildJob {
+            build_uuid: "bld-pub-reconcile",
+            instance_id,
+            connection_id: Some("conn-a"),
+            hook_id: None,
+            worker_id,
+            trigger_kind: BuildTriggerKind::Push,
+            commit_oid: Some("2222222222222222222222222222222222222222"),
+            branch: "main",
+            now_ms: 2_000,
+        })
+        .unwrap();
+    builds
+        .claim_next_job(instance_id, "runner-p", 1_000, 2_000)
+        .unwrap()
+        .unwrap();
+    builds
+        .transition_to_running(
+            instance_id,
+            "bld-pub-reconcile",
+            "runner-p",
+            None,
+            1_000,
+            2_050,
+        )
+        .unwrap();
+    let publishing = builds
+        .record_job_version_for_publish(
+            instance_id,
+            "bld-pub-reconcile",
+            "runner-p",
+            v1,
+            None,
+            1_000,
+            2_100,
+        )
+        .unwrap();
+    assert_eq!(publishing.status, BuildJobStatus::Running);
+    assert_eq!(publishing.version_id, Some(v1));
+    let reconciled = builds
+        .reconcile_expired_published_job(instance_id, "bld-pub-reconcile", v1, 3_200)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reconciled.status, BuildJobStatus::Succeeded);
 }

@@ -166,13 +166,12 @@ function matchRule(
   return matchText(pattern, path, 0, 0, new Map());
 }
 
+const PLACEHOLDER_TOKEN = /:([A-Za-z0-9_]+)/g;
+
 function substitute(value: string, captures: Map<string, string>): string {
-  const sortedNames = [...captures.keys()].sort();
-  let result = value;
-  for (const name of sortedNames) {
-    result = result.replaceAll(`:${name}`, captures.get(name)!);
-  }
-  return result;
+  return value.replace(PLACEHOLDER_TOKEN, (match, name: string) =>
+    captures.has(name) ? captures.get(name)! : match,
+  );
 }
 
 function selectAsset(

@@ -33,6 +33,10 @@ pub struct StaticBindingDecl {
     pub resource_name: String,
     pub existing_id: Option<String>,
     pub migrations_dir: Option<String>,
+    pub class_name: Option<String>,
+    pub script_name: Option<String>,
+    pub workflow_name: Option<String>,
+    pub index_name: Option<String>,
     pub resolved: bool,
 }
 
@@ -46,6 +50,11 @@ pub struct StaticProjectInspection {
     pub compatibility_date: Option<String>,
     pub compatibility_flags: Vec<String>,
     pub assets_directory: Option<String>,
+    pub assets_binding: Option<String>,
+    pub assets_html_handling: Option<String>,
+    pub assets_not_found_handling: Option<String>,
+    pub assets_run_worker_first: Option<serde_json::Value>,
+    pub assets_has_unsupported_config: bool,
     pub has_build_command: bool,
     pub build_command: Option<String>,
     pub has_package_json: bool,
@@ -148,7 +157,7 @@ pub fn inspect_project_static(
             .as_deref()
             .unwrap_or("migrations")
             .to_owned();
-        let files = discover_sql_migrations(project_dir, &dir_rel);
+        let files = discover_sql_migrations(project_dir, &dir_rel)?;
         if !files.is_empty() {
             result.d1_migrations.push(StaticD1MigrationDecl {
                 database_name: binding.resource_name.clone(),
@@ -235,34 +244,86 @@ fn detect_language(inspection: &StaticProjectInspection) -> DeployLanguage {
     DeployLanguage::Unknown
 }
 
-fn discover_sql_migrations(project_dir: &Path, migrations_dir: &str) -> Vec<String> {
-    if migrations_dir.starts_with('/')
+fn discover_sql_migrations(
+    project_dir: &Path,
+    migrations_dir: &str,
+) -> Result<Vec<String>, PlatformError> {
+    if migrations_dir.is_empty()
+        || migrations_dir.starts_with('/')
         || migrations_dir.contains('\\')
+        || migrations_dir.bytes().any(|b| b == 0)
         || migrations_dir.split('/').any(|seg| seg == "..")
     {
-        return Vec::new();
+        return Err(PlatformError::new(
+            ErrorCode::ConfigInvalid,
+            "D1 migrations_dir must be a relative path without traversal",
+        ));
     }
     let dir = project_dir.join(migrations_dir);
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Vec::new();
+    let meta = match fs::symlink_metadata(&dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => {
+            return Err(PlatformError::new(
+                ErrorCode::ResourceUnavailable,
+                "failed to inspect D1 migrations directory",
+            ));
+        }
     };
+    if !meta.is_dir() || open_compute_host::is_reparse_point(&meta) {
+        return Err(PlatformError::new(
+            ErrorCode::ConfigInvalid,
+            "D1 migrations_dir must be a regular directory",
+        ));
+    }
+    let entries = fs::read_dir(&dir).map_err(|_| {
+        PlatformError::new(
+            ErrorCode::ResourceUnavailable,
+            "failed to read D1 migrations directory",
+        )
+    })?;
     let mut files = Vec::new();
-    for entry in entries.flatten().take(MAX_MIGRATION_FILES) {
-        let Ok(file_type) = entry.file_type() else {
+    for entry in entries {
+        let entry = entry.map_err(|_| {
+            PlatformError::new(
+                ErrorCode::ResourceUnavailable,
+                "failed to enumerate D1 migrations directory",
+            )
+        })?;
+        let name = entry.file_name().into_string().map_err(|_| {
+            PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "D1 migration filename is not valid UTF-8",
+            )
+        })?;
+        if !name.ends_with(".sql") {
             continue;
-        };
+        }
+        let file_type = entry.file_type().map_err(|_| {
+            PlatformError::new(
+                ErrorCode::ResourceUnavailable,
+                "failed to inspect D1 migration file entry",
+            )
+        })?;
+        if file_type.is_symlink() {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "symlinks are not permitted in D1 migrations directory",
+            ));
+        }
         if !file_type.is_file() {
             continue;
         }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if name.ends_with(".sql") {
-            files.push(name);
-        }
+        files.push(name);
     }
     files.sort();
-    files
+    if files.len() > MAX_MIGRATION_FILES {
+        return Err(PlatformError::new(
+            ErrorCode::ResourceLimitExceeded,
+            "D1 migrations directory exceeds maximum supported SQL file count",
+        ));
+    }
+    Ok(files)
 }
 
 fn parse_env_example_keys(text: &str) -> Vec<String> {
@@ -381,11 +442,48 @@ fn parse_assets_field(val: &str, out: &mut StaticProjectInspection) {
         return;
     };
     for (key, value) in parse_flat_object_entries(inner, "assets", &mut out.unresolved_fields) {
-        if key == "directory" {
-            match parse_static_string(&value) {
+        match key.as_str() {
+            "directory" => match parse_static_string(&value) {
                 Some(dir) => out.assets_directory = Some(dir),
                 None => out.unresolved_fields.push("assets.directory".to_owned()),
+            },
+            "binding" => match parse_static_string(&value) {
+                Some(binding) if !binding.is_empty() => out.assets_binding = Some(binding),
+                _ => out.unresolved_fields.push("assets.binding".to_owned()),
+            },
+            "html_handling" => match parse_static_string(&value) {
+                Some(mode) => out.assets_html_handling = Some(mode),
+                None => out
+                    .unresolved_fields
+                    .push("assets.html_handling".to_owned()),
+            },
+            "not_found_handling" => match parse_static_string(&value) {
+                Some(mode) => out.assets_not_found_handling = Some(mode),
+                None => out
+                    .unresolved_fields
+                    .push("assets.not_found_handling".to_owned()),
+            },
+            "run_worker_first" => {
+                let trimmed = value.trim();
+                if trimmed == "true" {
+                    out.assets_run_worker_first = Some(serde_json::Value::Bool(true));
+                } else if trimmed == "false" {
+                    out.assets_run_worker_first = Some(serde_json::Value::Bool(false));
+                } else if let Some(rules) = parse_static_string_array(trimmed) {
+                    out.assets_run_worker_first = Some(serde_json::Value::Array(
+                        rules.into_iter().map(serde_json::Value::String).collect(),
+                    ));
+                } else {
+                    out.unresolved_fields
+                        .push("assets.run_worker_first".to_owned());
+                }
             }
+            "_headers" | "_redirects" => match parse_static_string(&value) {
+                Some(text) if !text.is_empty() => out.assets_has_unsupported_config = true,
+                Some(_) => {}
+                None => out.assets_has_unsupported_config = true,
+            },
+            _ => {}
         }
     }
 }
@@ -503,12 +601,24 @@ fn parse_binding_array(val: &str, kind: &str, out: &mut StaticProjectInspection)
             .or_else(|| props.get("database_id"))
             .cloned();
         let migrations_dir = props.get("migrations_dir").cloned();
+        let class_name = props.get("class_name").cloned();
+        let script_name = props.get("script_name").cloned();
+        let workflow_name = (kind == "workflow")
+            .then(|| props.get("name").cloned())
+            .flatten();
+        let index_name = (kind == "vectorize")
+            .then(|| props.get("index_name").cloned())
+            .flatten();
         out.bindings.push(StaticBindingDecl {
             binding_name,
             kind: kind.to_owned(),
             resource_name,
             existing_id,
             migrations_dir,
+            class_name,
+            script_name,
+            workflow_name,
+            index_name,
             resolved: item_resolved,
         });
     }
@@ -873,5 +983,17 @@ export default {
             inspected.legacy_wrangler_files,
             vec!["wrangler.toml".to_owned()]
         );
+    }
+
+    #[test]
+    fn discover_sql_migrations_rejects_over_limit_instead_of_truncating() {
+        let temp = tempfile::tempdir().unwrap();
+        let mig_dir = temp.path().join("migrations");
+        fs::create_dir_all(&mig_dir).unwrap();
+        for i in 0..=MAX_MIGRATION_FILES {
+            fs::write(mig_dir.join(format!("{i:04}_m.sql")), "SELECT 1;").unwrap();
+        }
+        let err = discover_sql_migrations(temp.path(), "migrations").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ResourceLimitExceeded);
     }
 }

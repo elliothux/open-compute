@@ -93,3 +93,53 @@ export function latestCompatibilityDate(
 ): string {
   return binaryMaximum < today ? binaryMaximum : today;
 }
+
+/** Extract page-based pagination metadata from a v4 list envelope safely. */
+export function readPaginationInfo(
+  response: unknown,
+  fallbackCount: number,
+): { totalPages: number; totalCount: number } {
+  const info =
+    response !== null &&
+    typeof response === "object" &&
+    "result_info" in response &&
+    response.result_info !== null &&
+    typeof response.result_info === "object"
+      ? (response.result_info as Record<string, unknown>)
+      : null;
+  const totalPages =
+    typeof info?.total_pages === "number" &&
+    Number.isFinite(info.total_pages) &&
+    info.total_pages >= 1
+      ? Math.floor(info.total_pages)
+      : 1;
+  const totalCount =
+    typeof info?.total_count === "number" && Number.isFinite(info.total_count)
+      ? Math.floor(info.total_count)
+      : fallbackCount;
+  return { totalPages, totalCount };
+}
+
+/** Extract cursor pagination metadata from a v4 list envelope safely. */
+export function readCursorInfo(response: unknown): {
+  cursor: string | undefined;
+  totalCount: number | undefined;
+} {
+  const info =
+    response !== null &&
+    typeof response === "object" &&
+    "result_info" in response &&
+    response.result_info !== null &&
+    typeof response.result_info === "object"
+      ? (response.result_info as Record<string, unknown>)
+      : null;
+  const cursor =
+    typeof info?.cursor === "string" && info.cursor.length > 0
+      ? info.cursor
+      : undefined;
+  const totalCount =
+    typeof info?.total_count === "number" && Number.isFinite(info.total_count)
+      ? Math.floor(info.total_count)
+      : undefined;
+  return { cursor, totalCount };
+}

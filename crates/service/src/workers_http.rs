@@ -28,6 +28,9 @@ pub struct WorkerApiState {
     pins: VersionPins,
     bundle_limits: BundleLimits,
     delete_drain_timeout: Duration,
+    version_min_retention_ms: u64,
+    retain_ready_versions: u32,
+    retain_rejected_versions: u32,
     max_queue_consumer_concurrency: u32,
     observability: Option<Arc<crate::observability::ObservabilityService>>,
     traffic: Arc<WorkerTrafficRegistry>,
@@ -67,6 +70,7 @@ impl WorkerApiState {
         bundle_limits: BundleLimits,
         delete_drain_timeout: Duration,
     ) -> Self {
+        let defaults = open_compute_core::WorkersConfig::default();
         Self {
             storage,
             artifacts,
@@ -76,12 +80,39 @@ impl WorkerApiState {
             pins,
             bundle_limits,
             delete_drain_timeout,
+            version_min_retention_ms: defaults.version_min_retention_ms,
+            retain_ready_versions: defaults.retain_ready_versions,
+            retain_rejected_versions: defaults.retain_rejected_versions,
             max_queue_consumer_concurrency: 32,
             observability: None,
             traffic: Arc::new(WorkerTrafficRegistry::default()),
             upload_serial: Arc::new(tokio::sync::Mutex::new(())),
             upload_admission: Arc::new(v4::multipart::UploadAdmission::default()),
             local_extensions: Arc::new(crate::local_extensions::LocalExtensionRegistry::empty()),
+        }
+    }
+
+    pub(crate) fn with_version_retention(
+        mut self,
+        min_age_ms: u64,
+        retain_ready: u32,
+        retain_rejected: u32,
+    ) -> Self {
+        self.version_min_retention_ms = min_age_ms;
+        self.retain_ready_versions = retain_ready;
+        self.retain_rejected_versions = retain_rejected;
+        self
+    }
+
+    pub(crate) const fn version_rollback_policy(
+        &self,
+        now_ms: i64,
+    ) -> open_compute_storage::worker_repository::VersionRollbackPolicy {
+        open_compute_storage::worker_repository::VersionRollbackPolicy {
+            now_ms,
+            min_age_ms: self.version_min_retention_ms,
+            retain_ready: self.retain_ready_versions,
+            retain_rejected: self.retain_rejected_versions,
         }
     }
 

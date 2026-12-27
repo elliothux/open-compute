@@ -1768,3 +1768,118 @@ test("class admission rejects missing/nonconstructible exports without tenant co
     "open-compute-validation-v1",
   );
 });
+
+test("wrapEntrypoint signals backgroundSignal on ordinary constructor failure", async () => {
+  let signalled = 0;
+  const pending = [];
+  class FailingTarget extends cloudflareModule.WorkerEntrypoint {
+    constructor(ctx, env) {
+      super(ctx, env);
+      throw new Error("ordinary init failure");
+    }
+  }
+  const Wrapped = wrapEntrypoint(FailingTarget, "FailingTarget");
+  assert.throws(
+    () =>
+      new Wrapped(
+        {
+          props: {
+            __OPEN_COMPUTE_SERVICE_CONTEXT: {
+              scopeId: "scope-1",
+              frame: "frame-1",
+              backgroundSignal: {
+                async fetch() {
+                  signalled += 1;
+                  return new Response(null, { status: 204 });
+                },
+              },
+            },
+          },
+          waitUntil(p) {
+            pending.push(p);
+          },
+        },
+        {},
+      ),
+    /ordinary init failure/,
+  );
+  await Promise.allSettled(pending);
+  assert.equal(signalled, 1);
+});
+
+test("wrapEntrypoint overlays scoped serviceBindings onto tenant env", async () => {
+  const scopedFetcher = {
+    async fetch() {
+      return new Response("scoped");
+    },
+  };
+  const fallbackFetcher = {
+    async fetch() {
+      return new Response("fallback");
+    },
+  };
+  let seenInCtor;
+  let seenInMethod;
+  class NestedCaller extends cloudflareModule.WorkerEntrypoint {
+    constructor(ctx, env) {
+      super(ctx, env);
+      seenInCtor = env.CHILD;
+    }
+    call() {
+      seenInMethod = this.env.CHILD;
+      return cloudflareModule.env.CHILD;
+    }
+  }
+  const Wrapped = wrapEntrypoint(NestedCaller, "NestedCaller");
+  const instance = new Wrapped(
+    {
+      props: {
+        __OPEN_COMPUTE_SERVICE_CONTEXT: {
+          scopeId: "scope-2",
+          frame: "frame-2",
+          serviceBindings: { CHILD: scopedFetcher },
+        },
+      },
+      waitUntil() {},
+    },
+    { CHILD: fallbackFetcher },
+  );
+  assert.equal(seenInCtor, scopedFetcher);
+  assert.equal(instance.call(), scopedFetcher);
+  assert.equal(seenInMethod, scopedFetcher);
+});
+
+test("service context defaults omitted userProps to frozen empty object without leaking transport props", () => {
+  for (const extraProps of [{}, { userProps: undefined }]) {
+    let seenProps;
+    const context = {
+      props: {
+        __OPEN_COMPUTE_SERVICE_CONTEXT: {
+          scopeId: "scope-default-props",
+          frame: "frame-default-props",
+        },
+        ...extraProps,
+      },
+      waitUntil() {},
+    };
+    class Tenant extends cloudflareModule.WorkerEntrypoint {
+      constructor(ctx, env) {
+        super(ctx, env);
+        seenProps = ctx.props;
+      }
+      fetch() {
+        return new Response("ok");
+      }
+    }
+    const Wrapped = wrapEntrypoint(Tenant, "Tenant");
+    new Wrapped(context, {});
+    assert.equal(typeof seenProps, "object");
+    assert.notEqual(seenProps, null);
+    assert.deepEqual(seenProps, {});
+    assert.equal(Object.isFrozen(seenProps), true);
+    assert.equal(
+      Object.hasOwn(seenProps, "__OPEN_COMPUTE_SERVICE_CONTEXT"),
+      false,
+    );
+  }
+});

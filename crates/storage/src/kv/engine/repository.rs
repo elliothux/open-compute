@@ -298,11 +298,48 @@ impl KvEngine {
         now_ms: i64,
     ) -> Result<(), PlatformError> {
         let key = validate_key(key)?;
+        validate_put_options(options, now_ms)?;
+        self.put_validated(
+            key,
+            value,
+            options.metadata_json.as_deref(),
+            options.expires_at_ms,
+            now_ms,
+        )
+    }
+
+    /// Persist a live entry exported for backup, allowing valid future TTLs under 60s
+    /// and canonicalizing valid JSON metadata before storage.
+    pub fn put_backup_entry(
+        &self,
+        key: &str,
+        value: &[u8],
+        options: &KvPutOptions,
+        now_ms: i64,
+    ) -> Result<(), PlatformError> {
+        let key = validate_key(key)?;
+        let metadata = validate_backup_put_options(options, now_ms)?;
+        self.put_validated(
+            key,
+            value,
+            metadata.as_deref(),
+            options.expires_at_ms,
+            now_ms,
+        )
+    }
+
+    fn put_validated(
+        &self,
+        key: Vec<u8>,
+        value: &[u8],
+        metadata_json: Option<&[u8]>,
+        expires_at_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<(), PlatformError> {
         let length = value.len();
         if length > KV_MAX_VALUE_BYTES {
             return Err(value_too_large());
         }
-        validate_put_options(options, now_ms)?;
         let length_i64 = i64::try_from(length).map_err(|_| value_too_large())?;
         self.with_connection(true, |conn| {
             let tx = conn
@@ -318,13 +355,7 @@ impl KvEngine {
                 tx.execute(
                     "UPDATE kv_entries SET value = zeroblob(?1), metadata_json = ?2,
                             expires_at_ms = ?3, updated_at_ms = ?4 WHERE id = ?5",
-                    params![
-                        length_i64,
-                        options.metadata_json,
-                        options.expires_at_ms,
-                        now_ms,
-                        row_id,
-                    ],
+                    params![length_i64, metadata_json, expires_at_ms, now_ms, row_id,],
                 )
                 .map_err(map_sql)?;
                 row_id
@@ -333,13 +364,7 @@ impl KvEngine {
                     "INSERT INTO kv_entries
                      (key, value, metadata_json, expires_at_ms, updated_at_ms)
                      VALUES (?1, zeroblob(?2), ?3, ?4, ?5) RETURNING id",
-                    params![
-                        key,
-                        length_i64,
-                        options.metadata_json,
-                        options.expires_at_ms,
-                        now_ms,
-                    ],
+                    params![key, length_i64, metadata_json, expires_at_ms, now_ms,],
                     |row| row.get::<_, i64>(0),
                 )
                 .map_err(map_sql)?
@@ -445,12 +470,12 @@ impl KvEngine {
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .map_err(map_sql)?;
-            {
-                let backup = rusqlite::backup::Backup::new(source, &mut target).map_err(map_sql)?;
-                backup
-                    .run_to_completion(128, Duration::from_millis(1), None)
-                    .map_err(map_sql)?;
-            }
+            crate::upgrade_preflight::run_sqlite_backup_with_deadline(
+                source,
+                &mut target,
+                Duration::from_secs(60),
+                "KV online backup timed out or failed",
+            )?;
             quick_check_conn(&target)?;
             verify_identity(&target, self.instance_id, self.resource_id)?;
             drop(target);

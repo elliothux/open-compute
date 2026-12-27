@@ -8,8 +8,10 @@ const scopedKey =
 
 /** Instance-prefixed query key authority shared across every dashboard route. */
 export const queryKeys = {
-  accounts: () => ["ocd", "accounts"] as const,
-  daemonInstances: () => ["ocd", "daemon-instances"] as const,
+  accounts: (instanceId: string | null = null) =>
+    ["ocd", instanceId, "accounts"] as const,
+  daemonInstances: (instanceId: string | null = null) =>
+    ["ocd", instanceId, "daemon-instances"] as const,
   aiSearch: scopedKey("ai-search"),
   d1: scopedKey("d1"),
   durableObjects: scopedKey("durable-objects"),
@@ -137,7 +139,7 @@ export const workflowQuery = (
   workflowId: string,
 ) =>
   queryOptions({
-    queryKey: queryKeys.workflows(instanceId, workflowId),
+    queryKey: queryKeys.workflows(instanceId, "detail", workflowId),
     queryFn:
       client && instanceId
         ? ({ signal }) =>

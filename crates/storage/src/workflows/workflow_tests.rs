@@ -356,6 +356,77 @@ fn workflow_creation_identity_quota_grace_and_referrer_guards() {
 }
 
 #[test]
+fn definition_by_name_finds_exact_match_beyond_first_100_catalog_entries() {
+    let (_tmp, storage, _version) = setup();
+    let account = storage.identity().instance_id;
+    let repo = WorkflowRepository::new(storage.db());
+    for index in 0..105_u32 {
+        let name = format!("a{index:03}-orders");
+        repo.create_definition(account, &name, i64::from(index) + 1)
+            .unwrap();
+    }
+    let exact = repo.create_definition(account, "orders", 200).unwrap();
+    let found = repo
+        .definition_by_name(account, "orders")
+        .unwrap()
+        .expect("exact lookup must not truncate at 100");
+    assert_eq!(found.id, exact.id);
+    assert_eq!(found.name, "orders");
+}
+
+#[test]
+fn cross_script_reference_blocks_workflow_class_name_switch() {
+    let (_tmp, storage, producer_v1) = setup();
+    let account = storage.identity().instance_id;
+    let workers = WorkerRepository::new(storage.db());
+    let repo = WorkflowRepository::new(storage.db());
+    let def = repo.create_definition(account, "billing", 1).unwrap();
+    let wf_v1 = repo
+        .stage_version(account, def.id, producer_v1, "BillingV1", 2)
+        .unwrap();
+    repo.finish_version(account, wf_v1.target.workflow_version_id, true, 3)
+        .unwrap();
+
+    let (caller, _) = workers
+        .create_worker(account, "wf-caller", RequestId::generate(), 4, 1_000_000)
+        .unwrap();
+    let caller_v1 = staging(&storage, caller.id);
+    let binding = repo
+        .prepare_binding(
+            account,
+            caller_v1,
+            "BILLING",
+            def.id,
+            "BillingV1",
+            None,
+            None,
+            Vec::new(),
+            5,
+        )
+        .unwrap();
+    storage
+        .db()
+        .with_immediate(|tx| {
+            bindings::insert_workflow_bindings(tx, caller_v1, std::slice::from_ref(&binding))
+        })
+        .unwrap();
+
+    let producer_worker_id = wf_v1.target.worker_id;
+    let producer_v2 = staging(&storage, producer_worker_id);
+    workers.begin_validation(producer_v2).unwrap();
+    workers.mark_ready(producer_v2, 6).unwrap();
+    let wf_v2 = repo
+        .stage_version(account, def.id, producer_v2, "BillingV2", 7)
+        .unwrap();
+    assert_eq!(
+        repo.finish_version(account, wf_v2.target.workflow_version_id, true, 8)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ResourceReferenced
+    );
+}
+
+#[test]
 fn workflow_binding_namespace_hash_and_catalog_reachability() {
     let (_tmp, storage, version) = setup();
     let repo = WorkflowRepository::new(storage.db());

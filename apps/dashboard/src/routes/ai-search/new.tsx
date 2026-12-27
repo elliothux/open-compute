@@ -11,7 +11,11 @@ import {
 } from "../../components/ui/empty-state";
 import { Input } from "../../components/ui/input";
 import { LoadingState } from "../../components/ui/spinner";
-import { useAuth } from "../../lib/operator-auth";
+import {
+  getInstanceGeneration,
+  isCurrentInstanceGeneration,
+  useAuth,
+} from "../../lib/operator-auth";
 import { queryKeys } from "../../lib/query-keys";
 import { useMutationFeedback } from "../../lib/toast-store";
 
@@ -94,10 +98,13 @@ function CreateAiSearchInstancePage() {
     parsedChunkOverlap <= 30;
 
   const create = useMutation({
-    mutationFn: () =>
-      client!.aiSearch.namespaces.instances.create(effectiveNamespace, {
+    mutationFn: async () => {
+      const generation = getInstanceGeneration();
+      const targetId = name.trim();
+      const targetNamespace = effectiveNamespace;
+      await client!.aiSearch.namespaces.instances.create(targetNamespace, {
         account_id: instanceId!,
-        id: name.trim(),
+        id: targetId,
         ...(source === "r2"
           ? {
               type: "r2" as const,
@@ -112,16 +119,19 @@ function CreateAiSearchInstancePage() {
         chunk_overlap: parsedChunkOverlap,
         max_num_results: parsedMaxResults,
         score_threshold: parsedScore,
-      }),
-    onSuccess: async () => {
-      const targetId = name.trim();
+      });
+      return { generation, targetId, targetNamespace };
+    },
+    onSuccess: async ({ generation, targetId, targetNamespace }) => {
+      if (!isCurrentInstanceGeneration(generation)) return;
       await queryClient.invalidateQueries({
         queryKey: queryKeys.aiSearch(instanceId),
       });
+      if (!isCurrentInstanceGeneration(generation)) return;
       feedback.success("AI Search instance created.");
       await navigate({
         to: "/ai-search/$namespaceName/$instanceId",
-        params: { namespaceName: effectiveNamespace, instanceId: targetId },
+        params: { namespaceName: targetNamespace, instanceId: targetId },
         search: {},
       });
     },

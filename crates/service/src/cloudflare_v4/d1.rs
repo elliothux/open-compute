@@ -192,10 +192,11 @@ async fn list_databases(
     let filtered: Vec<_> = records
         .iter()
         .filter(|record| {
-            query
-                .name
-                .as_deref()
-                .is_none_or(|name| record.resource.name.contains(name))
+            record.resource.state == open_compute_core::ResourceState::Ready
+                && query
+                    .name
+                    .as_deref()
+                    .is_none_or(|name| record.resource.name.contains(name))
         })
         .collect();
     let total = filtered.len();
@@ -287,35 +288,96 @@ async fn update_database(
     Ok(success_response(req.context(), database))
 }
 
+async fn run_fenced_blocking<T, F>(
+    fence: open_compute_workers::resource_pins::ResourceFence,
+    operation: F,
+) -> Result<(open_compute_workers::resource_pins::ResourceFence, T), open_compute_core::PlatformError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, open_compute_core::PlatformError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let output = operation()?;
+        Ok((fence, output))
+    })
+    .await
+    .map_err(|_| {
+        open_compute_core::PlatformError::new(
+            open_compute_core::ErrorCode::ResourceUnavailable,
+            "D1 delete transition failed",
+        )
+    })?
+}
+
+/// Fence calls, reject unresolved restore intents, transition to `Deleting`, wipe the workerd
+/// DO actor, and tombstone the D1 database. Moving `ResourceFence` into `spawn_blocking` keeps it
+/// held across the transition even if the awaiting future is cancelled mid-task, and holding it
+/// across every subsequent `.await` ensures timeouts, cancellations, and errors release only this
+/// caller's fence.
+pub(crate) async fn guarded_delete_d1_database(
+    api: &crate::D1ApiState,
+    account_id: InstanceId,
+    resource_id: open_compute_core::ResourceId,
+    request_id: RequestId,
+    delete_now: i64,
+) -> Result<(), open_compute_core::PlatformError> {
+    let fence = api
+        .pins()
+        .acquire_fence(resource_id, api.delete_drain_timeout())
+        .await?;
+    let transition_storage = api.storage().clone();
+    let (_fence, ()) = run_fenced_blocking(fence, move || {
+        if open_compute_storage::d1::D1SnapshotRepository::new(transition_storage.db())
+            .active_restore(account_id, resource_id)?
+            .is_some()
+        {
+            return Err(open_compute_core::PlatformError::new(
+                open_compute_core::ErrorCode::D1Overloaded,
+                "D1 database has an unresolved restore fence",
+            ));
+        }
+        open_compute_storage::resources::ResourceRepository::new(transition_storage.db())
+            .begin_delete(account_id, resource_id, delete_now)
+    })
+    .await?;
+    api.coordinator()
+        .delete_database_data(account_id, resource_id)
+        .await?;
+    let driver = D1ResourceDriver::new(api.storage(), api.config().database_quota_bytes);
+    ResourceController::new(api.storage(), api.pins().clone(), driver)
+        .delete(
+            account_id,
+            resource_id,
+            request_id,
+            delete_now,
+            api.delete_drain_timeout(),
+        )
+        .await
+}
+
 async fn delete_database(
     State(state): State<HttpState>,
     req: V4AccountNoQuery<ProductWrite>,
     Path((_, database_id)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let record = resolve_database(&state, req.account_id(), &database_id, req.request_id())?;
+    let record =
+        resolve_database_for_delete(&state, req.account_id(), &database_id, req.request_id())?;
     let api = state.d1_api().clone();
-    let driver = D1ResourceDriver::new(api.storage(), api.config().database_quota_bytes);
-    ResourceController::new(api.storage(), api.pins().clone(), driver)
-        .delete(
-            req.account_id(),
-            record.resource.id,
-            req.request_id(),
-            now_ms(),
-            api.delete_drain_timeout(),
-        )
+    let account_id = req.account_id();
+    let resource_id = record.resource.id;
+    // Check referrers before fencing so referenced databases are never disrupted.
+    let referrers = open_compute_storage::resources::ResourceRepository::new(api.storage().db())
+        .referrers(resource_id)
+        .map_err(|error| req.platform_err(&error))?;
+    if !referrers.is_empty() {
+        return Err(req.platform_err(&open_compute_core::PlatformError::new(
+            open_compute_core::ErrorCode::ResourceReferenced,
+            "resource still has retained referrers",
+        )));
+    }
+    guarded_delete_d1_database(&api, account_id, resource_id, req.request_id(), now_ms())
         .await
         .map_err(|error| req.platform_err(&error))?;
-    if let Err(error) = api
-        .coordinator()
-        .delete_database_data(req.account_id(), record.resource.id)
-        .await
-    {
-        tracing::warn!(
-            code = error.code().as_str(),
-            resource_id = %record.resource.id,
-            "Failed to wipe deleted D1 database in workerd DO"
-        );
-    }
     Ok(success_response(req.context(), ()))
 }
 
@@ -555,6 +617,17 @@ fn resolve_database(
         .map_err(|error| ApiError::new(V4Error::from(&error), request_id))
 }
 
+fn resolve_database_for_delete(
+    state: &HttpState,
+    account_id: InstanceId,
+    database_id: &str,
+    request_id: RequestId,
+) -> Result<D1DatabaseRecord, ApiError> {
+    D1DatabaseRepository::new(state.d1_api().storage().db())
+        .get_by_public_id_for_delete(account_id, database_id)
+        .map_err(|error| ApiError::new(V4Error::from(&error), request_id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{QueryBody, valid_database_name, value};
@@ -579,5 +652,73 @@ mod tests {
             .is_err()
         );
         assert!(serde_json::from_value::<QueryBody>(serde_json::json!({ "batch": [] })).is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_fenced_blocking_keeps_fence_held_after_caller_cancellation() {
+        use open_compute_core::{ErrorCode, ResourceId};
+        use open_compute_workers::ResourcePins;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let pins = ResourcePins::new();
+        let resource_id = ResourceId::generate();
+        let fence = pins
+            .acquire_fence(resource_id, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (exited_tx, exited_rx) = tokio::sync::oneshot::channel();
+
+        let fut = super::run_fenced_blocking(fence, move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            let _ = exited_tx.send(());
+            Ok(())
+        });
+        let mut pinned = Box::pin(fut);
+        tokio::select! {
+            _ = &mut pinned => panic!("blocking closure returned before release"),
+            res = entered_rx => res.unwrap(),
+        }
+        drop(pinned);
+
+        assert_eq!(
+            pins.try_pin(resource_id).unwrap_err().code(),
+            ErrorCode::ResourceNotReady
+        );
+
+        release_tx.send(()).unwrap();
+        exited_rx.await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Ok(pin) = pins.try_pin(resource_id) {
+                drop(pin);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fence was not released after blocking task exited"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // Returning an error drops the fence inside the blocking thread.
+        let fence = pins
+            .acquire_fence(resource_id, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let err = super::run_fenced_blocking::<(), _>(fence, || {
+            Err(open_compute_core::PlatformError::new(
+                ErrorCode::D1Overloaded,
+                "blocked",
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::D1Overloaded);
+        assert!(pins.try_pin(resource_id).is_ok());
     }
 }

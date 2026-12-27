@@ -581,3 +581,21 @@ async fn container_logs_scrub_redactor_and_worker_secrets_and_deliver_to_persist
     let _ = SecretString::new("unused-guard");
     broker.retire().await;
 }
+
+#[test]
+fn demuxer_drops_incomplete_trailing_line_on_aggregate_byte_budget() {
+    let complete = b"2026-10-10T00:00:00.000000000Z complete\n";
+    let partial = b"2026-10-10T00:00:00.000000001Z unfinished-no-newline";
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&docker_frame(1, complete));
+    raw.extend_from_slice(&docker_frame(1, partial));
+    // Budget allows the entire first frame plus a prefix of the second frame.
+    let budget = 8 + complete.len() + 8 + 15;
+    let mut demuxer = DockerLogDemuxer::new(budget, 100, 1024);
+    assert!(!demuxer.push(&raw).unwrap());
+    let (entries, truncated) = demuxer.finish().unwrap();
+    assert!(truncated);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].message, "complete");
+    assert!(!entries[0].truncated);
+}

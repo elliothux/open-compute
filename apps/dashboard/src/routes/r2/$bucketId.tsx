@@ -60,6 +60,24 @@ function formatSelectionLabel(folders: number, files: number): string {
   return parts.join(" and ");
 }
 
+const EMPTY_SELECTED_KEYS = new Set<string>();
+
+interface ObjectBrowserPaginationState {
+  scopeKey: string;
+  cursor: string | undefined;
+  cursorHistory: Array<string | undefined>;
+  selectedKeys: Set<string>;
+}
+
+function emptyPaginationState(scopeKey: string): ObjectBrowserPaginationState {
+  return {
+    scopeKey,
+    cursor: undefined,
+    cursorHistory: [],
+    selectedKeys: EMPTY_SELECTED_KEYS,
+  };
+}
+
 function R2BucketDetailPage() {
   const { bucketId } = Route.useParams();
   const { prefix: rawPrefix } = Route.useSearch();
@@ -74,11 +92,43 @@ function R2BucketDetailPage() {
   const [uploadOpen, setUploadOpen] = useState(false);
   const [addFolderOpen, setAddFolderOpen] = useState(false);
   const [folderName, setFolderName] = useState("");
-  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState("");
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const scopeKey = `${instanceId ?? ""}\0${bucketId}\0${prefix}`;
+  const [pagination, setPagination] = useState<ObjectBrowserPaginationState>(
+    () => emptyPaginationState(scopeKey),
+  );
+  const activePagination =
+    pagination.scopeKey === scopeKey
+      ? pagination
+      : emptyPaginationState(scopeKey);
+  const { cursor, cursorHistory, selectedKeys } = activePagination;
+
+  function updatePagination(
+    updater: (
+      base: ObjectBrowserPaginationState,
+    ) => Omit<ObjectBrowserPaginationState, "scopeKey">,
+  ) {
+    setPagination((current) => {
+      const base =
+        current.scopeKey === scopeKey
+          ? current
+          : emptyPaginationState(scopeKey);
+      return { scopeKey, ...updater(base) };
+    });
+  }
+
+  function setSelectedKeys(
+    next: Set<string> | ((current: Set<string>) => Set<string>),
+  ) {
+    updatePagination((base) => ({
+      cursor: base.cursor,
+      cursorHistory: base.cursorHistory,
+      selectedKeys: typeof next === "function" ? next(base.selectedKeys) : next,
+    }));
+  }
 
   const bucket = useQuery(r2BucketQuery(client, instanceId, bucketId));
   const usage = useQuery({
@@ -89,7 +139,13 @@ function R2BucketDetailPage() {
   });
 
   const objects = useQuery({
-    queryKey: queryKeys.r2(instanceId, bucketId, "objects", prefix),
+    queryKey: queryKeys.r2(
+      instanceId,
+      bucketId,
+      "objects",
+      prefix,
+      cursor ?? "",
+    ),
     queryFn: ({ signal }) =>
       client!.r2.buckets.objects.list(
         bucketId,
@@ -97,12 +153,19 @@ function R2BucketDetailPage() {
           account_id: instanceId!,
           delimiter: "/",
           ...(prefix ? { prefix } : {}),
+          ...(cursor ? { cursor } : {}),
           per_page: 100,
         },
         { signal },
       ),
     enabled: enabled && tab === "objects",
   });
+
+  const nextCursor =
+    objects.data?.result_info?.cursor &&
+    objects.data.result_info.cursor.length > 0
+      ? objects.data.result_info.cursor
+      : undefined;
 
   useEffect(() => {
     setDetailBreadcrumb({ path: `/r2/${bucketId}`, name: bucketId });
@@ -242,7 +305,8 @@ function R2BucketDetailPage() {
   }
 
   function setPrefixRoute(nextPrefix: string) {
-    setSelectedKeys(new Set());
+    const nextScopeKey = `${instanceId ?? ""}\0${bucketId}\0${nextPrefix}`;
+    setPagination(emptyPaginationState(nextScopeKey));
     void navigate({
       to: "/r2/$bucketId",
       params: { bucketId },
@@ -509,6 +573,46 @@ function R2BucketDetailPage() {
               </Table>
             </Card>
           )}
+
+          {cursorHistory.length > 0 || nextCursor ? (
+            <div className="text-fg-muted flex items-center justify-between gap-3 text-sm">
+              <span>Page {cursorHistory.length + 1}</span>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={cursorHistory.length === 0 || objects.isFetching}
+                  onClick={() => {
+                    updatePagination((base) => {
+                      const prev = base.cursorHistory.at(-1);
+                      return {
+                        cursor: prev,
+                        cursorHistory: base.cursorHistory.slice(0, -1),
+                        selectedKeys: EMPTY_SELECTED_KEYS,
+                      };
+                    });
+                  }}
+                >
+                  Previous page
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={!nextCursor || objects.isFetching}
+                  onClick={() => {
+                    if (!nextCursor) return;
+                    updatePagination((base) => ({
+                      cursor: nextCursor,
+                      cursorHistory: [...base.cursorHistory, base.cursor],
+                      selectedKeys: EMPTY_SELECTED_KEYS,
+                    }));
+                  }}
+                >
+                  Next page
+                </Button>
+              </div>
+            </div>
+          ) : null}
         </div>
       ) : (
         <R2BucketSettings

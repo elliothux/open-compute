@@ -43,12 +43,26 @@ fn embedded_catalog_verifies_ed25519_offline_and_contains_three_starters() {
 
 #[test]
 fn embedded_starter_templates_materialize_cleanly() {
+    let (catalog, _) = load_active_catalog(None).expect("embedded catalog must verify");
     let temp = tempfile::tempdir().unwrap();
     for id in ["kv-counter", "d1-tasks", "r2-files"] {
+        let entry = catalog.find(id).unwrap();
         let dir = temp.path().join(id);
-        assert!(materialize_embedded_template(id, &dir).unwrap());
+        assert!(materialize_embedded_template(id, &entry.commit_oid, &dir).unwrap());
         assert!(dir.join("cloudflare.config.ts").is_file());
         assert!(dir.join("src/index.js").is_file());
+
+        // Mismatched commit OID must NEVER materialize stale embedded files (5-F16).
+        let mismatch_dir = temp.path().join(format!("{id}-mismatch"));
+        assert!(
+            !materialize_embedded_template(
+                id,
+                "ffffffffffffffffffffffffffffffffffffffff",
+                &mismatch_dir
+            )
+            .unwrap()
+        );
+        assert!(!mismatch_dir.exists());
     }
     assert!(
         temp.path()
@@ -91,6 +105,13 @@ async fn sync_verifies_signature_etag_monotonicity_and_falls_back_on_tamper() {
     let v1_bytes_arc = Arc::new(v1_bytes.clone());
     let v1_sig_arc = Arc::new(v1_sig.clone());
 
+    let mut v3_value: serde_json::Value = serde_json::from_slice(&v1_bytes).unwrap();
+    v3_value["catalog_version"] = serde_json::json!(3);
+    let v3_bytes = serde_json::to_vec_pretty(&v3_value).unwrap();
+    let v3_sig = sign_ed25519_base64(&pkcs8, &v3_bytes);
+    let v3_bytes_arc = Arc::new(v3_bytes);
+    let v3_sig_arc = Arc::new(v3_sig);
+
     let app = Router::new()
         .route(
             "/v2/catalog.json",
@@ -120,6 +141,26 @@ async fn sync_verifies_signature_etag_monotonicity_and_falls_back_on_tamper() {
             "/v2/catalog.json.sig",
             get({
                 let sig = Arc::clone(&v2_sig_arc);
+                move || {
+                    let sig = Arc::clone(&sig);
+                    async move { (StatusCode::OK, (*sig).clone()) }
+                }
+            }),
+        )
+        .route(
+            "/v3-no-etag/catalog.json",
+            get({
+                let body = Arc::clone(&v3_bytes_arc);
+                move || {
+                    let body = Arc::clone(&body);
+                    async move { (StatusCode::OK, (*body).clone()) }
+                }
+            }),
+        )
+        .route(
+            "/v3-no-etag/catalog.json.sig",
+            get({
+                let sig = Arc::clone(&v3_sig_arc);
                 move || {
                     let sig = Arc::clone(&sig);
                     async move { (StatusCode::OK, (*sig).clone()) }
@@ -252,6 +293,25 @@ async fn sync_verifies_signature_etag_monotonicity_and_falls_back_on_tamper() {
     .unwrap();
     assert!(!offline.synced);
     assert_eq!(offline.catalog_version, 2);
+
+    // 6. Sync v3 without ETag atomically switches generation and clears stale v2 ETag (5-F20).
+    let v3_synced = sync_catalog_from_url(
+        &format!("http://{addr}/v3-no-etag/catalog.json"),
+        &v1_bytes,
+        &v1_sig,
+        &pub_key,
+        &cache,
+    )
+    .await
+    .unwrap();
+    assert!(v3_synced.synced);
+    assert_eq!(v3_synced.catalog_version, 3);
+    assert!(v3_synced.etag.is_none());
+    assert!(cache.read_etag().is_none());
+    let (loaded_v3, src_v3) =
+        load_verified_catalog(&v1_bytes, &v1_sig, &pub_key, Some(&cache)).unwrap();
+    assert_eq!(src_v3, CatalogSource::Synced);
+    assert_eq!(loaded_v3.catalog_version, 3);
 
     server.abort();
 }

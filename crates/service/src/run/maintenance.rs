@@ -41,13 +41,20 @@ pub(super) async fn run_worker_maintenance(
             return;
         }
     };
+    let rollback_policy = open_compute_storage::worker_repository::VersionRollbackPolicy {
+        now_ms: now,
+        min_age_ms: config.version_min_retention_ms,
+        retain_ready: config.retain_ready_versions,
+        retain_rejected: config.retain_rejected_versions,
+    };
     for candidate in candidates {
         let storage_for_begin = storage.clone();
         let begin = tokio::task::spawn_blocking(move || {
-            WorkerRepository::new(storage_for_begin.db()).begin_version_delete(
+            WorkerRepository::new(storage_for_begin.db()).begin_version_delete_checked(
                 candidate.instance_id,
                 candidate.worker_id,
                 candidate.version_id,
+                Some(rollback_policy),
             )
         })
         .await;
@@ -69,10 +76,11 @@ pub(super) async fn run_worker_maintenance(
         }
         let storage_for_finish = storage.clone();
         let finish = tokio::task::spawn_blocking(move || {
-            WorkerRepository::new(storage_for_finish.db()).finalize_version_delete(
+            WorkerRepository::new(storage_for_finish.db()).finalize_version_delete_checked(
                 candidate.instance_id,
                 candidate.worker_id,
                 candidate.version_id,
+                Some(rollback_policy),
                 RequestId::generate(),
                 now,
             )

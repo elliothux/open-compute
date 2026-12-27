@@ -20,11 +20,17 @@ struct MockEntry {
     metadata: Option<Value>,
 }
 
-type MockStore = Arc<Mutex<BTreeMap<String, BTreeMap<String, MockEntry>>>>;
+#[derive(Default)]
+struct MockState {
+    namespaces: BTreeMap<String, BTreeMap<String, MockEntry>>,
+    mutation_version: u64,
+}
+
+type MockStore = Arc<Mutex<MockState>>;
 
 /// Spawn a faithful in-memory `/internal/admin/kv/*` mock server and return a bound `WorkerdTransport`.
 pub(crate) async fn spawn_mock_kv_admin_transport() -> (tempfile::TempDir, WorkerdTransport) {
-    let store: MockStore = Arc::new(Mutex::new(BTreeMap::new()));
+    let store: MockStore = Arc::new(Mutex::new(MockState::default()));
     let app = Router::new()
         .route("/internal/admin/kv/keys", post(keys))
         .route("/internal/admin/kv/values/get", post(values_get))
@@ -73,7 +79,7 @@ async fn keys(State(store): State<MockStore>, axum::Json(body): axum::Json<Value
     let now = now_ms();
     let guard = store.lock().unwrap();
     let mut matched = Vec::new();
-    if let Some(map) = guard.get(ns) {
+    if let Some(map) = guard.namespaces.get(ns) {
         for (k, entry) in map {
             if !k.starts_with(prefix) || !is_live(entry, now) {
                 continue;
@@ -124,6 +130,7 @@ async fn values_get(
     let now = now_ms();
     let guard = store.lock().unwrap();
     let Some(entry) = guard
+        .namespaces
         .get(ns)
         .and_then(|map| map.get(key))
         .filter(|entry| is_live(entry, now))
@@ -151,6 +158,7 @@ async fn metadata_get(
     let now = now_ms();
     let guard = store.lock().unwrap();
     let Some(entry) = guard
+        .namespaces
         .get(ns)
         .and_then(|map| map.get(key))
         .filter(|entry| is_live(entry, now))
@@ -205,7 +213,8 @@ async fn values_put(State(store): State<MockStore>, request: Request) -> Respons
         .await
         .unwrap()
         .to_vec();
-    store.lock().unwrap().entry(ns).or_default().insert(
+    let mut guard = store.lock().unwrap();
+    guard.namespaces.entry(ns).or_default().insert(
         key,
         MockEntry {
             value,
@@ -213,6 +222,7 @@ async fn values_put(State(store): State<MockStore>, request: Request) -> Respons
             metadata,
         },
     );
+    guard.mutation_version = guard.mutation_version.saturating_add(1);
     axum::Json(serde_json::json!({"success": true})).into_response()
 }
 
@@ -222,8 +232,14 @@ async fn values_delete(
 ) -> Response {
     let ns = body["namespace"].as_str().unwrap_or_default();
     let key = body["key"].as_str().unwrap_or_default();
-    if let Some(map) = store.lock().unwrap().get_mut(ns) {
-        map.remove(key);
+    let mut guard = store.lock().unwrap();
+    if guard
+        .namespaces
+        .get_mut(ns)
+        .and_then(|map| map.remove(key))
+        .is_some()
+    {
+        guard.mutation_version = guard.mutation_version.saturating_add(1);
     }
     axum::Json(serde_json::json!({"success": true})).into_response()
 }
@@ -232,7 +248,7 @@ async fn bulk_put(State(store): State<MockStore>, axum::Json(body): axum::Json<V
     let ns = body["namespace"].as_str().unwrap_or_default().to_owned();
     let items = body["items"].as_array().cloned().unwrap_or_default();
     let mut guard = store.lock().unwrap();
-    let map = guard.entry(ns).or_default();
+    let map = guard.namespaces.entry(ns).or_default();
     let mut ok = 0_usize;
     for item in items {
         let key = item["key"].as_str().unwrap().to_owned();
@@ -252,6 +268,9 @@ async fn bulk_put(State(store): State<MockStore>, axum::Json(body): axum::Json<V
         );
         ok += 1;
     }
+    if ok > 0 {
+        guard.mutation_version = guard.mutation_version.saturating_add(1);
+    }
     axum::Json(serde_json::json!({
         "successful_key_count": ok,
         "unsuccessful_keys": [],
@@ -269,6 +288,7 @@ async fn bulk_get(State(store): State<MockStore>, axum::Json(body): axum::Json<V
         .map(|k| {
             let key = k.as_str().unwrap_or_default();
             match guard
+                .namespaces
                 .get(ns)
                 .and_then(|map| map.get(key))
                 .filter(|entry| is_live(entry, now))
@@ -295,11 +315,14 @@ async fn bulk_delete(
     let mut ok = 0_usize;
     for k in keys {
         if let Some(key) = k.as_str() {
-            if let Some(map) = guard.get_mut(ns) {
+            if let Some(map) = guard.namespaces.get_mut(ns) {
                 map.remove(key);
             }
             ok += 1;
         }
+    }
+    if ok > 0 {
+        guard.mutation_version = guard.mutation_version.saturating_add(1);
     }
     axum::Json(serde_json::json!({
         "successful_key_count": ok,
@@ -313,11 +336,14 @@ async fn namespace_delete(
     axum::Json(body): axum::Json<Value>,
 ) -> Response {
     let ns = body["namespace"].as_str().unwrap_or_default();
-    let deleted = store
-        .lock()
-        .unwrap()
+    let mut guard = store.lock().unwrap();
+    let deleted = guard
+        .namespaces
         .remove(ns)
         .map_or(0_u64, |map| u64::try_from(map.len()).unwrap_or(0));
+    if deleted > 0 {
+        guard.mutation_version = guard.mutation_version.saturating_add(1);
+    }
     axum::Json(serde_json::json!({"success": true, "deleted_keys": deleted})).into_response()
 }
 
@@ -329,6 +355,7 @@ async fn export_entries(
     let now = now_ms();
     let guard = store.lock().unwrap();
     let entries: Vec<Value> = guard
+        .namespaces
         .get(ns)
         .into_iter()
         .flat_map(|map| map.iter())
@@ -345,6 +372,8 @@ async fn export_entries(
     axum::Json(serde_json::json!({
         "entries": entries,
         "list_complete": true,
+        "mutation_version": guard.mutation_version,
+        "as_of_ms": now,
     }))
     .into_response()
 }
@@ -357,7 +386,7 @@ async fn import_entries(
     let entries = body["entries"].as_array().cloned().unwrap_or_default();
     let now = now_ms();
     let mut guard = store.lock().unwrap();
-    let map = guard.entry(ns).or_default();
+    let map = guard.namespaces.entry(ns).or_default();
     let mut imported = 0_u64;
     let mut skipped_expired = 0_u64;
     for entry in entries {
@@ -382,6 +411,9 @@ async fn import_entries(
             },
         );
         imported += 1;
+    }
+    if imported > 0 {
+        guard.mutation_version = guard.mutation_version.saturating_add(1);
     }
     axum::Json(serde_json::json!({
         "imported": imported,

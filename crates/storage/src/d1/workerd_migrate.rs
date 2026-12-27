@@ -29,11 +29,7 @@ pub const D1_DO_UNIQUE_KEY: &str = "open-compute-d1-v1";
 pub const D1_DO_STORAGE_SUBDIR: &str = "d1/workerd-do";
 
 const LEGACY_D1_FORMAT: &[u8] = b"open-compute-d1";
-const LEGACY_INTERNAL_TABLES: [&str; 3] = [
-    "__open_compute_meta",
-    "__open_compute_migrations",
-    "refinery_schema_history",
-];
+const LEGACY_INTERNAL_TABLES: [&str; 2] = ["__open_compute_meta", "refinery_schema_history"];
 const TARGET_PAGE_SIZE: i64 = 4096;
 const DATABASE_FILE_MODE: u32 = 0o600;
 const MAX_REPORTED_OFFENDERS: usize = 16;
@@ -129,9 +125,9 @@ impl D1ParitySnapshot {
 /// uncheckpointed WAL without mutating source). If any `view` or `trigger` exceeds
 /// `SQLITE_LIMIT_COMPOUND_SELECT = 5`, migration fails cleanly with
 /// [`ErrorCode::SchemaUnsupported`] without mutating the source or marking it corrupt.
-/// Legacy platform-internal tables (`__open_compute_meta`, `__open_compute_migrations`,
-/// `refinery_schema_history`) are stripped from the target copy while preserving all user
-/// tables, views, triggers, indexes, `_cf_KV`, and `d1_migrations`.
+/// Legacy platform-internal metadata tables (`__open_compute_meta`, `refinery_schema_history`)
+/// are stripped from the target copy while preserving `__open_compute_migrations` (for the D1
+/// migration API ledger) and all user tables, views, triggers, indexes, `_cf_KV`, and `d1_migrations`.
 pub fn migrate_legacy_d1_database_to_workerd_do(
     request: &D1DoDatabaseMigrationRequest<'_>,
 ) -> Result<D1DoDatabaseMigrationOutcome, PlatformError> {
@@ -422,15 +418,15 @@ fn snapshot_d1_readonly_in_memory(
 
     let mut snapshot = Connection::open_in_memory()
         .map_err(|_| migration_err("failed to open in-memory SQLite snapshot for D1 migration"))?;
-    {
-        let backup = rusqlite::backup::Backup::new(&source_conn, &mut snapshot)
-            .map_err(|error| map_snapshot_open_error(&error, open_error_msg))?;
-        backup
-            .run_to_completion(256, Duration::from_millis(5), None)
-            .map_err(|error| {
-                map_snapshot_open_error(&error, "SQLite online backup failed during D1 migration")
-            })?;
-    }
+    crate::upgrade_preflight::run_sqlite_backup_with_deadline(
+        &source_conn,
+        &mut snapshot,
+        Duration::from_secs(120),
+        "SQLite online backup failed during D1 migration",
+    )
+    .map_err(|error| {
+        map_snapshot_open_error_platform(error, "SQLite online backup failed during D1 migration")
+    })?;
     drop(source_conn);
 
     snapshot
@@ -464,6 +460,19 @@ fn snapshot_d1_readonly_in_memory(
         ));
     }
     Ok(snapshot)
+}
+
+fn map_snapshot_open_error_platform(
+    error: PlatformError,
+    fallback_msg: &'static str,
+) -> PlatformError {
+    if error.code() == ErrorCode::D1DatabaseCorrupt {
+        error
+    } else if error.code() == ErrorCode::PlatformUnavailable {
+        PlatformError::new(ErrorCode::PlatformUnavailable, fallback_msg)
+    } else {
+        migration_err(fallback_msg)
+    }
 }
 
 fn map_snapshot_open_error(error: &rusqlite::Error, fallback_msg: &'static str) -> PlatformError {
@@ -544,13 +553,12 @@ fn materialize_and_verify_d1_do(
     )
     .map_err(|_| migration_err("failed to create staged workerd D1 DO SQLite database"))?;
 
-    {
-        let backup = rusqlite::backup::Backup::new(source_snapshot, &mut dst_conn)
-            .map_err(|_| migration_err("failed to initialize workerd D1 DO online backup"))?;
-        backup
-            .run_to_completion(256, Duration::from_millis(5), None)
-            .map_err(|_| migration_err("failed to copy D1 snapshot into workerd DO database"))?;
-    }
+    crate::upgrade_preflight::run_sqlite_backup_with_deadline(
+        source_snapshot,
+        &mut dst_conn,
+        Duration::from_secs(120),
+        "failed to copy D1 snapshot into workerd DO database",
+    )?;
 
     dst_conn
         .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
@@ -684,10 +692,11 @@ fn capture_d1_parity(conn: &Connection) -> Result<D1ParitySnapshot, PlatformErro
             "SELECT type, name FROM sqlite_master
              WHERE type IN ('table', 'view', 'trigger', 'index')
                AND sql IS NOT NULL
-               AND name NOT LIKE 'sqlite_%'
-               AND name NOT LIKE '__open_compute_%'
+               AND substr(name, 1, 7) != 'sqlite_'
+               AND substr(name, 1, 4) != '_cf_'
+               AND name != '__open_compute_meta'
                AND name != 'refinery_schema_history'
-               AND tbl_name NOT LIKE '__open_compute_%'
+               AND tbl_name != '__open_compute_meta'
                AND tbl_name != 'refinery_schema_history'
              ORDER BY type, name",
         )
@@ -720,8 +729,9 @@ fn d1_tenant_table_counts(conn: &Connection) -> Result<BTreeMap<String, u64>, Pl
         .prepare(
             "SELECT name FROM sqlite_master
              WHERE type = 'table'
-               AND name NOT LIKE 'sqlite_%'
-               AND name NOT LIKE '__open_compute_%'
+               AND substr(name, 1, 7) != 'sqlite_'
+               AND substr(name, 1, 4) != '_cf_'
+               AND name != '__open_compute_meta'
                AND name != 'refinery_schema_history'
              ORDER BY name",
         )
@@ -859,6 +869,52 @@ fn ensure_dir_tree_secure(path: &Path) -> Result<(), PlatformError> {
         fs::ensure_dir_secure(&dir)?;
     }
     Ok(())
+}
+
+/// Check read-only whether a Hybrid `workerd` D1 Durable Object SQLite file still contains
+/// any non-`sqlite_`, non-`_cf_` schema objects (including `__open_compute_d1_import_sessions`).
+pub fn workerd_d1_actor_has_objects(
+    data_root: &Path,
+    instance_id: InstanceId,
+    resource_id: ResourceId,
+) -> Result<bool, PlatformError> {
+    let db_name = workerd_d1_database_name(instance_id, resource_id);
+    let actor_hex = workerd_actor_id_hex(D1_DO_UNIQUE_KEY, &db_name);
+    let do_root = workerd_d1_do_storage_root(data_root);
+    let actor_db = workerd_d1_actor_sqlite_path(&do_root, &actor_hex);
+    if !actor_db.exists() {
+        return Ok(false);
+    }
+    fs::validate_contained(data_root, &actor_db)?;
+    fs::validate_owned_file(&actor_db)?;
+    let open_path = crate::control_db::canonical_database_path(&actor_db)?;
+    let conn = Connection::open_with_flags(
+        open_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| {
+        PlatformError::new(
+            ErrorCode::ResourceNotReady,
+            "D1 Durable Object actor database could not be inspected for wipe completion",
+        )
+    })?;
+    let _ = conn.busy_timeout(Duration::from_millis(1_000));
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sqlite_schema
+            WHERE type IN ('table', 'view', 'index', 'trigger')
+              AND substr(name, 1, 7) != 'sqlite_'
+              AND substr(name, 1, 4) != '_cf_'
+        )",
+        [],
+        |row| row.get::<_, bool>(0),
+    )
+    .map_err(|_| {
+        PlatformError::new(
+            ErrorCode::ResourceNotReady,
+            "D1 Durable Object actor database could not be inspected for wipe completion",
+        )
+    })
 }
 
 fn migration_err(message: &'static str) -> PlatformError {

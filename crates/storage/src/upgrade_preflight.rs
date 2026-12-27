@@ -17,9 +17,11 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::str::FromStr as _;
 
+mod directories;
 mod model;
 mod products;
 
+use directories::{check_artifact_repositories, check_durable_objects};
 pub use model::{
     DEFAULT_MAX_DATABASE_DURATION, DEFAULT_MAX_PREFLIGHT_SQLITE_BYTES,
     DEFAULT_MAX_PREFLIGHT_TOTAL_BYTES, DEFAULT_MAX_TOTAL_DURATION, MAX_SAMPLE_WORKERS,
@@ -27,10 +29,10 @@ pub use model::{
     PreflightDatabaseSummary, PreflightFinding, PreflightFindingCategory, PreflightLimits,
     PreflightObjectInventory, PreflightStatus, UpgradePreflightReport,
 };
+pub(crate) use products::run_sqlite_backup_with_deadline;
 use products::{
-    PreflightBudget, check_artifact_repositories, check_durable_objects, check_legacy_scheduler,
-    check_observability, check_product_databases, schema_failure_to_finding,
-    snapshot_error_to_finding, snapshot_sqlite_in_memory,
+    PreflightBudget, check_legacy_scheduler, check_observability, check_product_databases,
+    schema_failure_to_finding, snapshot_error_to_finding, snapshot_sqlite_in_memory,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,6 +46,7 @@ enum DataRootState {
 struct PreMigrationIdentity {
     instance_id: Option<InstanceId>,
     master_key_id: Option<String>,
+    master_key_id_present: bool,
     last_started_version: Option<String>,
     object_backend_kind: Option<ObjectStorageKind>,
     object_authority_sha256: Option<String>,
@@ -55,6 +58,21 @@ struct PreMigrationIdentity {
 pub fn preflight_data_root(
     config: &DataConfig,
     limits: PreflightLimits,
+) -> Result<UpgradePreflightReport, PlatformError> {
+    preflight_data_root_with_env(config, limits, |name| {
+        std::env::var(name)
+            .ok()
+            .map(open_compute_core::SecretString::new)
+    })
+}
+
+/// Evaluate an instance data root read-only using an explicit secret lookup overlay.
+///
+/// Source files are never created, locked for write, or mutated.
+pub fn preflight_data_root_with_env(
+    config: &DataConfig,
+    limits: PreflightLimits,
+    env_lookup: impl Fn(&str) -> Option<open_compute_core::SecretString>,
 ) -> Result<UpgradePreflightReport, PlatformError> {
     crate::fs::require_absolute(&config.path)?;
     let mut budget = PreflightBudget::new(limits);
@@ -68,6 +86,7 @@ pub fn preflight_data_root(
         findings: Vec::new(),
         inventory: None,
         manifest_fingerprint: None,
+        deferred_object_verification: false,
     };
 
     let root_state = classify_data_root(&config.path)?;
@@ -150,6 +169,7 @@ pub fn preflight_data_root(
         config,
         &identity,
         budget.limits.require_initialized,
+        &env_lookup,
         &mut report.findings,
     );
 
@@ -305,6 +325,13 @@ fn read_pre_migration_identity(connection: &Connection) -> PreMigrationIdentity 
         out.instance_id = InstanceId::from_str(&raw).ok();
     }
     if schema_migrations::table_exists(connection, "platform_meta").unwrap_or(false) {
+        out.master_key_id_present = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM platform_meta WHERE key = 'master_key_id')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
         out.master_key_id = read_meta_utf8(connection, "master_key_id");
         out.last_started_version = read_meta_utf8(connection, "last_started_version");
         if let Some(kind) = read_meta_utf8(connection, "object_backend_kind") {
@@ -343,27 +370,23 @@ fn read_meta_utf8(connection: &Connection, key: &str) -> Option<String> {
 fn check_master_key(
     config: &DataConfig,
     identity: &PreMigrationIdentity,
-    require_initialized: bool,
+    _require_initialized: bool,
+    env_lookup: impl Fn(&str) -> Option<open_compute_core::SecretString>,
     findings: &mut Vec<PreflightFinding>,
 ) {
     let Some(expected_fingerprint) = identity.master_key_id.as_deref() else {
-        if require_initialized && identity.instance_id.is_some() {
+        if identity.instance_id.is_some() || identity.master_key_id_present {
             findings.push(PreflightFinding::new(
                 PreflightFindingCategory::MasterKeyMissing,
                 PreflightDatabaseKind::MasterKey,
                 "master_key_verify",
-                "stored instance identity is missing master_key_id metadata",
+                "stored instance identity is missing or has unreadable master_key_id metadata",
                 "verify control database metadata or restore from a verified backup",
             ));
         }
         return;
     };
-    if !require_initialized && config.master_key_env.is_none() && !config.master_key_file.exists() {
-        // During direct bootstrap, defer missing-file generation/rejection to
-        // `master_key::resolve` + `identity::bootstrap` after DB preflight succeeds.
-        return;
-    }
-    match crate::master_key::inspect_existing(config) {
+    match crate::master_key::inspect_existing_with_env(config, env_lookup) {
         Ok(key) => {
             if key.fingerprint() != expected_fingerprint {
                 findings.push(PreflightFinding::new(
@@ -637,6 +660,10 @@ fn check_control_post_migration_invariants(
             })
             .and_then(|tx| {
                 crate::resources::backfill_public_ids(&tx)?;
+                crate::workflows::reclaim_abandoned_upload_state(
+                    &tx,
+                    open_compute_core::wall_time_ms(),
+                )?;
                 migrations::run_invariants(&tx)?;
                 tx.commit().map_err(|_| {
                     PlatformError::new(
@@ -785,6 +812,7 @@ fn build_inventory(
     if let Some(prefix) = system_prefix {
         collect_control_object_refs(snapshot, prefix, &mut inventory.immutable_references);
     }
+    collect_backup_object_refs(snapshot, &mut inventory.immutable_references);
     inventory
 }
 
@@ -826,6 +854,9 @@ fn collect_control_object_refs(
             push_artifact_ref(out, "python_prepared", system_prefix, &digest, size);
         }
     }
+}
+
+fn collect_backup_object_refs(snapshot: &Connection, out: &mut Vec<SnapshotImmutableReferenceV1>) {
     for (table, role) in [("kv_backups", "kv_backup"), ("d1_backups", "d1_backup")] {
         if !schema_migrations::table_exists(snapshot, table).unwrap_or(false) {
             continue;
@@ -846,6 +877,14 @@ fn collect_control_object_refs(
                 if digest.len() == 32
                     && let Ok(size) = u64::try_from(size)
                 {
+                    if let Some(prefix) = object_key.strip_suffix("/data.sqlite") {
+                        out.push(SnapshotImmutableReferenceV1 {
+                            role: format!("{role}_manifest"),
+                            object_key: format!("{prefix}/manifest.json"),
+                            sha256: String::new(),
+                            size: 0,
+                        });
+                    }
                     out.push(SnapshotImmutableReferenceV1 {
                         role: role.to_owned(),
                         object_key,
@@ -901,7 +940,7 @@ fn compute_manifest_fingerprint(
     databases: &[PreflightDatabaseSummary],
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"open-compute/upgrade-preflight-manifest/v2\0");
+    hasher.update(b"open-compute/upgrade-preflight-manifest/v3\0");
     hasher.update(instance_id.unwrap_or("unknown").as_bytes());
     hasher.update(b"\0");
     for db in databases {
@@ -916,7 +955,14 @@ fn compute_manifest_fingerprint(
         if let Some(path) = database_file_path(root, instance_id, db.kind, &db.logical_id) {
             hash_sqlite_file_state(&mut hasher, &path);
         }
+        hash_hybrid_sidecar_state(&mut hasher, root, instance_id, db.kind, &db.logical_id);
     }
+    // Include native Durable Object storage state and KV alarm metadata.
+    hash_dir_metadata(&mut hasher, b"do:", &root.join("do"));
+    hash_sqlite_file_state(
+        &mut hasher,
+        &crate::kv::workerd_kv_alarm_metadata_path(&crate::kv::workerd_kv_do_storage_root(root)),
+    );
     if schema_migrations::table_exists(snapshot, "workers").unwrap_or(false)
         && let Ok(mut stmt) = snapshot.prepare(
             "SELECT id, name, COALESCE(active_deployment_id, ''), route_generation, updated_at_ms, COALESCE(deleted_at_ms, -1)
@@ -1028,10 +1074,34 @@ fn database_file_path(
         PreflightDatabaseKind::Scheduler => Some(root.join("scheduler.sqlite")),
         PreflightDatabaseKind::Observability => Some(root.join("observability.sqlite")),
         PreflightDatabaseKind::Kv => {
-            Some(root.join(format!("kv/{}/{logical_id}/data.sqlite", instance_id?)))
+            let instance = InstanceId::from_str(instance_id?).ok()?;
+            let resource = open_compute_core::ResourceId::from_str(logical_id).ok()?;
+            let ns_name = crate::kv::workerd_kv_namespace_name(instance, resource);
+            let actor_hex = crate::kv::workerd_actor_id_hex(crate::kv::KV_DO_UNIQUE_KEY, &ns_name);
+            let do_db = crate::kv::workerd_kv_actor_sqlite_path(
+                &crate::kv::workerd_kv_do_storage_root(root),
+                &actor_hex,
+            );
+            if std::fs::symlink_metadata(&do_db).is_ok() {
+                Some(do_db)
+            } else {
+                Some(root.join(format!("kv/{instance}/{resource}/data.sqlite")))
+            }
         }
         PreflightDatabaseKind::D1 => {
-            Some(root.join(format!("d1/{}/{logical_id}/data.sqlite", instance_id?)))
+            let instance = InstanceId::from_str(instance_id?).ok()?;
+            let resource = open_compute_core::ResourceId::from_str(logical_id).ok()?;
+            let db_name = crate::d1::workerd_d1_database_name(instance, resource);
+            let actor_hex = crate::d1::workerd_actor_id_hex(crate::d1::D1_DO_UNIQUE_KEY, &db_name);
+            let do_db = crate::d1::workerd_d1_actor_sqlite_path(
+                &crate::d1::workerd_d1_do_storage_root(root),
+                &actor_hex,
+            );
+            if std::fs::symlink_metadata(&do_db).is_ok() {
+                Some(do_db)
+            } else {
+                Some(root.join(format!("d1/{instance}/{resource}/data.sqlite")))
+            }
         }
         PreflightDatabaseKind::Vectorize => Some(root.join(format!(
             "vectorize/{}/{logical_id}/data.sqlite",
@@ -1045,27 +1115,108 @@ fn database_file_path(
     }
 }
 
+fn hash_hybrid_sidecar_state(
+    hasher: &mut Sha256,
+    root: &Path,
+    instance_id: Option<&str>,
+    kind: PreflightDatabaseKind,
+    logical_id: &str,
+) {
+    let (Some(raw_inst), Ok(resource)) = (
+        instance_id,
+        open_compute_core::ResourceId::from_str(logical_id),
+    ) else {
+        return;
+    };
+    let Ok(instance) = InstanceId::from_str(raw_inst) else {
+        return;
+    };
+    match kind {
+        PreflightDatabaseKind::Kv => {
+            let ns_name = crate::kv::workerd_kv_namespace_name(instance, resource);
+            let actor_hex = crate::kv::workerd_actor_id_hex(crate::kv::KV_DO_UNIQUE_KEY, &ns_name);
+            let blobs_dir = crate::kv::workerd_kv_blobs_root(root)
+                .join(actor_hex)
+                .join("b");
+            hash_dir_metadata(hasher, b"kv-blobs:", &blobs_dir);
+        }
+        PreflightDatabaseKind::D1 => {
+            let history_dir = root.join(format!("d1/{instance}/{resource}/history"));
+            hash_dir_metadata(hasher, b"d1-history:", &history_dir);
+        }
+        _ => {}
+    }
+}
+
+fn hash_dir_metadata(hasher: &mut Sha256, label: &[u8], root: &Path) {
+    if !root.is_dir() {
+        return;
+    }
+    hasher.update(label);
+    let mut paths = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .map_or_default(|p| p.to_string_lossy().replace('\\', "/"));
+                paths.push((rel, meta));
+            }
+        }
+    }
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel, meta) in paths {
+        hasher.update(rel.as_bytes());
+        hasher.update(b":");
+        hasher.update(meta.len().to_le_bytes());
+        if let Ok(modified) = meta.modified()
+            && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            hasher.update(duration.as_nanos().to_le_bytes());
+        }
+        hasher.update(b"\0");
+    }
+}
+
 fn hash_sqlite_file_state(hasher: &mut Sha256, path: &Path) {
     use std::io::Read as _;
     if let Ok(mut file) = std::fs::File::open(path) {
         if let Ok(meta) = file.metadata() {
             hasher.update(meta.len().to_le_bytes());
+            if let Ok(modified) = meta.modified()
+                && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                hasher.update(duration.as_nanos().to_le_bytes());
+            }
         }
         let mut header = [0_u8; 100];
         if let Ok(read) = file.read(&mut header) {
             hasher.update(&header[..read]);
         }
     }
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    let wal_path = Path::new(&wal);
-    if let Ok(meta) = std::fs::metadata(wal_path) {
-        hasher.update(b"wal:");
-        hasher.update(meta.len().to_le_bytes());
-        if let Ok(modified) = meta.modified()
-            && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
-        {
-            hasher.update(duration.as_nanos().to_le_bytes());
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let sidecar_path = Path::new(&sidecar);
+        if let Ok(meta) = std::fs::metadata(sidecar_path) {
+            hasher.update(suffix.as_bytes());
+            hasher.update(b":");
+            hasher.update(meta.len().to_le_bytes());
+            if let Ok(modified) = meta.modified()
+                && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                hasher.update(duration.as_nanos().to_le_bytes());
+            }
         }
     }
 }

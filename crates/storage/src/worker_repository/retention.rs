@@ -138,6 +138,26 @@ impl<'a> WorkerRepository<'a> {
         request_id: RequestId,
         now_ms: i64,
     ) -> Result<(), PlatformError> {
+        self.finalize_version_delete_checked(
+            instance_id,
+            worker_id,
+            version_id,
+            None,
+            request_id,
+            now_ms,
+        )
+    }
+
+    /// Finish a deleting version inside one `BEGIN IMMEDIATE` transaction with optional rollback-window protection.
+    pub fn finalize_version_delete_checked(
+        &self,
+        instance_id: InstanceId,
+        worker_id: WorkerId,
+        version_id: VersionId,
+        rollback_policy: Option<VersionRollbackPolicy>,
+        request_id: RequestId,
+        now_ms: i64,
+    ) -> Result<(), PlatformError> {
         self.db.with_immediate(|tx| {
             let worker = read_worker_tx(tx, instance_id, worker_id)?;
             let deleting: bool = tx
@@ -153,7 +173,7 @@ impl<'a> WorkerRepository<'a> {
             if !deleting {
                 return Err(version_not_found());
             }
-            check_version_deletable_tx(tx, &worker, version_id, None)?;
+            check_version_deletable_tx(tx, &worker, version_id, rollback_policy)?;
             delete_version_products(tx, version_id)?;
             let changed = tx
                 .execute(

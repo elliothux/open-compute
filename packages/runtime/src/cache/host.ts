@@ -34,6 +34,7 @@ interface CacheIndexEntry {
   tags: string[];
   path: string;
   bytes: number;
+  expiresAtMs?: number;
 }
 
 interface PurgeRequestOptions {
@@ -58,8 +59,118 @@ interface AdminPurgeBody {
 }
 
 const workerIndices = new Map<string, Map<string, CacheIndexEntry>>();
+const workerPendingCleanupEntries = new Map<
+  string,
+  Map<string, CacheIndexEntry>
+>();
+const indexMutationChains = new Map<string, Promise<void>>();
 const workerFences = new Map<string, number>();
-const persistChains = new Map<string, Promise<void>>();
+const persistChains = new Map<string, Promise<boolean>>();
+const keyPutChains = new Map<string, Promise<void>>();
+const workerInFlightPuts = new Map<string, Set<Promise<void>>>();
+
+function addPendingCleanupEntry(
+  workerKey: string,
+  ek: string,
+  entry: CacheIndexEntry,
+): void {
+  let pending = workerPendingCleanupEntries.get(workerKey);
+  if (!pending) {
+    pending = new Map();
+    workerPendingCleanupEntries.set(workerKey, pending);
+  }
+  pending.set(ek, entry);
+}
+
+function removePendingCleanupEntry(workerKey: string, ek: string): void {
+  const pending = workerPendingCleanupEntries.get(workerKey);
+  if (!pending) return;
+  pending.delete(ek);
+  if (pending.size === 0) {
+    workerPendingCleanupEntries.delete(workerKey);
+  }
+}
+
+function trackInFlightPut(workerKey: string, promise: Promise<void>): void {
+  let active = workerInFlightPuts.get(workerKey);
+  if (!active) {
+    active = new Set();
+    workerInFlightPuts.set(workerKey, active);
+  }
+  active.add(promise);
+  const cleanup = () => {
+    active.delete(promise);
+    if (active.size === 0 && workerInFlightPuts.get(workerKey) === active) {
+      workerInFlightPuts.delete(workerKey);
+    }
+  };
+  promise.then(cleanup, cleanup);
+}
+
+function withWorkerIndexLock<T>(
+  workerKey: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prior = indexMutationChains.get(workerKey) ?? Promise.resolve();
+  const run = prior.catch(() => undefined).then(fn);
+  const settled = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  indexMutationChains.set(workerKey, settled);
+  void settled.finally(() => {
+    if (indexMutationChains.get(workerKey) === settled) {
+      indexMutationChains.delete(workerKey);
+    }
+  });
+  return run;
+}
+
+function parseExpiresAtMs(
+  headers: Headers,
+  nowMs = Date.now(),
+): number | undefined {
+  const control =
+    headers.get("cloudflare-cdn-cache-control") ??
+    headers.get("cdn-cache-control") ??
+    headers.get("cache-control");
+  if (control) {
+    const sMaxAge = /(?:^|,)\s*s-maxage\s*=\s*"?([0-9]+)"?/i.exec(control);
+    if (sMaxAge) {
+      const seconds = Number(sMaxAge[1]);
+      if (Number.isSafeInteger(seconds) && seconds >= 0) {
+        return nowMs + seconds * 1000;
+      }
+    }
+    const maxAge = /(?:^|,)\s*max-age\s*=\s*"?([0-9]+)"?/i.exec(control);
+    if (maxAge) {
+      const seconds = Number(maxAge[1]);
+      if (Number.isSafeInteger(seconds) && seconds >= 0) {
+        return nowMs + seconds * 1000;
+      }
+    }
+  }
+  const expires = headers.get("expires");
+  if (expires) {
+    const parsed = Date.parse(expires);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function pruneExpiredEntries(
+  map: Map<string, CacheIndexEntry>,
+  nowMs = Date.now(),
+): boolean {
+  let pruned = false;
+  for (const [k, entry] of map.entries()) {
+    if (entry.expiresAtMs !== undefined && entry.expiresAtMs <= nowMs) {
+      map.delete(k);
+      pruned = true;
+    }
+  }
+  return pruned;
+}
 
 function workerScopeKey(instanceId: string, workerId: string): string {
   return `${instanceId}\0${workerId}`;
@@ -217,9 +328,9 @@ async function loadPersistedIndex(
   instanceId: string,
   workerId: string,
 ): Promise<Map<string, CacheIndexEntry>> {
+  // Always refresh from the shared persisted index while holding the worker
+  // index lock so separate ScopedCacheTransport hosts never clobber updates.
   const key = workerScopeKey(instanceId, workerId);
-  const existing = workerIndices.get(key);
-  if (existing) return existing;
   const map = new Map<string, CacheIndexEntry>();
   try {
     const loc = indexLocation(instanceId, workerId);
@@ -234,6 +345,7 @@ async function loadPersistedIndex(
     );
     if (res.status === 200) {
       const parsed: unknown = await res.json();
+      const nowMs = Date.now();
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
           if (
@@ -251,6 +363,15 @@ async function loadPersistedIndex(
               item.bytes >= 0
                 ? item.bytes
                 : 0;
+            const expiresAtMs =
+              typeof item.expiresAtMs === "number" &&
+              Number.isFinite(item.expiresAtMs) &&
+              item.expiresAtMs > 0
+                ? item.expiresAtMs
+                : undefined;
+            if (expiresAtMs !== undefined && expiresAtMs <= nowMs) {
+              continue;
+            }
             map.set(entryKey(item.scopedNs, item.url, cacheKey), {
               scopedNs: item.scopedNs,
               url: item.url,
@@ -258,22 +379,26 @@ async function loadPersistedIndex(
               tags: item.tags.filter((t): t is string => typeof t === "string"),
               path: item.path,
               bytes,
+              ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
             });
           }
         }
       }
-    } else {
-      await res.body?.cancel();
+      workerIndices.set(key, map);
+      return map;
+    }
+    await res.body?.cancel();
+    if (res.status === 504 || res.status === 404) {
+      workerIndices.set(key, map);
+      return map;
     }
   } catch {
     /* index recovery is best effort */
   }
-  const current = workerIndices.get(key);
-  if (current) {
-    for (const [k, v] of map) {
-      if (!current.has(k)) current.set(k, v);
-    }
-    return current;
+  const existing = workerIndices.get(key);
+  if (existing) {
+    pruneExpiredEntries(existing);
+    return existing;
   }
   workerIndices.set(key, map);
   return map;
@@ -283,13 +408,14 @@ function scheduleIndexPersist(
   cacheDir: Fetcher,
   instanceId: string,
   workerId: string,
-): Promise<void> {
+): Promise<boolean> {
   const key = workerScopeKey(instanceId, workerId);
-  const prior = persistChains.get(key) ?? Promise.resolve();
+  const prior = persistChains.get(key) ?? Promise.resolve(false);
   const next = prior
-    .catch(() => undefined)
-    .then(async () => {
+    .catch(() => false)
+    .then(async (): Promise<boolean> => {
       const map = workerIndices.get(key);
+      if (map) pruneExpiredEntries(map);
       const loc = indexLocation(instanceId, workerId);
       if (!map || map.size === 0) {
         const res = await cacheDir.fetch(
@@ -299,7 +425,7 @@ function scheduleIndexPersist(
           }),
         );
         await res.body?.cancel().catch(() => undefined);
-        return;
+        return res.status === 200 || res.status === 404;
       }
       const payload = new TextEncoder().encode(
         JSON.stringify(Array.from(map.values())),
@@ -318,8 +444,9 @@ function scheduleIndexPersist(
         }),
       );
       await res.body?.cancel().catch(() => undefined);
+      return res.ok;
     })
-    .catch(() => undefined);
+    .catch(() => false);
   persistChains.set(key, next);
   return next;
 }
@@ -330,16 +457,29 @@ function recordEntry(
   workerId: string,
   entry: CacheIndexEntry,
   ctx?: ExecutionContext,
-): void {
+  clearPendingCleanup = true,
+): Promise<void> {
   const key = workerScopeKey(instanceId, workerId);
-  let map = workerIndices.get(key);
-  if (!map) {
-    map = new Map();
-    workerIndices.set(key, map);
-  }
-  map.set(entryKey(entry.scopedNs, entry.url, entry.cacheKey), entry);
-  const persist = scheduleIndexPersist(cacheDir, instanceId, workerId);
-  ctx?.waitUntil(persist);
+  const ek = entryKey(entry.scopedNs, entry.url, entry.cacheKey);
+  const op = withWorkerIndexLock(key, async () => {
+    const map = await loadPersistedIndex(cacheDir, instanceId, workerId);
+    pruneExpiredEntries(map);
+    map.set(ek, entry);
+    const persisted = await scheduleIndexPersist(
+      cacheDir,
+      instanceId,
+      workerId,
+    );
+    if (persisted) {
+      if (clearPendingCleanup) {
+        removePendingCleanupEntry(key, ek);
+      }
+    } else {
+      addPendingCleanupEntry(key, ek, entry);
+    }
+  });
+  ctx?.waitUntil(op);
+  return op;
 }
 
 function forgetEntry(
@@ -350,13 +490,18 @@ function forgetEntry(
   url: string,
   cacheKey: string | undefined,
   ctx?: ExecutionContext,
-): void {
+): Promise<void> {
   const key = workerScopeKey(instanceId, workerId);
-  const map = workerIndices.get(key);
-  if (map?.delete(entryKey(scopedNs, url, cacheKey))) {
-    const persist = scheduleIndexPersist(cacheDir, instanceId, workerId);
-    ctx?.waitUntil(persist);
-  }
+  const op = withWorkerIndexLock(key, async () => {
+    const map = await loadPersistedIndex(cacheDir, instanceId, workerId);
+    const pruned = pruneExpiredEntries(map);
+    const deleted = map.delete(entryKey(scopedNs, url, cacheKey));
+    if (deleted || pruned) {
+      await scheduleIndexPersist(cacheDir, instanceId, workerId);
+    }
+  });
+  ctx?.waitUntil(op);
+  return op;
 }
 
 function parsePurgeOptions(value: unknown): PurgeRequestOptions {
@@ -445,24 +590,65 @@ async function purgeWorkerEntries(
 ): Promise<number> {
   const workerKey = workerScopeKey(instanceId, workerId);
   bumpFence(workerKey);
-  const map = await loadPersistedIndex(cacheDir, instanceId, workerId);
-  const targets: Array<[string, CacheIndexEntry]> = [];
-  for (const pair of map.entries()) {
-    if (matchesPurge(pair[1], options)) targets.push(pair);
+  const inFlight = workerInFlightPuts.get(workerKey);
+  const snapshot = inFlight ? [...inFlight] : [];
+  let cleanupError: unknown;
+  if (snapshot.length > 0) {
+    const settled = await Promise.allSettled(snapshot);
+    for (const outcome of settled) {
+      if (outcome.status === "rejected" && cleanupError === undefined) {
+        cleanupError = outcome.reason;
+      }
+    }
   }
-  let deleted = 0;
-  for (const [k, entry] of targets) {
-    const status = await purgeEntryInCacheDir(
-      cacheDir,
-      entry.scopedNs,
-      entry.url,
-      entry.cacheKey,
-    );
-    map.delete(k);
-    if (status === 200) deleted += 1;
-  }
-  if (targets.length > 0) {
-    await scheduleIndexPersist(cacheDir, instanceId, workerId);
+  let purgeFailed = false;
+  const deleted = await withWorkerIndexLock(workerKey, async () => {
+    const map = await loadPersistedIndex(cacheDir, instanceId, workerId);
+    const pruned = pruneExpiredEntries(map);
+    let dirty = false;
+    const pending = workerPendingCleanupEntries.get(workerKey);
+    if (pending) {
+      for (const [k, entry] of pending.entries()) {
+        map.set(k, entry);
+        dirty = true;
+      }
+    }
+    const targets: Array<[string, CacheIndexEntry]> = [];
+    for (const pair of map.entries()) {
+      if (matchesPurge(pair[1], options)) targets.push(pair);
+    }
+    let count = 0;
+    for (const [k, entry] of targets) {
+      let status: number;
+      try {
+        status = await purgeEntryInCacheDir(
+          cacheDir,
+          entry.scopedNs,
+          entry.url,
+          entry.cacheKey,
+        );
+      } catch {
+        purgeFailed = true;
+        addPendingCleanupEntry(workerKey, k, entry);
+        continue;
+      }
+      if (status === 200 || status === 404) {
+        map.delete(k);
+        removePendingCleanupEntry(workerKey, k);
+        dirty = true;
+        if (status === 200) count += 1;
+      } else {
+        purgeFailed = true;
+        addPendingCleanupEntry(workerKey, k, entry);
+      }
+    }
+    if (dirty || pruned) {
+      await scheduleIndexPersist(cacheDir, instanceId, workerId);
+    }
+    return count;
+  });
+  if (purgeFailed || cleanupError !== undefined) {
+    throw bindingError("CACHE_UNAVAILABLE");
   }
   return deleted;
 }
@@ -514,6 +700,7 @@ export class ScopedCacheTransport extends WorkerEntrypoint<
       const response = await this.env.CACHE_DIR.fetch(forwarded);
       const cacheKey = extractCfCacheKey(request);
       if (request.method === "PUT" && response.status === 204) {
+        const expiresAtMs = parseExpiresAtMs(request.headers);
         recordEntry(
           this.env.CACHE_DIR,
           props.instanceId,
@@ -525,10 +712,14 @@ export class ScopedCacheTransport extends WorkerEntrypoint<
             tags: [],
             path: safePathname(request.url),
             bytes: parseContentLength(request.headers),
+            ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
           },
           this.ctx,
         );
-      } else if (request.method === "PURGE" && response.status === 200) {
+      } else if (
+        (request.method === "PURGE" && response.status === 200) ||
+        (request.method === "GET" && response.status === 504)
+      ) {
         forgetEntry(
           this.env.CACHE_DIR,
           props.instanceId,
@@ -590,6 +781,16 @@ export class ScopedCacheTransport extends WorkerEntrypoint<
         } catch {
           /* best effort */
         }
+        const cacheKey = extractCfCacheKey(request);
+        forgetEntry(
+          this.env.CACHE_DIR,
+          props.instanceId,
+          props.workerId,
+          scopedNs,
+          request.url,
+          cacheKey,
+          this.ctx,
+        );
         return { status: "MISS", fenceGeneration };
       }
       if (response.headers.get("cf-cache-status") !== "HIT") {
@@ -681,23 +882,87 @@ export class ScopedCacheTransport extends WorkerEntrypoint<
         statusText: response.statusText,
         headers: resHeaders,
       });
-      const cache = await caches.open(scopedNs);
-      await cache.put(cleanRequest, cleanResponse);
       const cacheKey = extractCfCacheKey(request);
-      recordEntry(
-        this.env.CACHE_DIR,
-        props.instanceId,
-        props.workerId,
-        {
-          scopedNs,
-          url: request.url,
-          ...(cacheKey === undefined ? {} : { cacheKey }),
-          tags,
-          path: safePathname(request.url),
-          bytes,
+      const ek = entryKey(scopedNs, request.url, cacheKey);
+      const fillFence = BigInt(fence.fenceGeneration);
+
+      const priorPut = keyPutChains.get(ek) ?? Promise.resolve();
+      let cleanupFailed = false;
+      const currentPut = priorPut
+        .catch(() => undefined)
+        .then(async () => {
+          if (fillFence < BigInt(currentFence(workerKey))) {
+            await cleanResponse.body?.cancel().catch(() => undefined);
+            return;
+          }
+          const cache = await caches.open(scopedNs);
+          await cache.put(cleanRequest, cleanResponse);
+          const expiresAtMs = parseExpiresAtMs(resHeaders);
+          const entry: CacheIndexEntry = {
+            scopedNs,
+            url: request.url,
+            ...(cacheKey === undefined ? {} : { cacheKey }),
+            tags,
+            path: safePathname(request.url),
+            bytes,
+            ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+          };
+          if (fillFence < BigInt(currentFence(workerKey))) {
+            // A purge occurred while put() was in flight. Because puts for the
+            // same key are serialized via keyPutChains, unconditionally delete
+            // the stale fill so no queued replacement can suppress cleanup.
+            let status: number | undefined;
+            try {
+              status = await purgeEntryInCacheDir(
+                this.env.CACHE_DIR,
+                scopedNs,
+                request.url,
+                cacheKey,
+              );
+            } catch {
+              /* retain pending cleanup entry below */
+            }
+            if (status !== 200 && status !== 404) {
+              addPendingCleanupEntry(workerKey, ek, entry);
+              await recordEntry(
+                this.env.CACHE_DIR,
+                props.instanceId,
+                props.workerId,
+                entry,
+                undefined,
+                false,
+              ).catch(() => undefined);
+              cleanupFailed = true;
+              throw bindingError("CACHE_UNAVAILABLE");
+            }
+            return;
+          }
+          await recordEntry(
+            this.env.CACHE_DIR,
+            props.instanceId,
+            props.workerId,
+            entry,
+          );
+        });
+      const trackedPut = currentPut.then(
+        () => undefined,
+        (error: unknown) => {
+          if (cleanupFailed) throw error;
         },
-        this.ctx,
       );
+      trackInFlightPut(workerKey, trackedPut);
+      const settledPut = currentPut.then(
+        () => undefined,
+        () => undefined,
+      );
+      keyPutChains.set(ek, settledPut);
+      try {
+        await currentPut;
+      } finally {
+        if (keyPutChains.get(ek) === settledPut) {
+          keyPutChains.delete(ek);
+        }
+      }
     } catch (error) {
       try {
         await response.body?.cancel();
@@ -786,7 +1051,7 @@ export async function handleCacheAdminPurge(
       targetUrl,
       cacheKey,
     );
-    forgetEntry(
+    await forgetEntry(
       env.CACHE_DIR,
       input.instanceId,
       input.workerId,
@@ -825,13 +1090,30 @@ export async function handleCacheAdminPurge(
       { status: 400 },
     );
   }
-  const deleted = await purgeWorkerEntries(
-    env.CACHE_DIR,
-    input.instanceId,
-    input.workerId,
-    options,
-  );
-  return Response.json({ success: true, deleted });
+  try {
+    const deleted = await purgeWorkerEntries(
+      env.CACHE_DIR,
+      input.instanceId,
+      input.workerId,
+      options,
+    );
+    return Response.json({ success: true, deleted });
+  } catch (error) {
+    const code =
+      error instanceof Error
+        ? Object.getOwnPropertyDescriptor(error, "stableCode")?.value
+        : undefined;
+    return Response.json(
+      {
+        success: false,
+        error:
+          typeof code === "string" && /^CACHE_[A-Z0-9_]{1,127}$/.test(code)
+            ? code
+            : "CACHE_UNAVAILABLE",
+      },
+      { status: 503 },
+    );
+  }
 }
 
 /** Internal authenticated admin stats route (`POST /internal/admin/cache/stats`). */
@@ -867,12 +1149,16 @@ export async function handleCacheAdminStats(
   }
   let entries = 0;
   let bodyBytes = 0;
+  const nowMs = Date.now();
   if (filterInstance !== undefined && filterWorker !== undefined) {
     const map = await loadPersistedIndex(
       env.CACHE_DIR,
       filterInstance,
       filterWorker,
     );
+    if (pruneExpiredEntries(map, nowMs)) {
+      await scheduleIndexPersist(env.CACHE_DIR, filterInstance, filterWorker);
+    }
     entries = map.size;
     for (const entry of map.values()) bodyBytes += entry.bytes;
   } else {
@@ -880,6 +1166,13 @@ export async function handleCacheAdminStats(
       const [inst, worker] = key.split("\0");
       if (filterInstance !== undefined && inst !== filterInstance) continue;
       if (filterWorker !== undefined && worker !== filterWorker) continue;
+      if (
+        inst !== undefined &&
+        worker !== undefined &&
+        pruneExpiredEntries(map, nowMs)
+      ) {
+        await scheduleIndexPersist(env.CACHE_DIR, inst, worker);
+      }
       entries += map.size;
       for (const entry of map.values()) bodyBytes += entry.bytes;
     }

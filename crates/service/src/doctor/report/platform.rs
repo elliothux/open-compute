@@ -113,7 +113,10 @@ pub(super) fn inspect_platform(
         }
     };
 
-    let inspected_key = inspect_master_key(&loaded.config.data);
+    let inspected_key =
+        open_compute_storage::master_key::inspect_existing_with_env(&loaded.config.data, |name| {
+            loaded.env.get_or_process(name)
+        });
 
     let db_ok = match inspect.as_ref() {
         Some(root) if !root.lock_available => {

@@ -73,7 +73,7 @@ pub fn generate_hook_token() -> Result<String, PlatformError> {
     Ok(format!("{HOOK_TOKEN_PREFIX}{}", hex::encode(bytes)))
 }
 
-/// Create a Deploy Hook, storing ONLY its SHA-256 digest in SQLite.
+/// Create a Deploy Hook, validating its build connection and storing ONLY its SHA-256 digest in SQLite.
 pub fn create_deploy_hook(
     db: &ControlDb,
     instance_id: InstanceId,
@@ -81,11 +81,14 @@ pub fn create_deploy_hook(
     name: &str,
     branch: &str,
     rate_limit_per_min: i64,
+    connection_id: Option<&str>,
 ) -> Result<IssuedDeployHook, PlatformError> {
+    let repo = DeployHookRepository::new(db);
+    let _ = repo.validate_hook_connection(instance_id, worker_id, branch, connection_id)?;
     let plaintext = generate_hook_token()?;
     let digest = sha256_hex(plaintext.as_bytes());
     let hook_id = format!("dh_{}", uuid::Uuid::now_v7());
-    let record = DeployHookRepository::new(db).create(NewDeployHook {
+    let record = repo.create(NewDeployHook {
         id: &hook_id,
         instance_id,
         worker_id,

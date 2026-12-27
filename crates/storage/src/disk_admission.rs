@@ -134,15 +134,26 @@ fn owned_tree_bytes(root: &Path) -> Result<u64, PlatformError> {
     let mut entries = 0_u64;
     let mut bytes = 0_u64;
     while let Some(directory) = pending.pop() {
-        let read = std::fs::read_dir(&directory).map_err(|_| staging_invalid())?;
+        let read = match std::fs::read_dir(&directory) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(staging_invalid()),
+        };
         for entry in read {
-            let entry = entry.map_err(|_| staging_invalid())?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(staging_invalid()),
+            };
             entries = entries.saturating_add(1);
             if entries > MAX_STAGING_ENTRIES {
                 return Err(staging_invalid());
             }
-            let metadata =
-                std::fs::symlink_metadata(entry.path()).map_err(|_| staging_invalid())?;
+            let metadata = match std::fs::symlink_metadata(entry.path()) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(staging_invalid()),
+            };
             let kind = metadata.file_type();
             if open_compute_host::is_reparse_point(&metadata) {
                 return Err(staging_invalid());
@@ -166,4 +177,69 @@ fn staging_invalid() -> PlatformError {
         ErrorCode::StoragePressure,
         "owned staging directory failed validation",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    #[test]
+    fn owned_tree_bytes_tolerates_concurrent_staging_churn() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().to_path_buf();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for worker_id in 0..2 {
+            let root = root.clone();
+            let stop = Arc::clone(&stop);
+            workers.push(thread::spawn(move || {
+                let mut iter = 0_u64;
+                while !stop.load(Ordering::Acquire) {
+                    if let Ok(parts_dir) = tempfile::Builder::new()
+                        .prefix(&format!("oc-parts-{worker_id}-"))
+                        .tempdir_in(&root)
+                    {
+                        let _ = tempfile::tempfile_in(parts_dir.path());
+                        let transient = parts_dir.path().join(format!("part-{iter}.bin"));
+                        let _ = std::fs::write(&transient, b"staging-bytes");
+                        let _ = std::fs::remove_file(&transient);
+                    }
+                    iter = iter.saturating_add(1);
+                }
+            }));
+        }
+
+        let mut scan_result = Ok(0_u64);
+        for _ in 0..200 {
+            scan_result = owned_tree_bytes(&root);
+            if scan_result.is_err() {
+                break;
+            }
+        }
+        stop.store(true, Ordering::Release);
+        for worker in workers {
+            worker.join().expect("churn worker join");
+        }
+        assert!(
+            scan_result.is_ok(),
+            "owned_tree_bytes must ignore NotFound from concurrent staging churn, got {scan_result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_tree_bytes_rejects_symlink_in_staging_tree() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let target = temp.path().join("target.bin");
+        std::fs::write(&target, b"data").expect("write target");
+        let staging = temp.path().join("staging");
+        std::fs::create_dir(&staging).expect("create staging");
+        std::os::unix::fs::symlink(&target, staging.join("link.bin")).expect("create symlink");
+
+        let error = owned_tree_bytes(&staging).expect_err("symlink must fail closed");
+        assert_eq!(error.code(), ErrorCode::StoragePressure);
+    }
 }

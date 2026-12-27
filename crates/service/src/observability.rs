@@ -666,7 +666,10 @@ impl ObservabilityService {
         )?;
         let mut effective_redactor = redactor.clone();
         for secret in secret_values.iter() {
-            effective_redactor.register_secret_string(secret);
+            crate::config_load::register_secret_with_lines(
+                &mut effective_redactor,
+                secret.expose(),
+            );
         }
         if let Some(active_version_id) = worker.active_version_id
             && active_version_id != metadata.version_id
@@ -678,7 +681,10 @@ impl ObservabilityService {
             )
         {
             for secret in active_secrets.iter() {
-                effective_redactor.register_secret_string(secret);
+                crate::config_load::register_secret_with_lines(
+                    &mut effective_redactor,
+                    secret.expose(),
+                );
             }
         }
         let deployment_id = if worker.active_version_id == Some(metadata.version_id) {
@@ -727,7 +733,8 @@ impl ObservabilityService {
                 if first_timestamp_ms.is_none() {
                     first_timestamp_ms = Some(ts);
                 }
-                let scrubbed = effective_redactor.redact(&entry.message);
+                let scrubbed =
+                    effective_redactor.redact_conservative(&entry.message, entry.truncated);
                 let level = if entry.stream == "stderr" {
                     "error"
                 } else {

@@ -1,16 +1,15 @@
-import {
-  QueryCache,
-  QueryClient,
-  QueryClientProvider,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
-import { StrictMode, useMemo, type ReactNode } from "react";
+import { StrictMode, useEffect, useMemo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { APIError } from "@open-compute/sdk";
 import { LoadingState } from "./components/ui/spinner";
 import { ToastViewport } from "./components/ui/toast-viewport";
-import { AuthProvider, useAuth } from "./lib/operator-auth";
+import { createDashboardQueryClient } from "./lib/management-client";
+import {
+  AuthProvider,
+  registerUnauthorizedHandler,
+  useAuth,
+} from "./lib/operator-auth";
 import { ThemeSync } from "./lib/theme-store";
 import { router } from "./router";
 import "./app.css";
@@ -21,43 +20,17 @@ function redirectToLogin() {
 
 function AuthenticatedQueryProvider({ children }: { children: ReactNode }) {
   const { clearAuth } = useAuth();
-  const queryClient = useMemo(() => {
-    const client = new QueryClient({
-      queryCache: new QueryCache({
-        onError: (error) => {
-          if (error instanceof APIError && error.status === 401) {
-            clearAuth();
-            client.clear();
-            redirectToLogin();
-          }
-        },
+  const queryClient = useMemo(() => createDashboardQueryClient(), []);
+
+  useEffect(
+    () =>
+      registerUnauthorizedHandler(() => {
+        clearAuth();
+        queryClient.clear();
+        redirectToLogin();
       }),
-      defaultOptions: {
-        queries: {
-          retry(failureCount, error) {
-            if (error instanceof APIError) {
-              if (error.status === 401 || error.status === 403) return false;
-              if (error.status >= 400 && error.status < 500) return false;
-            }
-            return failureCount < 2;
-          },
-          staleTime: 15_000,
-          refetchOnWindowFocus: false,
-        },
-        mutations: {
-          retry: false,
-          onError: (error) => {
-            if (error instanceof APIError && error.status === 401) {
-              clearAuth();
-              client.clear();
-              redirectToLogin();
-            }
-          },
-        },
-      },
-    });
-    return client;
-  }, [clearAuth]);
+    [clearAuth, queryClient],
+  );
 
   return (
     <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>

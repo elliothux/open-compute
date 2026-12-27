@@ -142,8 +142,12 @@ impl WorkerdTransport {
         instance_id: Option<InstanceId>,
         worker_id: Option<WorkerId>,
     ) -> Result<CacheAdminStats, PlatformError> {
+        let endpoint = self
+            .maintenance_endpoint()
+            .map_err(|_| cache_unavailable())?;
         let response: CacheAdminStats = self
-            .post_cache_admin(
+            .post_cache_admin_with_endpoint(
+                endpoint,
                 CACHE_ADMIN_STATS_URI,
                 &CacheAdminStatsRequest {
                     instance_id,
@@ -170,6 +174,20 @@ impl WorkerdTransport {
             .ensure_endpoint()
             .await
             .map_err(|_| cache_unavailable())?;
+        self.post_cache_admin_with_endpoint(endpoint, uri, payload)
+            .await
+    }
+
+    async fn post_cache_admin_with_endpoint<Req, Resp>(
+        &self,
+        endpoint: EndpointSnapshot,
+        uri: &str,
+        payload: &Req,
+    ) -> Result<Resp, PlatformError>
+    where
+        Req: Serialize,
+        Resp: for<'de> Deserialize<'de>,
+    {
         let mut evidence = None;
         let result = async {
             let body = serde_json::to_vec(payload).map_err(|_| cache_unavailable())?;

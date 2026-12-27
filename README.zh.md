@@ -94,7 +94,7 @@ v0.4.1 正式二进制支持 **macOS ARM64（Apple silicon）**、**Linux x64（
 运行 `ocd upgrade` 前先阅读 [v0.4.1 升级条件](docs/releases/0.4.1.md#before-you-upgrade) 与[运行与运维](https://open-compute.dev/zh/docs/operate/#备份升级与恢复)：
 
 - **旧版 Durable Object 百分比键：** 检查每个活动实例 `compute.toml` 的 `[durable_objects]`，若存在 `disk_high_watermark_percent` 或 `disk_stop_writes_percent` 则先移除（v0.4.0 `ocd setup` 默认会写入这两个键；v0.4.1 拒绝它们，改用默认 10 GiB 降级 / 2 GiB 停止写入的可用字节预留）。移除旧键是存在时的必要前提，但不会让保留的可执行 Worker 版本兼容新版 loader schema。
-- **保留 Worker 版本阻塞：** v0.4.1 变更了不可变 Worker loader schema。没有不兼容保留可执行 Worker 版本的实例在预检通过后可原地升级；若实例保留了 v0.4.0 的可执行 Worker 版本，预检会在替换二进制前拒绝升级。
+- **保留 Worker 版本阻塞：** v0.4.1 变更了不可变 Worker loader schema。没有不兼容保留可执行 Worker 版本的实例在预检通过后可原地升级；仅当 daemon 处于**运行中**时，v0.4.0 的 `ocd upgrade` 调用端才会在替换二进制前拒绝不兼容的保留可执行 Worker 版本。若 daemon 处于**已停止**状态，已发布的 v0.4.0 调用端会跳过目标兼容性预检：其 `--dry-run` 会在不替换二进制的情况下直接返回（因此可能误报成功），而随后的正式 `ocd upgrade` 仍可能在存在不兼容保留版本的情况下继续替换二进制（该缺陷仅在后续版本调用端修复，不影响已发布的 v0.4.0）。升级前请勿依赖停止态 v0.4.0 的 `--dry-run` 结果：应保持 daemon 运行以触发调用端预检，或在替换二进制前先使用目标二进制对每个已登记实例执行目标端校验。
 - **拒绝后的保留与恢复：** 预检拒绝时保留旧安装与原数据不动；另行安装独立的全新 v0.4.1 实例，转移应用数据并重新部署后再切换流量，不要通过删除旧数据绕过预检。同版本离线快照恢复是与 `ocd upgrade` 独立的运维路径。计划中的同机保数据迁移方案见 [R5](docs/r5-upgrade-reliability.md)（[#159](https://github.com/elliothux/open-compute/issues/159)）。
 
 ### 让 AI coding agent 完成安装

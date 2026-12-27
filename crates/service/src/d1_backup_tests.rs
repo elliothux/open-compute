@@ -349,3 +349,335 @@ async fn logical_restore_rejects_bad_backup_and_restores_legacy_and_hybrid_backu
         ]
     );
 }
+
+#[test]
+fn strip_backup_sql_wrappers_preserves_user_literals_migrations_and_triggers() {
+    let raw = "\
+BEGIN TRANSACTION;
+PRAGMA defer_foreign_keys = TRUE;
+CREATE TABLE \"__open_compute_meta\" (key TEXT PRIMARY KEY, value BLOB);
+INSERT INTO \"__open_compute_meta\" VALUES('resource_id', X'01');
+CREATE TABLE refinery_schema_history (version INTEGER PRIMARY KEY);
+INSERT INTO \"main\".\"refinery_schema_history\" VALUES(1);
+CREATE TABLE \"__open_compute_migrations\" (id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO \"__open_compute_migrations\" VALUES(1, '0001_init.sql');
+CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+INSERT INTO notes (id, body) VALUES (1, 'mentions refinery_schema_history and __open_compute_meta; keep me');
+INSERT INTO notes (id, body) VALUES (2, '__OPEN_COMPUTE_USER_TEXT');
+CREATE TRIGGER notes_ai AFTER INSERT ON notes BEGIN INSERT INTO notes (id, body) VALUES (NEW.id + 100, CASE WHEN NEW.id = 1 THEN 'one' ELSE 'other' END); END;
+COMMIT;
+";
+    let filtered = strip_backup_sql_wrappers(raw);
+    assert!(!filtered.contains("BEGIN TRANSACTION"));
+    assert!(!filtered.contains("defer_foreign_keys"));
+    assert!(!filtered.contains("COMMIT"));
+    assert!(!filtered.contains("CREATE TABLE \"__open_compute_meta\""));
+    assert!(!filtered.contains("INSERT INTO \"__open_compute_meta\""));
+    assert!(!filtered.contains("CREATE TABLE refinery_schema_history"));
+    assert!(!filtered.contains("INSERT INTO \"main\".\"refinery_schema_history\""));
+    assert!(!filtered.contains("CREATE TABLE \"__open_compute_migrations\""));
+    assert!(
+        filtered.contains("INSERT INTO \"__open_compute_migrations\" VALUES(1, '0001_init.sql')")
+    );
+    assert!(filtered.contains("mentions refinery_schema_history and __open_compute_meta; keep me"));
+    assert!(filtered.contains("__OPEN_COMPUTE_USER_TEXT"));
+    assert!(filtered.contains("CREATE TRIGGER notes_ai AFTER INSERT ON notes BEGIN"));
+    assert!(filtered.contains("CASE WHEN NEW.id = 1 THEN 'one' ELSE 'other' END"));
+
+    // Verify filtered SQL actually replays cleanly onto a DB that already has `__open_compute_migrations`
+    // (matching `D1Engine::create`) and preserves both rows + trigger + migration ledger row.
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE \"__open_compute_migrations\" (id INTEGER PRIMARY KEY, name TEXT);",
+    )
+    .unwrap();
+    conn.execute_batch(&filtered).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM notes WHERE id IN (1, 2)", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 2);
+    let mig_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM __open_compute_migrations", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(mig_count, 1);
+}
+
+#[test]
+fn strip_backup_sql_wrappers_preserves_dotted_user_table_and_coerces_legacy_migration_hex() {
+    let hex_digest = "ab".repeat(32);
+    let wrapped_hex = hex::encode(hex_digest.as_bytes());
+    let raw = format!(
+        "\
+CREATE TABLE \"user.refinery_schema_history\" (id INTEGER PRIMARY KEY, val TEXT);
+INSERT INTO \"user.refinery_schema_history\" VALUES(1, 'keep-dotted');
+CREATE TABLE main.\"refinery_schema_history\" (version INTEGER PRIMARY KEY);
+INSERT INTO main.\"refinery_schema_history\" VALUES(1);
+INSERT INTO \"__open_compute_migrations\" (id, name, sha256, applied_at_ms) VALUES (1, '001.sql', '{hex_digest}', 10);
+INSERT INTO __open_compute_migrations VALUES (2, '002.sql', CAST(X'{wrapped_hex}' AS TEXT), 20);
+"
+    );
+    let filtered = strip_backup_sql_wrappers(&raw);
+    assert!(
+        filtered.contains("CREATE TABLE \"user.refinery_schema_history\""),
+        "3B-R12: dotted quoted user table CREATE must survive: {filtered}"
+    );
+    assert!(
+        filtered.contains("INSERT INTO \"user.refinery_schema_history\""),
+        "3B-R12: dotted quoted user table INSERT must survive: {filtered}"
+    );
+    assert!(!filtered.contains("main.\"refinery_schema_history\""));
+    let expected_blob = format!("X'{hex_digest}'");
+    assert_eq!(
+        filtered.matches(&expected_blob).count(),
+        2,
+        "3B-R13: both legacy TEXT hex encodings must coerce to X'...' BLOB: {filtered}"
+    );
+
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE __open_compute_migrations (
+             id INTEGER PRIMARY KEY,
+             name TEXT NOT NULL UNIQUE,
+             sha256 BLOB NOT NULL CHECK(length(sha256) = 32),
+             applied_at_ms INTEGER NOT NULL
+         ) STRICT;",
+    )
+    .unwrap();
+    conn.execute_batch(&filtered).unwrap();
+    let dotted_val: String = conn
+        .query_row(
+            "SELECT val FROM \"user.refinery_schema_history\" WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(dotted_val, "keep-dotted");
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM __open_compute_migrations WHERE typeof(sha256) = 'blob'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn strip_backup_sql_wrappers_rewrites_all_tuples_in_multirow_migration_insert() {
+    let hex_a = "11".repeat(32);
+    let hex_b = "22".repeat(32);
+    let hex_c = "33".repeat(32);
+    let raw = format!(
+        "INSERT INTO __open_compute_migrations (id, name, sha256, applied_at_ms) VALUES \
+         (1, '001.sql', '{hex_a}', 10), \
+         (2, '002, (quoted)', X'{hex_b}', 20), \
+         (3, '003.sql', '{hex_c}', 30);"
+    );
+    let filtered = strip_backup_sql_wrappers(&raw);
+    assert!(
+        filtered.contains(&format!("X'{hex_a}'")),
+        "first tuple hex TEXT must rewrite to BLOB: {filtered}"
+    );
+    assert!(
+        filtered.contains(&format!("X'{hex_b}'")),
+        "existing BLOB tuple must survive: {filtered}"
+    );
+    assert!(
+        filtered.contains(&format!("X'{hex_c}'")),
+        "third tuple hex TEXT must rewrite to BLOB: {filtered}"
+    );
+    assert!(filtered.contains("'002, (quoted)'"));
+
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE __open_compute_migrations (
+             id INTEGER PRIMARY KEY,
+             name TEXT NOT NULL UNIQUE,
+             sha256 BLOB NOT NULL CHECK(length(sha256) = 32),
+             applied_at_ms INTEGER NOT NULL
+         ) STRICT;",
+    )
+    .unwrap();
+    conn.execute_batch(&filtered).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM __open_compute_migrations WHERE typeof(sha256) = 'blob'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 3);
+}
+
+#[test]
+fn materialize_backup_replays_100_column_implicit_rowid_single_row_inserts() {
+    let temp = tempfile::tempdir().unwrap();
+    let stage = temp.path().join("wide-implicit.sqlite");
+    let instance_id = InstanceId::generate();
+    let resource_id = ResourceId::generate();
+    let config = open_compute_core::D1Config::default();
+
+    let col_names: Vec<String> = (0..100).map(|i| format!("c{i}")).collect();
+    let ddl_cols = col_names
+        .iter()
+        .map(|c| format!("\"{c}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let insert_cols = std::iter::once("\"_rowid_\"".to_owned())
+        .chain(col_names.iter().map(|c| format!("\"{c}\"")))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let text_with_ctrl = "first:part\nsecond\r\t\x00end";
+    let text_ctrl_hex = hex::encode(text_with_ctrl.as_bytes());
+    let text_ctrl_literal = format!("CAST(X'{text_ctrl_hex}' AS TEXT)");
+    let blob_bytes: Vec<u8> = vec![0x00, 0x01, 0x3a, 0x7f, 0xff];
+    let blob_literal = format!("X'{}'", hex::encode_upper(&blob_bytes));
+
+    let make_row = |rowid: i64, c0: &str, c1: &str, c2: &str, c3: &str, c99: &str| -> String {
+        let mut literals = vec![
+            rowid.to_string(),
+            c0.to_owned(),
+            c1.to_owned(),
+            c2.to_owned(),
+            c3.to_owned(),
+        ];
+        for i in 4..99 {
+            literals.push(i.to_string());
+        }
+        literals.push(c99.to_owned());
+        format!(
+            "INSERT INTO \"wide_implicit\" ({insert_cols}) VALUES({});",
+            literals.join(",")
+        )
+    };
+
+    let row1 = make_row(
+        -5,
+        "NULL",
+        &text_ctrl_literal,
+        &blob_literal,
+        "1.0",
+        "'r1:end'",
+    );
+    let row2 = make_row(
+        77,
+        &text_ctrl_literal,
+        &blob_literal,
+        "1.0",
+        "NULL",
+        "'r2:end'",
+    );
+    let row3 = make_row(
+        9_007_199_254_740_993,
+        "'a:b:c'",
+        "NULL",
+        &blob_literal,
+        "1.0",
+        &text_ctrl_literal,
+    );
+
+    let sql = format!(
+        "PRAGMA defer_foreign_keys=TRUE;\n\
+         CREATE TABLE \"wide_implicit\" ({ddl_cols});\n\
+         {row1}\n\
+         {row2}\n\
+         {row3}\n"
+    );
+
+    let (_digest, size) = materialize_backup_sqlite(
+        &stage,
+        instance_id,
+        resource_id,
+        1_700_000_000_000,
+        config.database_quota_bytes,
+        &config,
+        sql.as_bytes(),
+    )
+    .unwrap();
+    assert!(size > 0);
+
+    let conn = rusqlite::Connection::open(&stage).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT \"_rowid_\", c0, c1, c2, c3, c4, c98, c99, typeof(c3) \
+             FROM \"wide_implicit\" ORDER BY \"_rowid_\"",
+        )
+        .unwrap();
+    let rows: Vec<(
+        i64,
+        rusqlite::types::Value,
+        rusqlite::types::Value,
+        rusqlite::types::Value,
+        rusqlite::types::Value,
+        i64,
+        i64,
+        rusqlite::types::Value,
+        String,
+    )> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+
+    use rusqlite::types::Value as SqlVal;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows[0],
+        (
+            -5,
+            SqlVal::Null,
+            SqlVal::Text(text_with_ctrl.to_owned()),
+            SqlVal::Blob(blob_bytes.clone()),
+            SqlVal::Real(1.0),
+            4,
+            98,
+            SqlVal::Text("r1:end".to_owned()),
+            "real".to_owned(),
+        )
+    );
+    assert_eq!(
+        rows[1],
+        (
+            77,
+            SqlVal::Text(text_with_ctrl.to_owned()),
+            SqlVal::Blob(blob_bytes.clone()),
+            SqlVal::Real(1.0),
+            SqlVal::Null,
+            4,
+            98,
+            SqlVal::Text("r2:end".to_owned()),
+            "null".to_owned(),
+        )
+    );
+    assert_eq!(
+        rows[2],
+        (
+            9_007_199_254_740_993,
+            SqlVal::Text("a:b:c".to_owned()),
+            SqlVal::Null,
+            SqlVal::Blob(blob_bytes),
+            SqlVal::Real(1.0),
+            4,
+            98,
+            SqlVal::Text(text_with_ctrl.to_owned()),
+            "real".to_owned(),
+        )
+    );
+}

@@ -3,7 +3,7 @@
 use crate::control_db::ControlDb;
 use crate::migrations;
 use crate::schema_migrations::{self, DatabaseKind};
-use crate::upgrade_preflight::{PreflightLimits, PreflightStatus, preflight_data_root};
+use crate::upgrade_preflight::{PreflightLimits, PreflightStatus, preflight_data_root_with_env};
 use crate::worker_repository::{LOADER_SCHEMA_VERSION, PythonPreparedArtifactRecord};
 use open_compute_core::config::DataConfig;
 use open_compute_core::{ErrorCode, InstanceId, PlatformError, VersionId, WorkerId};
@@ -147,13 +147,12 @@ pub fn list_legacy_versions(
 
     let mut snapshot = Connection::open_in_memory()
         .map_err(|_| migration_err("failed to create in-memory source control snapshot"))?;
-    {
-        let backup = rusqlite::backup::Backup::new(&source, &mut snapshot)
-            .map_err(|_| migration_err("failed to snapshot source control database"))?;
-        backup
-            .run_to_completion(256, Duration::from_millis(5), None)
-            .map_err(|_| migration_err("failed to copy source control snapshot"))?;
-    }
+    crate::upgrade_preflight::run_sqlite_backup_with_deadline(
+        &source,
+        &mut snapshot,
+        Duration::from_secs(120),
+        "failed to copy source control snapshot",
+    )?;
     let instance_id = read_instance_id(&snapshot)?;
     let has_ownership: bool = snapshot
         .query_row(
@@ -301,6 +300,20 @@ pub fn load_source_version_for_conversion(
 pub fn migrate_data_root_to_staging(
     request: &CopyMigrationRequest,
 ) -> Result<CopyMigrationVerification, PlatformError> {
+    migrate_data_root_to_staging_with_env(request, |name| {
+        std::env::var(name)
+            .ok()
+            .map(open_compute_core::SecretString::new)
+    })
+}
+
+/// Perform a verified copy-based migration using an explicit secret lookup overlay.
+///
+/// The source root is never modified. If any check fails, the caller retains the untouched source.
+pub fn migrate_data_root_to_staging_with_env(
+    request: &CopyMigrationRequest,
+    env_lookup: impl Fn(&str) -> Option<open_compute_core::SecretString>,
+) -> Result<CopyMigrationVerification, PlatformError> {
     crate::fs::require_absolute(&request.source_data_dir)?;
     crate::fs::require_absolute(&request.staged_target_dir)?;
     crate::fs::validate_root(&request.source_data_dir)?;
@@ -322,7 +335,7 @@ pub fn migrate_data_root_to_staging(
         free_space_hard_bytes: 0,
         sqlite_busy_timeout_ms: request.busy_timeout_ms,
     };
-    let source_preflight = preflight_data_root(
+    let source_preflight = preflight_data_root_with_env(
         &source_data_cfg,
         PreflightLimits {
             require_initialized: true,
@@ -330,6 +343,7 @@ pub fn migrate_data_root_to_staging(
             expected_workerd_version: request.expected_workerd_version.clone(),
             ..PreflightLimits::default()
         },
+        &env_lookup,
     )?;
     if matches!(
         source_preflight.status,
@@ -354,10 +368,11 @@ pub fn migrate_data_root_to_staging(
         request.busy_timeout_ms,
     )?;
 
-    let result = migrate_control_and_products(
+    let result = migrate_control_and_products_with_env(
         request,
         &source_control_snapshot,
         &source_manifest_fingerprint,
+        &env_lookup,
     );
     let _ = std::fs::remove_file(&source_control_snapshot);
     let _ = std::fs::remove_file(
@@ -373,10 +388,11 @@ pub fn migrate_data_root_to_staging(
     result
 }
 
-fn migrate_control_and_products(
+fn migrate_control_and_products_with_env(
     request: &CopyMigrationRequest,
     source_control_snapshot: &Path,
     source_manifest_fingerprint: &str,
+    env_lookup: impl Fn(&str) -> Option<open_compute_core::SecretString>,
 ) -> Result<CopyMigrationVerification, PlatformError> {
     let src_conn = Connection::open_with_flags(
         crate::control_db::canonical_database_path(source_control_snapshot)?,
@@ -425,25 +441,19 @@ fn migrate_control_and_products(
                 &staged_scheduler,
                 request.busy_timeout_ms,
             )?;
-            crate::scheduler_import::import(
+            crate::scheduler_import::import_with_version_conversions(
                 &target_control_db,
                 &request.staged_target_dir,
                 request.busy_timeout_ms,
                 instance_id,
+                &request.version_conversions,
             )?;
-            // Update any imported workflow_instances whose version was converted.
-            if !request.version_conversions.is_empty() {
-                reconcile_imported_workflow_instances(
-                    &target_control_db,
-                    &request.version_conversions,
-                )?;
-            }
         }
     }
 
     // 5. Verify control parity between source (minus system Dashboard) and target.
     let target_parity = target_control_db.with_read(capture_control_parity)?;
-    verify_control_parity(&source_parity, &target_parity)?;
+    verify_control_parity(&source_parity, &target_parity, &request.version_conversions)?;
 
     // 6. Migrate & verify observability, product SQLite DBs, DO, Artifacts, local objects, keys.
     let mut totals = ProductMigrationTotals::default();
@@ -504,7 +514,7 @@ fn migrate_control_and_products(
         free_space_hard_bytes: 0,
         sqlite_busy_timeout_ms: request.busy_timeout_ms,
     };
-    let target_preflight = preflight_data_root(
+    let target_preflight = preflight_data_root_with_env(
         &staged_cfg,
         PreflightLimits {
             require_initialized: true,
@@ -512,6 +522,7 @@ fn migrate_control_and_products(
             expected_workerd_version: request.expected_workerd_version.clone(),
             ..PreflightLimits::default()
         },
+        env_lookup,
     )?;
     if target_preflight.status != PreflightStatus::CompatibleInPlace {
         return Err(target_preflight.to_platform_error().unwrap_or_else(|| {
@@ -529,7 +540,7 @@ fn migrate_control_and_products(
         converted_tenant_versions,
         preserved_workers: u64::try_from(target_parity.worker_ids.len()).unwrap_or(0),
         preserved_versions: u64::try_from(target_parity.version_ids.len()).unwrap_or(0),
-        preserved_deployments: u64::try_from(target_parity.deployment_ids.len()).unwrap_or(0),
+        preserved_deployments: u64::try_from(target_parity.deployments.len()).unwrap_or(0),
         preserved_kv_namespaces: totals.kv_namespaces,
         preserved_kv_keys: totals.kv_keys,
         preserved_d1_databases: totals.d1_databases,
@@ -597,7 +608,7 @@ fn copy_control_tables_verified(
                 };
 
                 for table in &dst_tables {
-                    if table == "version_legacy_digests" || !src_tables.contains(table) {
+                    if !src_tables.contains(table) {
                         continue;
                     }
                     // Pre-V22 queue_consumers / cron_activations / scheduler projection tables
@@ -645,6 +656,10 @@ fn copy_control_tables_verified(
                 )
                 .map_err(schema_migrations::SchemaCheckFailure::into_platform_error)?;
                 crate::resources::backfill_public_ids(&tx)?;
+                crate::workflows::reclaim_abandoned_upload_state(
+                    &tx,
+                    open_compute_core::wall_time_ms(),
+                )?;
                 migrations::run_invariants(&tx)?;
                 tx.commit()
                     .map_err(|_| migration_err("failed to commit migrated control database"))?;
@@ -974,7 +989,8 @@ fn system_dashboard_exclusion_clause(table: &str) -> &'static str {
         | "version_cron_configs"
         | "version_cron_declarations"
         | "version_queue_consumers"
-        | "version_python_prepared" => {
+        | "version_python_prepared"
+        | "version_legacy_digests" => {
             " WHERE s.version_id NOT IN (SELECT id FROM src_ctrl.worker_versions WHERE worker_id IN (SELECT id FROM src_ctrl.workers WHERE ownership = 'system' AND name = 'open-compute-dashboard'))"
         }
         _ => "",
@@ -1099,95 +1115,8 @@ fn update_workflow_version_digests_tx(
     tx: &rusqlite::Transaction<'_>,
     plan: &VersionConversionOverride,
 ) -> Result<(), PlatformError> {
-    for table in ["workflow_versions", "workflow_instances"] {
-        let mismatch: bool = tx
-            .query_row(
-                &format!(
-                    "SELECT EXISTS(
-                       SELECT 1 FROM main.{table}
-                       WHERE worker_version_id = ?1
-                         AND (worker_code_sha256 != ?2 OR loader_schema_version != ?3)
-                     )"
-                ),
-                params![
-                    plan.version_id,
-                    plan.source_worker_code_sha256.as_slice(),
-                    i64::from(plan.source_loader_schema_version),
-                ],
-                |row| row.get(0),
-            )
-            .map_err(|_| migration_err("failed to verify Workflow version digest references"))?;
-        if mismatch {
-            return Err(migration_err(
-                "Workflow digest reference does not match verified source version digest",
-            ));
-        }
-        tx.execute(
-            &format!(
-                "UPDATE main.{table}
-                 SET worker_code_sha256 = ?1, loader_schema_version = ?2
-                 WHERE worker_version_id = ?3"
-            ),
-            params![
-                plan.target_worker_code_sha256.as_slice(),
-                LOADER_SCHEMA_VERSION,
-                plan.version_id,
-            ],
-        )
-        .map_err(|_| migration_err("failed to update Workflow version digest references"))?;
-    }
-    Ok(())
-}
-
-fn reconcile_imported_workflow_instances(
-    db: &ControlDb,
-    conversions: &HashMap<VersionId, VersionConversionOverride>,
-) -> Result<(), PlatformError> {
-    db.with_exclusive(|tx| {
-        for plan in conversions.values() {
-            let mismatch: bool = tx
-                .query_row(
-                    "SELECT EXISTS(
-                       SELECT 1 FROM workflow_instances
-                       WHERE worker_version_id = ?1
-                         AND NOT (
-                           (worker_code_sha256 = ?2 AND loader_schema_version = ?3)
-                           OR (worker_code_sha256 = ?4 AND loader_schema_version = ?5)
-                         )
-                     )",
-                    params![
-                        plan.version_id,
-                        plan.source_worker_code_sha256.as_slice(),
-                        i64::from(plan.source_loader_schema_version),
-                        plan.target_worker_code_sha256.as_slice(),
-                        LOADER_SCHEMA_VERSION,
-                    ],
-                    |row| row.get(0),
-                )
-                .map_err(|_| migration_err("failed to verify imported workflow instances"))?;
-            if mismatch {
-                return Err(migration_err(
-                    "imported workflow instance digest does not match source version",
-                ));
-            }
-            tx.execute(
-                "UPDATE workflow_instances
-                 SET worker_code_sha256 = ?1, loader_schema_version = ?2
-                 WHERE worker_version_id = ?3
-                   AND worker_code_sha256 = ?4
-                   AND loader_schema_version = ?5",
-                params![
-                    plan.target_worker_code_sha256.as_slice(),
-                    LOADER_SCHEMA_VERSION,
-                    plan.version_id,
-                    plan.source_worker_code_sha256.as_slice(),
-                    i64::from(plan.source_loader_schema_version),
-                ],
-            )
-            .map_err(|_| migration_err("failed to update imported workflow instance digests"))?;
-        }
-        Ok(())
-    })
+    crate::workflows::helpers::update_workflow_digests_tx(tx, plan, true)?;
+    crate::workflows::helpers::update_workflow_digests_tx(tx, plan, false)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1195,7 +1124,8 @@ struct ControlParity {
     instance_id: String,
     worker_ids: BTreeMap<String, Option<String>>,
     version_ids: BTreeSet<String>,
-    deployment_ids: BTreeSet<String>,
+    deployments: BTreeMap<String, bool>,
+    legacy_digests: BTreeSet<(String, i64, Vec<u8>)>,
     resource_ids: BTreeMap<String, String>,
     binding_count: u64,
 }
@@ -1246,10 +1176,54 @@ fn capture_control_parity(conn: &Connection) -> Result<ControlParity, PlatformEr
     } else {
         ""
     };
-    let deployment_ids = query_string_set(
-        conn,
-        &format!("SELECT d.id FROM worker_deployments d {deployment_filter} ORDER BY d.id"),
-    )?;
+    let mut deployments = BTreeMap::new();
+    {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT d.id, d.deleted_at_ms IS NOT NULL FROM worker_deployments d {deployment_filter} ORDER BY d.id"
+            ))
+            .map_err(|_| migration_err("failed to capture deployment parity"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            })
+            .map_err(|_| migration_err("failed to read deployment parity"))?;
+        for row in rows {
+            let (id, deleted) =
+                row.map_err(|_| migration_err("failed to decode deployment parity"))?;
+            deployments.insert(id, deleted);
+        }
+    }
+
+    let mut legacy_digests = BTreeSet::new();
+    if schema_migrations::table_exists(conn, "version_legacy_digests").unwrap_or(false) {
+        let legacy_filter = if has_ownership {
+            "JOIN worker_versions v ON v.id = l.version_id
+             JOIN workers w ON w.id = v.worker_id
+             WHERE NOT (w.ownership = 'system' AND w.name = 'open-compute-dashboard')"
+        } else {
+            ""
+        };
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT l.version_id, l.source_loader_schema_version, l.source_worker_code_sha256
+                 FROM version_legacy_digests l {legacy_filter} ORDER BY l.version_id"
+            ))
+            .map_err(|_| migration_err("failed to capture legacy digest parity"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(|_| migration_err("failed to read legacy digest parity"))?;
+        for row in rows {
+            let entry = row.map_err(|_| migration_err("failed to decode legacy digest parity"))?;
+            legacy_digests.insert(entry);
+        }
+    }
 
     let mut resource_ids = BTreeMap::new();
     {
@@ -1294,7 +1268,8 @@ fn capture_control_parity(conn: &Connection) -> Result<ControlParity, PlatformEr
         instance_id,
         worker_ids,
         version_ids,
-        deployment_ids,
+        deployments,
+        legacy_digests,
         resource_ids,
         binding_count,
     })
@@ -1303,10 +1278,30 @@ fn capture_control_parity(conn: &Connection) -> Result<ControlParity, PlatformEr
 fn verify_control_parity(
     source: &ControlParity,
     target: &ControlParity,
+    conversions: &HashMap<VersionId, VersionConversionOverride>,
 ) -> Result<(), PlatformError> {
-    if source != target {
+    if source.instance_id != target.instance_id
+        || source.worker_ids != target.worker_ids
+        || source.version_ids != target.version_ids
+        || source.deployments != target.deployments
+        || source.resource_ids != target.resource_ids
+        || source.binding_count != target.binding_count
+    {
         return Err(migration_err(
             "migrated control database parity mismatch against source catalog",
+        ));
+    }
+    let mut expected_legacy = source.legacy_digests.clone();
+    for plan in conversions.values() {
+        expected_legacy.insert((
+            plan.version_id.to_string(),
+            i64::from(plan.source_loader_schema_version),
+            plan.source_worker_code_sha256.to_vec(),
+        ));
+    }
+    if expected_legacy != target.legacy_digests {
+        return Err(migration_err(
+            "migrated control database lost or altered version_legacy_digests records",
         ));
     }
     Ok(())
@@ -1390,6 +1385,41 @@ fn remap_master_key_for_staging(
     } else {
         master_key_file.to_path_buf()
     }
+}
+
+/// Verify read-only that `root/control.sqlite` exists and matches `expected_instance_id`.
+pub fn verify_data_root_instance_id(
+    root: &Path,
+    expected_instance_id: &str,
+) -> Result<(), PlatformError> {
+    let control_path = root.join("control.sqlite");
+    if !control_path.is_file() {
+        return Err(PlatformError::new(
+            ErrorCode::PathInvalid,
+            "restored or retained data root is missing control.sqlite",
+        ));
+    }
+    let db = ControlDb::open_readonly(&control_path, 5_000)?;
+    let stored_id = db.with_read(read_instance_id)?;
+    if stored_id.as_str() != expected_instance_id {
+        return Err(PlatformError::new(
+            ErrorCode::ArtifactIntegrityError,
+            "restored or retained data root instance identity does not match operation record",
+        ));
+    }
+    Ok(())
+}
+
+/// Count all persisted deployment rows (active and soft-deleted) for post-migration verification.
+pub fn count_all_deployments(db: &ControlDb) -> Result<u64, PlatformError> {
+    db.with_read(|conn| {
+        conn.query_row("SELECT COUNT(*) FROM worker_deployments", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
+        .ok_or_else(|| migration_err("failed to count migrated deployment rows"))
+    })
 }
 
 /// Seed a control SQLite database at an exact historical Refinery version for cross-crate upgrade tests.

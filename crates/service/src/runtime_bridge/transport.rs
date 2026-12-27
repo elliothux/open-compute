@@ -512,31 +512,43 @@ impl WorkerdTransport {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .ok_or_else(runtime_unavailable)?;
-        let snapshot = supervisor.snapshot();
-        if snapshot.state != SupervisorState::Running {
-            return Err(runtime_unavailable());
-        }
-        let work_guard = supervisor.track_work();
-        // Re-check after registering so a concurrent begin_drain() cannot slip past Running.
-        if supervisor.snapshot().state != SupervisorState::Running {
-            return Err(runtime_unavailable());
-        }
-        #[cfg(unix)]
-        let (socket_path, ingress) = {
-            let socket_path = snapshot.ingress_socket.ok_or_else(runtime_unavailable)?;
-            let ingress = snapshot.ingress_endpoint.unwrap_or_else(|| {
-                open_compute_runtime::IngressEndpoint::Unix(socket_path.clone())
-            });
-            (socket_path, ingress)
-        };
-        #[cfg(windows)]
-        let ingress = snapshot.ingress_endpoint.ok_or_else(runtime_unavailable)?;
+        let endpoint = supervisor
+            .try_acquire_running_endpoint()
+            .ok_or_else(runtime_unavailable)?;
         Ok(EndpointSnapshot {
             #[cfg(unix)]
-            socket_path,
-            ingress,
-            startup_id: snapshot.startup_id,
-            work_guard: Some(work_guard),
+            socket_path: endpoint.socket_path,
+            ingress: endpoint.ingress,
+            startup_id: endpoint.startup_id,
+            work_guard: Some(endpoint.work_guard),
+        })
+    }
+
+    pub(super) fn maintenance_endpoint(&self) -> Result<EndpointSnapshot, PlatformError> {
+        #[cfg(all(test, unix))]
+        if let Some(socket_path) = &self.test_endpoint {
+            return Ok(EndpointSnapshot {
+                socket_path: socket_path.clone(),
+                ingress: open_compute_runtime::IngressEndpoint::Unix(socket_path.clone()),
+                startup_id: self.test_generation,
+                work_guard: None,
+            });
+        }
+        let supervisor = self
+            .supervisor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(runtime_unavailable)?;
+        let endpoint = supervisor
+            .try_acquire_maintenance_endpoint()
+            .ok_or_else(runtime_unavailable)?;
+        Ok(EndpointSnapshot {
+            #[cfg(unix)]
+            socket_path: endpoint.socket_path,
+            ingress: endpoint.ingress,
+            startup_id: endpoint.startup_id,
+            work_guard: Some(endpoint.work_guard),
         })
     }
 
@@ -778,7 +790,24 @@ impl RuntimeValidator for WorkerdTransport {
         Box<dyn Future<Output = Result<open_compute_core::StartupId, PlatformError>> + Send + '_>,
     > {
         Box::pin(async move {
-            let endpoint = self.ensure_endpoint().await.map_err(|_| {
+            self.validate_deployment_guarded(candidate)
+                .await
+                .map(|admission| admission.startup_id())
+        })
+    }
+
+    fn validate_deployment_guarded(
+        &self,
+        candidate: ValidationCandidate,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<open_compute_workers::DeploymentAdmission, PlatformError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let mut endpoint = self.ensure_endpoint().await.map_err(|_| {
                 PlatformError::new(
                     ErrorCode::RuntimeUnavailable,
                     "runtime generation is unavailable before deployment admission",
@@ -797,7 +826,12 @@ impl RuntimeValidator for WorkerdTransport {
                     "runtime generation changed during deployment admission",
                 ));
             }
-            Ok(before)
+            Ok(match endpoint.work_guard.take() {
+                Some(guard) => {
+                    open_compute_workers::DeploymentAdmission::new(before, Box::new(guard))
+                }
+                None => open_compute_workers::DeploymentAdmission::without_lease(before),
+            })
         })
     }
 

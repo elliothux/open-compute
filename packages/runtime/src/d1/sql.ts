@@ -264,3 +264,126 @@ export function isReadOnlySql(sql: string): boolean {
 export function escapeIdentifier(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
 }
+
+interface BarrierWaiter {
+  kind: "shared" | "exclusive";
+  resolve: () => void;
+}
+
+interface DatabaseBarrier {
+  activeShared: number;
+  exclusiveActive: boolean;
+  pendingExclusive: number;
+  waiters: BarrierWaiter[];
+}
+
+const databaseBarriers = new Map<string, DatabaseBarrier>();
+
+function getBarrier(database: string): DatabaseBarrier {
+  let barrier = databaseBarriers.get(database);
+  if (!barrier) {
+    barrier = {
+      activeShared: 0,
+      exclusiveActive: false,
+      pendingExclusive: 0,
+      waiters: [],
+    };
+    databaseBarriers.set(database, barrier);
+  }
+  return barrier;
+}
+
+function maybeCleanupBarrier(database: string, barrier: DatabaseBarrier): void {
+  if (
+    barrier.activeShared === 0 &&
+    !barrier.exclusiveActive &&
+    barrier.pendingExclusive === 0 &&
+    barrier.waiters.length === 0
+  ) {
+    databaseBarriers.delete(database);
+  }
+}
+
+function grantNextWaiters(barrier: DatabaseBarrier): void {
+  const head = barrier.waiters[0];
+  if (!head) return;
+  if (head.kind === "exclusive") {
+    barrier.waiters.shift();
+    barrier.pendingExclusive -= 1;
+    barrier.exclusiveActive = true;
+    head.resolve();
+    return;
+  }
+  // Transfer shared ownership atomically before resolving any waiter so a new
+  // exclusive caller cannot observe activeShared === 0 or delete the barrier.
+  const toWake: BarrierWaiter[] = [];
+  while (barrier.waiters[0]?.kind === "shared") {
+    toWake.push(barrier.waiters.shift()!);
+  }
+  barrier.activeShared += toWake.length;
+  for (const waiter of toWake) {
+    waiter.resolve();
+  }
+}
+
+/**
+ * Run a normal Worker D1 query under the per-database shared barrier so it
+ * never interleaves with an active or queued exclusive restore operation.
+ */
+export async function withD1SharedLock<T>(
+  database: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const barrier = getBarrier(database);
+  if (
+    !barrier.exclusiveActive &&
+    barrier.pendingExclusive === 0 &&
+    barrier.waiters.length === 0
+  ) {
+    barrier.activeShared += 1;
+  } else {
+    await new Promise<void>((resolve) => {
+      barrier.waiters.push({ kind: "shared", resolve });
+    });
+  }
+  try {
+    return await fn();
+  } finally {
+    barrier.activeShared -= 1;
+    if (barrier.activeShared === 0) {
+      grantNextWaiters(barrier);
+    }
+    maybeCleanupBarrier(database, barrier);
+  }
+}
+
+/**
+ * Run an exclusive D1 management operation (such as Time Travel restore with
+ * previous/result checkpoint capture) serialized against all Worker queries
+ * and other exclusive operations on the same database.
+ */
+export async function withD1ExclusiveLock<T>(
+  database: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const barrier = getBarrier(database);
+  if (
+    !barrier.exclusiveActive &&
+    barrier.activeShared === 0 &&
+    barrier.waiters.length === 0
+  ) {
+    barrier.exclusiveActive = true;
+  } else {
+    barrier.pendingExclusive += 1;
+    await new Promise<void>((resolve) => {
+      barrier.waiters.push({ kind: "exclusive", resolve });
+    });
+  }
+  try {
+    return await fn();
+  } finally {
+    barrier.exclusiveActive = false;
+    grantNextWaiters(barrier);
+    maybeCleanupBarrier(database, barrier);
+  }
+}

@@ -554,18 +554,8 @@ impl UploadInput {
                         let target_worker = worker_by_name(api, account, target_script)
                             .map_err(|_| invalid("Workflow target Script was not found"))?;
                         let definition = repository
-                            .definitions(
-                                account,
-                                Some(workflow_name.as_str()),
-                                Some(ResourceState::Ready),
-                                CatalogSort::Name,
-                                CatalogDirection::Asc,
-                                None,
-                                100,
-                            )?
-                            .items
-                            .into_iter()
-                            .find(|value| value.name == *workflow_name)
+                            .definition_by_name(account, workflow_name)?
+                            .filter(|value| value.state == ResourceState::Ready)
                             .ok_or_else(|| invalid("Workflow definition was not found"))?;
                         if definition.availability
                             != open_compute_core::ResourceAvailability::Healthy
@@ -615,19 +605,17 @@ impl UploadInput {
                     let class_name = class_name
                         .as_deref()
                         .ok_or_else(|| invalid("Workflow class name is required"))?;
-                    let existing = repository
-                        .definitions(
-                            account,
-                            Some(workflow_name.as_str()),
-                            None,
-                            CatalogSort::Name,
-                            CatalogDirection::Asc,
-                            None,
-                            100,
-                        )?
-                        .items
-                        .into_iter()
-                        .find(|value| value.name == *workflow_name);
+                    if let Some(exports) = &self.metadata.exports
+                        && let Some(WorkerUploadExport::Workflow {
+                            name: exported_workflow_name,
+                        }) = exports.get(class_name)
+                        && exported_workflow_name != workflow_name
+                    {
+                        return Err(invalid(
+                            "Workflow binding name does not match exported Workflow name",
+                        ));
+                    }
+                    let existing = repository.definition_by_name(account, workflow_name)?;
                     if let Some(existing) = &existing {
                         let mut after = 0;
                         loop {

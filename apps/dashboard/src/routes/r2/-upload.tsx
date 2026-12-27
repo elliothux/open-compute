@@ -42,6 +42,8 @@ export function R2UploadPanel({
   const { client, instanceId } = useAuth();
   const folderInputRef = useRef<HTMLInputElement>(null);
   const activeRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
   const [entries, setEntries] = useState<UploadEntry[]>([]);
   const [uploading, setUploading] = useState(false);
 
@@ -52,6 +54,15 @@ export function R2UploadPanel({
     input.setAttribute("directory", "");
   }, []);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [instanceId]);
+
   const doneCount = entries.filter((entry) => entry.status === "done").length;
   const failedCount = entries.filter(
     (entry) => entry.status === "failed",
@@ -60,6 +71,7 @@ export function R2UploadPanel({
     entries.length > 0 && !uploading && doneCount === entries.length;
 
   function updateEntry(id: string, patch: Partial<UploadEntry>) {
+    if (!mountedRef.current) return;
     setEntries((current) =>
       current.map((entry) =>
         entry.id === id ? { ...entry, ...patch } : entry,
@@ -69,6 +81,8 @@ export function R2UploadPanel({
 
   async function uploadFiles(files: File[]) {
     if (!files.length || activeRef.current || !client || !instanceId) return;
+    const controller = new AbortController();
+    abortRef.current = controller;
     const batch: UploadEntry[] = files.map((file) => ({
       id: crypto.randomUUID(),
       key: `${prefix}${file.webkitRelativePath || file.name}`,
@@ -82,6 +96,10 @@ export function R2UploadPanel({
     let changed = false;
     try {
       for (const entry of batch) {
+        if (controller.signal.aborted) {
+          updateEntry(entry.id, { status: "failed", error: "Canceled" });
+          continue;
+        }
         updateEntry(entry.id, { status: "uploading" });
         try {
           await uploadR2Object({
@@ -90,21 +108,35 @@ export function R2UploadPanel({
             bucketId,
             key: entry.key,
             file: entry.file,
+            signal: controller.signal,
             onProgress: (progress) => updateEntry(entry.id, { progress }),
           });
           updateEntry(entry.id, { status: "done", progress: 100 });
           changed = true;
         } catch (error) {
+          const canceled =
+            controller.signal.aborted ||
+            (error instanceof DOMException && error.name === "AbortError");
           updateEntry(entry.id, {
             status: "failed",
-            error: error instanceof Error ? error.message : "Upload failed.",
+            error: canceled
+              ? "Canceled"
+              : error instanceof Error
+                ? error.message
+                : "Upload failed.",
           });
+          if (canceled) break;
         }
       }
-      if (changed) await onUploaded();
+      if (changed && mountedRef.current && !controller.signal.aborted) {
+        await onUploaded();
+      }
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       activeRef.current = false;
-      setUploading(false);
+      if (mountedRef.current) setUploading(false);
     }
   }
 

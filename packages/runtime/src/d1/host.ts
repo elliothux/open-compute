@@ -6,7 +6,7 @@ import BuiltinD1Worker, {
   type D1Meta,
   type D1RunQuery,
 } from "../builtin/d1.js";
-import { isReadOnlySql } from "./sql.js";
+import { isReadOnlySql, withD1SharedLock } from "./sql.js";
 
 const BOOKMARK_HEADER = "x-cf-d1-session-commit-token";
 const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
@@ -14,6 +14,7 @@ const MAX_QUERIES = 0xffff;
 const MAX_TAG_CACHE = 4096;
 const SCOPED_BOOKMARK_PATTERN =
   /^v1-([0-9a-f]{16})-([0-9a-f]{12}-[0-9a-f]{8})$/;
+const INTERNAL_IMPORT_TABLE_PATTERN = /__open_compute_d1_import_sessions/i;
 
 const encoder = new TextEncoder();
 const databaseTagCache = new Map<string, string>();
@@ -120,6 +121,9 @@ function checkPermissions(
   queries: readonly D1RunQuery[],
   forceWrite: boolean,
 ): void {
+  if (queries.some((entry) => INTERNAL_IMPORT_TABLE_PATTERN.test(entry.sql))) {
+    throw new D1ProtocolError("D1_AUTHORIZER_DENIED", 403);
+  }
   const permissions = props.permissions;
   if (!permissions) return;
   if (!permissions.read && !permissions.write) {
@@ -178,6 +182,41 @@ function sanitizeHttpPayload(payload: unknown): unknown {
   return payload;
 }
 
+function validateLimit(value: unknown, name: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new D1ProtocolError(`D1_LIMIT_ERROR: invalid ${name}`, 400);
+  }
+  return value;
+}
+
+function enforceResultLimits(
+  props: BuiltinD1Props,
+  rowsCount: number,
+  serializedPayload: unknown,
+  sizeAfter: number,
+): void {
+  const limits = props.limits;
+  if (!limits) return;
+  const maxRows = validateLimit(limits.maxResultRows, "maxResultRows");
+  const maxBytes = validateLimit(limits.maxResultBytes, "maxResultBytes");
+  const maxDbBytes = validateLimit(limits.maxDatabaseBytes, "maxDatabaseBytes");
+  if (maxRows !== undefined && rowsCount > maxRows) {
+    throw new D1ProtocolError("D1_LIMIT_ERROR", 400);
+  }
+  if (maxBytes !== undefined) {
+    const byteLength = encoder.encode(
+      JSON.stringify(serializedPayload),
+    ).byteLength;
+    if (byteLength > maxBytes) {
+      throw new D1ProtocolError("D1_LIMIT_ERROR", 400);
+    }
+  }
+  if (maxDbBytes !== undefined && sizeAfter > maxDbBytes) {
+    throw new D1ProtocolError("D1_DATABASE_FULL", 507);
+  }
+}
+
 /**
  * Dynamic per-binding entrypoint backed by workerd's built-in `/workerd/d1.js`
  * (`D1Database` SQLite Durable Object).
@@ -208,13 +247,24 @@ export class BuiltinD1Entrypoint extends BuiltinD1Worker {
       props.database,
       input.bookmark,
     );
-    const response = await super.query(
-      inner === undefined ? { queries } : { queries, bookmark: inner },
+    const response = await withD1SharedLock(props.database, () =>
+      super.query(
+        inner === undefined ? { queries } : { queries, bookmark: inner },
+      ),
     );
     const results = response.results.map((entry) => ({
       ...entry,
       meta: sanitizeMeta(entry.meta) ?? entry.meta,
     }));
+    let totalRows = 0;
+    let sizeAfter = 0;
+    for (const entry of results) {
+      totalRows += entry.data.rows.length;
+      if (typeof entry.meta?.size_after === "number") {
+        sizeAfter = Math.max(sizeAfter, entry.meta.size_after);
+      }
+    }
+    enforceResultLimits(props, totalRows, results, sizeAfter);
     const bookmark = scopeBookmark(tag, response.bookmark);
     return bookmark === undefined ? { results } : { results, bookmark };
   }
@@ -257,14 +307,37 @@ export class BuiltinD1Entrypoint extends BuiltinD1Worker {
       } else {
         headers.delete(BOOKMARK_HEADER);
       }
-      const upstream = await super.fetch(
-        new Request(request.url, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(isBatch ? queries : queries[0]),
-        }),
+      const upstream = await withD1SharedLock(props.database, () =>
+        super.fetch(
+          new Request(request.url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(isBatch ? queries : queries[0]),
+          }),
+        ),
       );
       const payload = sanitizeHttpPayload(await upstream.json());
+      if (upstream.ok && props.limits) {
+        const items = Array.isArray(payload) ? payload : [payload];
+        let totalRows = 0;
+        let sizeAfter = 0;
+        for (const item of items) {
+          if (isRecord(item)) {
+            if (isRecord(item.results) && Array.isArray(item.results.rows)) {
+              totalRows += item.results.rows.length;
+            } else if (Array.isArray(item.results)) {
+              totalRows += item.results.length;
+            }
+            if (
+              isRecord(item.meta) &&
+              typeof item.meta.size_after === "number"
+            ) {
+              sizeAfter = Math.max(sizeAfter, item.meta.size_after);
+            }
+          }
+        }
+        enforceResultLimits(props, totalRows, payload, sizeAfter);
+      }
       const outHeaders = new Headers();
       const returnedBookmark = scopeBookmark(
         tag,

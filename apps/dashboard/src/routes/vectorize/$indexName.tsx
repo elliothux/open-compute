@@ -103,6 +103,9 @@ function VectorizeDetailPage() {
   const [metadataType, setMetadataType] = useState<
     "string" | "number" | "boolean"
   >("string");
+  const [deleteMetadataTarget, setDeleteMetadataTarget] = useState<
+    string | null
+  >(null);
 
   const [deleteIndexOpen, setDeleteIndexOpen] = useState(false);
 
@@ -561,8 +564,8 @@ function VectorizeDetailPage() {
                           <Button
                             variant="danger"
                             size="sm"
-                            loading={deleteMetadataIndex.isPending}
-                            onClick={() => deleteMetadataIndex.mutate(prop)}
+                            disabled={deleteMetadataIndex.isPending}
+                            onClick={() => setDeleteMetadataTarget(prop)}
                           >
                             Delete
                           </Button>
@@ -769,6 +772,22 @@ function VectorizeDetailPage() {
           </label>
         </form>
       </Dialog>
+
+      <ConfirmDialog
+        open={deleteMetadataTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteMetadataTarget(null);
+        }}
+        title={`Delete metadata index ${deleteMetadataTarget ?? ""}`}
+        description={`Deleting metadata index "${deleteMetadataTarget ?? ""}" removes filtering on that property for ${indexName}.`}
+        confirmLabel="Delete"
+        tone="danger"
+        loading={deleteMetadataIndex.isPending}
+        onConfirm={async () => {
+          if (!deleteMetadataTarget) return;
+          await deleteMetadataIndex.mutateAsync(deleteMetadataTarget);
+        }}
+      />
 
       <ConfirmDialog
         open={deleteIndexOpen}

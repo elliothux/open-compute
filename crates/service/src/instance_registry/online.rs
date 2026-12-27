@@ -9,8 +9,13 @@ impl InstanceRegistry {
         config_path: &Path,
         autostart: bool,
         expected: &[InstanceRecord],
+        daemon_env: &crate::config_load::InstanceEnv,
     ) -> Result<(InstanceRecord, crate::run::daemon_control::RegisteredTokens), PlatformError> {
-        let loaded = crate::config_load::load_absolute_platform_config(config_path)?;
+        let loaded = crate::config_load::load_platform_config_for_scope_from(
+            config_path,
+            config_base_dir(config_path, self.root_for(scope)),
+            scope,
+        )?;
         if expected
             .iter()
             .any(|record| record.config_path() == loaded.path)
@@ -23,10 +28,13 @@ impl InstanceRegistry {
         let mut records = expected.to_vec();
         records.push(candidate);
         validate_unique_records(&records)?;
-        let credentials =
-            crate::run::validate_registered_tokens(&records, &self.server_config(scope)?)?
-                .pop()
-                .ok_or_else(|| manifest_invalid("new instance credential scope is missing"))?;
+        let credentials = crate::run::validate_registered_tokens_with_env(
+            &records,
+            &self.server_config(scope)?,
+            daemon_env,
+        )?
+        .pop()
+        .ok_or_else(|| manifest_invalid("new instance credential scope is missing"))?;
         let record =
             self.register_inner(&loaded.path, scope, None, autostart, SystemTime::now())?;
         Ok((record, credentials))

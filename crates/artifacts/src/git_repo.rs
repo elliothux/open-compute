@@ -422,6 +422,47 @@ impl GitRepositoryStore {
         })
     }
 
+    /// Resolve the direct target object ID of an exact `refs/heads/*` or `refs/tags/*`
+    /// reference without peeling annotated tags.
+    ///
+    /// Returns `Ok(None)` only when the reference is confirmed absent. Repository open,
+    /// verification, or read failures return `Err`.
+    pub fn resolve_direct_ref_oid(
+        &self,
+        id: ArtifactRepoId,
+        ref_name: &str,
+    ) -> Result<Option<String>, PlatformError> {
+        let suffix = ref_name
+            .strip_prefix("refs/heads/")
+            .or_else(|| ref_name.strip_prefix("refs/tags/"))
+            .ok_or_else(invalid)?;
+        validate_branch(suffix)?;
+        let repository = gix::open(self.verify(id)?).map_err(|_| unavailable())?;
+        let mut current = ref_name.to_owned();
+        for _ in 0..8 {
+            let Some(reference) = repository
+                .try_find_reference(&current)
+                .map_err(|_| unavailable())?
+            else {
+                return Ok(None);
+            };
+            match reference.target() {
+                gix::refs::TargetRef::Object(oid) => return Ok(Some(oid.to_string())),
+                gix::refs::TargetRef::Symbolic(next) => {
+                    let next =
+                        std::str::from_utf8(next.as_bstr().as_ref()).map_err(|_| invalid())?;
+                    let next_suffix = next
+                        .strip_prefix("refs/heads/")
+                        .or_else(|| next.strip_prefix("refs/tags/"))
+                        .ok_or_else(invalid)?;
+                    validate_branch(next_suffix)?;
+                    current = next.to_owned();
+                }
+            }
+        }
+        Err(invalid())
+    }
+
     /// Resolve a full object ID or exact `refs/heads/*` / `refs/tags/*` name.
     pub fn resolve_revision(
         &self,

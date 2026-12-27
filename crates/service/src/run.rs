@@ -74,7 +74,7 @@ mod startup;
 mod wait;
 pub(crate) use cache_clean::clean_global_cache;
 pub(crate) use daemon_lifecycle::OfflineInstanceOwner;
-pub(crate) use daemon_lifecycle::validate_registered_tokens;
+pub(crate) use daemon_lifecycle::validate_registered_tokens_with_env;
 use daemon_lifecycle::{DaemonPlan, handle_daemon_command, spawn_runtime};
 use execution::run_prepared;
 pub(crate) use maintenance::gc_worker_artifacts;
@@ -219,6 +219,7 @@ async fn run_platform_inner(
     validate_runtime_user()?;
     crate::operator_log::register_instance_env(&daemon_env);
     let _daemon_lock = DaemonLock::acquire(registry.root_for(scope))?;
+    crate::release_upgrade::state::ensure_no_unfinished_cutover(registry.root_for(scope))?;
     crate::setup::recover_setup_staging(registry.root_for(scope))?;
     let records = registry.list_scope(scope)?;
     let daemon_server = registry.server_config(scope)?;
@@ -226,22 +227,11 @@ async fn run_platform_inner(
     let daemon_external_ingress = registry.external_ingress_config(scope)?;
     let daemon_artifacts = registry.artifacts_config(scope)?;
     let daemon_metrics = registry.metrics_config(scope)?;
-    let credentials = daemon_lifecycle::validate_registered_tokens_with_env(
-        &records,
-        &daemon_server,
-        &daemon_env,
-    )?;
+    let credentials = validate_registered_tokens_with_env(&records, &daemon_server, &daemon_env)?;
     let loaded_instances = records
         .iter()
         .filter(|record| record.autostart)
-        .map(|record| {
-            let mut loaded =
-                crate::config_load::load_absolute_platform_config(record.config_path())?;
-            if loaded.env.is_empty() && !daemon_env.is_empty() {
-                loaded.env = daemon_env.clone();
-            }
-            Ok(loaded)
-        })
+        .map(|record| daemon_lifecycle::load_with_effective_env(record.config_path(), &daemon_env))
         .collect::<Result<Vec<_>, PlatformError>>()?;
     let root = registry.root_for(scope).to_path_buf();
     let cache_dir = root.join("cache");
@@ -393,10 +383,21 @@ async fn run_until_signal(
                 &opts.daemon_env,
             )?;
             crate::operator_log::register_secret(&token);
-            let (api, commands) = daemon_control::DaemonApi::channel(
+            let autostart_ids = plan
+                .records
+                .iter()
+                .filter(|record| {
+                    loaded_instances
+                        .iter()
+                        .any(|loaded| loaded.path == record.config_path())
+                })
+                .map(InstanceRecord::instance_id)
+                .collect::<Result<HashSet<_>, PlatformError>>()?;
+            let (api, commands) = daemon_control::DaemonApi::channel_with_autostart(
                 &plan.records,
                 std::mem::take(&mut plan.credentials),
                 token,
+                &autostart_ids,
             )?;
             (Some(api), Some(commands))
         }

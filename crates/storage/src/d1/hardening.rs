@@ -345,7 +345,16 @@ fn authorize(
     if matches!(context.action, Read { table_name, .. } | Insert { table_name }
         | Delete { table_name } | Update { table_name, .. } if protected_table(table_name))
     {
-        return Authorization::Deny;
+        // Backup materialization replays preserved `__open_compute_migrations` rows (3B-F5)
+        // under `SqlAuthority::Migration`; tenant SQL remains unconditionally denied.
+        if !(authority == SqlAuthority::Migration
+            && matches!(
+                context.action,
+                Insert { table_name } if table_name.eq_ignore_ascii_case("__open_compute_migrations")
+            ))
+        {
+            return Authorization::Deny;
+        }
     }
     match context.action {
         Attach { .. }
@@ -436,15 +445,33 @@ fn unavailable() -> PlatformError {
     )
 }
 
-/// Validate a D1 SQLite file read-only on an in-memory snapshot for `workerd` `COMPOUND_SELECT = 5`.
+const DISK_SPILL_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+
+struct SpillDirGuard(std::path::PathBuf);
+
+impl Drop for SpillDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Validate a D1 SQLite file read-only on an isolated snapshot for `workerd` `COMPOUND_SELECT = 5`.
 ///
-/// Opens the source file read-only, copies it via SQLite's online backup API, verifies integrity at
+/// Databases `<= 64 MiB` stay in memory; larger databases spill to a private temp file checked
+/// against available free disk space and cleaned up on drop. Opens the source file read-only,
+/// copies it via SQLite's online backup API, verifies integrity at
 /// `SQLITE_LIMIT_COMPOUND_SELECT = 100` so a healthy database is never misclassified as corrupt,
 /// then lowers `SQLITE_LIMIT_COMPOUND_SELECT` to `5` and validates every `view` and `trigger`.
 pub fn check_d1_compound_select_compatibility(
     path: &Path,
 ) -> Result<D1CompoundSelectReport, PlatformError> {
     crate::fs::validate_owned_file(path)?;
+    let mut total_size = std::fs::metadata(path).map_or(0, |meta| meta.len());
+    let mut wal_path = path.as_os_str().to_owned();
+    wal_path.push("-wal");
+    if let Ok(wal_meta) = std::fs::metadata(Path::new(&wal_path)) {
+        total_size = total_size.saturating_add(wal_meta.len());
+    }
     let open_path = crate::control_db::canonical_database_path(path)?;
     let source = Connection::open_with_flags(
         open_path,
@@ -452,7 +479,35 @@ pub fn check_d1_compound_select_compatibility(
     )
     .map_err(|error| map_open_error(&error))?;
     let _ = source.busy_timeout(Duration::from_millis(5_000));
-    let mut snapshot = Connection::open_in_memory().map_err(|_| unavailable())?;
+    let (mut snapshot, spill_guard) = if total_size > DISK_SPILL_THRESHOLD_BYTES {
+        let spill_parent = std::env::temp_dir();
+        if let Ok((free, _)) = open_compute_host::filesystem_space(&spill_parent)
+            && free < total_size
+        {
+            return Err(PlatformError::new(
+                ErrorCode::D1DatabaseFull,
+                "available temporary disk space is insufficient to inspect this large D1 database",
+            ));
+        }
+        let spill_dir = spill_parent.join(format!(
+            "open-compute-d1-compat-{}",
+            uuid::Uuid::now_v7().hyphenated()
+        ));
+        crate::fs::ensure_dir_secure(&spill_dir)?;
+        let guard = SpillDirGuard(spill_dir.clone());
+        let spill_db = spill_dir.join("snapshot.sqlite");
+        let conn = Connection::open_with_flags(
+            spill_db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|error| map_open_error(&error))?;
+        (conn, Some(guard))
+    } else {
+        let conn = Connection::open_in_memory().map_err(|_| unavailable())?;
+        (conn, None)
+    };
     let deadline = Instant::now()
         .checked_add(PREFLIGHT_BACKUP_TIMEOUT)
         .unwrap_or_else(Instant::now);
@@ -477,7 +532,10 @@ pub fn check_d1_compound_select_compatibility(
             }
         }
     }
-    check_d1_compound_select_snapshot(&snapshot)
+    let result = check_d1_compound_select_snapshot(&snapshot);
+    drop(snapshot);
+    drop(spill_guard);
+    result
 }
 
 /// Validate an already-snapshotted in-memory D1 connection without mutating its committed state.

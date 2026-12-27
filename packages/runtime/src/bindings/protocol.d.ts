@@ -43,6 +43,7 @@ export interface ServiceBindingProps {
   descriptorSha256: string;
   entrypoint?: string;
   depth?: number;
+  parentFrame?: string;
 }
 export interface ResourceBindingProps extends BindingProps {
   instanceId: string;

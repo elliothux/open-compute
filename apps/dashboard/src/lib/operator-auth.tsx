@@ -8,9 +8,11 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { readPaginationInfo } from "./format";
 import { stopLiveTail } from "./live-tail-store";
 import {
   createManagementClient,
+  createV4HttpError,
   type ManagementClient,
 } from "./management-client";
 
@@ -25,6 +27,55 @@ export interface RestoredLocalPath {
 }
 
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+const ARTIFACTS_REPO_PATTERN = /^artifacts:([^/\s?#@]+)\/([^/\s?#@]+)$/;
+
+/** Validate a deploy repository reference without leaking rejected values. */
+export function sanitizeSafeDeployRepoUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 512 ||
+    CONTROL_CHAR_PATTERN.test(trimmed)
+  ) {
+    return null;
+  }
+  if (trimmed.startsWith("artifacts:")) {
+    const match = ARTIFACTS_REPO_PATTERN.exec(trimmed);
+    if (!match) return null;
+    const namespace = match[1]!;
+    const repo = match[2]!;
+    if (
+      namespace === "." ||
+      namespace === ".." ||
+      repo === "." ||
+      repo === ".."
+    ) {
+      return null;
+    }
+    return trimmed;
+  }
+  if (!trimmed.startsWith("https://")) return null;
+  const authority = trimmed.slice("https://".length).split(/[/?#]/, 1)[0];
+  if (!authority || authority.includes("@")) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username.length > 0 ||
+    parsed.password.length > 0 ||
+    parsed.search.length > 0 ||
+    parsed.hash.length > 0 ||
+    (parsed.port !== "" && parsed.port !== "443") ||
+    parsed.hostname.length === 0
+  ) {
+    return null;
+  }
+  return trimmed;
+}
 const ALLOWED_SEARCH_KEYS: Record<RestorableLocalRoute, readonly string[]> = {
   "/deploy": [
     "repo",
@@ -34,6 +85,7 @@ const ALLOWED_SEARCH_KEYS: Record<RestorableLocalRoute, readonly string[]> = {
     "name",
     "operation",
     "build",
+    "mode",
   ],
   "/templates": ["category", "q"],
 };
@@ -117,6 +169,11 @@ export function parseSafePostLoginPath(
       trimmed.length > 512 ||
       CONTROL_CHAR_PATTERN.test(trimmed)
     ) {
+      continue;
+    }
+    if (routePath === "/deploy" && key === "repo") {
+      const safeRepo = sanitizeSafeDeployRepoUrl(trimmed);
+      if (safeRepo) safeSearch[key] = safeRepo;
       continue;
     }
     safeSearch[key] = trimmed;
@@ -307,6 +364,7 @@ export async function listDaemonInstances(
   token: string,
   signal?: AbortSignal,
 ): Promise<DaemonInstance[] | null> {
+  const generation = getInstanceGeneration();
   const response = await fetch("/operator/api/instances", {
     method: "GET",
     credentials: "same-origin",
@@ -317,7 +375,15 @@ export async function listDaemonInstances(
     return null;
   }
   if (!response.ok) {
-    throw new Error("Unable to load daemon instances.");
+    if (response.status === 401) {
+      notifyUnauthorized(generation);
+    }
+    throw createV4HttpError(
+      response.status,
+      "Unable to load daemon instances.",
+      undefined,
+      response.headers,
+    );
   }
   const payload = (await response.json()) as { instances?: DaemonInstance[] };
   return Array.isArray(payload.instances) ? payload.instances : [];
@@ -329,6 +395,7 @@ export async function controlDaemonInstance(
   instanceId: string,
   action: "start" | "stop",
 ): Promise<void> {
+  const generation = getInstanceGeneration();
   const response = await fetch(
     `/operator/api/instances/${encodeURIComponent(instanceId)}/${action}`,
     {
@@ -338,12 +405,85 @@ export async function controlDaemonInstance(
     },
   );
   if (!response.ok) {
-    throw new Error(`Unable to ${action} instance ${instanceId}.`);
+    if (response.status === 401) {
+      notifyUnauthorized(generation);
+    }
+    throw createV4HttpError(
+      response.status,
+      `Unable to ${action} instance ${instanceId}.`,
+      undefined,
+      response.headers,
+    );
   }
 }
 
+const ACCOUNTS_PER_PAGE = 50;
+const MAX_ACCOUNT_PAGES = 100;
+
+let instanceGenerationCounter = 0;
+
+type UnauthorizedHandler = (generation: number) => void;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+/** Register the centralized handler invoked when an authenticated call returns HTTP 401. */
+export function registerUnauthorizedHandler(
+  handler: UnauthorizedHandler | null,
+): () => void {
+  unauthorizedHandler = handler;
+  return () => {
+    if (unauthorizedHandler === handler) {
+      unauthorizedHandler = null;
+    }
+  };
+}
+
+/** Notify the active unauthorized handler when the originating generation is still current. */
+export function notifyUnauthorized(generation?: number): void {
+  if (generation !== undefined && !isCurrentInstanceGeneration(generation)) {
+    return;
+  }
+  unauthorizedHandler?.(getInstanceGeneration());
+}
+
+/** Monotonic generation incremented whenever active instance or auth session changes. */
+export function getInstanceGeneration(): number {
+  return instanceGenerationCounter;
+}
+
+/** Check whether a previously captured generation still matches the active instance. */
+export function isCurrentInstanceGeneration(generation: number): boolean {
+  return generation === instanceGenerationCounter;
+}
+
+function bumpInstanceGeneration(): number {
+  instanceGenerationCounter += 1;
+  return instanceGenerationCounter;
+}
+
+/** Fetch all accessible accounts using bounded server pagination (backend caps per_page at 50). */
+export async function listAllAccounts(
+  client: ManagementClient,
+  signal?: AbortSignal,
+) {
+  const all = [];
+  for (let page = 1; page <= MAX_ACCOUNT_PAGES; page += 1) {
+    const response = await client.accounts.list(
+      { page, per_page: ACCOUNTS_PER_PAGE },
+      signal ? { signal } : undefined,
+    );
+    all.push(...response.result);
+    const { totalPages } = readPaginationInfo(response, all.length);
+    if (page >= totalPages || response.result.length < ACCOUNTS_PER_PAGE) {
+      break;
+    }
+  }
+  return all;
+}
+
 async function resolveFirstInstanceId(token: string): Promise<string> {
-  const accounts = await createManagementClient(token).accounts.list();
+  const accounts = await createManagementClient(token).accounts.list({
+    per_page: ACCOUNTS_PER_PAGE,
+  });
   const instance = accounts.result[0];
   if (instance?.id === undefined) {
     throw new Error("No accessible instance was returned.");
@@ -354,13 +494,14 @@ async function resolveFirstInstanceId(token: string): Promise<string> {
 export interface AuthContextValue {
   token: string | null;
   instanceId: string | null;
+  instanceGeneration: number;
   client: ManagementClient | null;
   ready: boolean;
   setSession: (token: string, instanceId: string) => void;
   setToken: (token: string | null) => void;
   setInstanceId: (instanceId: string | null) => void;
   switchInstance: (
-    nextInstanceId: string,
+    nextInstanceId: string | null,
     queryClient: QueryClient,
   ) => Promise<void>;
   clearAuth: () => void;
@@ -376,11 +517,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<{
     token: string | null;
     instanceId: string | null;
+    generation: number;
   }>(() => {
     const existing = readAuthSession();
-    if (existing) return existing;
+    if (existing) return { ...existing, generation: getInstanceGeneration() };
     capturePostLoginPathFromWindow();
-    return { token: null, instanceId: null };
+    return {
+      token: null,
+      instanceId: null,
+      generation: getInstanceGeneration(),
+    };
   });
   const [ready, setReady] = useState(initialLoginCode === null);
 
@@ -392,12 +538,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const session = await exchangeLoginCode(initialLoginCode);
         const instanceId = await resolveFirstInstanceId(session.session_token);
         if (cancelled) return;
+        const generation = bumpInstanceGeneration();
         writeAuthSession(session.session_token, instanceId);
-        setState({ token: session.session_token, instanceId });
+        setState({ token: session.session_token, instanceId, generation });
       } catch {
         if (cancelled) return;
+        const generation = bumpInstanceGeneration();
         clearAuthSession();
-        setState({ token: null, instanceId: null });
+        setState({ token: null, instanceId: null, generation });
       } finally {
         if (!cancelled) setReady(true);
       }
@@ -408,20 +556,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const client = useMemo(
-    () => (state.token === null ? null : createManagementClient(state.token)),
+    () =>
+      state.token === null
+        ? null
+        : createManagementClient(state.token, {
+            getGeneration: getInstanceGeneration,
+            onUnauthorized: notifyUnauthorized,
+          }),
     [state.token],
   );
 
   const setSession = useCallback((token: string, instanceId: string) => {
+    const generation = bumpInstanceGeneration();
     writeAuthSession(token, instanceId);
-    setState({ token, instanceId });
+    setState({ token, instanceId, generation });
   }, []);
 
   const setToken = useCallback((token: string | null) => {
     if (token === null) {
       stopLiveTail();
+      const generation = bumpInstanceGeneration();
       clearAuthSession();
-      setState({ token: null, instanceId: null });
+      setState({ token: null, instanceId: null, generation });
       return;
     }
     setState((current) => {
@@ -433,41 +589,51 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setInstanceId = useCallback((instanceId: string | null) => {
+    const generation = bumpInstanceGeneration();
     setState((current) => {
       if (instanceId === null) {
-        if (current.token === null) clearAuthSession();
-        return { ...current, instanceId: null };
+        clearAuthSession();
+        return { ...current, instanceId: null, generation };
       }
       if (current.token !== null) {
         writeAuthSession(current.token, instanceId);
       }
-      return { ...current, instanceId };
+      return { ...current, instanceId, generation };
     });
   }, []);
 
   const switchInstance = useCallback(
-    async (nextInstanceId: string, queryClient: QueryClient) => {
+    async (nextInstanceId: string | null, queryClient: QueryClient) => {
+      const generation = bumpInstanceGeneration();
       stopLiveTail();
-      await queryClient.cancelQueries();
-      queryClient.clear();
       setState((current) => {
-        if (current.token !== null) {
+        if (nextInstanceId === null) {
+          clearAuthSession();
+        } else if (current.token !== null) {
           writeAuthSession(current.token, nextInstanceId);
         }
-        return { ...current, instanceId: nextInstanceId };
+        return { ...current, instanceId: nextInstanceId, generation };
       });
+      await queryClient.cancelQueries();
+      queryClient.clear();
     },
     [],
   );
 
   const clearAuth = useCallback(() => {
+    bumpInstanceGeneration();
     stopLiveTail();
     capturePostLoginPathFromWindow();
     clearAuthSession();
-    setState({ token: null, instanceId: null });
+    setState({
+      token: null,
+      instanceId: null,
+      generation: getInstanceGeneration(),
+    });
   }, []);
 
   const signOut = useCallback(async () => {
+    bumpInstanceGeneration();
     stopLiveTail();
     const currentToken = state.token;
     if (currentToken !== null) {
@@ -475,13 +641,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     clearPostLoginPath();
     clearAuthSession();
-    setState({ token: null, instanceId: null });
+    setState({
+      token: null,
+      instanceId: null,
+      generation: getInstanceGeneration(),
+    });
   }, [state.token]);
 
   const value = useMemo<AuthContextValue>(
     () => ({
       token: state.token,
       instanceId: state.instanceId,
+      instanceGeneration: state.generation,
       client,
       ready,
       setSession,
@@ -494,6 +665,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [
       state.token,
       state.instanceId,
+      state.generation,
       client,
       ready,
       setSession,

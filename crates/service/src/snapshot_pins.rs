@@ -6,7 +6,7 @@ use open_compute_artifacts::{
     ARTIFACT_KEY_VERSION, ArtifactRef, ObjectBackend, SnapshotObjectStore,
 };
 use open_compute_core::{ErrorCode, InstanceId, PlatformError};
-use open_compute_storage::inspect::inspect_master_key;
+use open_compute_storage::master_key::inspect_existing_with_env;
 use std::collections::HashSet;
 
 /// Snapshot references loaded once while the daemon owns the data directory.
@@ -61,7 +61,8 @@ pub(crate) async fn load_snapshot_pins(
     instance_id: InstanceId,
     backend: ObjectBackend,
 ) -> Result<SnapshotPins, PlatformError> {
-    let key = inspect_master_key(&loaded.config.data)?;
+    let key =
+        inspect_existing_with_env(&loaded.config.data, |name| loaded.env.get_or_process(name))?;
     let objects = SnapshotObjectStore::new(backend, instance_id);
     let mut artifact_refs = HashSet::new();
     let mut object_keys = HashSet::new();

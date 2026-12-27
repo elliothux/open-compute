@@ -1,7 +1,7 @@
 import { IconPlayerPlay, IconShieldLock } from "@tabler/icons-react";
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { openApiOperations, openApiVersion } from "virtual:openapi-catalog";
 import { Alert } from "../components/ui/alert";
 import { Badge, type BadgeTone } from "../components/ui/badge";
@@ -25,11 +25,20 @@ import { Select } from "../components/ui/select";
 import {
   buildExplorerRequestUrl,
   enrichOpenApiOperations,
+  isExecutableSupportStatus,
+  isJsonExecutableOperation,
+  nonJsonBodyReason,
   redactSensitiveValues,
   type ExplorerOperation,
   type ExplorerProductGroup,
 } from "../lib/openapi-catalog";
-import { createAuthHeaders, useAuth } from "../lib/operator-auth";
+import {
+  createAuthHeaders,
+  getInstanceGeneration,
+  isCurrentInstanceGeneration,
+  notifyUnauthorized,
+  useAuth,
+} from "../lib/operator-auth";
 import { capabilityQuery } from "../lib/query-keys";
 
 export const Route = createFileRoute("/explorer")({
@@ -72,6 +81,7 @@ interface ExecutionResult {
 function OpenApiExplorerPage() {
   const { token, client, instanceId } = useAuth();
   const capabilities = useQuery(capabilityQuery(client, instanceId));
+  const requestAbortRef = useRef<AbortController | null>(null);
 
   const [group, setGroup] = useState<"All" | ExplorerProductGroup>(
     "Containers",
@@ -124,15 +134,31 @@ function OpenApiExplorerPage() {
     ? buildExplorerRequestUrl(activeOp.path, effectivePathParams, queryValues)
     : "";
 
+  useEffect(() => {
+    return () => {
+      requestAbortRef.current?.abort();
+      requestAbortRef.current = null;
+    };
+  }, [instanceId]);
+
   const missingPathParams = (activeOp?.pathParams ?? []).filter(
     (name) => !effectivePathParams[name]?.trim(),
   );
+  const bodyFormatReason = activeOp ? nonJsonBodyReason(activeOp) : null;
+  const jsonExecutable = activeOp ? isJsonExecutableOperation(activeOp) : false;
+  const supportExecutable = activeOp
+    ? isExecutableSupportStatus(activeOp.support)
+    : false;
 
   const browserSessions =
     capabilities.data?.limits["browser.max_sessions"] ?? 0;
 
   async function executeRequest() {
-    if (!activeOp || !token) return;
+    if (!activeOp || !token || !jsonExecutable || !supportExecutable) return;
+    requestAbortRef.current?.abort();
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
+    const generation = getInstanceGeneration();
     setRunning(true);
     setExecError(null);
     setResult(null);
@@ -146,13 +172,30 @@ function OpenApiExplorerPage() {
       const response = await fetch(resolvedUrl, {
         method: activeOp.method,
         credentials: "same-origin",
+        signal: controller.signal,
         headers: {
           ...createAuthHeaders(token),
           ...(body !== undefined ? { "content-type": "application/json" } : {}),
         },
         ...(body !== undefined ? { body } : {}),
       });
+      if (
+        !isCurrentInstanceGeneration(generation) ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+      if (response.status === 401) {
+        notifyUnauthorized(generation);
+        return;
+      }
       const text = await response.text();
+      if (
+        !isCurrentInstanceGeneration(generation) ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
       let formatted = text;
       try {
         const parsed: unknown = JSON.parse(text);
@@ -168,11 +211,20 @@ function OpenApiExplorerPage() {
         body: formatted || "(empty response)",
       });
     } catch (caught) {
+      if (
+        (caught instanceof DOMException && caught.name === "AbortError") ||
+        !isCurrentInstanceGeneration(generation)
+      ) {
+        return;
+      }
       setExecError(
         caught instanceof Error ? caught.message : "Request execution failed.",
       );
     } finally {
-      setRunning(false);
+      if (requestAbortRef.current === controller) {
+        requestAbortRef.current = null;
+        setRunning(false);
+      }
     }
   }
 
@@ -250,6 +302,7 @@ function OpenApiExplorerPage() {
                     role="option"
                     aria-selected={selected}
                     onClick={() => {
+                      requestAbortRef.current?.abort();
                       setSelectedId(op.id);
                       setResult(null);
                       setExecError(null);
@@ -300,7 +353,9 @@ function OpenApiExplorerPage() {
                     ? "success"
                     : activeOp.support === "supported_with_deviation"
                       ? "warning"
-                      : "danger"
+                      : activeOp.support === "unknown"
+                        ? "neutral"
+                        : "danger"
                 }
               >
                 {activeOp.support}
@@ -368,12 +423,18 @@ function OpenApiExplorerPage() {
               ) : null}
 
               {activeOp.hasBody ? (
-                <Textarea
-                  label="JSON request body"
-                  value={bodyDraft}
-                  onChange={(event) => setBodyDraft(event.target.value)}
-                  className="min-h-36 font-mono text-xs"
-                />
+                bodyFormatReason ? (
+                  <Alert tone="warning" title="Non-JSON request body">
+                    {bodyFormatReason}
+                  </Alert>
+                ) : (
+                  <Textarea
+                    label="JSON request body"
+                    value={bodyDraft}
+                    onChange={(event) => setBodyDraft(event.target.value)}
+                    className="min-h-36 font-mono text-xs"
+                  />
+                )
               ) : null}
 
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -385,7 +446,8 @@ function OpenApiExplorerPage() {
                   variant={activeOp.isWrite ? "danger" : "primary"}
                   disabled={
                     running ||
-                    activeOp.support === "unsupported" ||
+                    !supportExecutable ||
+                    !jsonExecutable ||
                     missingPathParams.length > 0
                   }
                   onClick={() => {

@@ -143,11 +143,18 @@ async fn ordinary_queries_do_not_create_snapshots_and_time_travel_restores_sql_a
     assert_ne!(bm1, bm2);
 
     // Restore back to bm1 via WorkerdTransport /internal/admin/d1/restore.
-    let restored_bm = coordinator
+    let restored = coordinator
         .time_travel_restore(account, resource, D1TimeTravelTarget::Bookmark(bm1))
         .await
         .unwrap();
-    assert_ne!(restored_bm, bm2);
+    assert_ne!(restored.bookmark, bm2);
+    assert_eq!(
+        storage
+            .crypto()
+            .open_d1_bookmark(account, resource, &restored.previous_bookmark)
+            .unwrap(),
+        2
+    );
     let rows = coordinator
         .cloudflare_v4_query(
             account,
@@ -325,4 +332,129 @@ async fn migrations_apply_atomically_and_reject_drift() {
     let text = std::str::from_utf8(&exported.sql).unwrap();
     assert!(text.contains("items"));
     assert!(text.contains("ok"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn coordinator_rejects_creating_database_and_handles_trailing_comment_and_orphan_snapshot() {
+    let (_temp, _mock, storage, account, resource, coordinator) = fixture().await;
+
+    // 5-R20: Trailing line comment must never absorb the statement terminator.
+    let comment_sql = "CREATE TABLE comment_tbl (id INTEGER PRIMARY KEY) -- trailing comment";
+    let sha: [u8; 32] = Sha256::digest(comment_sql.as_bytes()).into();
+    let applied = coordinator
+        .apply_migrations(
+            account,
+            resource,
+            vec![D1Migration {
+                id: 1,
+                name: "0001_comment.sql".to_owned(),
+                sha256: sha,
+                sql: comment_sql.to_owned(),
+            }],
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied.len(), 1);
+
+    // 3B-R15: Creating database must be rejected by acquire_lane even when availability='healthy'.
+    let creating_id = ResourceId::generate();
+    open_compute_storage::resources::ResourceRepository::new(storage.db())
+        .reserve_create_direct(
+            account,
+            BindingKind::D1Database,
+            "creating-db",
+            creating_id,
+            D1_DATABASE_SCHEMA_VERSION,
+            RequestId::generate(),
+            10,
+            100,
+        )
+        .unwrap();
+    let creating_resource = open_compute_storage::resources::ResourceRepository::new(storage.db())
+        .get(account, creating_id)
+        .unwrap();
+    D1DatabaseRepository::new(storage.db())
+        .ensure_database(
+            &creating_resource,
+            &D1Paths::storage_key(account, creating_id),
+            D1_DATABASE_SCHEMA_VERSION,
+            QUOTA,
+        )
+        .unwrap();
+    let err = coordinator
+        .cloudflare_v4_query(
+            account,
+            creating_id,
+            vec![D1Statement {
+                sql: "SELECT 1".to_owned(),
+                params: vec![],
+            }],
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::ResourceNotReady);
+
+    // 3B-R18: Interrupted snapshot publication leaves an unregistered orphan file at next_version;
+    // the next checkpoint must overwrite it cleanly instead of failing forever.
+    let bm1 = coordinator
+        .time_travel_bookmark(account, resource, None)
+        .await
+        .unwrap();
+    assert!(!bm1.is_empty());
+    let paths = D1Paths::open(storage.data_dir().root()).unwrap();
+    let next_ver = D1SnapshotRepository::new(storage.db())
+        .latest_snapshot(account, resource)
+        .unwrap()
+        .unwrap()
+        .session_version
+        + 1;
+    let orphan_staging = paths
+        .snapshot_staging_path(account, resource, next_ver)
+        .unwrap();
+    std::fs::write(&orphan_staging, b"-- stale orphan bytes --\n").unwrap();
+    paths
+        .publish_snapshot(&orphan_staging, account, resource, next_ver)
+        .unwrap();
+    coordinator
+        .cloudflare_v4_query(
+            account,
+            resource,
+            vec![D1Statement {
+                sql: "INSERT INTO comment_tbl VALUES (1)".to_owned(),
+                params: vec![],
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+    let bm2 = coordinator
+        .time_travel_bookmark(account, resource, None)
+        .await
+        .unwrap();
+    assert_ne!(bm1, bm2);
+}
+
+#[test]
+fn checkpoint_sync_handles_regular_file_and_rejects_missing_or_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let checkpoint = temp.path().join("checkpoint.sql");
+    std::fs::write(&checkpoint, b"-- checkpoint --\n").unwrap();
+    transfer::sync_checkpoint_file_and_parent(&checkpoint).unwrap();
+
+    let missing = temp.path().join("missing.sql");
+    assert_eq!(
+        transfer::sync_checkpoint_file_and_parent(&missing)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ResourceInvariantViolation
+    );
+    assert_eq!(
+        transfer::sync_checkpoint_file_and_parent(temp.path())
+            .unwrap_err()
+            .code(),
+        ErrorCode::ResourceInvariantViolation
+    );
 }

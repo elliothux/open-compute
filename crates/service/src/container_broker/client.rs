@@ -288,6 +288,9 @@ impl QualifiedContainerProvider {
             if let Some(since) = query.since {
                 params.append_pair("since", &since.to_string());
             }
+            if let Some(since_ns) = query.since_ns {
+                params.append_pair("since_ns", &since_ns.to_string());
+            }
             if let Some(tail) = query.tail {
                 params.append_pair("tail", &tail.to_string());
             }
@@ -304,7 +307,11 @@ impl QualifiedContainerProvider {
         } else {
             format!("/open-compute/v1/leases/{lease_key}/logs?{encoded}")
         };
-        let (status, value) = self.engine.json(Method::GET, &path, Value::Null).await?;
+        // Allow up to 4 MiB for JSON-escaped 512 KiB log pages.
+        let (status, value) = self
+            .engine
+            .json_with_limit(Method::GET, &path, Value::Null, 4 << 20)
+            .await?;
         if status != 200 {
             return Err(invalid());
         }

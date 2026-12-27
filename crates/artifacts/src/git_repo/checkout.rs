@@ -54,7 +54,7 @@ pub fn resolve_commit_oid(repo_dir: &Path, git_ref: Option<&str>) -> Result<Stri
     validate_directory(repo_dir)?;
     let repository = gix::open(repo_dir).map_err(|_| unavailable())?;
     let object_id = match git_ref {
-        None => repository.head_id().map_err(|_| not_found())?.detach(),
+        None | Some("HEAD") => repository.head_id().map_err(|_| not_found())?.detach(),
         Some(value) if valid_oid(value) => {
             gix::ObjectId::from_hex(value.as_bytes()).map_err(|_| invalid())?
         }

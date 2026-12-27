@@ -14,7 +14,7 @@ use open_compute_document_parser::{PARSER_CONTRACT_SHA256, TESSDATA_CONTRACT_SHA
 use open_compute_storage::ai_search::AI_SEARCH_SCHEMA_VERSION;
 use open_compute_storage::data_dir::read_operation_receipt;
 use open_compute_storage::inspect::{
-    inspect_control_db, inspect_master_key, inspect_operator_event_count, inspect_resources,
+    inspect_control_db, inspect_operator_event_count, inspect_resources,
 };
 use open_compute_storage::scheduler::inspect_scheduler_db_readonly as inspect_scheduler_db;
 use open_compute_storage::vectorize::VECTORIZE_SCHEMA_VERSION;
@@ -498,43 +498,53 @@ fn secret_needles(
     loaded: &LoadedConfig,
     server: &open_compute_core::DaemonServerConfig,
     scope: crate::instance_registry::ServiceScope,
-) -> Result<Vec<Vec<u8>>, PlatformError> {
-    let key = inspect_master_key(&loaded.config.data)?;
+) -> Result<Vec<zeroize::Zeroizing<Vec<u8>>>, PlatformError> {
+    use zeroize::Zeroizing;
+    let key =
+        open_compute_storage::master_key::inspect_existing_with_env(&loaded.config.data, |name| {
+            loaded.env.get_or_process(name)
+        })?;
     let mut values = vec![
-        key.bytes().expose().to_vec(),
-        base64::engine::general_purpose::STANDARD
-            .encode(key.bytes().expose())
-            .into_bytes(),
+        Zeroizing::new(key.bytes().expose().to_vec()),
+        Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .encode(key.bytes().expose())
+                .into_bytes(),
+        ),
     ];
     for (_, secret) in loaded.env.iter() {
-        values.push(secret.expose().as_bytes().to_vec());
+        values.push(Zeroizing::new(secret.expose().as_bytes().to_vec()));
     }
     if let ObjectStorageConfig::S3(s3) = &loaded.config.object_storage {
         let credentials = open_compute_artifacts::resolve_s3_credentials_with(s3, &loaded.env)?;
-        values.push(credentials.access_key_id().expose().as_bytes().to_vec());
-        values.push(credentials.secret_access_key().expose().as_bytes().to_vec());
+        values.push(Zeroizing::new(
+            credentials.access_key_id().expose().as_bytes().to_vec(),
+        ));
+        values.push(Zeroizing::new(
+            credentials.secret_access_key().expose().as_bytes().to_vec(),
+        ));
     }
-    values.push(
+    values.push(Zeroizing::new(
         crate::auth::resolve_admin_auth_for_scope_with_env(&server.admin_auth, scope, &loaded.env)?
             .expose()
             .as_bytes()
             .to_vec(),
-    );
+    ));
     for backend in loaded.config.ai.backends.values() {
         match &backend.auth {
             AiAuthConfig::Bearer { secret } | AiAuthConfig::Header { secret, .. } => {
-                values.push(
+                values.push(Zeroizing::new(
                     crate::auth::resolve_admin_auth_for_scope_with_env(secret, scope, &loaded.env)?
                         .expose()
                         .as_bytes()
                         .to_vec(),
-                );
+                ));
             }
             AiAuthConfig::None => {}
         }
     }
     for provider in loaded.config.ai.source_providers.values() {
-        values.push(
+        values.push(Zeroizing::new(
             crate::auth::resolve_admin_auth_for_scope_with_env(
                 &provider.credential,
                 scope,
@@ -543,17 +553,21 @@ fn secret_needles(
             .expose()
             .as_bytes()
             .to_vec(),
-        );
+        ));
     }
     values.retain(|value| value.len() >= 4);
     Ok(values)
 }
 
-fn scan_secrets(bytes: &[u8], needles: &[Vec<u8>]) -> Result<(), PlatformError> {
-    if needles
-        .iter()
-        .any(|needle| bytes.windows(needle.len()).any(|window| window == needle))
-    {
+fn scan_secrets(
+    bytes: &[u8],
+    needles: &[zeroize::Zeroizing<Vec<u8>>],
+) -> Result<(), PlatformError> {
+    if needles.iter().any(|needle| {
+        bytes
+            .windows(needle.len())
+            .any(|window| window == needle.as_slice())
+    }) {
         return Err(PlatformError::new(
             ErrorCode::SupportBundleInvalid,
             "support bundle secret canary matched",

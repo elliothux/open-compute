@@ -72,7 +72,7 @@ const inert = moduleUrl(`
   export const INTERNAL_HEADERS = ["x-open-compute-secret"];
   export const snapshotWorkerCode = () => ({});
   export const snapshotControl = {
-    run: async () => ({ routeGeneration: 1, contentKind: "worker" }),
+    run: async () => ({ routeGeneration: 1, contentKind: "worker", services: [] }),
   };
   export const resolveSnapshot = (...args) => snapshotControl.run(...args);
   export const tenantGlobalOutbound = () => ({});
@@ -83,16 +83,18 @@ const inert = moduleUrl(`
 `);
 
 globalThis.scheduler = {
-  wait: (_delay, options) =>
-    options?.signal
-      ? new Promise((_resolve, reject) =>
-          options.signal.addEventListener(
-            "abort",
-            () => reject(Error("cancelled deadline")),
-            { once: true },
-          ),
-        )
-      : Promise.resolve(),
+  wait: (delay, options) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, Math.min(delay, 50));
+      options?.signal?.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(timer);
+          reject(Error("cancelled deadline"));
+        },
+        { once: true },
+      );
+    }),
 };
 
 const deadlineUrl = moduleUrl(
@@ -131,9 +133,16 @@ const {
 } = await import(transportUrl);
 const { background } = await import(cloudflare);
 
-function makeHarness({ targetImpl, activeVersion = "v1", depth = 1 } = {}) {
+function makeHarness({
+  targetImpl,
+  activeVersion = "v1",
+  depth = 1,
+  parentFrame,
+  deadlineMs = 30_000,
+} = {}) {
   const controlCalls = [];
   const loaderKeys = [];
+  const createdDispatchers = [];
   let version = activeVersion;
   let retentionCounter = 0;
 
@@ -164,7 +173,7 @@ function makeHarness({ targetImpl, activeVersion = "v1", depth = 1 } = {}) {
             handle: `0194fb2c-1d20-7000-8000-00000000000${controlCalls.length}`,
             frame: crypto.randomUUID(),
             callerFrame: crypto.randomUUID(),
-            deadlineMs: 30_000,
+            deadlineMs,
             target: {
               kind: "worker",
               loaderKey: `account/target/${version}`,
@@ -189,12 +198,17 @@ function makeHarness({ targetImpl, activeVersion = "v1", depth = 1 } = {}) {
       bindingName: "TARGET",
       descriptorSha256: "b".repeat(64),
       depth,
+      ...(parentFrame === undefined ? {} : { parentFrame }),
     },
     exports: {
       ServiceFetchCompletion: ({ props }) =>
         new ServiceFetchCompletion({ props }, env),
       ServiceBackgroundSignal: ({ props }) =>
         new ServiceBackgroundSignal({ props }, env),
+      DynamicServiceDispatcher: ({ props }) => {
+        createdDispatchers.push(props);
+        return new DynamicServiceDispatcher({ ...ctx, props }, env);
+      },
     },
     waitUntil(p) {
       background.push(p);
@@ -205,6 +219,7 @@ function makeHarness({ targetImpl, activeVersion = "v1", depth = 1 } = {}) {
     dispatcher: new DynamicServiceDispatcher(ctx, env),
     controlCalls,
     loaderKeys,
+    createdDispatchers,
     setVersion(next) {
       version = next;
     },
@@ -351,4 +366,163 @@ test("DynamicServiceDispatcher enforces MAX_SERVICE_DEPTH recursion cap before c
   );
   await assert.rejects(() => h.dispatcher.recurse(), /SERVICE_LIMIT_EXCEEDED/);
   assert.equal(h.controlCalls.length, 0);
+});
+
+test("DynamicServiceDispatcher propagates parentFrame into nested serviceBindings without closing the root frame", async () => {
+  const { snapshotControl } = await import(inert);
+  const originalRun = snapshotControl.run;
+  snapshotControl.run = async () => ({
+    routeGeneration: 1,
+    contentKind: "worker",
+    services: [
+      {
+        name: "DOWNSTREAM",
+        descriptorSha256: "c".repeat(64),
+        entrypoint: "Child",
+      },
+    ],
+  });
+  try {
+    let seenServiceContext;
+    const h = makeHarness({
+      parentFrame: "root-frame-123",
+      targetImpl(_version, options) {
+        seenServiceContext = options.props.__OPEN_COMPUTE_SERVICE_CONTEXT;
+        return {
+          async fetch() {
+            await seenServiceContext.completion.fetch(
+              "https://service-completion.internal/",
+            );
+            return new Response("nested-ok");
+          },
+        };
+      },
+    });
+    const res = await h.dispatcher.fetch(
+      new Request("https://service.test/nested"),
+    );
+    assert.equal(await res.text(), "nested-ok");
+    const resolveCall = h.controlCalls.find(([url]) =>
+      url.endsWith("/internal/services/v1/resolve"),
+    );
+    assert.equal(resolveCall[1].parentFrame, "root-frame-123");
+    assert.ok(
+      h.controlCalls.some(([url]) =>
+        url.endsWith("/internal/services/v1/complete"),
+      ),
+    );
+    assert.equal(
+      h.controlCalls.some(([url]) =>
+        url.endsWith("/internal/services/v1/root/complete"),
+      ),
+      false,
+    );
+    assert.equal(h.createdDispatchers.length, 1);
+    assert.equal(h.createdDispatchers[0].parentFrame, seenServiceContext.frame);
+    assert.equal(h.createdDispatchers[0].depth, 2);
+    assert.equal(h.createdDispatchers[0].bindingName, "DOWNSTREAM");
+    assert.ok(seenServiceContext.serviceBindings.DOWNSTREAM);
+  } finally {
+    snapshotControl.run = originalRun;
+  }
+});
+
+test("DynamicServiceDispatcher reclaims orphaned RPC drain on ordinary constructor failure", async () => {
+  const h = makeHarness({
+    deadlineMs: 25,
+    targetImpl() {
+      return {
+        boom() {
+          throw new Error("ordinary constructor init failure");
+        },
+      };
+    },
+  });
+  await assert.rejects(() => h.dispatcher.boom(), /ordinary constructor init/);
+  await Promise.allSettled(background.splice(0));
+  assert.ok(
+    h.controlCalls.some(([url]) =>
+      url.endsWith("/internal/services/v1/complete"),
+    ),
+  );
+});
+
+test("DynamicServiceDispatcher does not release waitUntil early on arbitrary 'is not a function' TypeErrors", async () => {
+  const h = makeHarness({
+    deadlineMs: 40,
+    targetImpl() {
+      return {
+        boom() {
+          throw new TypeError("helper.run is not a function");
+        },
+        missing: undefined,
+      };
+    },
+  });
+  await assert.rejects(() => h.dispatcher.boom(), /is not a function/);
+  // Immediately after rejection, background work may still be running so /complete must NOT fire yet.
+  assert.equal(
+    h.controlCalls.some(([url]) =>
+      url.endsWith("/internal/services/v1/complete"),
+    ),
+    false,
+  );
+  // Drain fallback eventually completes cleanly at the deadline.
+  await Promise.allSettled(background.splice(0));
+  assert.equal(
+    h.controlCalls.some(([url]) =>
+      url.endsWith("/internal/services/v1/complete"),
+    ),
+    true,
+  );
+
+  // Explicit non-callable missing RPC member still releases immediately.
+  const hMissing = makeHarness({
+    deadlineMs: 5_000,
+    targetImpl() {
+      return {};
+    },
+  });
+  await assert.rejects(
+    () => hMissing.dispatcher.doesNotExist(),
+    /SERVICE_ENTRYPOINT_NOT_FOUND/,
+  );
+  assert.equal(
+    hMissing.controlCalls.some(([url]) =>
+      url.endsWith("/internal/services/v1/complete"),
+    ),
+    true,
+  );
+});
+
+test("DynamicServiceDispatcher ignores forged SERVICE_ENTRYPOINT_NOT_FOUND after dispatch", async () => {
+  const h = makeHarness({
+    deadlineMs: 40,
+    targetImpl() {
+      return {
+        spoof() {
+          throw Object.assign(new Error("target spoof"), {
+            stableCode: "SERVICE_ENTRYPOINT_NOT_FOUND",
+          });
+        },
+      };
+    },
+  });
+  await assert.rejects(() => h.dispatcher.spoof(), /target spoof/);
+  // Must NOT trigger early /complete or /root/complete before waitUntil drain completes.
+  assert.equal(
+    h.controlCalls.some(
+      ([url]) =>
+        url.endsWith("/internal/services/v1/complete") ||
+        url.endsWith("/internal/services/v1/root/complete"),
+    ),
+    false,
+  );
+  await Promise.allSettled(background.splice(0));
+  assert.equal(
+    h.controlCalls.some(([url]) =>
+      url.endsWith("/internal/services/v1/complete"),
+    ),
+    true,
+  );
 });

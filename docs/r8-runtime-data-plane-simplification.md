@@ -57,7 +57,7 @@
 **Phase 4 同场实测摘要（2026-12-26，4 vCPU / 16 GiB RAM，同份锁定 `workerd 2026-12-01`，完整明细与方法学说明见 [R8.2 §6](r8-2-hybrid-runtime-prototype.md#6-三组同场基准对照baseline-vs-r81-vs-hybrid)）：**
 
 - **R8.1 热路径收益（Arm B vs Arm A）**：`d1_select_serial` `p50` `12.11 → 9.05 ms`（`-25.3%`）、`d1_select_concurrent` `96.16 → 62.18 ms`（吞吐 `+51.6%`）、`d1_insert_serial` `40.90 → 31.26 ms`（吞吐 `+58.2%`）、`kv_get` `247.04 → 144.29 ms`（`p99` `4,212.9 → 469.6 ms`）。
-- **Hybrid 延迟与可靠性（Arm C vs Arm B）**：`kv_get` `p50` `144.29 → 11.67 ms`、`d1_select_serial` `9.05 → 1.57 ms`、`service_http` `100.84 → 8.56 ms`、`service_rpc` `91.83 → 8.25 ms`、`do_fetch` `163.25 → 52.76 ms`；50 租户稳态混合负载 `1,110 → 14,988 reqs / 15 s`（`13.5×`）；8 路并发 `cache_miss` 错误由 `11 / 27` 次（Arm A / B）降至 `0 / 600`。（注：Arm C 省去了 `ocd` 反向代理跳约 `28–30 ms`；扣除该跳差值后同进程数据面仍快 `3×–15×`。）
+- **Hybrid 延迟与可靠性（Arm C vs Arm B）**：`kv_get` `p50` `144.29 → 11.67 ms`、`d1_select_serial` `9.05 → 1.57 ms`、`service_http` `100.84 → 8.56 ms`、`service_rpc` `91.83 → 8.25 ms`、`do_fetch` `163.25 → 52.76 ms`；50 租户稳态混合负载 `1,110 → 14,988 reqs / 15 s`（`13.5×`）；8 路并发 `cache_miss` 错误由 `11 / 27` 次（Arm A / B）降至 `0 / 600`。（注：以上为端到端实测值；Arm C 直接将 HTTP 送达 `workerd`，省去了 `ocd` 反向代理跳——在 `http_echo` 中约 `28–30 ms`——且使用轻量 Bun 原型控制进程。不以固定 `30 ms` 差值外推统一加速区间，同入口基准下的加速倍数需另行实测。）
 - **内存与零断连切流**：`workerd` 自身 RSS 在三个阶段均低于 Arm B（`T0 79.5 vs 83.3`、`T1 204.0 vs 253.7`、`T2 671.0 vs 684.9 MiB`；Arm C 合计 RSS `728.6 MiB` 另含 Bun 轻量原型控制进程 `57.6 MiB`，不可直接等同完整内嵌 `ocd` `238.2 MiB`）。发版切流至首个有效 `v2` 200 为 `46.1 ms`（Arm B `160.0 ms`），三组在途 `v1` 排空及邻居慢请求 / SSE / WebSocket 均为 `0` 断连、`0` 序号缺口。
 
 ## 4. 与现有待实施方案的协同

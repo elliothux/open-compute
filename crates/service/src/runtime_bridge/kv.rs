@@ -176,6 +176,10 @@ pub struct KvAdminExportResponse {
     /// Whether export has reached the end of the namespace.
     #[serde(default)]
     pub list_complete: bool,
+    /// Monotonic shard mutation version observed for this page.
+    pub mutation_version: u64,
+    /// Effective expiration cutoff timestamp in Unix epoch milliseconds.
+    pub as_of_ms: i64,
     /// Cursor for the next page when `list_complete` is `false`.
     #[serde(default)]
     pub cursor: Option<String>,
@@ -222,6 +226,10 @@ struct ExportBody<'a> {
     cursor: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     limit: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_mutation_version: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    as_of_ms: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -494,6 +502,8 @@ impl WorkerdTransport {
         namespace: &str,
         cursor: Option<&str>,
         limit: Option<u16>,
+        expected_mutation_version: Option<u64>,
+        as_of_ms: Option<i64>,
     ) -> Result<KvAdminExportResponse, PlatformError> {
         self.post_kv_json(
             KV_ADMIN_EXPORT_URI,
@@ -501,6 +511,8 @@ impl WorkerdTransport {
                 namespace,
                 cursor,
                 limit,
+                expected_mutation_version,
+                as_of_ms,
             },
             MAX_KV_ADMIN_BULK_RESPONSE,
             KV_ADMIN_BULK_TIMEOUT,
@@ -632,17 +644,25 @@ impl WorkerdTransport {
             Some("KV_TOO_MANY_KEYS") => ErrorCode::KvTooManyKeys,
             Some("KV_CURSOR_INVALID") => ErrorCode::KvCursorInvalid,
             Some("KV_STORAGE_FULL") => ErrorCode::KvStorageFull,
-            Some("KV_BUSY") => ErrorCode::KvBusy,
+            Some("KV_BUSY" | "KV_EXPORT_CONFLICT") => ErrorCode::KvBusy,
             Some("KV_UNAVAILABLE") => ErrorCode::KvUnavailable,
             _ => match status {
                 StatusCode::PAYLOAD_TOO_LARGE => ErrorCode::KvValueTooLarge,
                 StatusCode::URI_TOO_LONG => ErrorCode::KvKeyTooLarge,
                 StatusCode::BAD_REQUEST => ErrorCode::KvInvalidOptions,
+                StatusCode::CONFLICT => ErrorCode::KvBusy,
                 StatusCode::NOT_FOUND => ErrorCode::ResourceNotFound,
                 _ => ErrorCode::KvUnavailable,
             },
         };
-        PlatformError::new(code, "KV runtime admin request failed")
+        let message = if header_code.as_deref() == Some("KV_EXPORT_CONFLICT")
+            || status == StatusCode::CONFLICT
+        {
+            "KV namespace changed during export"
+        } else {
+            "KV runtime admin request failed"
+        };
+        PlatformError::new(code, message)
     }
 
     fn mark_kv_suspect(&self, endpoint: &EndpointSnapshot, evidence: RuntimeFailureEvidence) {
@@ -752,7 +772,9 @@ mod tests {
                 post(|| async {
                     axum::Json(serde_json::json!({
                         "entries": [{"key": "k1", "value_base64": "aGVsbG8=", "expiration_ms": 2000000000000_i64, "metadata_json": "{\"ok\":true}"}],
-                        "list_complete": true
+                        "list_complete": true,
+                        "mutation_version": 7,
+                        "as_of_ms": 1700000000000_i64
                     }))
                 }),
             )
@@ -844,15 +866,39 @@ mod tests {
         assert_eq!(ns_del.deleted_keys, 3);
 
         let exported = transport
-            .kv_export_page(&ns, None, Some(100))
+            .kv_export_page(&ns, None, Some(100), None, None)
             .await
             .unwrap();
         assert_eq!(exported.entries.len(), 1);
+        assert_eq!(exported.mutation_version, 7);
+        assert_eq!(exported.as_of_ms, 1_700_000_000_000);
         let imported = transport
             .kv_import_entries(&ns, &exported.entries)
             .await
             .unwrap();
         assert_eq!(imported.imported, 1);
+    }
+
+    #[tokio::test]
+    async fn kv_admin_maps_export_conflict_to_retryable_busy() {
+        let app = Router::new().route(
+            "/internal/admin/kv/export",
+            post(|| async {
+                let mut resp = StatusCode::CONFLICT.into_response();
+                resp.headers_mut().insert(
+                    HeaderName::from_static(ERROR_HEADER),
+                    HeaderValue::from_static("KV_EXPORT_CONFLICT"),
+                );
+                resp
+            }),
+        );
+        let (_dir, socket) = spawn_mock(app).await;
+        let transport = WorkerdTransport::for_test_endpoint(&socket);
+        let err = transport
+            .kv_export_page("inst:res", Some("c1"), Some(10), Some(3), Some(123))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::KvBusy);
     }
 
     #[tokio::test]

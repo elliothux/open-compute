@@ -508,6 +508,195 @@ impl<'a> BuildsRepository<'a> {
         })
     }
 
+    /// Persist the built `version_id` and optional log artifact digest on a leased `running`
+    /// job before promoting production traffic, extending the lease so promotion has headroom.
+    pub fn record_job_version_for_publish(
+        &self,
+        instance_id: InstanceId,
+        build_uuid: &str,
+        lease_owner: &str,
+        version_id: VersionId,
+        log_artifact_sha256: Option<&str>,
+        lease_ttl_ms: i64,
+        now_ms: i64,
+    ) -> Result<BuildJobRecord, PlatformError> {
+        validate_non_empty(build_uuid, 128, "Build UUID is invalid")?;
+        validate_non_empty(lease_owner, 128, "Build lease owner is invalid")?;
+        if let Some(digest) = log_artifact_sha256 {
+            validate_sha256_hex(digest)?;
+        }
+        validate_non_negative_ms(now_ms)?;
+        let lease_expires_at_ms = compute_lease_expiry(now_ms, lease_ttl_ms)?;
+
+        self.db.with_immediate(|tx| {
+            require_instance(tx, instance_id)?;
+            let updated = tx
+                .execute(
+                    "UPDATE build_jobs
+                     SET version_id = ?4,
+                         log_artifact_sha256 = COALESCE(?5, log_artifact_sha256),
+                         lease_expires_at_ms = ?6,
+                         updated_at_ms = ?7
+                     WHERE build_uuid = ?1 AND instance_id = ?2
+                       AND status = 'running'
+                       AND lease_owner = ?3
+                       AND lease_expires_at_ms > ?7",
+                    params![
+                        build_uuid,
+                        instance_id,
+                        lease_owner,
+                        version_id,
+                        log_artifact_sha256,
+                        lease_expires_at_ms,
+                        now_ms,
+                    ],
+                )
+                .map_err(|_| db_error())?;
+            if updated == 0 {
+                return Err(invalid_state(
+                    "Build job lease expired or job was canceled before publishing",
+                ));
+            }
+            require_build_job(tx, instance_id, build_uuid)
+        })
+    }
+
+    /// Reconcile an expired `running` production job whose recorded `version_id` is already
+    /// live as the Worker's active production version.
+    pub fn reconcile_expired_published_job(
+        &self,
+        instance_id: InstanceId,
+        build_uuid: &str,
+        expected_version_id: VersionId,
+        now_ms: i64,
+    ) -> Result<Option<BuildJobRecord>, PlatformError> {
+        validate_non_empty(build_uuid, 128, "Build UUID is invalid")?;
+        validate_non_negative_ms(now_ms)?;
+        self.db.with_immediate(|tx| {
+            require_instance(tx, instance_id)?;
+            let updated = tx
+                .execute(
+                    "UPDATE build_jobs
+                     SET status = 'succeeded', lease_owner = NULL, lease_expires_at_ms = NULL,
+                         error_code = NULL, updated_at_ms = ?4
+                     WHERE build_uuid = ?1 AND instance_id = ?2
+                       AND status IN ('initializing', 'running')
+                       AND version_id = ?3
+                       AND lease_expires_at_ms IS NOT NULL
+                       AND lease_expires_at_ms <= ?4",
+                    params![build_uuid, instance_id, expected_version_id, now_ms],
+                )
+                .map_err(|_| db_error())?;
+            if updated == 0 {
+                return Ok(None);
+            }
+            require_build_job(tx, instance_id, build_uuid).map(Some)
+        })
+    }
+
+    /// Atomically complete a preview build job and upsert its branch preview route in ONE
+    /// SQLite transaction so concurrent branch teardown/cancellation can never leave an
+    /// orphaned preview route attached to a canceled job.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_preview_and_complete_job_succeeded(
+        &self,
+        instance_id: InstanceId,
+        build_uuid: &str,
+        lease_owner: &str,
+        preview: UpsertPreviewRoute<'_>,
+        log_artifact_sha256: Option<&str>,
+    ) -> Result<(BuildJobRecord, WorkerPreviewRouteRecord), PlatformError> {
+        validate_non_empty(build_uuid, 128, "Build UUID is invalid")?;
+        validate_non_empty(lease_owner, 128, "Build lease owner is invalid")?;
+        validate_non_empty(preview.id, 128, "Preview route ID is invalid")?;
+        validate_branch_or_ref(preview.branch)?;
+        validate_hostname(preview.hostname)?;
+        if let Some(digest) = log_artifact_sha256 {
+            validate_sha256_hex(digest)?;
+        }
+        validate_non_negative_ms(preview.now_ms)?;
+        if preview.instance_id != instance_id {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "Preview route instance does not match build job instance",
+            ));
+        }
+
+        self.db.with_immediate(|tx| {
+            require_instance(tx, instance_id)?;
+            let updated = tx
+                .execute(
+                    "UPDATE build_jobs
+                     SET status = 'succeeded',
+                         lease_owner = NULL,
+                         lease_expires_at_ms = NULL,
+                         version_id = ?4,
+                         log_artifact_sha256 = COALESCE(?5, log_artifact_sha256),
+                         error_code = NULL,
+                         updated_at_ms = ?6
+                     WHERE build_uuid = ?1 AND instance_id = ?2
+                       AND status IN ('initializing', 'running')
+                       AND lease_owner = ?3
+                       AND lease_expires_at_ms > ?6",
+                    params![
+                        build_uuid,
+                        instance_id,
+                        lease_owner,
+                        preview.version_id,
+                        log_artifact_sha256,
+                        preview.now_ms,
+                    ],
+                )
+                .map_err(|_| db_error())?;
+            if updated == 0 {
+                return Err(invalid_state(
+                    "Build job lease expired or job was canceled before preview publication",
+                ));
+            }
+            if let Some(owner) = read_preview_by_hostname(tx, preview.hostname)?
+                && (owner.instance_id != preview.instance_id
+                    || owner.worker_id != preview.worker_id
+                    || owner.branch != preview.branch)
+            {
+                return Err(PlatformError::new(
+                    ErrorCode::RouteConflict,
+                    "Preview hostname is already claimed by another Worker or branch",
+                ));
+            }
+            tx.execute(
+                "INSERT INTO worker_preview_routes
+                 (id, instance_id, worker_id, branch, hostname, version_id,
+                  created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                 ON CONFLICT(instance_id, worker_id, branch) DO UPDATE SET
+                   hostname = excluded.hostname,
+                   version_id = excluded.version_id,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    preview.id,
+                    preview.instance_id,
+                    preview.worker_id,
+                    preview.branch,
+                    preview.hostname,
+                    preview.version_id,
+                    preview.now_ms,
+                ],
+            )
+            .map_err(|_| db_error())?;
+            let route = read_preview_by_hostname(tx, preview.hostname)?
+                .ok_or_else(|| not_found("Preview route was not found"))?;
+            tx.execute(
+                "UPDATE build_jobs
+                 SET preview_route_id = ?3
+                 WHERE build_uuid = ?1 AND instance_id = ?2",
+                params![build_uuid, instance_id, route.id],
+            )
+            .map_err(|_| db_error())?;
+            let job = require_build_job(tx, instance_id, build_uuid)?;
+            Ok((job, route))
+        })
+    }
+
     /// Atomically mark a build job `succeeded` ONLY while `lease_owner` holds an unexpired lease.
     ///
     /// Once canceled or lease-expired, this fence rejects late completions and blocks promotion.
@@ -713,6 +902,128 @@ impl<'a> BuildsRepository<'a> {
     // -------------------------------------------------------------------------
     // External webhook delivery deduplication
     // -------------------------------------------------------------------------
+
+    /// Record an external webhook delivery `(provider, delivery_id)` and enqueue a build job
+    /// atomically in one SQLite transaction.
+    ///
+    /// Returns `Ok(None)` if `(provider, delivery_id)` was already recorded.
+    pub fn record_external_delivery_and_enqueue_job(
+        &self,
+        instance_id: InstanceId,
+        provider: WebhookProvider,
+        delivery_id: &str,
+        job: NewBuildJob<'_>,
+        now_ms: i64,
+    ) -> Result<Option<BuildJobRecord>, PlatformError> {
+        validate_non_empty(delivery_id, 256, "Webhook delivery ID is invalid")?;
+        validate_non_empty(job.build_uuid, 128, "Build UUID is invalid")?;
+        if let Some(connection_id) = job.connection_id {
+            validate_non_empty(connection_id, 128, "Build connection ID is invalid")?;
+        }
+        if let Some(hook_id) = job.hook_id {
+            validate_non_empty(hook_id, 128, "Deploy hook ID is invalid")?;
+        }
+        if let Some(commit_oid) = job.commit_oid {
+            validate_oid(commit_oid)?;
+        }
+        validate_branch_or_ref(job.branch)?;
+        validate_non_negative_ms(now_ms)?;
+        validate_non_negative_ms(job.now_ms)?;
+        if job.instance_id != instance_id {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "Build job instance does not match webhook delivery instance",
+            ));
+        }
+        self.db.with_immediate(|tx| {
+            require_instance(tx, instance_id)?;
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO build_external_deliveries
+                     (provider, delivery_id, instance_id, received_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![provider.as_str(), delivery_id, instance_id, now_ms],
+                )
+                .map_err(|_| db_error())?;
+            if inserted == 0 {
+                return Ok(None);
+            }
+            tx.execute(
+                "INSERT INTO build_jobs
+                 (build_uuid, instance_id, connection_id, hook_id, worker_id, trigger_kind,
+                  commit_oid, branch, status, lease_owner, lease_expires_at_ms, version_id,
+                  preview_route_id, log_artifact_sha256, error_code, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', NULL, NULL, NULL,
+                         NULL, NULL, NULL, ?9, ?9)",
+                params![
+                    job.build_uuid,
+                    job.instance_id,
+                    job.connection_id,
+                    job.hook_id,
+                    job.worker_id,
+                    job.trigger_kind.as_str(),
+                    job.commit_oid,
+                    job.branch,
+                    job.now_ms,
+                ],
+            )
+            .map_err(|_| db_error())?;
+            require_build_job(tx, instance_id, job.build_uuid).map(Some)
+        })
+    }
+
+    /// Record an external webhook delivery `(provider, delivery_id)` and tear down the deleted
+    /// branch's preview routes and in-flight jobs atomically in one SQLite transaction.
+    ///
+    /// Returns `Ok(None)` if `(provider, delivery_id)` was already recorded.
+    pub fn record_external_delivery_and_teardown_branch(
+        &self,
+        instance_id: InstanceId,
+        provider: WebhookProvider,
+        delivery_id: &str,
+        worker_id: WorkerId,
+        branch: &str,
+        now_ms: i64,
+    ) -> Result<Option<BranchTeardownResult>, PlatformError> {
+        validate_non_empty(delivery_id, 256, "Webhook delivery ID is invalid")?;
+        validate_branch_or_ref(branch)?;
+        validate_non_negative_ms(now_ms)?;
+        self.db.with_immediate(|tx| {
+            require_instance(tx, instance_id)?;
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO build_external_deliveries
+                     (provider, delivery_id, instance_id, received_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![provider.as_str(), delivery_id, instance_id, now_ms],
+                )
+                .map_err(|_| db_error())?;
+            if inserted == 0 {
+                return Ok(None);
+            }
+            let deleted_routes = tx
+                .execute(
+                    "DELETE FROM worker_preview_routes
+                     WHERE instance_id = ?1 AND worker_id = ?2 AND branch = ?3",
+                    params![instance_id, worker_id, branch],
+                )
+                .map_err(|_| db_error())?;
+            let canceled_jobs = tx
+                .execute(
+                    "UPDATE build_jobs
+                     SET status = 'canceled', lease_owner = NULL, lease_expires_at_ms = NULL,
+                         error_code = 'BRANCH_DELETED', updated_at_ms = ?4
+                     WHERE instance_id = ?1 AND worker_id = ?2 AND branch = ?3
+                       AND status IN ('queued', 'initializing', 'running')",
+                    params![instance_id, worker_id, branch, now_ms],
+                )
+                .map_err(|_| db_error())?;
+            Ok(Some(BranchTeardownResult {
+                deleted_routes,
+                canceled_jobs,
+            }))
+        })
+    }
 
     /// Record an external webhook delivery `(provider, delivery_id)`.
     ///

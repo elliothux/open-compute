@@ -482,6 +482,22 @@ impl ObjectBackend {
             .map(|backend| (backend, instance_id))
     }
 
+    /// Open an existing local authority read-only without taking the daemon's exclusive lock.
+    ///
+    /// Mutating operations (`put`, `delete`, `recover`, multipart writes) fail on this handle.
+    pub fn open_local_readonly(
+        config: &LocalObjectStorageConfig,
+        max_object_bytes: u64,
+    ) -> Result<(Self, InstanceId), PlatformError> {
+        let (backend, instance_id) = LocalBackend::open_readonly(config, max_object_bytes)?;
+        Ok((
+            Self {
+                inner: std::sync::Arc::new(ObjectBackendImpl::Local(backend)),
+            },
+            instance_id,
+        ))
+    }
+
     /// Open and exclusively bind a secure local object root.
     pub fn open_local(
         config: &LocalObjectStorageConfig,

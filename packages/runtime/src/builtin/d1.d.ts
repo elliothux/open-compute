@@ -51,12 +51,19 @@ export interface D1BuiltinEnv {
   DATABASE: D1DatabaseNamespace;
 }
 
+export interface D1ExecutionLimits {
+  maxResultRows?: number;
+  maxResultBytes?: number;
+  maxDatabaseBytes?: number;
+}
+
 export interface D1BuiltinProps {
   database: string;
   permissions?: {
     read: boolean;
     write: boolean;
   };
+  limits?: D1ExecutionLimits;
 }
 
 export interface BuiltinD1QueryRequest {

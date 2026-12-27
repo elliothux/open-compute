@@ -364,25 +364,18 @@ fn prepare_update(
     let worker_version = worker.active_version_id.ok_or(V4Error::Conflict)?;
     let repository = WorkflowRepository::new(api.storage().db());
     let existing = repository
-        .definitions(
-            account,
-            Some(workflow_name),
-            None,
-            CatalogSort::Name,
-            CatalogDirection::Asc,
-            None,
-            100,
-        )
-        .map_err(|error| V4Error::from(&error))?
-        .items
-        .into_iter()
-        .find(|definition| definition.name == workflow_name);
+        .definition_by_name(account, workflow_name)
+        .map_err(|error| V4Error::from(&error))?;
     let versions = match &existing {
         Some(definition) => all_versions(api, account, definition.id)?,
         None => Vec::new(),
     };
     if versions.iter().any(|version| {
-        version.target.worker_id != worker.id && version.state == VersionState::Ready
+        version.target.worker_id != worker.id
+            && matches!(
+                version.state,
+                VersionState::Staging | VersionState::Validating | VersionState::Ready
+            )
     }) {
         return Err(V4Error::Conflict);
     }

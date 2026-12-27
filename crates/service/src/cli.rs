@@ -57,7 +57,21 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    Cli::try_parse_from(iter)
+    use clap::CommandFactory as _;
+    let cli = Cli::try_parse_from(iter)?;
+    if matches!(
+        cli.command,
+        Command::Instance {
+            command: InstanceCommand::Remove { .. }
+        }
+    ) && cli.instance.is_some()
+    {
+        return Err(Cli::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "`ocd instance remove` does not accept --instance; pass <selector> or --config <exact-path>",
+        ));
+    }
+    Ok(cli)
 }
 
 /// Injectable registry/manager dependencies for operator commands.
@@ -350,10 +364,23 @@ async fn run_remaining(
             ServiceScope::User
         };
         if let Some(subcommand) = command {
+            if version.is_some() || *dry_run || *no_restart || *restore {
+                return Err(PlatformError::new(
+                    ErrorCode::ConfigInvalid,
+                    "upgrade subcommands (`plan`, `prepare`, `switch`, `recover`) cannot be combined with a release version, --dry-run, --no-restart, or --restore",
+                ));
+            }
             match subcommand {
                 UpgradeCommand::Plan { json } => {
-                    crate::release_upgrade::workflow::run_upgrade_plan(
+                    if cli.instance.is_some() {
+                        return Err(PlatformError::new(
+                            ErrorCode::ConfigPathInvalid,
+                            "`ocd upgrade plan` does not accept --instance; pass --config <path> or omit for full scope",
+                        ));
+                    }
+                    crate::release_upgrade::workflow::run_upgrade_plan_with_env(
                         cli.config.as_deref(),
+                        cli.env_file.as_deref(),
                         startup_cwd,
                         &deps.registry,
                         scope,
@@ -363,8 +390,15 @@ async fn run_remaining(
                     .await?;
                 }
                 UpgradeCommand::Prepare { staging_dir, json } => {
+                    if cli.instance.is_some() {
+                        return Err(PlatformError::new(
+                            ErrorCode::ConfigPathInvalid,
+                            "`ocd upgrade prepare` does not accept --instance; pass --config <path> or omit for full scope",
+                        ));
+                    }
                     let prepare_opts = crate::release_upgrade::workflow::PrepareOptions {
                         config_path: cli.config.clone(),
+                        env_file: cli.env_file.clone(),
                         startup_cwd: startup_cwd.to_owned(),
                         staging_dir: staging_dir.clone(),
                         json: *json,
@@ -386,6 +420,20 @@ async fn run_remaining(
                             "`ocd upgrade switch` accepts only --operation-id, not --config or --instance",
                         ));
                     }
+                    if let Some(env_path) = cli.env_file.as_deref() {
+                        let requested =
+                            crate::config_load::lexical_absolute(startup_cwd, env_path)?;
+                        let record = crate::release_upgrade::state::read_operation_record(
+                            deps.registry.root_for(scope),
+                            operation_id,
+                        )?;
+                        if record.env_file.as_ref() != Some(&requested) {
+                            return Err(PlatformError::new(
+                                ErrorCode::ConfigInvalid,
+                                "`ocd upgrade switch` --env-file must match the --env-file bound during `prepare`",
+                            ));
+                        }
+                    }
                     crate::release_upgrade::workflow::run_upgrade_switch(
                         operation_id,
                         &deps.registry,
@@ -398,10 +446,10 @@ async fn run_remaining(
                     .await?;
                 }
                 UpgradeCommand::Recover { operation_id, json } => {
-                    if cli.config.is_some() || cli.instance.is_some() {
+                    if cli.config.is_some() || cli.instance.is_some() || cli.env_file.is_some() {
                         return Err(PlatformError::new(
                             ErrorCode::ConfigPathInvalid,
-                            "`ocd upgrade recover` accepts only --operation-id, not --config or --instance",
+                            "`ocd upgrade recover` accepts only --operation-id, not --config, --instance, or --env-file",
                         ));
                     }
                     crate::release_upgrade::workflow::run_upgrade_recover(
@@ -432,11 +480,17 @@ async fn run_remaining(
             return Ok(ExitCode::from(ExitClass::Ok.code()));
         }
         let http = crate::release_upgrade::LiveReleaseHttp::new()?;
-        crate::release_upgrade::run_upgrade(
+        let bound_env = cli
+            .env_file
+            .as_deref()
+            .map(|p| crate::config_load::lexical_absolute(startup_cwd, p))
+            .transpose()?;
+        crate::release_upgrade::run_upgrade_with_env(
             &options,
             &http,
             &deps.registry,
             deps.manager.as_ref(),
+            bound_env.as_deref(),
             stdout,
         )
         .await?;
@@ -681,8 +735,9 @@ async fn run_upgrade_preflight(
             "upgrade preflight does not accept --instance",
         ));
     }
-    let report = crate::release_upgrade::preflight::preflight_instance_config(
+    let report = crate::release_upgrade::preflight::preflight_instance_config_with_env(
         config,
+        cli.env_file.as_deref(),
         startup_cwd,
         open_compute_storage::upgrade_preflight::PreflightLimits::default(),
     )

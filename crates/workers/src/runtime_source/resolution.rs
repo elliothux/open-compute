@@ -297,11 +297,28 @@ pub(super) fn resolve_resource_bindings(
             Some(binding) => resolve_durable_object_identity(source, binding, scope)?,
             None => None,
         };
+        let limits = if descriptor.kind == BindingKind::D1Database {
+            let db_quota = open_compute_storage::d1::D1DatabaseRepository::new(source.storage.db())
+                .get(snapshot.worker.instance_id, descriptor.resource_id)?
+                .quota_bytes;
+            let (max_result_rows, max_result_bytes) = match source.d1_limits {
+                Some((rows, bytes)) => (Some(rows), Some(bytes)),
+                None => (None, None),
+            };
+            Some(RuntimeD1Limits {
+                max_result_rows,
+                max_result_bytes,
+                max_database_bytes: Some(db_quota),
+            })
+        } else {
+            None
+        };
         descriptors.push(descriptor.clone());
         runtime.push(RuntimeBinding {
             descriptor,
             descriptor_sha256: hex::encode(digest),
             durable_object_identity,
+            limits,
         });
     }
     Ok(ResolvedResourceBindings {

@@ -13,7 +13,11 @@ import {
 import { PageHeader } from "../../components/ui/empty-state";
 import { Input } from "../../components/ui/input";
 import { formatApiError } from "../../lib/management-client";
-import { useAuth } from "../../lib/operator-auth";
+import {
+  getInstanceGeneration,
+  isCurrentInstanceGeneration,
+  useAuth,
+} from "../../lib/operator-auth";
 import { queryKeys } from "../../lib/query-keys";
 import { useMutationFeedback } from "../../lib/toast-store";
 
@@ -29,15 +33,20 @@ function CreateQueuePage() {
   const [name, setName] = useState("");
 
   const create = useMutation({
-    mutationFn: () =>
-      client!.queues.create({
+    mutationFn: async () => {
+      const generation = getInstanceGeneration();
+      const created = await client!.queues.create({
         account_id: instanceId!,
         queue_name: name.trim(),
-      }),
-    onSuccess: async (created) => {
+      });
+      return { created, generation };
+    },
+    onSuccess: async ({ created, generation }) => {
+      if (!isCurrentInstanceGeneration(generation)) return;
       await queryClient.invalidateQueries({
         queryKey: queryKeys.queues(instanceId),
       });
+      if (!isCurrentInstanceGeneration(generation)) return;
       feedback.success("Queue created.");
       const id = created.queue_id;
       if (id) {

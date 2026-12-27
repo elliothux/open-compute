@@ -701,7 +701,7 @@ test.describe("operator dashboard live lifecycle", () => {
     const account = await accountId(client);
     const prefix = `pw-r2-list-${crypto.randomUUID().replaceAll("-", "")}`;
     const names = Array.from(
-      { length: 11 },
+      { length: 51 },
       (_, index) => `${prefix}-${String(index).padStart(2, "0")}`,
     );
     try {
@@ -731,7 +731,7 @@ test.describe("operator dashboard live lifecycle", () => {
         "Objects",
         "Size",
       ]);
-      await expect(table.getByRole("row")).toHaveCount(11);
+      await expect(table.getByRole("row")).toHaveCount(51);
       await expect(table.getByRole("link", { name: names[0] })).toBeVisible();
       await expect(
         table.getByRole("row").nth(1).getByRole("cell").nth(1),
@@ -761,12 +761,12 @@ test.describe("operator dashboard live lifecycle", () => {
       ).toBeDisabled();
       await page.getByRole("button", { name: "Next page" }).click();
       await expect(table.getByRole("row")).toHaveCount(2);
-      await expect(table.getByRole("link", { name: names[10] })).toBeVisible();
+      await expect(table.getByRole("link", { name: names[50] })).toBeVisible();
       await expect(
         page.getByRole("button", { name: "Next page" }),
       ).toBeDisabled();
       await page.getByRole("button", { name: "Previous page" }).click();
-      await expect(table.getByRole("row")).toHaveCount(11);
+      await expect(table.getByRole("row")).toHaveCount(51);
       await search.fill(names[4]!);
       await expect(table.getByRole("row")).toHaveCount(2);
       await expect(

@@ -164,7 +164,8 @@ enum MultipartStatus {
 #[derive(Clone)]
 pub(crate) struct LocalBackend {
     root: Arc<DirHandle>,
-    _lock: Arc<LockHandle>,
+    _lock: Option<Arc<LockHandle>>,
+    read_only: bool,
     prefix: Arc<str>,
     r2_prefix: Arc<str>,
     authority_sha256: [u8; 32],
