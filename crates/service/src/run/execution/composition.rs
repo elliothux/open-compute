@@ -10,8 +10,11 @@ pub(super) struct ComposedPlatform {
     pub(super) scheduler_store: Arc<open_compute_storage::scheduler::SchedulerStore>,
     pub(super) observability: Arc<ObservabilityService>,
     pub(super) cache: Arc<ArtifactCache>,
-    pub(super) response_cache: Arc<CacheBindingService>,
-    pub(super) response_cache_manager: Arc<CacheManager>,
+    pub(super) workerd_cache_dir: std::path::PathBuf,
+    pub(super) workerd_kv_dirs: crate::workerd_kv::WorkerdKvDirs,
+    pub(super) workerd_d1_dir: std::path::PathBuf,
+    pub(super) workerd_assets_dir: std::path::PathBuf,
+    pub(super) pending_cache_purges: Vec<(InstanceId, open_compute_core::WorkerId)>,
     pub(super) images: Arc<ImageBindingService>,
     pub(super) browser: Option<Arc<crate::browser::BrowserService>>,
     pub(super) document_parser: Arc<DocumentParserBindingService>,
@@ -62,9 +65,7 @@ pub(super) struct ComposedPlatform {
     pub(super) bundle_limits: BundleLimits,
     pub(super) resource_pins: ResourcePins,
     pub(super) r2_backend: Arc<R2BindingService>,
-    pub(super) d1_backend: Arc<D1BindingService>,
     pub(super) maintenance_do_lifecycle: DurableObjectLifecycleService,
-    pub(super) binding_executor: Arc<SqliteKvBindingExecutor>,
     pub(super) binding_ai_search: Arc<AiSearchBindingService>,
     pub(super) generation_startup_id: StartupId,
     pub(super) dashboard_auth: Arc<crate::dashboard_auth::DashboardAuth>,
@@ -73,16 +74,11 @@ pub(super) struct ComposedPlatform {
 
 fn recover_force_delete_intents(
     storage: &PlatformStorage,
-    response_cache_manager: &CacheManager,
-) -> Result<(), PlatformError> {
+) -> Result<Vec<(InstanceId, open_compute_core::WorkerId)>, PlatformError> {
     let repository = WorkerRepository::new(storage.db());
     let instance_id = storage.identity().instance_id;
+    let mut purged_workers = Vec::new();
     for intent in repository.force_delete_intents()? {
-        response_cache_manager.purge_worker(
-            instance_id,
-            intent.worker_id,
-            open_compute_core::wall_time_ms(),
-        )?;
         let versions = repository
             .list_versions(instance_id, intent.worker_id)?
             .into_iter()
@@ -96,17 +92,13 @@ fn recover_force_delete_intents(
             intent.request_id,
             open_compute_core::wall_time_ms(),
         )?;
+        purged_workers.push((instance_id, intent.worker_id));
     }
-    Ok(())
+    Ok(purged_workers)
 }
 
-fn worker_bundle_limits(max_artifact_bytes: u64) -> Result<BundleLimits, PlatformError> {
-    Ok(BundleLimits {
-        max_artifact_bytes: usize::try_from(max_artifact_bytes).map_err(|_| {
-            PlatformError::new(ErrorCode::LimitInvalid, "Worker bundle limit is invalid")
-        })?,
-        ..BundleLimits::default()
-    })
+fn worker_bundle_limits(max_total_module_bytes: u64) -> Result<BundleLimits, PlatformError> {
+    BundleLimits::from_config_max_total_module_bytes(max_total_module_bytes)
 }
 
 fn compose_extensions(
@@ -156,6 +148,7 @@ fn compose_scheduler(
 fn compose_browser(
     storage: &Arc<PlatformStorage>,
     config: &open_compute_core::PlatformConfig,
+    env: &InstanceEnv,
     transport: &WorkerdTransport,
     control_address: SocketAddr,
     metrics: &Arc<MetricsRegistry>,
@@ -174,13 +167,14 @@ fn compose_browser(
         .browser
         .clone()
         .map(|browser| {
-            crate::browser::BrowserService::new(
+            crate::browser::BrowserService::new_with_env(
                 storage.clone(),
                 browser,
                 Some(transport.clone()),
                 config.ai.clone(),
                 Some(control_address),
                 metrics.clone(),
+                env.clone(),
             )
         })
         .transpose()
@@ -201,17 +195,6 @@ async fn compose_queues(
     .with_default_max_backlog_bytes(config.queues.default_max_backlog_bytes);
     api.reconcile_pending().await?;
     Ok(api)
-}
-
-fn compose_kv(
-    storage: &Arc<PlatformStorage>,
-    config: &open_compute_core::PlatformConfig,
-    metrics: &Arc<MetricsRegistry>,
-) -> Arc<SqliteKvBindingExecutor> {
-    Arc::new(
-        SqliteKvBindingExecutor::with_config(storage.clone(), Arc::new(SystemClock), &config.kv)
-            .with_metrics(metrics.clone()),
-    )
 }
 
 async fn compose_r2(
@@ -249,6 +232,7 @@ async fn compose_containers(
     storage: &Arc<PlatformStorage>,
     store: &ArtifactStore,
     cache: &Arc<ArtifactCache>,
+    observability: &Arc<ObservabilityService>,
 ) -> Option<(
     Arc<crate::ContainerService>,
     open_compute_runtime::ContainerProviderConfig,
@@ -272,12 +256,15 @@ async fn compose_containers(
     .await;
     match qualified {
         Ok((provider, native_config)) => Some((
-            Arc::new(crate::ContainerService::new(
-                storage.clone(),
-                store.clone(),
-                cache.clone(),
-                provider,
-            )),
+            Arc::new(
+                crate::ContainerService::new(
+                    storage.clone(),
+                    store.clone(),
+                    cache.clone(),
+                    provider,
+                )
+                .with_observability(observability.clone(), redactor.clone()),
+            ),
             native_config,
         )),
         Err(error) => {
@@ -292,8 +279,10 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
     let PreparedPlatform {
         base,
         cache,
-        response_cache,
-        response_cache_manager,
+        workerd_cache_dir,
+        workerd_kv_dirs,
+        workerd_d1_dir,
+        workerd_assets_dir,
         images,
         document_parser,
         runtime_source_listener,
@@ -355,6 +344,7 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
     let browser = compose_browser(
         &storage,
         &loaded.config,
+        &loaded.env,
         &transport,
         admin_addr.unwrap_or(public_addr),
         &metrics,
@@ -367,7 +357,7 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         &metrics,
         &health,
     )?;
-    let bundle_limits = worker_bundle_limits(loaded.config.workers.max_bundle_bytes)?;
+    let bundle_limits = worker_bundle_limits(loaded.config.workers.max_total_module_bytes)?;
     let resource_pins = ResourcePins::new();
     let (r2_backend, r2_api) = compose_r2(
         &storage,
@@ -377,23 +367,16 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         &metrics,
     )
     .await?;
-    let d1_backend = Arc::new(
-        D1BindingService::new(
-            storage.clone(),
-            resource_pins.clone(),
-            loaded.config.d1.clone(),
-        )
-        .with_metrics(metrics.clone()),
-    );
     let d1_api = D1ApiState::new(
         storage.clone(),
         store.clone(),
         resource_pins.clone(),
-        d1_backend.clone(),
+        transport.clone(),
         loaded.config.d1.clone(),
         loaded.config.hardening.max_resources_per_kind,
         Duration::from_millis(loaded.config.workers.delete_drain_timeout_ms),
-    );
+    )
+    .with_metrics(metrics.clone());
     let do_lifecycle = DurableObjectLifecycleService::new(
         storage.clone(),
         transport.clone(),
@@ -409,7 +392,6 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         loaded.config.workflows.clone(),
     );
     let maintenance_do_lifecycle = do_lifecycle.clone();
-    let binding_executor = compose_kv(&storage, &loaded.config, &metrics);
     let binding_ai_search = Arc::new(
         AiSearchBindingService::new(
             storage.clone(),
@@ -420,9 +402,10 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
             document_parser.clone(),
         )?
         .with_r2_source_backing(r2_objects.clone(), loaded.config.r2.clone())
+        .with_env(loaded.env.clone())
         .with_metrics(metrics.clone()),
     );
-    recover_force_delete_intents(&storage, &response_cache_manager)?;
+    let pending_cache_purges = recover_force_delete_intents(&storage)?;
     let containers = if let Some((service, native_config)) = compose_containers(
         &loaded.config,
         &runtime,
@@ -430,6 +413,7 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         &storage,
         &store,
         &cache,
+        &observability,
     )
     .await
     {
@@ -446,10 +430,14 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         bundle_limits,
         Duration::from_millis(loaded.config.workers.delete_drain_timeout_ms),
     )
+    .with_version_retention(
+        loaded.config.workers.version_min_retention_ms,
+        loaded.config.workers.retain_ready_versions,
+        loaded.config.workers.retain_rejected_versions,
+    )
     .with_browser(browser.clone())
     .with_containers(containers.clone())
     .with_local_extensions(local_extensions)
-    .with_response_cache(response_cache_manager.clone())
     .with_queue_consumer_limit(loaded.config.queues.max_consumer_concurrency)
     .with_observability(observability.clone());
     let generation_startup_id = StartupId::generate();
@@ -459,61 +447,76 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         ))
     });
     let capability_limits = platform_capabilities(&loaded.config)?.limits;
-    let state = HttpState::new(
+    let products = http::HttpProducts {
+        v4_instance_context: Arc::new(crate::cloudflare_v4::accounts::V4InstanceContext::new(
+            storage.identity().instance_id,
+            storage.identity().created_at_ms,
+        )),
+        platform_storage: storage.clone(),
+        worker_api: Arc::new(worker_api),
+        kv_api: Arc::new(
+            KvApiState::new(
+                storage.clone(),
+                store.clone(),
+                resource_pins.clone(),
+                transport.clone(),
+                loaded.config.kv.clone(),
+                loaded.config.hardening.max_resources_per_kind,
+                Duration::from_millis(loaded.config.workers.delete_drain_timeout_ms),
+            )
+            .with_snapshot_pins(snapshot_pins.clone()),
+        ),
+        r2_api: Arc::new(r2_api),
+        d1_api: Arc::new(d1_api),
+        artifact_api: Arc::new(crate::artifact_api::ArtifactApiState::new(
+            storage.clone(),
+            loaded.config.artifacts.clone(),
+            opts.artifact_requests()?,
+        )?),
+        queue_api: Arc::new(queue_api),
+        workflow_api: Arc::new(workflow_api),
+        scheduler: scheduler_service.clone(),
+        cache_images_api: Arc::new(CacheImagesApiState::new(
+            storage.clone(),
+            transport.clone(),
+            images.clone(),
+            store.clone(),
+            loaded.config.workers.clone(),
+            snapshot_pins.clone(),
+            metrics.clone(),
+        )),
+        search_api: Arc::new(
+            SearchApiState::new(
+                storage.clone(),
+                resource_pins.clone(),
+                loaded.config.data.sqlite_busy_timeout_ms,
+                Duration::from_millis(loaded.config.workers.delete_drain_timeout_ms),
+            )
+            .with_ai_search(binding_ai_search.clone()),
+        ),
+    };
+    let state = HttpState::new_with_env(
         health.clone(),
         metrics.clone(),
         loaded.config.metrics.enabled,
         loaded.config.dashboard.enabled,
         &opts.daemon_server,
         &loaded.config.auth,
+        &opts.daemon_env,
+        &loaded.env,
+        products,
     )?
     .with_capability_limits(capability_limits)
-    .with_platform_storage(storage.clone())
-    .with_artifact_api(crate::artifact_api::ArtifactApiState::new(
-        storage.clone(),
-        loaded.config.artifacts.clone(),
-        opts.artifact_requests()?,
-    )?)
     .with_dashboard_auth(dashboard_auth.clone())
     .with_browser(browser.clone())
-    .with_containers(containers)
-    .with_worker_api(worker_api)
-    .with_kv_api(
-        KvApiState::new(
-            storage.clone(),
-            store.clone(),
-            resource_pins.clone(),
-            binding_executor.clone(),
-            loaded.config.kv.clone(),
-            loaded.config.hardening.max_resources_per_kind,
-            Duration::from_millis(loaded.config.workers.delete_drain_timeout_ms),
-        )
-        .with_snapshot_pins(snapshot_pins.clone()),
-    )
-    .with_r2_api(r2_api)
-    .with_d1_api(d1_api)
-    .with_queue_api(Some(queue_api))
-    .with_workflow_api(Some(workflow_api))
-    .with_scheduler(Some(scheduler_service.clone()))
-    .with_cache_images_api(CacheImagesApiState::new(
-        storage.clone(),
-        response_cache_manager.clone(),
-        images.clone(),
-        store.clone(),
-        loaded.config.workers.clone(),
-        snapshot_pins.clone(),
-        metrics.clone(),
-    ))
-    .with_search_api(
-        SearchApiState::new(
-            storage.clone(),
-            resource_pins.clone(),
-            loaded.config.data.sqlite_busy_timeout_ms,
-            Duration::from_millis(loaded.config.workers.delete_drain_timeout_ms),
-        )
-        .with_ai_search(binding_ai_search.clone()),
-    );
+    .with_containers(containers);
     state.validate_composed()?;
+    let _ =
+        crate::builds::scheduler::reconcile_push_intents(&state, storage.identity().instance_id)?;
+    let _ = crate::builds::scheduler::reconcile_running_deploy_operations(
+        &state,
+        storage.identity().instance_id,
+    )?;
 
     Ok(ComposedPlatform {
         browser,
@@ -525,8 +528,11 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         scheduler_store,
         observability,
         cache,
-        response_cache,
-        response_cache_manager,
+        workerd_cache_dir,
+        workerd_kv_dirs,
+        workerd_d1_dir,
+        workerd_assets_dir,
+        pending_cache_purges,
         images,
         document_parser,
         runtime_source_listener,
@@ -558,9 +564,7 @@ pub(super) async fn compose(prepared: PreparedPlatform) -> Result<ComposedPlatfo
         bundle_limits,
         resource_pins,
         r2_backend,
-        d1_backend,
         maintenance_do_lifecycle,
-        binding_executor,
         binding_ai_search,
         generation_startup_id,
         dashboard_auth,

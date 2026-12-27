@@ -54981,7 +54981,7 @@
           },
           "cf_version": {
             "type": "string",
-            "const": "1.0.0-rc.7"
+            "const": "1.4.0"
           },
           "compatibility": {
             "type": "object",

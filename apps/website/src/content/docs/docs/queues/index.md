@@ -34,6 +34,7 @@ export default defineConfig({
   worker: {
     name: "queue-app",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     env: {
       QUEUE: bindings.queue({ name: "jobs" }),
     },

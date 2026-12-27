@@ -403,5 +403,7 @@ mod parse_sha256sums_skips_blank_lines_and_rejects_empty_fields;
 
 mod atomic_replace_rename_failure_and_failing_writer;
 
+mod r5_batch1_and_batch2;
+
 #[cfg(windows)]
 mod windows_running_exe_replace_and_rollback;

@@ -38,6 +38,15 @@ impl std::fmt::Debug for RerankClient {
 impl RerankClient {
     /// Resolve one dedicated reranking alias without performing network I/O.
     pub fn new(config: &AiConfig, alias: &str) -> Result<Self, AiProviderError> {
+        Self::new_with_env(config, alias, &InstanceEnv::empty())
+    }
+
+    /// Resolve one dedicated reranking alias preferring explicit instance `.env` values.
+    pub fn new_with_env(
+        config: &AiConfig,
+        alias: &str,
+        env: &InstanceEnv,
+    ) -> Result<Self, AiProviderError> {
         crate::tls::install_default_provider();
         config
             .validate()
@@ -66,7 +75,7 @@ impl RerankClient {
             protocol: backend.protocol,
             remote_model: model.remote_model.clone(),
             provider_revision: model.provider_revision.clone(),
-            headers: resolve_backend_headers(backend, None)?,
+            headers: resolve_backend_headers(backend, None, env)?,
             max_request_bytes: usize::try_from(config.max_provider_request_bytes)
                 .map_err(|_| AiProviderError::ContractMismatch)?,
             max_response_bytes: usize::try_from(config.max_provider_response_bytes)

@@ -80,24 +80,85 @@ impl<'a> WorkerRepository<'a> {
         now_ms: i64,
     ) -> Result<(), PlatformError> {
         self.db.with_immediate(|tx| {
-            let changed = tx
-                .execute(
-                    "UPDATE worker_versions SET state = 'ready', ready_at_ms = ?1
-                     WHERE id = ?2 AND worker_id = ?3 AND state = 'validating'",
-                    params![now_ms, version_id, worker_id],
-                )
-                .map_err(|_| db_error())?;
-            if changed != 1 {
-                return Err(PlatformError::new(
-                    ErrorCode::VersionNotReady,
-                    "version state transition precondition failed",
-                ));
-            }
-            crate::durable_objects::publish_worker_migration_tx(
-                tx, worker_id, version_id, plan, now_ms,
-            )?;
-            crate::containers::require_ready_container_namespaces(tx, version_id)
+            mark_worker_ready_tx(tx, version_id, worker_id, Some(plan), now_ms)
         })
+    }
+
+    /// Atomically publish a validated Version, optional Durable Object migration, container
+    /// namespace readiness check, and reserved Workflow versions in one transaction.
+    ///
+    /// If any Workflow acceptance precondition fails deterministically, all candidate Workflow
+    /// versions are rejected/cleared/tombstoned and the Worker version is marked `rejected` in
+    /// the same transaction. Any other error rolls back the entire transaction cleanly.
+    pub fn mark_ready_with_publications(
+        &self,
+        instance_id: InstanceId,
+        version_id: VersionId,
+        worker_id: WorkerId,
+        durable_object_migration: Option<&crate::durable_objects::DurableObjectMigrationPlan>,
+        workflow_version_ids: &[open_compute_core::WorkflowVersionId],
+        now_ms: i64,
+    ) -> Result<(), PlatformError> {
+        self.db.with_immediate(|tx| {
+            require_live_worker(tx, instance_id, worker_id)?;
+            let entries = if workflow_version_ids.is_empty() {
+                Vec::new()
+            } else {
+                match crate::workflows::WorkflowRepository::check_versions_batch_tx(
+                    tx,
+                    instance_id,
+                    workflow_version_ids,
+                )? {
+                    Ok(entries) => {
+                        if entries
+                            .iter()
+                            .any(|(wf, _)| wf.target.worker_version_id != version_id)
+                        {
+                            return Err(invariant());
+                        }
+                        entries
+                    }
+                    Err((entries, failing_id, failing_code, err)) => {
+                        if entries
+                            .iter()
+                            .any(|(wf, _)| wf.target.worker_version_id != version_id)
+                        {
+                            return Err(invariant());
+                        }
+                        crate::workflows::WorkflowRepository::reject_versions_batch_tx(
+                            tx,
+                            instance_id,
+                            &entries,
+                            failing_id,
+                            failing_code,
+                            now_ms,
+                        )?;
+                        let changed = tx
+                            .execute(
+                                "UPDATE worker_versions
+                                 SET state = 'rejected', rejected_at_ms = ?1, rejection_code = ?2
+                                 WHERE id = ?3 AND worker_id = ?4 AND state = 'validating'",
+                                params![now_ms, err.code().as_str(), version_id, worker_id],
+                            )
+                            .map_err(|_| db_error())?;
+                        if changed != 1 {
+                            return Err(PlatformError::new(
+                                ErrorCode::VersionNotReady,
+                                "version state transition precondition failed",
+                            ));
+                        }
+                        return Ok(Err(err));
+                    }
+                }
+            };
+            mark_worker_ready_tx(tx, version_id, worker_id, durable_object_migration, now_ms)?;
+            if !entries.is_empty() {
+                let _ = crate::workflows::WorkflowRepository::apply_validated_versions_batch_tx(
+                    tx, &entries, now_ms,
+                )?;
+            }
+            Ok(Ok(()))
+        })?
     }
 
     /// Reject a staging or validating version with a stable safe code.
@@ -248,48 +309,76 @@ impl<'a> WorkerRepository<'a> {
         now_ms: i64,
         runtime_startup_id: open_compute_core::StartupId,
     ) -> Result<(WorkerRecord, DeploymentRecord), PlatformError> {
-        if let Some(patch) = observability {
+        let splits = [DeploymentSplit {
+            version_id: target,
+            weight_percent: 100,
+        }];
+        self.publish_deployment_checked(&PublishDeploymentInput {
+            instance_id,
+            worker_id,
+            splits: &splits,
+            expected_active,
+            expected_route_generation,
+            source,
+            annotations,
+            observability,
+            request_id,
+            now_ms,
+            runtime_startup_id,
+        })
+    }
+
+    /// Centralized atomic deployment publication inside one `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Enforces split shape (non-empty, unique versions, positive weights summing to `100%`),
+    /// version ownership and ready state, pure-static (`assets_only`) zero execution
+    /// bindings/secrets, quarantine and container policy checks, and atomic active pointer flip.
+    pub fn publish_deployment_checked(
+        &self,
+        input: &PublishDeploymentInput<'_>,
+    ) -> Result<(WorkerRecord, DeploymentRecord), PlatformError> {
+        self.publish_deployment_with_do_refs(input, None)
+    }
+
+    /// Centralized atomic deployment publication that also rechecks validated cross-script DO classes.
+    pub fn publish_deployment_with_do_refs(
+        &self,
+        input: &PublishDeploymentInput<'_>,
+        validated_referenced_do_classes: Option<&[(open_compute_core::ResourceId, String)]>,
+    ) -> Result<(WorkerRecord, DeploymentRecord), PlatformError> {
+        if let Some(patch) = input.observability {
             validate_sampling_rate(patch.head_sampling_rate)?;
             validate_sampling_rate(patch.logs_head_sampling_rate)?;
         }
         let deployment_id = DeploymentId::generate();
         self.db.with_immediate(|tx| {
-            let current = require_live_worker(tx, instance_id, worker_id)?;
-            let state: Option<String> = tx
-                .query_row(
-                    "SELECT state FROM worker_versions WHERE id = ?1 AND worker_id = ?2",
-                    params![target, worker_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| db_error())?;
-            let Some(state) = state else {
-                return Err(version_not_found());
-            };
-            if state != "ready" {
+            let current = require_live_worker(tx, input.instance_id, input.worker_id)?;
+            validate_deployment_splits_tx(tx, input.worker_id, input.splits)?;
+            if let Some(validated) = validated_referenced_do_classes {
+                let retained = crate::durable_objects::externally_referenced_classes_for_owner_conn(
+                    tx,
+                    input.worker_id,
+                )?;
+                let validated_set: std::collections::HashSet<_> = validated.iter().collect();
+                if retained.iter().any(|entry| !validated_set.contains(entry)) {
+                    return Err(PlatformError::new(
+                        ErrorCode::ResourceReferenced,
+                        "externally referenced Durable Object classes changed during deployment admission",
+                    ));
+                }
+            }
+            if input.splits.len() != 1 {
                 return Err(PlatformError::new(
-                    ErrorCode::VersionNotReady,
-                    "Deployment target is not a ready Version of this Worker",
+                    ErrorCode::SchemaUnsupported,
+                    "multi-version traffic splits require the R8.3 splits_json schema",
                 ));
             }
-            crate::containers::require_container_policy_associations(tx, target)?;
-            let quarantined: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM worker_deployments d
-                       JOIN deployment_runtime_assessments a ON a.deployment_id=d.id
-                       WHERE d.worker_id=?1 AND d.version_id=?2 AND a.state='quarantined')",
-                    params![worker_id, target],
-                    |row| row.get(0),
-                )
-                .map_err(|_| db_error())?;
-            if quarantined {
-                return Err(PlatformError::new(
-                    ErrorCode::VersionNotReady,
-                    "a quarantined Version cannot be activated again",
-                ));
-            }
-            if expected_active.is_some_and(|expected| current.active_version_id != Some(expected))
-                || expected_route_generation
+            let target = input.splits[0].version_id;
+            if input
+                .expected_active
+                .is_some_and(|expected| current.active_version_id != Some(expected))
+                || input
+                    .expected_route_generation
                     .is_some_and(|expected| current.route_generation != expected)
             {
                 return Err(PlatformError::new(
@@ -303,11 +392,11 @@ impl<'a> WorkerRepository<'a> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
                 params![
                     deployment_id,
-                    worker_id,
+                    input.worker_id,
                     target,
-                    source.as_str(),
-                    serde_json::to_vec(annotations).map_err(|_| invariant())?,
-                    now_ms,
+                    input.source.as_str(),
+                    serde_json::to_vec(input.annotations).map_err(|_| invariant())?,
+                    input.now_ms,
                 ],
             )
             .map_err(|_| db_error())?;
@@ -315,11 +404,7 @@ impl<'a> WorkerRepository<'a> {
                 "INSERT INTO deployment_runtime_assessments
                  (deployment_id, state, startup_id, reason, updated_at_ms)
                  VALUES (?1, 'dispatchable', ?2, NULL, ?3)",
-                params![
-                    deployment_id,
-                    runtime_startup_id,
-                    now_ms,
-                ],
+                params![deployment_id, input.runtime_startup_id, input.now_ms,],
             )
             .map_err(|_| db_error())?;
             let changed = tx
@@ -330,9 +415,9 @@ impl<'a> WorkerRepository<'a> {
                        AND route_generation = ?5",
                     params![
                         deployment_id,
-                        now_ms,
-                        worker_id,
-                        instance_id,
+                        input.now_ms,
+                        input.worker_id,
+                        input.instance_id,
                         i64::try_from(current.route_generation).map_err(|_| invariant())?
                     ],
                 )
@@ -343,13 +428,13 @@ impl<'a> WorkerRepository<'a> {
                     "Deployment compare-and-swap precondition failed",
                 ));
             }
-            if let Some(patch) = observability {
+            if let Some(patch) = input.observability {
                 let current = tx
                     .query_row(
                         "SELECT generation, enabled, head_sampling_rate, logs_enabled,
                                 logs_head_sampling_rate, invocation_logs, persist, updated_at_ms
                          FROM worker_observability_settings WHERE worker_id = ?1",
-                        [worker_id],
+                        [input.worker_id],
                         map_observability_settings,
                     )
                     .optional()
@@ -372,8 +457,8 @@ impl<'a> WorkerRepository<'a> {
                                 .or(current.logs_head_sampling_rate),
                             patch.invocation_logs.unwrap_or(current.invocation_logs),
                             patch.persist.unwrap_or(current.persist),
-                            now_ms,
-                            worker_id,
+                            input.now_ms,
+                            input.worker_id,
                             i64::try_from(current.generation).map_err(|_| invariant())?,
                         ],
                     )
@@ -385,31 +470,31 @@ impl<'a> WorkerRepository<'a> {
                     tx,
                     "worker.observability.update",
                     "worker",
-                    &worker_id.to_string(),
-                    request_id,
+                    &input.worker_id.to_string(),
+                    input.request_id,
                     format!(r#"{{"generation":{generation}}}"#).as_bytes(),
-                    now_ms,
+                    input.now_ms,
                 )?;
             }
-            crate::promotion::replace_products(tx, worker_id, Some(target), now_ms)?;
+            crate::promotion::replace_products(tx, input.worker_id, Some(target), input.now_ms)?;
             audit(
                 tx,
                 "deployment.create",
                 "deployment",
                 &deployment_id.to_string(),
-                request_id,
+                input.request_id,
                 br#"{"state":"active"}"#,
-                now_ms,
+                input.now_ms,
             )?;
             Ok((
-                read_worker_tx(tx, instance_id, worker_id)?,
+                read_worker_tx(tx, input.instance_id, input.worker_id)?,
                 DeploymentRecord {
                     id: deployment_id,
-                    worker_id,
+                    worker_id: input.worker_id,
                     version_id: target,
-                    source,
-                    annotations: annotations.clone(),
-                    created_at_ms: now_ms,
+                    source: input.source,
+                    annotations: input.annotations.clone(),
+                    created_at_ms: input.now_ms,
                     deleted_at_ms: None,
                 },
             ))
@@ -442,24 +527,36 @@ impl<'a> WorkerRepository<'a> {
             let Some((worker_id_text, account_id_text)) = current else {
                 return Ok(false);
             };
-            let previous = tx
-                .query_row(
-                    "SELECT d.id,d.version_id FROM worker_deployments d
-                     JOIN deployment_runtime_assessments a ON a.deployment_id=d.id
-                     JOIN worker_versions v ON v.id=d.version_id
-                     WHERE d.worker_id=?1 AND d.id!=?2 AND d.deleted_at_ms IS NULL
-                       AND a.state='dispatchable' AND v.state='ready'
-                     ORDER BY d.created_at_ms DESC, d.id DESC LIMIT 1",
-                    params![worker_id_text, deployment_id],
-                    |row| Ok((row.get::<_, DeploymentId>(0)?, row.get::<_, VersionId>(1)?)),
-                )
-                .optional()
-                .map_err(|_| db_error())?;
-            let previous = if let Some((deployment, version)) = previous {
-                match crate::containers::require_container_policy_associations(tx, version) {
-                    Ok(()) => Some(deployment),
-                    Err(error) if error.code() == ErrorCode::ConfigInvalid => None,
-                    Err(error) => return Err(error),
+            let worker_id: WorkerId = worker_id_text.parse().map_err(|_| invariant())?;
+            // Synchronous quarantine recovery cannot probe whether an older candidate exports
+            // externally referenced DO classes; leave the producer unavailable instead of
+            // silently rolling back to an incompatible deployment.
+            let retained_do_classes =
+                crate::durable_objects::externally_referenced_classes_for_owner_conn(
+                    tx, worker_id,
+                )?;
+            let previous = if retained_do_classes.is_empty() {
+                let candidate = tx
+                    .query_row(
+                        "SELECT d.id,d.version_id FROM worker_deployments d
+                         JOIN deployment_runtime_assessments a ON a.deployment_id=d.id
+                         JOIN worker_versions v ON v.id=d.version_id
+                         WHERE d.worker_id=?1 AND d.id!=?2 AND d.deleted_at_ms IS NULL
+                           AND a.state='dispatchable' AND v.state='ready'
+                         ORDER BY d.created_at_ms DESC, d.id DESC LIMIT 1",
+                        params![worker_id_text, deployment_id],
+                        |row| Ok((row.get::<_, DeploymentId>(0)?, row.get::<_, VersionId>(1)?)),
+                    )
+                    .optional()
+                    .map_err(|_| db_error())?;
+                if let Some((deployment, version)) = candidate {
+                    match crate::containers::require_container_policy_associations(tx, version) {
+                        Ok(()) => Some(deployment),
+                        Err(error) if error.code() == ErrorCode::ConfigInvalid => None,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    None
                 }
             } else {
                 None
@@ -506,4 +603,191 @@ impl<'a> WorkerRepository<'a> {
             Ok(true)
         })
     }
+}
+
+fn mark_worker_ready_tx(
+    tx: &Transaction<'_>,
+    version_id: VersionId,
+    worker_id: WorkerId,
+    durable_object_migration: Option<&crate::durable_objects::DurableObjectMigrationPlan>,
+    now_ms: i64,
+) -> Result<(), PlatformError> {
+    let changed = tx
+        .execute(
+            "UPDATE worker_versions SET state = 'ready', ready_at_ms = ?1
+             WHERE id = ?2 AND worker_id = ?3 AND state = 'validating'",
+            params![now_ms, version_id, worker_id],
+        )
+        .map_err(|_| db_error())?;
+    if changed != 1 {
+        return Err(PlatformError::new(
+            ErrorCode::VersionNotReady,
+            "version state transition precondition failed",
+        ));
+    }
+    if let Some(plan) = durable_object_migration {
+        crate::durable_objects::publish_worker_migration_tx(
+            tx, worker_id, version_id, plan, now_ms,
+        )?;
+    }
+    crate::containers::require_ready_container_namespaces(tx, version_id)
+}
+
+/// Centralized publish-time split and pure-static invariant validator executed inside `BEGIN IMMEDIATE`.
+pub(crate) fn validate_deployment_splits_tx(
+    tx: &Transaction<'_>,
+    worker_id: WorkerId,
+    splits: &[DeploymentSplit],
+) -> Result<(), PlatformError> {
+    if splits.is_empty() {
+        return Err(PlatformError::new(
+            ErrorCode::ConfigInvalid,
+            "deployment must contain at least one version split",
+        ));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(splits.len());
+    let mut total_weight = 0_u16;
+    for split in splits {
+        if split.weight_percent == 0 || split.weight_percent > 100 {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "deployment split weight must be between 1 and 100",
+            ));
+        }
+        if !seen.insert(split.version_id) {
+            return Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "deployment splits cannot reference duplicate versions",
+            ));
+        }
+        total_weight = total_weight.saturating_add(u16::from(split.weight_percent));
+    }
+    if total_weight != 100 {
+        return Err(PlatformError::new(
+            ErrorCode::ConfigInvalid,
+            "deployment split weights must sum to 100",
+        ));
+    }
+
+    for split in splits {
+        let row: Option<(
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<Vec<u8>>,
+            Option<i64>,
+            Option<i64>,
+        )> = tx
+            .query_row(
+                "SELECT content_kind, state, deleted_at_ms, main_module,
+                        artifact_sha256, artifact_size, artifact_schema_version
+                 FROM worker_versions WHERE id = ?1 AND worker_id = ?2",
+                params![split.version_id, worker_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| db_error())?;
+        let Some((
+            content_kind,
+            state,
+            deleted_at_ms,
+            main_module,
+            artifact_sha256,
+            artifact_size,
+            artifact_schema_version,
+        )) = row
+        else {
+            return Err(version_not_found());
+        };
+        if state != "ready" || deleted_at_ms.is_some() {
+            return Err(PlatformError::new(
+                ErrorCode::VersionNotReady,
+                "Deployment target is not a ready Version of this Worker",
+            ));
+        }
+        if content_kind == VersionContentKind::AssetsOnly.as_str() {
+            let has_bundle_fields = main_module.is_some()
+                || artifact_sha256.is_some()
+                || artifact_size.is_some()
+                || artifact_schema_version.is_some();
+            if has_bundle_fields {
+                return Err(invariant());
+            }
+            verify_pure_static_version_tx(tx, split.version_id)?;
+        }
+        crate::containers::require_container_policy_associations(tx, split.version_id)?;
+        let quarantined: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM worker_deployments d
+                   JOIN deployment_runtime_assessments a ON a.deployment_id=d.id
+                   WHERE d.worker_id=?1 AND d.version_id=?2 AND a.state='quarantined')",
+                params![worker_id, split.version_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| db_error())?;
+        if quarantined {
+            return Err(PlatformError::new(
+                ErrorCode::VersionNotReady,
+                "a quarantined Version cannot be activated again",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_pure_static_version_tx(
+    tx: &Transaction<'_>,
+    version_id: VersionId,
+) -> Result<(), PlatformError> {
+    let has_assets: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM version_assets WHERE version_id = ?1)",
+            [version_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| db_error())?;
+    if !has_assets {
+        return Err(PlatformError::new(
+            ErrorCode::VersionInvariantViolation,
+            "pure-static version is missing immutable static asset metadata",
+        ));
+    }
+    for query in [
+        "SELECT EXISTS(SELECT 1 FROM version_secrets WHERE version_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM version_vars WHERE version_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM version_bindings WHERE version_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM version_artifact_bindings WHERE version_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM queue_producer_bindings WHERE version_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM workflow_bindings WHERE version_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM version_services WHERE version_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM version_cache_policies WHERE version_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM version_builtin_bindings WHERE version_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM version_containers WHERE version_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM version_queue_consumers WHERE version_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM version_cron_declarations WHERE version_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM version_cron_configs WHERE version_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM version_python_prepared WHERE version_id = ?1)",
+    ] {
+        let forbidden: bool = tx
+            .query_row(query, [version_id], |row| row.get(0))
+            .map_err(|_| db_error())?;
+        if forbidden {
+            return Err(PlatformError::new(
+                ErrorCode::VersionInvariantViolation,
+                "pure-static version cannot carry execution bindings or secrets",
+            ));
+        }
+    }
+    Ok(())
 }

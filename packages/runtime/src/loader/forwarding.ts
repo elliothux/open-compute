@@ -208,9 +208,10 @@ export const createForwarding = (nativeLoader: {
           break;
         case "service":
           services[services.length] = { ...root.descriptor, name };
-          const service = nativeBinding("service", root.transport);
-          if (!service) denied();
-          define(nativeBindings, name, { value: service, enumerable: true });
+          define(publicEnv, name, {
+            value: root.transport,
+            enumerable: true,
+          });
           continue;
         case "assets":
         case "browser":
@@ -345,9 +346,11 @@ export function registerForwarding(
         ? Reflect.get(nativeBindings, name)
         : undefined;
     const transport: unknown =
-      native !== null && typeof native === "object"
-        ? Reflect.get(native, "fetcher")
-        : Reflect.get(privateEnv, name);
+      descriptor.kind === "service"
+        ? value
+        : native !== null && typeof native === "object"
+          ? Reflect.get(native, "fetcher")
+          : Reflect.get(privateEnv, name);
     registrySet(roots, value, {
       ...descriptor,
       transport,

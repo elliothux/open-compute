@@ -1,40 +1,47 @@
 //! Frozen identities of the published pre-Refinery scheduler migrations.
 
 use open_compute_core::{ErrorCode, PlatformError};
+use sha2::{Digest as _, Sha256};
 
 /// One published pre-Refinery scheduler migration identity.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SchedulerMigration {
     pub(super) version: i64,
     pub(super) name: &'static str,
-    pub(super) checksum: &'static [u8; 32],
+    pub(super) sql: &'static [u8],
+}
+
+impl SchedulerMigration {
+    pub(super) fn checksum(&self) -> [u8; 32] {
+        Sha256::digest(self.sql).into()
+    }
 }
 
 pub(super) const SCHEDULER_MIGRATIONS: &[SchedulerMigration] = &[
     SchedulerMigration {
         version: 1,
         name: "001_scheduler",
-        checksum: &crate::migrations::SCHEDULER_MIGRATION_001_SHA256,
+        sql: include_bytes!("../../scheduler-migrations/001_scheduler.sql"),
     },
     SchedulerMigration {
         version: 2,
         name: "002_queue_producer",
-        checksum: &crate::migrations::SCHEDULER_MIGRATION_002_SHA256,
+        sql: include_bytes!("../../scheduler-migrations/002_queue_producer.sql"),
     },
     SchedulerMigration {
         version: 3,
         name: "003_queue_consumer",
-        checksum: &crate::migrations::SCHEDULER_MIGRATION_003_SHA256,
+        sql: include_bytes!("../../scheduler-migrations/003_queue_consumer.sql"),
     },
     SchedulerMigration {
         version: 4,
         name: "004_cron",
-        checksum: &crate::migrations::SCHEDULER_MIGRATION_004_SHA256,
+        sql: include_bytes!("../../scheduler-migrations/004_cron.sql"),
     },
     SchedulerMigration {
         version: 5,
         name: "005_workflow",
-        checksum: &crate::migrations::SCHEDULER_MIGRATION_005_SHA256,
+        sql: include_bytes!("../../scheduler-migrations/005_workflow.sql"),
     },
 ];
 
@@ -57,21 +64,20 @@ pub(super) fn validate_registry(migrations: &[SchedulerMigration]) -> Result<(),
 mod tests {
     use super::*;
 
-    const CHECKSUM: [u8; 32] = [0; 32];
     const ONE: SchedulerMigration = SchedulerMigration {
         version: 1,
         name: "one",
-        checksum: &CHECKSUM,
+        sql: b"",
     };
     const DUPLICATE: SchedulerMigration = SchedulerMigration {
         version: 1,
         name: "duplicate",
-        checksum: &CHECKSUM,
+        sql: b"",
     };
     const GAP: SchedulerMigration = SchedulerMigration {
         version: 3,
         name: "gap",
-        checksum: &CHECKSUM,
+        sql: b"",
     };
 
     #[test]

@@ -1,14 +1,11 @@
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use open_compute_artifacts::{ArtifactStore, MapEnv, ObjectBackend, resolve_s3_credentials_with};
-use open_compute_core::{
-    BindingKind, KvConfig, PlatformConfig, RequestId, SecretString, SystemClock,
-};
+use open_compute_core::{BindingKind, KvConfig, PlatformConfig, RequestId, SecretString};
 use open_compute_workers::{
     CreateResourceOutcome, CreateResourceRequest, KvResourceDriver, ResourceController,
     ResourcePins,
 };
-use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt as _;
 
@@ -53,6 +50,7 @@ async fn json(response: axum::response::Response) -> serde_json::Value {
     serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn bulk_routes_cover_text_json_metadata_and_validation() {
     let (_temp, mock, state, account, storage) =
@@ -77,16 +75,13 @@ async fn bulk_routes_cover_text_json_metadata_and_validation() {
         CreateResourceOutcome::Applied(value) => value.resource_id,
         CreateResourceOutcome::Replay(_) => unreachable!(),
     };
-    let metrics = state.metrics().clone();
-    let executor = Arc::new(
-        crate::kv_backend::SqliteKvBindingExecutor::new(storage.clone(), Arc::new(SystemClock))
-            .with_metrics(metrics),
-    );
+    let (_kv_mock_dir, kv_transport) =
+        crate::runtime_bridge::kv_test_mock::spawn_mock_kv_admin_transport().await;
     let api = crate::kv_api::KvApiState::new(
         storage.clone(),
         artifact_store(&mock),
         pins,
-        executor,
+        kv_transport,
         KvConfig::default(),
         100,
         Duration::from_millis(10),

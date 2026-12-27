@@ -287,9 +287,11 @@ pub(super) async fn run_loaded(
         | Command::Uninstall { .. }
         | Command::Purge { .. }
         | Command::UpdateCheck
-        | Command::UpgradePreflight
+        | Command::UpgradePreflight { .. }
         | Command::Target { .. }
         | Command::Cf { .. }
+        | Command::Deploy { .. }
+        | Command::Templates { .. }
         | Command::Config {
             command: ConfigCommand::Init { .. },
         } => {

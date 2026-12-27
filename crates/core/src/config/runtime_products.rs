@@ -1,5 +1,21 @@
 use super::*;
 
+/// Controls whether the supervised workerd runtime spawns eagerly at instance
+/// startup or lazily on the first data-plane request or due background work.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerStartupMode {
+    /// Spawn and verify workerd during instance startup before reporting ready.
+    #[default]
+    Eager,
+    /// Verify the runtime binary at startup and keep the supervisor dormant
+    /// until the first request or due background work wakes workerd.
+    Lazy,
+}
+
+const MIN_IDLE_SHUTDOWN_MS: u64 = 100;
+const MAX_IDLE_SHUTDOWN_MS: u64 = 24 * 60 * 60 * 1_000;
+
 /// Supervisor budgets for the mandatory embedded workerd runtime.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
@@ -20,6 +36,10 @@ pub struct RuntimeConfig {
     pub restart_backoff_initial_ms: u64,
     /// Maximum restart backoff in milliseconds.
     pub restart_backoff_max_ms: u64,
+    /// Whether workerd boots eagerly on instance startup or lazily on first demand.
+    pub startup_mode: WorkerStartupMode,
+    /// Optional idle duration in milliseconds before a lazy runtime returns to dormant state.
+    pub idle_shutdown_ms: Option<u64>,
 }
 
 impl Default for RuntimeConfig {
@@ -33,6 +53,8 @@ impl Default for RuntimeConfig {
             restart_window_ms: 60_000,
             restart_backoff_initial_ms: 200,
             restart_backoff_max_ms: 30_000,
+            startup_mode: WorkerStartupMode::Eager,
+            idle_shutdown_ms: None,
         }
     }
 }
@@ -58,6 +80,21 @@ impl RuntimeConfig {
                 ErrorCode::LimitInvalid,
                 "runtime.restart_backoff_initial_ms must be <= runtime.restart_backoff_max_ms",
             ));
+        }
+        if let Some(idle_shutdown_ms) = self.idle_shutdown_ms {
+            require_nonzero(idle_shutdown_ms, "runtime.idle_shutdown_ms")?;
+            if self.startup_mode != WorkerStartupMode::Lazy {
+                return Err(PlatformError::new(
+                    ErrorCode::ConfigInvalid,
+                    "runtime.idle_shutdown_ms requires runtime.startup_mode = \"lazy\"",
+                ));
+            }
+            if !(MIN_IDLE_SHUTDOWN_MS..=MAX_IDLE_SHUTDOWN_MS).contains(&idle_shutdown_ms) {
+                return Err(PlatformError::new(
+                    ErrorCode::LimitInvalid,
+                    "runtime.idle_shutdown_ms is outside the supported bounds",
+                ));
+            }
         }
         Ok(())
     }
@@ -420,5 +457,66 @@ impl DocumentParserConfig {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod runtime_startup_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_startup_mode_defaults_to_eager_and_validates_idle_shutdown() {
+        let default_cfg = RuntimeConfig::default();
+        assert_eq!(default_cfg.startup_mode, WorkerStartupMode::Eager);
+        assert_eq!(default_cfg.idle_shutdown_ms, None);
+        default_cfg.validate().unwrap();
+
+        let lazy_cfg: RuntimeConfig = toml::from_str(
+            r#"
+startup_mode = "lazy"
+idle_shutdown_ms = 5000
+"#,
+        )
+        .unwrap();
+        assert_eq!(lazy_cfg.startup_mode, WorkerStartupMode::Lazy);
+        assert_eq!(lazy_cfg.idle_shutdown_ms, Some(5_000));
+        lazy_cfg.validate().unwrap();
+
+        let eager_with_idle = RuntimeConfig {
+            startup_mode: WorkerStartupMode::Eager,
+            idle_shutdown_ms: Some(5_000),
+            ..RuntimeConfig::default()
+        };
+        assert_eq!(
+            eager_with_idle.validate().unwrap_err().code(),
+            ErrorCode::ConfigInvalid
+        );
+
+        for invalid in [0, MIN_IDLE_SHUTDOWN_MS - 1, MAX_IDLE_SHUTDOWN_MS + 1] {
+            let cfg = RuntimeConfig {
+                startup_mode: WorkerStartupMode::Lazy,
+                idle_shutdown_ms: Some(invalid),
+                ..RuntimeConfig::default()
+            };
+            assert_eq!(
+                cfg.validate().unwrap_err().code(),
+                ErrorCode::LimitInvalid,
+                "idle_shutdown_ms={invalid} must be rejected"
+            );
+        }
+
+        let min_cfg = RuntimeConfig {
+            startup_mode: WorkerStartupMode::Lazy,
+            idle_shutdown_ms: Some(MIN_IDLE_SHUTDOWN_MS),
+            ..RuntimeConfig::default()
+        };
+        min_cfg.validate().unwrap();
+
+        let max_cfg = RuntimeConfig {
+            startup_mode: WorkerStartupMode::Lazy,
+            idle_shutdown_ms: Some(MAX_IDLE_SHUTDOWN_MS),
+            ..RuntimeConfig::default()
+        };
+        max_cfg.validate().unwrap();
     }
 }

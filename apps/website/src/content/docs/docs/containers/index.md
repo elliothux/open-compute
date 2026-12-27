@@ -5,7 +5,7 @@ description: "Configure an operator-owned Broker for Container execution, snapsh
 
 Containers run through an independently operated Broker and a qualified rootful Linux Docker Engine. The daemon owns application targets and execution leases in SQLite. The Broker owns Engine access. Neither daemon startup nor tenant requests install tools, pull images or build applications.
 
-The runtime implements the fixed 65-member Container API from Workers types `5.20260930.2`. The API includes process lifecycle, exec streams, HTTP and WebSocket transport, named images, inactivity policy, container snapshots and directory restore. Runtime compatibility and management API coverage are separate contracts.
+The runtime implements the fixed 65-member Container API from `@cloudflare/workers-types@5.20261201.1` (`supported` in `ocd capabilities --json`). The API includes process lifecycle, exec streams, HTTP and WebSocket transport, named images, inactivity policy, container snapshots and directory restore. Runtime compatibility, management SDK coverage, and Broker/provider qualification are separate contracts.
 
 ## Prepare the provider
 
@@ -57,14 +57,14 @@ Code-only deployment preserves the current execution. An image or resource chang
 
 ## Management boundary
 
-The implemented `/client/v4/accounts/{account_id}/containers` subset provides:
+The implemented `/client/v4/accounts/{account_id}/containers` subset provides 13 routes:
 
 - Application list, create, get, patch and delete; account limits through `/me`.
 - Image preparation and registry credentials for the fixed cf deployment flow.
 - Rollout list, create and get.
 - Instance list through `instances-v2` and individual instance observations.
 
-The route authority is `openapi/cloudflare-subset-manifest.json` under `clientObservedOperations`. `ocd capabilities --json` projects this inventory. These observed cf routes are outside the pinned upstream OpenAPI subset. The generated `@open-compute/sdk` facade has no Container management methods because the pinned official SDK has none; the generated surface report records the exclusions.
+With `cloudflare@7.5.0`, the generated `@open-compute/sdk` exposes **10** of these 13 operations (`containers.applications.{list,create,get,edit,delete}`, `containers.applications.instances.{list,get}`, `containers.applications.rollouts.create`, `containers.images.prepare`, and `containers.registries.credentials.generate`). The remaining **3** cf-observed read routes (`GET /containers/me`, `GET /rollouts`, and `GET /rollouts/{rollout_id}`) have no official SDK method and are recorded as exclusions in `packages/sdk/surface.json` and `openapi/cloudflare-subset-manifest.json`. `ocd capabilities --json` projects the full implemented route inventory.
 
 Only immediate rollout and the implemented rolling steps are available. `rollout_active_grace_period` must be zero. A running rollout rejects a new target with HTTP 409; the platform can reuse an unchanged physical target. Application `observability.logs` retains configuration intent but does not collect the main process stdout or stderr. The Dashboard does not provide a separate Container management page.
 
@@ -72,6 +72,6 @@ Only immediate rollout and the implemented rolling steps are available. `rollout
 
 Container snapshots retain filesystem data and exclude volatile `/run` data and injected helper mounts. Restore creates a new execution. Directory restore verifies the archive and restores paths before the main process starts. The local `snapshotDirectory()` producer remains experimental; the nine stable Directory fields still have a real local restore path.
 
-Two snapshot behaviors follow the accepted upstream direction: `snapshotContainer()` accepts omitted options, and a restored container returns an empty `inspect().image`. The platform does not invent a Cloudflare-managed registry reference or claim the hosted image-size formula. The [0.4.0 release notes](https://github.com/elliothux/open-compute/blob/main/docs/releases/0.4.0.md) record the upstream sources, candidate checks and remaining formal publication checks.
+Two snapshot behaviors follow the accepted upstream direction: `snapshotContainer()` accepts omitted options, and a restored container returns an empty `inspect().image`. The platform does not invent a Cloudflare-managed registry reference or claim the hosted image-size formula. The [v0.4.1 release notes](https://github.com/elliothux/open-compute/blob/main/docs/releases/0.4.1.md) and its attached `test-report.json` record the Containers coverage target executed for v0.4.1; that coverage does not claim every Docker provider or non-Linux host is qualified.
 
-Operators own host network filtering. The platform does not claim per-Container virtual machines, multi-region placement or isolation between Worker and instance IP networks. Engine sockets, private callbacks and management APIs retain independent authentication.
+Operators own host network filtering. The platform does not claim per-Container virtual machines, multi-region placement or isolation between Worker and instance IP networks. Engine sockets, private callbacks and management APIs retain independent authentication. Standalone Containers is not a Browser Run or Cloudflare Sandbox feature.

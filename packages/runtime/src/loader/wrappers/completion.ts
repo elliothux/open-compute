@@ -1,9 +1,4 @@
-import {
-  attachServiceWebSocketHandoffs,
-  completeServiceScope,
-} from "../../services/facade.js";
-import type { ServiceFrame } from "../../services/scope.js";
-import type { Environment, TrackedContext } from "./types.js";
+import type { TrackedContext } from "./types.js";
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve: () => void = () => {};
@@ -90,22 +85,21 @@ export function resultDrain(value: unknown): {
   if (value instanceof Response) {
     if (value.webSocket) {
       return {
-        value: attachServiceWebSocketHandoffs(value),
+        value,
         drained: Promise.resolve(),
         handoffWebSocket: true,
       };
     }
-    if (!value.body)
+    if (!value.body) {
       return {
-        value: attachServiceWebSocketHandoffs(value),
+        value,
         drained: Promise.resolve(),
         handoffWebSocket: false,
       };
+    }
     const end = deferred();
     return {
-      value: attachServiceWebSocketHandoffs(
-        new Response(wrapRootStream(value.body, end.resolve), value),
-      ),
+      value: new Response(wrapRootStream(value.body, end.resolve), value),
       drained: end.promise,
       handoffWebSocket: false,
     };
@@ -142,16 +136,14 @@ export function resultDrain(value: unknown): {
 }
 
 export function scheduleRootCompletion(
-  env: Environment,
-  frame: ServiceFrame | null,
   tracked?: TrackedContext,
   drained: Promise<void> = Promise.resolve(),
 ): void {
+  if (!tracked) return;
   const completion = drained
-    .then(() => (tracked ? drainTrackedTasks(tracked) : undefined))
-    .then(() => (frame === null ? undefined : completeServiceScope(env, frame)))
+    .then(() => drainTrackedTasks(tracked))
     .catch(() => undefined);
-  if (tracked) tracked.extendLifetime(completion);
+  tracked.extendLifetime(completion);
 }
 
 export async function drainTrackedTasks(
@@ -165,57 +157,21 @@ export async function drainTrackedTasks(
   }
 }
 
-export function rootResult(
-  raw: unknown,
-  env: Environment,
-  frame: ServiceFrame | null,
-  tracked?: TrackedContext,
-): unknown {
+export function rootResult(raw: unknown, tracked?: TrackedContext): unknown {
   if (raw instanceof Promise) {
     return raw.then(
       (value) => {
         const result = resultDrain(value);
-        scheduleRootCompletion(env, frame, tracked, result.drained);
+        scheduleRootCompletion(tracked, result.drained);
         return result.value;
       },
       (error) => {
-        scheduleRootCompletion(env, frame, tracked);
+        scheduleRootCompletion(tracked);
         throw error;
       },
     );
   }
   const result = resultDrain(raw);
-  scheduleRootCompletion(env, frame, tracked, result.drained);
+  scheduleRootCompletion(tracked, result.drained);
   return result.value;
-}
-
-function backgroundSignal(tracked: TrackedContext): ReadableStream<Uint8Array> {
-  return new ReadableStream<Uint8Array>({
-    async start(controller) {
-      await drainTrackedTasks(tracked);
-      controller.close();
-    },
-  });
-}
-
-export function serviceSuccess(
-  value: unknown,
-  tracked: TrackedContext,
-): unknown {
-  return Object.freeze({
-    ok: true,
-    value,
-    background: backgroundSignal(tracked),
-  });
-}
-
-export function serviceFailure(
-  error: unknown,
-  tracked: TrackedContext,
-): unknown {
-  return Object.freeze({
-    ok: false,
-    error,
-    background: backgroundSignal(tracked),
-  });
 }

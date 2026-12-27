@@ -4,6 +4,7 @@ use super::{Inner, write_help};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) enum KvGauge {
     ReaderConnection,
@@ -11,11 +12,13 @@ pub(crate) enum KvGauge {
     ActiveStream,
 }
 
+#[cfg(test)]
 pub(crate) struct KvGaugeGuard {
     metrics: Arc<super::MetricsRegistry>,
     gauge: KvGauge,
 }
 
+#[cfg(test)]
 impl KvGaugeGuard {
     pub(crate) fn new(metrics: &Arc<super::MetricsRegistry>, gauge: KvGauge) -> Self {
         metrics.adjust_kv_gauge(gauge, true);
@@ -26,18 +29,21 @@ impl KvGaugeGuard {
     }
 }
 
+#[cfg(test)]
 impl Drop for KvGaugeGuard {
     fn drop(&mut self) {
         self.metrics.adjust_kv_gauge(self.gauge, false);
     }
 }
 
+#[cfg(test)]
 pub(crate) struct KvStagingGauge {
     metrics: Option<Arc<super::MetricsRegistry>>,
     bytes: u64,
     _active: Option<KvGaugeGuard>,
 }
 
+#[cfg(test)]
 impl std::fmt::Debug for KvStagingGauge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KvStagingGauge")
@@ -46,6 +52,7 @@ impl std::fmt::Debug for KvStagingGauge {
     }
 }
 
+#[cfg(test)]
 impl KvStagingGauge {
     pub(crate) fn new(metrics: Option<&Arc<super::MetricsRegistry>>) -> Self {
         Self {
@@ -64,6 +71,7 @@ impl KvStagingGauge {
     }
 }
 
+#[cfg(test)]
 impl Drop for KvStagingGauge {
     fn drop(&mut self) {
         if let Some(metrics) = &self.metrics {
@@ -130,12 +138,14 @@ impl KvLifecycle {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum KvMaintenance {
     Gc,
     Checkpoint,
 }
 
+#[cfg(test)]
 impl KvMaintenance {
     pub(super) const fn index(self) -> usize {
         match self {
@@ -322,6 +332,7 @@ fn write_outcome_pair(out: &mut String, name: &str, help: &str, values: [u64; 2]
     }
 }
 
+#[cfg(test)]
 impl super::MetricsRegistry {
     fn adjust_kv_gauge(&self, gauge: KvGauge, increase: bool) {
         let mut guard = self.lock();

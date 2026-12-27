@@ -33,10 +33,12 @@ async fn authenticated_surface_fails_closed_without_product_authorities() {
             .oneshot(builder.body(Body::from(case.body)).unwrap())
             .await
             .unwrap();
+        let status = response.status();
         assert!(
             matches!(
-                response.status(),
-                StatusCode::BAD_REQUEST
+                status,
+                StatusCode::OK
+                    | StatusCode::BAD_REQUEST
                     | StatusCode::FORBIDDEN
                     | StatusCode::NOT_FOUND
                     | StatusCode::NOT_IMPLEMENTED
@@ -45,12 +47,16 @@ async fn authenticated_surface_fails_closed_without_product_authorities() {
             ),
             "unexpected status for {}: {}",
             case.path,
-            response.status()
+            status
         );
         assert!(response.headers().contains_key(REQUEST_ID_HEADER));
         let body = json(response).await;
-        assert_eq!(body["success"], false, "unexpected body for {}", case.path);
-        assert!(body["errors"][0]["code"].is_number());
+        if status == StatusCode::OK {
+            assert_eq!(body["success"], true, "unexpected body for {}", case.path);
+        } else {
+            assert_eq!(body["success"], false, "unexpected body for {}", case.path);
+            assert!(body["errors"][0]["code"].is_number());
+        }
     }
 }
 

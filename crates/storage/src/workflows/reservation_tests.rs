@@ -50,11 +50,22 @@ fn workflow_upload_reservation_freezes_class_and_fails_closed_until_ready() {
             .code(),
         ErrorCode::WorkflowNameConflict
     );
+    // Competing producer cannot steal a live pending same-class reservation.
+    assert_eq!(
+        repo.reserve_definition(account, "upload-first", "Flow", "upload-b", 2)
+            .unwrap_err()
+            .code(),
+        ErrorCode::WorkflowNameConflict
+    );
+    assert!(
+        repo.release_definition_reservation(account, &first, 2)
+            .unwrap()
+    );
     let reclaimed = repo
         .reserve_definition(account, "upload-first", "Flow", "upload-b", 3)
         .unwrap();
-    assert!(!reclaimed.created_definition);
-    assert_eq!(reclaimed.fence, first.fence + 1);
+    assert!(reclaimed.created_definition);
+    assert_eq!(reclaimed.fence, 1);
 
     let workers = WorkerRepository::new(storage.db());
     let caller_worker = workers
@@ -212,7 +223,56 @@ fn workflow_upload_reservation_freezes_class_and_fails_closed_until_ready() {
             13,
         )
         .unwrap();
-    repo.finish_version(account, changed.target.workflow_version_id, true, 14)
+    // I203 (2-F4 / 2-R1): switching class_name while a retained cross-script caller binds the old class
+    // is deterministically rejected, marks the candidate rejected, and releases its reservation so
+    // removing the caller later cannot auto-publish the rejected candidate.
+    assert_eq!(
+        repo.finish_version(account, changed.target.workflow_version_id, true, 14)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ResourceReferenced
+    );
+    let after_reject = repo
+        .version(account, changed.target.workflow_version_id)
+        .unwrap();
+    assert_eq!(after_reject.state, VersionState::Rejected);
+    assert_eq!(
+        after_reject.rejection_code.as_deref(),
+        Some("RESOURCE_REFERENCED")
+    );
+    let def_after = repo
+        .definition(account, class_change.definition.id)
+        .unwrap();
+    assert!(def_after.reservation_owner.is_none());
+    workers
+        .delete_worker(
+            account,
+            caller_worker.id,
+            &[caller],
+            RequestId::generate(),
+            14,
+        )
+        .unwrap();
+    assert_eq!(
+        repo.finish_version(account, changed.target.workflow_version_id, true, 14)
+            .unwrap_err()
+            .code(),
+        ErrorCode::WorkflowVersionNotReady
+    );
+    let retry_reservation = repo
+        .reserve_definition(account, "upload-first", "Other", "retry-owner", 15)
+        .unwrap();
+    let retry_version = repo
+        .stage_reserved_version(
+            account,
+            retry_reservation.definition.id,
+            target_version,
+            "Other",
+            &retry_reservation,
+            15,
+        )
+        .unwrap();
+    repo.finish_version(account, retry_version.target.workflow_version_id, true, 16)
         .unwrap();
     repo.authorize_binding(
         next_binding.descriptor.binding_id,
@@ -327,6 +387,26 @@ fn workflow_upload_refence_retains_stale_evidence_across_reopen_and_reconcile() 
     workers.mark_ready(caller, 4).unwrap();
     verify_reopened(&temp);
 
+    // Competing producer is rejected while `upload` is unreleased; simulate refence in SQL to
+    // keep verifying stale-fence evidence retention across reopen and reconcile.
+    assert_eq!(
+        repo.reserve_definition(account, "refenced", "Flow", "workflow-put", 5)
+            .unwrap_err()
+            .code(),
+        ErrorCode::WorkflowNameConflict
+    );
+    storage
+        .db()
+        .with_immediate(|tx| {
+            tx.execute(
+                "UPDATE workflow_definitions SET reservation_owner='workflow-put', reservation_fence=?2,
+                 reservation_state='reserved' WHERE id=?1",
+                params![upload.definition.id, upload.fence + 1],
+            )
+            .map_err(sql_error)?;
+            Ok(())
+        })
+        .unwrap();
     let put = repo
         .reserve_definition(account, "refenced", "Flow", "workflow-put", 5)
         .unwrap();
@@ -337,6 +417,26 @@ fn workflow_upload_refence_retains_stale_evidence_across_reopen_and_reconcile() 
         .unwrap();
     verify_reopened(&temp);
 
+    // Competing producer is rejected while `pending` is still validating.
+    assert_eq!(
+        repo.reserve_definition(account, "refenced", "Flow", "workflow-retry", 7)
+            .unwrap_err()
+            .code(),
+        ErrorCode::WorkflowNameConflict
+    );
+    // Simulate a stale fence directly in SQLite to confirm `finish_version` still rejects stale fences.
+    storage
+        .db()
+        .with_immediate(|tx| {
+            tx.execute(
+                "UPDATE workflow_definitions SET reservation_owner='workflow-retry', reservation_fence=?2,
+                 reservation_state='reserved' WHERE id=?1",
+                params![put.definition.id, put.fence + 1],
+            )
+            .map_err(sql_error)?;
+            Ok(())
+        })
+        .unwrap();
     let retry = repo
         .reserve_definition(account, "refenced", "Flow", "workflow-retry", 7)
         .unwrap();
@@ -743,4 +843,227 @@ fn delete_intent_can_finish_after_a_real_restart() {
         ResourceState::Tombstoned
     );
     repo.verify_catalog().unwrap();
+}
+
+#[test]
+fn concurrent_first_pub_same_class_reservations_have_one_winner() {
+    let (temp, _storage, _version) = setup();
+    let account = _storage.identity().instance_id;
+    let path = temp.path().join("data/control.sqlite");
+    let db_a = ControlDb::open(&path, 5_000).unwrap();
+    let db_b = ControlDb::open(&path, 5_000).unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let (res_a, res_b) = std::thread::scope(|scope| {
+        let b_a = barrier.clone();
+        let t_a = scope.spawn(move || {
+            b_a.wait();
+            WorkflowRepository::new(&db_a).reserve_definition(
+                account,
+                "first-pub-race",
+                "SameClass",
+                "producer-a",
+                10,
+            )
+        });
+        let b_b = barrier.clone();
+        let t_b = scope.spawn(move || {
+            b_b.wait();
+            WorkflowRepository::new(&db_b).reserve_definition(
+                account,
+                "first-pub-race",
+                "SameClass",
+                "producer-b",
+                10,
+            )
+        });
+        (t_a.join().unwrap(), t_b.join().unwrap())
+    });
+    match (res_a, res_b) {
+        (Ok(winner), Err(err)) | (Err(err), Ok(winner)) => {
+            assert_eq!(err.code(), ErrorCode::WorkflowNameConflict);
+            assert_eq!(winner.fence, 1);
+            WorkflowRepository::new(_storage.db())
+                .verify_catalog()
+                .unwrap();
+        }
+        other => panic!("expected exactly one winner and one conflict, got {other:?}"),
+    }
+}
+
+#[test]
+fn finish_version_rejects_initial_direct_put_after_concurrent_worker_delete_and_reopens_cleanly() {
+    let (temp, storage, _target_version) = setup();
+    let repo = WorkflowRepository::new(storage.db());
+    let workers = WorkerRepository::new(storage.db());
+    let account = storage.identity().instance_id;
+    let worker = workers
+        .create_worker(
+            account,
+            "initial-direct-put-worker",
+            RequestId::generate(),
+            1,
+            1_000_000,
+        )
+        .unwrap()
+        .0;
+    let worker_version = staging(&storage, worker.id);
+    workers.begin_validation(worker_version).unwrap();
+    workers.mark_ready(worker_version, 2).unwrap();
+
+    let reservation = repo
+        .reserve_definition(
+            account,
+            "initial-direct-put",
+            "InitialFlow",
+            "workflow-put",
+            3,
+        )
+        .unwrap();
+    let staged = repo
+        .stage_reserved_version(
+            account,
+            reservation.definition.id,
+            worker_version,
+            "InitialFlow",
+            &reservation,
+            4,
+        )
+        .unwrap();
+    workers
+        .delete_worker(
+            account,
+            worker.id,
+            &[worker_version],
+            RequestId::generate(),
+            5,
+        )
+        .unwrap();
+
+    let err = repo
+        .finish_version(account, staged.target.workflow_version_id, true, 6)
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::WorkerDeleted);
+
+    let after_version = repo
+        .version(account, staged.target.workflow_version_id)
+        .unwrap();
+    assert_eq!(after_version.state, VersionState::Rejected);
+    assert_eq!(
+        after_version.rejection_code.as_deref(),
+        Some("WORKER_DELETED")
+    );
+    let after_def = repo.definition(account, reservation.definition.id).unwrap();
+    assert_eq!(after_def.state, ResourceState::Creating);
+    assert_eq!(after_def.current_version_id, None);
+    assert_eq!(after_def.reservation_owner, None);
+    assert_eq!(after_def.reserved_class_name, None);
+
+    drop(storage);
+    let reopened = reopen_storage(&temp);
+    WorkflowRepository::new(reopened.db())
+        .verify_catalog()
+        .unwrap();
+}
+
+#[test]
+fn finish_version_rejects_replacement_direct_put_after_concurrent_worker_delete_and_reopens_cleanly()
+ {
+    let (temp, storage, _target_version) = setup();
+    let repo = WorkflowRepository::new(storage.db());
+    let workers = WorkerRepository::new(storage.db());
+    let account = storage.identity().instance_id;
+    let worker = workers
+        .create_worker(
+            account,
+            "replacement-direct-put-worker",
+            RequestId::generate(),
+            1,
+            1_000_000,
+        )
+        .unwrap()
+        .0;
+    let worker_version = staging(&storage, worker.id);
+    workers.begin_validation(worker_version).unwrap();
+    workers.mark_ready(worker_version, 2).unwrap();
+
+    let res_v1 = repo
+        .reserve_definition(
+            account,
+            "replacement-direct-put",
+            "FlowV1",
+            "workflow-put-v1",
+            3,
+        )
+        .unwrap();
+    let v1 = repo
+        .stage_reserved_version(
+            account,
+            res_v1.definition.id,
+            worker_version,
+            "FlowV1",
+            &res_v1,
+            4,
+        )
+        .unwrap();
+    repo.finish_version(account, v1.target.workflow_version_id, true, 5)
+        .unwrap();
+
+    let res_v2 = repo
+        .reserve_definition(
+            account,
+            "replacement-direct-put",
+            "FlowV2",
+            "workflow-put-v2",
+            6,
+        )
+        .unwrap();
+    let v2 = repo
+        .stage_reserved_version(
+            account,
+            res_v2.definition.id,
+            worker_version,
+            "FlowV2",
+            &res_v2,
+            7,
+        )
+        .unwrap();
+    workers
+        .delete_worker(
+            account,
+            worker.id,
+            &[worker_version],
+            RequestId::generate(),
+            8,
+        )
+        .unwrap();
+
+    let err = repo
+        .finish_version(account, v2.target.workflow_version_id, true, 9)
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::WorkerDeleted);
+
+    let after_v2 = repo
+        .version(account, v2.target.workflow_version_id)
+        .unwrap();
+    assert_eq!(after_v2.state, VersionState::Rejected);
+    assert_eq!(after_v2.rejection_code.as_deref(), Some("WORKER_DELETED"));
+    let after_def = repo.definition(account, res_v1.definition.id).unwrap();
+    assert_eq!(after_def.state, ResourceState::Ready);
+    assert_eq!(
+        after_def.current_version_id,
+        Some(v1.target.workflow_version_id)
+    );
+    assert_eq!(after_def.availability, ResourceAvailability::Unavailable);
+    assert_eq!(
+        after_def.availability_code.as_deref(),
+        Some("WORKER_DELETED")
+    );
+    assert_eq!(after_def.reservation_owner, None);
+    assert_eq!(after_def.reserved_class_name, None);
+
+    drop(storage);
+    let reopened = reopen_storage(&temp);
+    WorkflowRepository::new(reopened.db())
+        .verify_catalog()
+        .unwrap();
 }

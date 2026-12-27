@@ -181,7 +181,11 @@ pub(super) async fn inspect_object_storage(
             }
             None
         }
-        (Some(identity), _, _) => match connect_object_backend(&loaded.config, identity) {
+        (Some(identity), _, _) => match crate::object_storage::connect_object_backend_with_env(
+            &loaded.config,
+            identity,
+            &loaded.env,
+        ) {
             Ok(connected)
                 if identity.object_backend_kind == Some(connected.backend.kind())
                     && identity.object_authority_sha256

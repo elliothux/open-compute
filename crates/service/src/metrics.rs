@@ -38,18 +38,15 @@ mod service;
 #[path = "metrics_workflow.rs"]
 mod workflow;
 use cache_images::write_cache_images_metrics;
-pub(crate) use cache_images::{
-    CacheMetricOperation, CacheObjectOperation, ImageMetricOperation, ImageMetricOutcome,
-};
+pub(crate) use cache_images::{ImageMetricOperation, ImageMetricOutcome};
 use d1::write_d1_metrics;
 pub(crate) use d1::{D1Lifecycle, D1LifecycleGuard, D1Operation};
 use durable_objects::write_do_metrics;
 pub(crate) use durable_objects::{DoFacetReloadReason, DoOperation, DoReconcileState};
 use kv::write_kv_metrics;
-pub(crate) use kv::{
-    KvGauge, KvGaugeGuard, KvLifecycle, KvLifecycleGuard, KvMaintenance, KvOperation,
-    KvStagingGauge,
-};
+#[cfg(test)]
+pub(crate) use kv::{KvGauge, KvGaugeGuard, KvMaintenance, KvOperation, KvStagingGauge};
+pub(crate) use kv::{KvLifecycle, KvLifecycleGuard};
 pub use p1::WebSocketCloseReason;
 use p1::{P1Metrics, write_p1_metrics};
 use queue::write_queue_metrics;

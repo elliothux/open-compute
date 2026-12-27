@@ -21,6 +21,7 @@ const MAX_TOTAL_CALLS: u32 = 128;
 const MAX_CONCURRENT_CALLS: u32 = 32;
 const MAX_EXTENSION_SESSIONS: usize = 1_024;
 const CALL_DEADLINE: Duration = Duration::from_secs(30);
+const MAX_PENDING_DISPATCHES: usize = 4_096;
 /// Poll cadence for the binding-backend-owned invocation deadline reaper.
 pub(crate) const DEADLINE_REAPER_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -98,6 +99,14 @@ pub struct ServiceReleaseRequest {
 pub struct ServiceRootCompleteRequest {
     /// Caller frame returned when the root was first admitted.
     pub frame: String,
+}
+
+/// Public-dispatch `waitUntil` completion request from the trusted loader host.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceDispatchCompleteRequest {
+    /// Unique `RequestId` forwarded on `x-open-compute-request-id`.
+    pub request_id: String,
 }
 
 /// Atomic completion of one native connect operation and its root event.
@@ -254,6 +263,16 @@ struct Inner {
     frames: HashMap<String, Frame>,
     operations: HashMap<String, Operation>,
     retentions: HashMap<String, Retention>,
+    pending_dispatches: HashMap<String, PendingDispatch>,
+}
+
+#[derive(Debug)]
+struct PendingDispatch {
+    _work_guard: open_compute_runtime::ActiveWorkGuard,
+    startup_id: Option<open_compute_core::StartupId>,
+    deadline: Option<Instant>,
+    body_done: bool,
+    wait_until_done: bool,
 }
 
 #[derive(Debug)]

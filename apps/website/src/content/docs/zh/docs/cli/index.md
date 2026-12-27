@@ -27,7 +27,7 @@ description: "按任务查询 open-compute daemon、开发 launcher、诊断和�
 - `target add|list|show|test|remove`
 - `cf [--target <name>] [--project <dir>] <cf-command> ...`
 
-`ocd cf` 解析项目内 cf，并原样传递 cf command 之后的参数。它不会下载、修复或静默替换依赖。cf major 不同会警告，但不阻止执行。
+`ocd cf` 解析项目内 cf，并原样传递 cf command 之后的参数。它不会下载、修复或静默替换依赖。内部 CI 验证 `cf@1.4.0`；项目版本不同时会警告，但仍允许执行。
 
 target 清单位于所选 user／显式 system 作用域的 `<OCD_DIR>/targets.toml`；升级检查元数据是 `<OCD_DIR>/cache/update-check.json` 中的可丢弃缓存。
 `ocd target add <名称> --api-base-url <URL> --instance-id <ID> --token-file <路径>` 登记远端 open-compute 的 InstanceId；同一个值只在线协议及 cf 表面称为 `account_id`。

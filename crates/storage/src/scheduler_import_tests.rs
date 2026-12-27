@@ -186,7 +186,8 @@ fn crash_before_commit_rolls_back_rows_triggers_and_marker_then_reruns() {
             temp.path(),
             100,
             owner,
-            Some(ImportFault::BeforeCommit)
+            &std::collections::HashMap::new(),
+            Some(ImportFault::BeforeCommit),
         )
         .is_err()
     );
@@ -221,7 +222,8 @@ fn crash_after_commit_finishes_rename_without_importing_twice() {
             temp.path(),
             100,
             owner,
-            Some(ImportFault::AfterCommit)
+            &std::collections::HashMap::new(),
+            Some(ImportFault::AfterCommit),
         )
         .is_err()
     );
@@ -462,4 +464,115 @@ fn v22_keeps_in_flight_queue_and_cron_rows_when_removing_old_targets() {
     }
     assert!(rows(&upgraded, "queue_consumer_state").is_empty());
     assert!(rows(&upgraded, "cron_schedules").is_empty());
+}
+
+#[test]
+fn import_applies_verified_workflow_digest_mapping_before_restoring_v24_triggers() {
+    use std::collections::HashMap;
+    let (temp, control, owner) = fixture();
+    control
+        .with_immediate(|tx| {
+            tx.execute(
+                "INSERT INTO instance_identity (instance_id, created_at_ms) VALUES (?1, 1)",
+                [owner.as_str()],
+            )
+            .map_err(|_| failed("insert instance_identity"))?;
+            Ok(())
+        })
+        .unwrap();
+    let definition_id = open_compute_core::WorkflowId::generate();
+    let workflow_version_id = open_compute_core::WorkflowVersionId::generate();
+    let worker_id = open_compute_core::WorkerId::generate();
+    let version_id = open_compute_core::VersionId::generate();
+    let source_digest = [0x11_u8; 32];
+    let target_digest = [0x22_u8; 32];
+    let mut source_target = crate::workflows::WorkflowTarget {
+        instance_id: owner,
+        definition_id,
+        definition_name: "flow".to_owned(),
+        workflow_version_id,
+        worker_id,
+        worker_version_id: version_id,
+        worker_code_sha256: source_digest,
+        class_name: "Workflow".to_owned(),
+        loader_schema_version: 1,
+        capability_version: 1,
+        descriptor_sha256: [0_u8; 32],
+    };
+    source_target.descriptor_sha256 =
+        crate::workflows::helpers::version_digest(&source_target).unwrap();
+    let mut expected_target = source_target.clone();
+    expected_target.worker_code_sha256 = target_digest;
+    expected_target.loader_schema_version = crate::worker_repository::LOADER_SCHEMA_VERSION;
+    let expected_descriptor = crate::workflows::helpers::version_digest(&expected_target).unwrap();
+    {
+        let legacy = Connection::open(temp.path().join("scheduler.sqlite")).unwrap();
+        let guard_sql: Option<String> = legacy
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'workflow_instance_identity_guard'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        if guard_sql.is_some() {
+            legacy
+                .execute_batch("DROP TRIGGER workflow_instance_identity_guard;")
+                .unwrap();
+        }
+        legacy
+            .execute(
+                "UPDATE workflow_instances
+                 SET definition_id = ?1, workflow_version_id = ?2, worker_id = ?3,
+                     worker_version_id = ?4, worker_code_sha256 = ?5,
+                     loader_schema_version = 1, descriptor_sha256 = ?6",
+                params![
+                    definition_id.to_string(),
+                    workflow_version_id.to_string(),
+                    worker_id.to_string(),
+                    version_id.to_string(),
+                    source_digest.as_slice(),
+                    source_target.descriptor_sha256.as_slice(),
+                ],
+            )
+            .unwrap();
+        if let Some(sql) = guard_sql {
+            legacy.execute_batch(&sql).unwrap();
+        }
+    }
+    let mut conversions = HashMap::new();
+    conversions.insert(
+        version_id,
+        crate::upgrade_migrate::VersionConversionOverride {
+            version_id,
+            source_loader_schema_version: 1,
+            source_worker_code_sha256: source_digest,
+            target_worker_code_sha256: target_digest,
+            converted_at_ms: 42,
+            updated_python_prepared: None,
+        },
+    );
+    import_with_version_conversions(&control, temp.path(), 100, owner, &conversions).unwrap();
+    control
+        .with_read(|conn| {
+            let (digest, loader, desc): (Vec<u8>, i64, Vec<u8>) = conn
+                .query_row(
+                    "SELECT worker_code_sha256, loader_schema_version, descriptor_sha256 FROM workflow_instances WHERE id = 'flow'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(digest, target_digest);
+            assert_eq!(loader, crate::worker_repository::LOADER_SCHEMA_VERSION);
+            assert_eq!(desc, expected_descriptor);
+            let err = conn
+                .execute(
+                    "UPDATE workflow_instances SET loader_schema_version = 99 WHERE id = 'flow'",
+                    [],
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("immutable"));
+            Ok(())
+        })
+        .unwrap();
 }

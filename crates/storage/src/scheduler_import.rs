@@ -37,11 +37,34 @@ pub(crate) fn import(
     busy_timeout_ms: u64,
     instance_id: InstanceId,
 ) -> Result<(), PlatformError> {
+    let empty = std::collections::HashMap::new();
     import_inner(
         control,
         root,
         busy_timeout_ms,
         instance_id,
+        &empty,
+        #[cfg(test)]
+        None,
+    )
+}
+
+pub(crate) fn import_with_version_conversions(
+    control: &ControlDb,
+    root: &Path,
+    busy_timeout_ms: u64,
+    instance_id: InstanceId,
+    conversions: &std::collections::HashMap<
+        open_compute_core::VersionId,
+        crate::upgrade_migrate::VersionConversionOverride,
+    >,
+) -> Result<(), PlatformError> {
+    import_inner(
+        control,
+        root,
+        busy_timeout_ms,
+        instance_id,
+        conversions,
         #[cfg(test)]
         None,
     )
@@ -59,6 +82,10 @@ fn import_inner(
     root: &Path,
     busy_timeout_ms: u64,
     instance_id: InstanceId,
+    conversions: &std::collections::HashMap<
+        open_compute_core::VersionId,
+        crate::upgrade_migrate::VersionConversionOverride,
+    >,
     #[cfg(test)] fault: Option<ImportFault>,
 ) -> Result<(), PlatformError> {
     let source = root.join("scheduler.sqlite");
@@ -197,6 +224,8 @@ fn import_inner(
                     .map_err(|_| failed("cannot reset scheduler message sequence"))?;
                 tx.execute("INSERT INTO main.sqlite_sequence SELECT * FROM legacy_scheduler.sqlite_sequence WHERE name='queue_messages'", [])
                     .map_err(|_| failed("cannot copy scheduler message sequence"))?;
+                // Apply verified R6 Worker digest mappings BEFORE restoring V24 immutability triggers.
+                apply_workflow_instance_conversions_tx(&tx, conversions)?;
                 for (_, _, sql) in &triggers {
                     tx.execute_batch(sql).map_err(|_| failed("cannot restore scheduler triggers"))?;
                 }
@@ -261,6 +290,19 @@ fn import_inner(
                 .map_err(|_| failed("cannot retain imported scheduler database"))?;
             crate::fs::fsync_dir(root)?;
         }
+    }
+    Ok(())
+}
+
+fn apply_workflow_instance_conversions_tx(
+    tx: &rusqlite::Transaction<'_>,
+    conversions: &std::collections::HashMap<
+        open_compute_core::VersionId,
+        crate::upgrade_migrate::VersionConversionOverride,
+    >,
+) -> Result<(), PlatformError> {
+    for plan in conversions.values() {
+        crate::workflows::helpers::update_workflow_digests_tx(tx, plan, false)?;
     }
     Ok(())
 }

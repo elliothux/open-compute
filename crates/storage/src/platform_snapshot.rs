@@ -488,6 +488,8 @@ fn resource_sources(
             })
             .map_err(|_| snapshot_invalid())?;
         let mut sources = Vec::new();
+        let mut saw_kv_metadata = false;
+        let mut saw_d1_metadata = false;
         for row in rows {
             let (instance, resource, kind, storage_key) = row.map_err(|_| snapshot_invalid())?;
             let instance = InstanceId::from_str(&instance).map_err(|_| snapshot_invalid())?;
@@ -496,27 +498,297 @@ fn resource_sources(
             if storage_key != expected {
                 return Err(snapshot_invalid());
             }
-            let (role, product) = match kind.as_str() {
-                "kv_namespace" => (SnapshotFileRole::KvSqlite, "kv"),
-                "d1_database" => (SnapshotFileRole::D1Sqlite, "d1"),
-                "vectorize_index" => (SnapshotFileRole::VectorizeSqlite, "vectorize"),
-                "ai_search_instance" => (SnapshotFileRole::AiSearchSqlite, "ai-search"),
+            match kind.as_str() {
+                "kv_namespace" => {
+                    collect_kv_sources(
+                        data_root,
+                        instance,
+                        resource,
+                        busy_timeout_ms,
+                        &mut saw_kv_metadata,
+                        &mut sources,
+                    )?;
+                }
+                "d1_database" => {
+                    collect_d1_sources(
+                        data_root,
+                        instance,
+                        resource,
+                        &mut saw_d1_metadata,
+                        &mut sources,
+                    )?;
+                }
+                "vectorize_index" | "ai_search_instance" => {
+                    let (role, product) = if kind == "vectorize_index" {
+                        (SnapshotFileRole::VectorizeSqlite, "vectorize")
+                    } else {
+                        (SnapshotFileRole::AiSearchSqlite, "ai-search")
+                    };
+                    let restore_path = format!("{product}/{instance}/{resource}/data.sqlite");
+                    let path = data_root.join(&restore_path);
+                    crate::fs::validate_contained(data_root, &path)?;
+                    crate::fs::validate_owned_file(&path)?;
+                    sources.push(SnapshotSource {
+                        role,
+                        logical_id: resource.to_string(),
+                        restore_path,
+                        path,
+                        sqlite: true,
+                    });
+                }
                 _ => return Err(snapshot_invalid()),
-            };
-            let restore_path = format!("{product}/{instance}/{resource}/data.sqlite");
-            let path = data_root.join(&restore_path);
-            crate::fs::validate_contained(data_root, &path)?;
-            crate::fs::validate_owned_file(&path)?;
-            sources.push(SnapshotSource {
-                role,
-                logical_id: resource.to_string(),
-                restore_path,
-                path,
-                sqlite: true,
-            });
+            }
         }
         Ok(sources)
     })
+}
+
+fn collect_kv_sources(
+    data_root: &Path,
+    instance: InstanceId,
+    resource: ResourceId,
+    busy_timeout_ms: u64,
+    saw_metadata: &mut bool,
+    sources: &mut Vec<SnapshotSource>,
+) -> Result<(), PlatformError> {
+    let ns_name = crate::kv::workerd_kv_namespace_name(instance, resource);
+    let actor_hex = crate::kv::workerd_actor_id_hex(crate::kv::KV_DO_UNIQUE_KEY, &ns_name);
+    let do_root = crate::kv::workerd_kv_do_storage_root(data_root);
+    let do_db = crate::kv::workerd_kv_actor_sqlite_path(&do_root, &actor_hex);
+    let legacy_rel = format!("kv/{instance}/{resource}/data.sqlite");
+    let legacy_path = data_root.join(&legacy_rel);
+    if std::fs::symlink_metadata(&do_db).is_ok() {
+        crate::fs::validate_contained(data_root, &do_db)?;
+        crate::fs::validate_owned_file(&do_db)?;
+        sources.push(SnapshotSource {
+            role: SnapshotFileRole::DurableObjectFile,
+            logical_id: resource.to_string(),
+            restore_path: format!(
+                "kv/workerd-do/{}/{actor_hex}.sqlite",
+                crate::kv::KV_DO_UNIQUE_KEY
+            ),
+            path: do_db.clone(),
+            sqlite: true,
+        });
+        if !*saw_metadata {
+            let meta = crate::kv::workerd_kv_alarm_metadata_path(&do_root);
+            if std::fs::symlink_metadata(&meta).is_ok() {
+                crate::fs::validate_contained(data_root, &meta)?;
+                crate::fs::validate_owned_file(&meta)?;
+                sources.push(SnapshotSource {
+                    role: SnapshotFileRole::DurableObjectFile,
+                    logical_id: instance.to_string(),
+                    restore_path: format!(
+                        "kv/workerd-do/{}/metadata.sqlite",
+                        crate::kv::KV_DO_UNIQUE_KEY
+                    ),
+                    path: meta,
+                    sqlite: true,
+                });
+                *saw_metadata = true;
+            }
+        }
+        let blobs_root = crate::kv::workerd_kv_blobs_root(data_root);
+        let conn = Connection::open_with_flags(
+            crate::control_db::canonical_database_path(&do_db)?,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| snapshot_invalid())?;
+        conn.busy_timeout(std::time::Duration::from_millis(busy_timeout_ms))
+            .map_err(|_| snapshot_invalid())?;
+        let mut stmt = conn
+            .prepare("SELECT blob FROM entries WHERE blob IS NOT NULL ORDER BY key")
+            .map_err(|_| snapshot_invalid())?;
+        let blob_rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|_| snapshot_invalid())?;
+        let mut seen_blobs = std::collections::BTreeSet::new();
+        for row in blob_rows {
+            let blob_rel = row.map_err(|_| snapshot_invalid())?;
+            if !seen_blobs.insert(blob_rel.clone()) {
+                continue;
+            }
+            let blob_path = resolve_kv_blob_path(&blobs_root, &actor_hex, &blob_rel)
+                .map_err(|_| snapshot_invalid())?;
+            crate::fs::validate_contained(data_root, &blob_path)?;
+            crate::fs::validate_owned_file(&blob_path)?;
+            sources.push(SnapshotSource {
+                role: SnapshotFileRole::DurableObjectFile,
+                logical_id: resource.to_string(),
+                restore_path: format!("kv/workerd-blobs/{blob_rel}"),
+                path: blob_path,
+                sqlite: false,
+            });
+        }
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(&legacy_path).is_ok() {
+        crate::fs::validate_contained(data_root, &legacy_path)?;
+        crate::fs::validate_owned_file(&legacy_path)?;
+        sources.push(SnapshotSource {
+            role: SnapshotFileRole::KvSqlite,
+            logical_id: resource.to_string(),
+            restore_path: legacy_rel,
+            path: legacy_path,
+            sqlite: true,
+        });
+        return Ok(());
+    }
+    if do_root.is_dir() {
+        if !*saw_metadata {
+            let meta = crate::kv::workerd_kv_alarm_metadata_path(&do_root);
+            if std::fs::symlink_metadata(&meta).is_ok() {
+                crate::fs::validate_contained(data_root, &meta)?;
+                crate::fs::validate_owned_file(&meta)?;
+                sources.push(SnapshotSource {
+                    role: SnapshotFileRole::DurableObjectFile,
+                    logical_id: instance.to_string(),
+                    restore_path: format!(
+                        "kv/workerd-do/{}/metadata.sqlite",
+                        crate::kv::KV_DO_UNIQUE_KEY
+                    ),
+                    path: meta,
+                    sqlite: true,
+                });
+                *saw_metadata = true;
+            }
+        }
+        return Ok(());
+    }
+    Err(snapshot_invalid())
+}
+
+fn resolve_kv_blob_path(
+    kv_blobs_root: &Path,
+    actor_hex: &str,
+    blob_rel: &str,
+) -> Result<PathBuf, PlatformError> {
+    let prefix = format!("{actor_hex}/b/");
+    let Some(hex_name) = blob_rel.strip_prefix(&prefix) else {
+        return Err(snapshot_invalid());
+    };
+    if hex_name.len() != 64
+        || !hex_name
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(snapshot_invalid());
+    }
+    let path = kv_blobs_root.join(actor_hex).join("b").join(hex_name);
+    crate::fs::validate_contained(kv_blobs_root, &path)?;
+    Ok(path)
+}
+
+fn collect_d1_sources(
+    data_root: &Path,
+    instance: InstanceId,
+    resource: ResourceId,
+    saw_metadata: &mut bool,
+    sources: &mut Vec<SnapshotSource>,
+) -> Result<(), PlatformError> {
+    let db_name = crate::d1::workerd_d1_database_name(instance, resource);
+    let actor_hex = crate::d1::workerd_actor_id_hex(crate::d1::D1_DO_UNIQUE_KEY, &db_name);
+    let do_root = crate::d1::workerd_d1_do_storage_root(data_root);
+    let do_db = crate::d1::workerd_d1_actor_sqlite_path(&do_root, &actor_hex);
+    let legacy_rel = format!("d1/{instance}/{resource}/data.sqlite");
+    let legacy_path = data_root.join(&legacy_rel);
+    if std::fs::symlink_metadata(&do_db).is_ok() {
+        crate::fs::validate_contained(data_root, &do_db)?;
+        crate::fs::validate_owned_file(&do_db)?;
+        sources.push(SnapshotSource {
+            role: SnapshotFileRole::DurableObjectFile,
+            logical_id: resource.to_string(),
+            restore_path: format!(
+                "d1/workerd-do/{}/{actor_hex}.sqlite",
+                crate::d1::D1_DO_UNIQUE_KEY
+            ),
+            path: do_db,
+            sqlite: true,
+        });
+        if !*saw_metadata {
+            let meta = do_root
+                .join(crate::d1::D1_DO_UNIQUE_KEY)
+                .join("metadata.sqlite");
+            if std::fs::symlink_metadata(&meta).is_ok() {
+                crate::fs::validate_contained(data_root, &meta)?;
+                crate::fs::validate_owned_file(&meta)?;
+                sources.push(SnapshotSource {
+                    role: SnapshotFileRole::DurableObjectFile,
+                    logical_id: instance.to_string(),
+                    restore_path: format!(
+                        "d1/workerd-do/{}/metadata.sqlite",
+                        crate::d1::D1_DO_UNIQUE_KEY
+                    ),
+                    path: meta,
+                    sqlite: true,
+                });
+                *saw_metadata = true;
+            }
+        }
+    } else if std::fs::symlink_metadata(&legacy_path).is_ok() {
+        crate::fs::validate_contained(data_root, &legacy_path)?;
+        crate::fs::validate_owned_file(&legacy_path)?;
+        sources.push(SnapshotSource {
+            role: SnapshotFileRole::D1Sqlite,
+            logical_id: resource.to_string(),
+            restore_path: legacy_rel,
+            path: legacy_path,
+            sqlite: true,
+        });
+    } else if do_root.is_dir() {
+        if !*saw_metadata {
+            let meta = do_root
+                .join(crate::d1::D1_DO_UNIQUE_KEY)
+                .join("metadata.sqlite");
+            if std::fs::symlink_metadata(&meta).is_ok() {
+                crate::fs::validate_contained(data_root, &meta)?;
+                crate::fs::validate_owned_file(&meta)?;
+                sources.push(SnapshotSource {
+                    role: SnapshotFileRole::DurableObjectFile,
+                    logical_id: instance.to_string(),
+                    restore_path: format!(
+                        "d1/workerd-do/{}/metadata.sqlite",
+                        crate::d1::D1_DO_UNIQUE_KEY
+                    ),
+                    path: meta,
+                    sqlite: true,
+                });
+                *saw_metadata = true;
+            }
+        }
+    } else {
+        return Err(snapshot_invalid());
+    }
+    let history_dir = data_root.join(format!("d1/{instance}/{resource}/history"));
+    if std::fs::symlink_metadata(&history_dir).is_ok() {
+        crate::fs::validate_contained(data_root, &history_dir)?;
+        crate::fs::validate_owned_dir(&history_dir)?;
+        for entry in std::fs::read_dir(&history_dir).map_err(|_| snapshot_invalid())? {
+            let entry = entry.map_err(|_| snapshot_invalid())?;
+            let kind = entry.file_type().map_err(|_| snapshot_invalid())?;
+            if kind.is_symlink() || !kind.is_file() {
+                return Err(snapshot_invalid());
+            }
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| snapshot_invalid())?;
+            if !name.strip_suffix(".sqlite").is_some_and(|v| {
+                !v.is_empty() && !v.starts_with('0') && v.bytes().all(|b| b.is_ascii_digit())
+            }) {
+                return Err(snapshot_invalid());
+            }
+            crate::fs::validate_owned_file(&entry.path())?;
+            sources.push(SnapshotSource {
+                role: SnapshotFileRole::DurableObjectFile,
+                logical_id: resource.to_string(),
+                restore_path: format!("d1/{instance}/{resource}/history/{name}"),
+                path: entry.path(),
+                sqlite: false,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn durable_object_sources(
@@ -589,13 +861,12 @@ fn sqlite_backup(
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| snapshot_invalid())?;
-    {
-        let backup = rusqlite::backup::Backup::new(&source_connection, &mut target)
-            .map_err(|_| snapshot_invalid())?;
-        backup
-            .run_to_completion(256, std::time::Duration::from_millis(5), None)
-            .map_err(|_| snapshot_invalid())?;
-    }
+    crate::upgrade_preflight::run_sqlite_backup_with_deadline(
+        &source_connection,
+        &mut target,
+        std::time::Duration::from_secs(120),
+        "snapshot SQLite online backup failed or timed out",
+    )?;
     // SQLite Online Backup copies the source header, including WAL journal mode. Normalize the
     // standalone snapshot only after the copy so read-only verification cannot create sidecars.
     target

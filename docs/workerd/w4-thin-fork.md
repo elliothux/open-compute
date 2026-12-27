@@ -1,6 +1,6 @@
 # W4：workerd fork 收薄
 
-状态：**planned**。2026-10-04 完成源码差异与调用方复核，尚未实施收薄，也未完成替代路径的运行时资格化。
+状态：**Phase 4 原型验证与 Phase 7（R8.4）W4.2 调用方核验均已完成（2026-12-26）；`third_party/workerd` 源码删除与正式 pin 发行按 `AGENTS.md` 等待用户显式授权。** 2026-10-04 完成初版源码差异与调用方复核，2026-12-26 先在 [R8.2 Hybrid 原型](../r8-2-hybrid-runtime-prototype.md) 确认补丁留存边界（第 8 节），随后在 Phase 6 生产切流（`cf63938`）后核验主仓已无 Service-only 策略调用方并形成精确待删清单（第 9 节）；`third_party/workerd/` 与 [workerd.lock.json](../../packages/runtime/workerd.lock.json) 暂未改动。
 
 目标：让 fork 只承担上游 standalone 缺少的执行器和宿主接入能力。Python、原生 binding、RPC、Queue、DO 的公开行为尽量由上游实现；open-compute 的部署身份、授权、路由、持久化与私有协议由平台拥有。衡量收薄既看 fork 差异，也看平台与 fork 的合计复杂度，不能通过把同一套模拟实现搬到 TypeScript 来达标。
 
@@ -79,7 +79,7 @@ formal pin 的唯一实时 authority 是 [workerd.lock.json](../../packages/runt
 
 目标边界：平台用持久 authority 决定身份、权限、不可变部署 pin 和有效期；native 用上游 Fetcher／RPC 对象完成公开调用、序列化、pipeline 和 disposal。先在 `SubrequestChannel`、`ActorChannel`、现有 outgoing factory 等接入处验证最小实现，只补不可由现有接口表达的能力生命周期。
 
-**替代尚未证实。** 上游 dynamic entrypoint／facet stub 存在传递限制，简单把对象返回给 tenant 不能证明权限、callback 或跨请求寿命正确。必须覆盖 callback、返回 capability、pipeline、dup/dispose、源 IoContext 结束、部署切换、撤销和重启；通过后同批移除原生 policy 分支及平台重复 RPC 实现。把现有 RPC Proxy 全部搬回 JS 不算完成。
+**替代进展（2026-12-26 Phase 6 切流与 Phase 7 核验）：** Service Binding 侧已在 Phase 6（`cf63938`）正式切流至标准可传递 `Fetcher`（`DynamicServiceDispatcher`），主仓生产代码已零调用 `OPEN_COMPUTE_SERVICE_FETCHER`、`createServiceBinding` 与 `registerServiceBinding`（详见第 9 节精确待删清单与 `DoHost` 共享符号边界）；正式 `third_party/workerd` 删除与 pin 发行待显式授权。DO stub 及跨请求 callback、返回 capability、pipeline、dup/dispose 与撤销/重启的完整替代仍待随 DO 迁移在 W4.2 正式资格化；把现有 RPC Proxy 全部搬回 JS 不算完成。
 
 ### 4.3 Queue 复用原生 wire 与 output gate
 
@@ -172,11 +172,50 @@ compatibility catalog 暂不优先删除。改成构建期生成只有在降低�
 
 未决事项必须在实施时回答，不能在当前文档标为已通过：
 
-1. 原生 channel 能否完整承载现有 Service／DO 的准入、返回 capability 与持久 target pin？具体还缺哪个最小 native hook？
+1. 原生 channel 能否完整承载现有 DO（以及 Service 返回 capability / 跨请求回调）的准入与持久 target pin？Service Binding 主路径已在 Phase 4 实测由标准 `Fetcher` + `DynamicServiceDispatcher` 承载，DO 侧具体还缺哪个最小 native hook？
 2. 当前 Queue outbox 的每项恢复保证分别来自哪条公开合同或明确的平台承诺？使用原生 gate 后仍需多少平台状态？
 3. DO jurisdiction 与身份如何在现有 factory 边界实现？数据格式变化如何显式拒绝不支持状态并保护现存数据？
 4. nested facet 的上游局部修复能否消除扁平化模型，还是平台还有独立的所有权需求？
 5. native invocation 完成语义和静态 tails 能否覆盖当前 observer／动态 collector 的实际要求？
 6. W3 使用上游传输是否降低整体复杂度，并保持当前受支持 provider 行为？
 
-以上均是可继续调查的设计问题，不是外部阻塞。当前仅完成收薄方案，未执行 runtime 改动或发行操作，也未产生新的 runtime／产品验收 PASS。
+以上均是可继续调查的设计问题，不是外部阻塞。Phase 4 已在隔离环境完成原型实证，尚未修改 `third_party/workerd` 或正式 pin，也不产生新的发行资格 PASS。
+
+## 8. Phase 4（R8.2 原型）实证后的补丁留存边界
+
+2026 年 12 月 26 日在正式锁定 `workerd 2026-12-01` 上完成 [R8.2 Hybrid 原型 6 项验收与三组同场对照](../r8-2-hybrid-runtime-prototype.md#5-隔离原型验收实测六项全通过) 后，各补丁组在后续阶段（R8.3 / R8.4 / W4）的实证去留范围如下：
+
+| 类别                        | 补丁组                                                                                                                                    | Phase 4 实证依据与后续动作                                                                                                                                                                                                   |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **确认保留（Hybrid 必需）** | **W1 Loader delegation、撤销与 in-flight 计数**                                                                                           | 租户隔离、单调撤销与在途租约均被常驻 `Hybrid` 直接依赖。后续收薄：移出 `server/loader.rs:173-186` 65/82 位 hex 命名规则；实测 `server/loader.rs:242-251` 硬编码 64 隔离体上限在并发 >64 个在途 Worker 时报错，建议改为可配置 |
+| **确认保留（Hybrid 必需）** | **W2 Standalone 资源限额**（CPU/内存/startup/subrequest/连接 + actor top-up）                                                             | 同进程多租户隔离与失控隔离体中断必需；Phase 4 已在 50 租户压测与 1 s Python 冷启动限制中验证其执行                                                                                                                           |
+| **确认保留（Hybrid 必需）** | **`openComputeBindings` 与 private env 隔离**                                                                                             | 上游 `kv.c++:140` 与 `r2-bucket.c++:792` 拒绝 `WorkerCode.env` 序列化；原型依赖该通道把同进程 KV/D1/Queue 宿主 `Fetcher` 构造为原生绑定且不泄漏内部 transport                                                                |
+| **确认保留（Hybrid 必需）** | **`openComputeCache`**                                                                                                                    | `CacheService::token` 不可直接传递；原型通过 `ScopedCacheTransport` 注入 `openComputeCache` 接入同进程 `CacheDirectory`，实测跨 Worker 隔离与 0/600 `cache_miss` 错误                                                        |
+| **确认保留（Hybrid 必需）** | **Python dedicated snapshot prepare/restore 与 helper 独立 bugfix**                                                                       | Phase 4 实测无快照动态 Python 冷加载在 1 s 启动 CPU 限制下失败（`1,889 ms`），prepare/restore 恢复 `523 ms` 并直连同进程 `/workerd/kv.js` 通过，证明快照接线为运行期硬需求                                                   |
+| **确认保留（基础正确性）**  | **owner/内存安全、Tokio 就绪、KJ HTTP/1.0 close、R3 compatibility catalog**                                                               | 生命周期安全与 exact-binary catalog 所需，不随策略移除                                                                                                                                                                       |
+| **排期在 R8.4 / W4 删除**   | **`open-compute-service.c++` 的 Service 策略 hook**（`OPEN_COMPUTE_SERVICE_FETCHER` / `createServiceBinding` / `registerServiceBinding`） | Phase 4 原型与 Phase 6 生产切流（`cf63938`）均已改用标准 `Fetcher` + `DynamicServiceDispatcher`；见第 9 节精确待删清单                                                                                                       |
+| **保持不变至对应阶段**      | **`DoHost`（`HostFacets`、`logicalDepth`、DO 私有策略/ID 及共享 `PolicyOnlyFactory` / `PrivatePolicy`）**                                 | R8.3 保留 `DoHost`（已验证与内置 KV/D1 DO 共存）；`open-compute-durable-object.{h,c++}` 与 `wrapped-binding.h::createServiceRpcStub` 仍供 DO stub 使用，待原生 DO 迁移与 nested facet 上游修复后再随 W4.2/W4.3 一并移除      |
+| **保持不变至对应阶段**      | **R2 后端、Queue publication/codec、W3 HostExtension、Containers、P26 Windows IPC**                                                       | R2 因上游忽略 SSE-C 及 `bucket.rs` 64 MiB 单片限制暂留现网；Queue 补丁待动态消费者与恢复对等后再在 W4.3 删除；W3、Containers 与 P26 属 R8.4 §4 独立议题，原样保留至对应阶段评估                                              |
+
+## 9. Phase 7（R8.4）W4.2 调用方核验与下一版正式 Fork Pin 待删清单
+
+2026 年 12 月 26 日在 Phase 6 生产切流（`cf63938`、`e4d6f6a`、`d35fe10`）完成后，通过 `rg` 对整个主仓（`crates/`、`packages/`、`apps/`、`scripts/`、`test/`）完成 W4.2 调用方核验。**生产代码已无任何 `OPEN_COMPUTE_SERVICE_FETCHER`、`open-compute-service.c++` Service 绑定构造、`createServiceBinding` 或 `registerServiceBinding` 调用方**：[bindings.ts](../../packages/runtime/src/loader/bindings.ts) 与 [services/transport.ts](../../packages/runtime/src/services/transport.ts) 已直接将标准可传递 `Fetcher` 写入 `WorkerCode.env`，[host-policy.ts](../../packages/runtime/src/loader/host-policy.ts) 已移除 `createServiceBinding` 与 `registerServiceBinding` 导出（主仓仅余单测桩 `packages/runtime/tests/loader/host-policy.test.mjs` 与注释）。
+
+按仓库规则（`AGENTS.md`），更改 [workerd.lock.json](../../packages/runtime/workerd.lock.json) 正式 pin 与重新构建四平台原生二进制需要用户显式授权，本次暂不改动 `third_party/workerd/` 或正式锁。下一次获批的 `workerd` fork pin 发行应按以下经核验的精确边界收薄 W4.2：
+
+### 9.1 确认可在下一版 Fork Pin 中直接删除的 Service-Only 补丁
+
+| Fork 源码落点（相对 `third_party/workerd/src/workerd/`）                                           | 精确待删符号 / 分支                                                                                                                                                                                      | 核验结论                                                                                                |
+| -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `api/worker-loader.c++`（第 826–827 行）                                                           | `value.kind == "service"_kj` 分支及 `rpc::SerializationTag::OPEN_COMPUTE_SERVICE_FETCHER` 映射                                                                                                           | 生产 [bindings.ts](../../packages/runtime/src/loader/bindings.ts) 已改用标准 `Fetcher`，零生产调用方    |
+| `api/open-compute-service.h`（第 57 行）与 `io/worker-interface.capnp`（第 624–625 行）            | 移除 `Fetcher::deserialize` 声明；在 `io/worker-interface.capnp` 中**保留序号 `@30` 为已废弃的占位/保留枚举值**（勿直接删除 `@30` 造成 `@31` 前的序号空洞，也勿重编 `openComputeDurableObjectStub @31`） | 仅退场私有 Service 绑定构造与反序列化，同时保持 Cap'n Proto 序号连续与 `@31` 序列化身份不变             |
+| `api/open-compute-service.c++`（第 564–590 行）                                                    | `open_compute::Fetcher::deserialize` 及对 `cloudflare-internal:open-compute-host-policy` 的 `createServiceBinding` / `registerServiceBinding` 解析调用                                                   | [host-policy.ts](../../packages/runtime/src/loader/host-policy.ts) 已无这两个导出，Service 路径零调用方 |
+| `api/tests/worker-loader-service-test*`、`api/tests/worker-loader-host-container-test-internal.js` | 针对 `createServiceBinding` / `registerServiceBinding` 与 `OPEN_COMPUTE_SERVICE_FETCHER` 的私有策略测试断言与桩                                                                                          | 随上述分支同批收敛，保留标准 `Fetcher` 隔离与传递测试                                                   |
+
+### 9.2 因 `DoHost` 保留而须留待 DO 迁移阶段的共享符号
+
+以下符号虽位于 `open-compute-service.{h,c++}`、`wrapped-binding.h` 或 `worker-rpc.{h,c++}`，但经源码核验**当前仍被生产 `DoHost` 路径调用**，不可在 DO 迁移前随 Service-only 分支一并误删：
+
+- `open-compute-service.h` / `open-compute-service.c++`（第 476–562 行）：`PolicyOnlyFactory`、`newPolicyOnlyFactory`、`createPolicyChannelCallbacks`（解析 `createBindingChannelCallbacks`）、`newPolicySubrequestChannel` 以及 `open_compute::Fetcher` 基类——仍被 `open-compute-durable-object.h`（第 22、57 行）的 `DurableObject` 与 `ServiceStub` 继承/调用。待原生 DO 迁移完成后可整文件删除 `open-compute-service.{h,c++}` 与 `open-compute-durable-object.{h,c++}`。
+- `wrapped-binding.h`（第 261–265、295 行）`createServiceRpcStub` 及 `worker-rpc.{h,c++}` 的 `PrivatePolicy` / `servicePolicy` 状态分支——Service Binding 侧已零调用，但 [host-policy.ts](../../packages/runtime/src/loader/host-policy.ts) 第 32、54 行仍将其注入 `doFactories.createRpcStub` 供 [durable-objects/stub.ts](../../packages/runtime/src/durable-objects/stub.ts) 构造 DO RPC stub。待 `DoHost` 退场后同批删除全部 `PrivatePolicy` / `servicePolicy` 分支。
+- `server/server/loader.rs` 第 173–186 行的 65/82 位 hex 命名校验与第 242–251 行的 64 隔离体硬上限（Phase 4 登记），可在同一获批 fork pin 发行中按 W4.1 一并收薄。

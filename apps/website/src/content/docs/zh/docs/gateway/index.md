@@ -22,7 +22,15 @@ challenge_dns_listen = "0.0.0.0:8053"
 base_domain = "compute.example.com"
 ```
 
-名为 `api` 的 Worker 会保留本机 origin，并可获得 `https://api.compute.example.com`。启用 R2 时，它使用固定的 `r2.<base_domain>` namespace。已登记实例不能声明相同、父级或子级 base domain。
+名为 `api` 的 Worker 会保留本机 origin（`http://<worker>.<instance-id>.localhost:<port>/`），并可获得 `https://api.compute.example.com`。启用 R2 时，它使用固定的 `r2.<base_domain>` namespace。已登记实例不能声明相同、父级或子级 base domain。
+
+## 监听端口与地址边界
+
+三条入口路径各司其职，不可互换：
+
+- **控制面与本机入口（`[server].public_bind` / `[server].admin_bind`）：** 承载 `/client/v4` 管理 API、`/health/*`、`/operator/` Dashboard 以及 `.localhost` 本机 Worker origin。
+- **托管 Gateway（`[gateway]` + `[public_gateway].base_domain`）：** 通过受管 Caddy HTTPS 承载公网 Worker（`https://<name>.<base_domain>/`）与 R2（`https://r2.<base_domain>/`），不暴露 `/client/v4` 或 Dashboard。
+- **外部反向代理（`[external_ingress]`）：** 通过独立的纯租户监听端口承载 operator 授权的精确域名（`http(s)://<hostname>[:port]`，不得落在任何 `base_domain` 内），所有路径均归属绑定的 Worker。详见[外部反向代理](/zh/docs/gateway/external-proxy/)。
 
 ## 失败边界
 

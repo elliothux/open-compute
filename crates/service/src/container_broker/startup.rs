@@ -35,6 +35,9 @@ pub struct BrokerStartOptions {
     pub environment_variables: Vec<String>,
     /// Application labels, separate from trusted Broker labels.
     pub labels: Vec<BrokerLabel>,
+    /// Whether bounded rotating app container stdout/stderr log collection is enabled.
+    #[serde(default)]
+    pub observability_logs: bool,
 }
 
 impl std::fmt::Debug for BrokerStartOptions {
@@ -45,6 +48,7 @@ impl std::fmt::Debug for BrokerStartOptions {
             .field("entrypoint_present", &self.entrypoint.is_some())
             .field("environment_count", &self.environment_variables.len())
             .field("label_count", &self.labels.len())
+            .field("observability_logs", &self.observability_logs)
             .finish_non_exhaustive()
     }
 }

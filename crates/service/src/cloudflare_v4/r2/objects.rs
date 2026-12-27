@@ -25,9 +25,7 @@ pub(super) async fn usage(
     if let Err(error) = require_no_query(&request) {
         return error_response(error, context.request_id());
     }
-    let Some(api) = state.r2_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.r2_api();
     match R2ObjectRepository::new(api.storage().db()).bucket_usage(account_id, bucket.resource.id) {
         Ok(usage) => success_response(context, usage),
         Err(error) => error_response(V4Error::from(&error), context.request_id()),
@@ -69,9 +67,7 @@ pub(super) async fn list(
     {
         return error_response(V4Error::InvalidRequest, context.request_id());
     }
-    let Some(api) = state.r2_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.r2_api();
     let binding = match api.binding() {
         Ok(value) => value,
         Err(error) => return error_response(V4Error::from(&error), context.request_id()),
@@ -198,9 +194,7 @@ pub(super) async fn get(
         Ok(value) => value,
         Err(error) => return error_response(V4Error::from(&error), context.request_id()),
     };
-    let Some(api) = state.r2_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.r2_api();
     let binding = match api.binding() {
         Ok(value) => value,
         Err(error) => return error_response(V4Error::from(&error), context.request_id()),
@@ -289,9 +283,7 @@ pub(super) async fn put(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(api) = state.r2_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.r2_api();
     let binding = match api.binding() {
         Ok(value) => value,
         Err(error) => return error_response(V4Error::from(&error), context.request_id()),
@@ -351,9 +343,7 @@ pub(super) async fn delete(
     if let Err(error) = data_catalog_check(request.headers()) {
         return error_response(error, context.request_id());
     }
-    let Some(api) = state.r2_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.r2_api();
     let binding = match api.binding() {
         Ok(value) => value,
         Err(error) => return error_response(V4Error::from(&error), context.request_id()),

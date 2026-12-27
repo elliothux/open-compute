@@ -31,6 +31,7 @@ export default defineConfig({
   worker: {
     name: "kv-app",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     env: {
       KV: bindings.kv({ id: "<kv-namespace-id>" }),
     },

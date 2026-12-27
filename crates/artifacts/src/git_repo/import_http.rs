@@ -19,10 +19,16 @@ pub(super) struct ValidatedRemote {
 pub(super) fn canonical_public_https_remote(
     remote: &str,
 ) -> Result<String, open_compute_core::PlatformError> {
+    let authority = remote
+        .strip_prefix("https://")
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(rest));
+    if authority.is_some_and(|value| value.contains('@')) {
+        return Err(remote_invalid());
+    }
     let parsed = url::Url::parse(remote).map_err(|_| remote_invalid())?;
     let host = parsed.host().ok_or_else(remote_invalid)?;
     if parsed.scheme() != "https"
-        || parsed.username() != ""
+        || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()

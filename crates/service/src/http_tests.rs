@@ -382,7 +382,7 @@ fn state_constructor_resolves_file_auth_and_debug_is_redacted() {
             file: Some(read_only),
         },
     };
-    let state = HttpState::new(
+    let state = HttpState::for_test_with_auth(
         HealthCoordinator::new(),
         metrics(),
         true,

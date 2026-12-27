@@ -9,6 +9,16 @@ impl<'a> DurableObjectRepository<'a> {
         generation: u64,
         now_ms: i64,
     ) -> Result<DurableObjectRecord, PlatformError> {
+        let current = self
+            .storage
+            .db()
+            .with_read(|conn| read_object(conn, namespace_id, object_id, generation))?;
+        if current.state == DurableObjectState::Ready {
+            return Ok(current);
+        }
+        if current.state != DurableObjectState::Creating {
+            return Err(invariant());
+        }
         self.storage.db().with_immediate(|tx| {
             let current = read_object(tx, namespace_id, object_id, generation)?;
             if current.state == DurableObjectState::Ready {

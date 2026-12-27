@@ -328,6 +328,28 @@ request_timeout_ms = 3000
                 runtime.version_output(),
             )
             .unwrap();
+        let cache_dir = open_compute_service::workerd_cache::prepare_workerd_cache_dir(
+            storage.data_dir().root(),
+        )
+        .unwrap();
+        let kv_dirs =
+            open_compute_service::workerd_kv::prepare_workerd_kv_dirs(storage.data_dir().root())
+                .unwrap();
+        let d1_dir =
+            open_compute_service::workerd_d1::prepare_workerd_d1_dir(storage.data_dir().root())
+                .unwrap();
+        let assets_dir = open_compute_service::workerd_assets::prepare_workerd_assets_dir(
+            storage.data_dir().root(),
+        )
+        .unwrap();
+        let directory_services = vec![
+            DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+            DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+            DirectoryServicePath::kv_do_storage(&kv_dirs.do_storage).unwrap(),
+            DirectoryServicePath::kv_blobs(&kv_dirs.blobs).unwrap(),
+            DirectoryServicePath::d1_do_storage(&d1_dir).unwrap(),
+            DirectoryServicePath::assets_disk(&assets_dir).unwrap(),
+        ];
         #[cfg(unix)]
         let supervisor = Arc::new(WorkerdSupervisor::new(
             WorkerdSupervisorOptions {
@@ -342,13 +364,14 @@ request_timeout_ms = 3000
                     restart_window_ms: 60000,
                     restart_backoff_initial_ms: 10,
                     restart_backoff_max_ms: 100,
+                    ..RuntimeConfig::default()
                 },
                 clock: Arc::new(SystemClock),
                 jitter: Arc::new(OsJitter),
                 lease_path: Some(storage.data_dir().runtime_dir().join("workflow.lease")),
             },
             external_services,
-            vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+            directory_services,
         ));
         #[cfg(windows)]
         let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
@@ -364,13 +387,14 @@ request_timeout_ms = 3000
                     restart_window_ms: 60000,
                     restart_backoff_initial_ms: 10,
                     restart_backoff_max_ms: 100,
+                    ..RuntimeConfig::default()
                 },
                 clock: Arc::new(SystemClock),
                 jitter: Arc::new(OsJitter),
                 lease_path: Some(storage.data_dir().runtime_dir().join("workflow.lease")),
             },
             external_services,
-            vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+            directory_services,
             Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
             mtls,
         ));

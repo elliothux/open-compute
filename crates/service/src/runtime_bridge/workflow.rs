@@ -145,14 +145,22 @@ fn dispatch_target(
 impl WorkerdTransport {
     /// Check the shared runtime fence before claiming another durable activation.
     pub(crate) fn ensure_workflow_admission(&self) -> Result<(), PlatformError> {
-        self.admit_workflow().map(|_| ())
+        if self.is_dormant() {
+            let mut quarantine = self
+                .workflow_quarantine
+                .lock()
+                .map_err(|_| workflow_unavailable())?;
+            *quarantine = None;
+            return Ok(());
+        }
+        self.admit_running_workflow().map(|_| ())
     }
 
     /// Probe the actual runner for an immutable version before publication.
     pub async fn probe_workflow(&self, version: &WorkflowTarget) -> Result<(), PlatformError> {
         let target = dispatch_target(version, 1)?;
         let (reply, _): (serde_json::Value, _) = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             self.custom_event_request(
                 "/internal/validate-workflow",
                 &target,
@@ -181,7 +189,7 @@ impl WorkerdTransport {
         timeout: Duration,
     ) -> Result<WorkflowDispatchResult, PlatformError> {
         let target = dispatch_target(version, request.fence.instance_generation)?;
-        let admitted_generation = self.admit_workflow()?;
+        let admitted_generation = self.admit_workflow_async().await?;
         let received: Result<(WorkflowDispatchResult, _), _> = tokio::time::timeout(
             timeout,
             self.custom_event_request(
@@ -274,10 +282,35 @@ impl WorkerdTransport {
         }
     }
 
-    fn admit_workflow(&self) -> Result<open_compute_core::StartupId, PlatformError> {
-        // Admission requires a ready runtime generation.
-        let endpoint = self.endpoint().map_err(|_| workflow_unavailable())?;
-        let current = endpoint.startup_id.ok_or_else(workflow_unavailable)?;
+    fn is_dormant(&self) -> bool {
+        self.supervisor
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|supervisor| supervisor.snapshot().state))
+            == Some(SupervisorState::Dormant)
+    }
+
+    fn admit_running_workflow(&self) -> Result<open_compute_core::StartupId, PlatformError> {
+        // Admission requires a ready runtime generation without resetting its idle deadline.
+        let endpoint = self
+            .maintenance_endpoint()
+            .map_err(|_| workflow_unavailable())?;
+        self.check_workflow_quarantine(endpoint.startup_id)
+    }
+
+    async fn admit_workflow_async(&self) -> Result<open_compute_core::StartupId, PlatformError> {
+        let endpoint = self
+            .ensure_endpoint()
+            .await
+            .map_err(|_| workflow_unavailable())?;
+        self.check_workflow_quarantine(endpoint.startup_id)
+    }
+
+    fn check_workflow_quarantine(
+        &self,
+        startup_id: Option<open_compute_core::StartupId>,
+    ) -> Result<open_compute_core::StartupId, PlatformError> {
+        let current = startup_id.ok_or_else(workflow_unavailable)?;
         let mut quarantine = self
             .workflow_quarantine
             .lock()

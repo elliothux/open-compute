@@ -59,7 +59,7 @@ pub use inspection::{
 pub(crate) fn scheduler_migration_registry() -> Vec<(i64, &'static str, [u8; 32])> {
     migration_registry::SCHEDULER_MIGRATIONS
         .iter()
-        .map(|migration| (migration.version, migration.name, *migration.checksum))
+        .map(|migration| (migration.version, migration.name, migration.checksum()))
         .collect()
 }
 pub use queue::{

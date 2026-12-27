@@ -156,8 +156,26 @@ fn alarm_repair_backfills_live_generations_once_and_pages_after_reopen() {
     // Restore the V26 schema while retaining the lifecycle fixture rows.
     connection
         .execute_batch(
-            "DROP TABLE do_alarm_repair;
-         DELETE FROM refinery_schema_history WHERE version = 27;",
+            "DROP TABLE version_provenance;
+             DROP TABLE worker_preview_routes;
+             DROP TABLE build_external_deliveries;
+             DROP TABLE build_jobs;
+             DROP TABLE build_connections;
+             DROP TABLE deploy_hooks;
+             DROP TABLE artifact_outbox_events;
+             DROP TABLE artifact_push_intents;
+             DROP TABLE deploy_operations;
+             DROP INDEX resources_public_id;
+             ALTER TABLE resources DROP COLUMN public_id;
+             DROP TABLE version_legacy_digests;
+             DROP TRIGGER version_python_prepared_update_guard;
+             CREATE TRIGGER version_python_prepared_update_guard
+             BEFORE UPDATE ON version_python_prepared
+             BEGIN
+               SELECT RAISE(ABORT, 'immutable Python prepared artifact');
+             END;
+             DROP TABLE do_alarm_repair;
+             DELETE FROM refinery_schema_history WHERE version >= 27;",
         )
         .unwrap();
     drop(connection);

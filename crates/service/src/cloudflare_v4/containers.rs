@@ -64,7 +64,7 @@ fn application_value(
     service: &ContainerService,
     app: &ContainerApplication,
 ) -> Result<serde_json::Value, V4Error> {
-    let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
+    let authority = state.v4_instance_context();
     let repo = ContainerAuthority::new(service.storage.db());
     if app.scheduling_policy
         == open_compute_storage::containers::ContainerSchedulingPolicy::DurableObject
@@ -188,7 +188,7 @@ pub(super) fn public_application(
     service: &ContainerService,
     id: &str,
 ) -> Result<ContainerApplication, V4Error> {
-    let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
+    let authority = state.v4_instance_context();
     ContainerAuthority::new(service.storage.db())
         .applications(service.instance_id())
         .map_err(|error| V4Error::from(&error))?
@@ -252,24 +252,15 @@ async fn create(
     let result = async {
         require_no_query(&request)?;
         let service = service(&state, &account_id)?;
-        let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
         let input: ApplicationCreate = json(request, context.request_id())
             .await
             .map_err(|_| V4Error::InvalidRequest)?;
-        let namespaces = DurableObjectRepository::new(&service.storage)
-            .list_namespaces(service.instance_id())
+        let namespace = DurableObjectRepository::new(&service.storage)
+            .get_namespace_by_public_id(service.instance_id(), &input.durable_objects.namespace_id)
             .map_err(|error| V4Error::from(&error))?;
-        let namespace = namespaces
-            .into_iter()
-            .find(|namespace| {
-                namespace.resource.state == ResourceState::Ready
-                    && authority.matches_public_resource_id(
-                        V4ResourceKind::DurableObjectNamespace,
-                        namespace.resource.id,
-                        &input.durable_objects.namespace_id,
-                    )
-            })
-            .ok_or(V4Error::NotFound)?;
+        if namespace.resource.state != ResourceState::Ready {
+            return Err(V4Error::NotFound);
+        }
         let app = service
             .create_application(&input, namespace.resource.id, now_ms())
             .await

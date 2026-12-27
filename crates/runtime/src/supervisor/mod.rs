@@ -19,7 +19,7 @@ use crate::process::{assert_reaped, wait_reaped};
 use crate::verify::VerifiedRuntime;
 use backoff::{RestartBudget, backoff_delay};
 use open_compute_core::clock::Clock;
-use open_compute_core::config::{DurableObjectsConfig, RuntimeConfig};
+use open_compute_core::config::{DurableObjectsConfig, RuntimeConfig, WorkerStartupMode};
 use open_compute_core::error::ReadinessReason;
 use open_compute_core::ids::StartupId;
 use open_compute_core::{ErrorCode, PlatformError, Redactor, SystemClock};
@@ -52,7 +52,9 @@ pub use spawn::{
     blocking_spawn_is_waiting, clear_blocking_spawn_hold, hold_blocking_spawn, last_spawned_pid,
     release_blocking_spawn, set_spawn_fail_point,
 };
-pub use state::{IngressEndpoint, SanitizedExit, SupervisorSnapshot, SupervisorState};
+pub use state::{
+    IngressEndpoint, SanitizedExit, SupervisorSnapshot, SupervisorState, WorkerdEndpoint,
+};
 pub use watchdog::{LIVE_PATH, RuntimeFailureEvidence, WatchdogConfig};
 
 /// Bounded redacted child diagnostics. Not part of ordinary snapshot/status/Debug.
@@ -86,7 +88,22 @@ enum ExternalServiceEndpoint {
     },
 }
 
-/// Absolute local directory mapped to one named workerd disk service.
+/// Cap'n Proto service name of workerd's in-process `CacheDirectory` service.
+pub const CACHE_DIR_SERVICE_NAME: &str = "cache-dir";
+
+/// Cap'n Proto service name of workerd's persistent KV Durable Object storage directory.
+pub const KV_DO_STORAGE_SERVICE_NAME: &str = "kv-do-storage";
+
+/// Cap'n Proto service name of workerd's external KV large-value blob directory.
+pub const KV_BLOBS_SERVICE_NAME: &str = "kv-blobs";
+
+/// Cap'n Proto service name of workerd's read-only materialized static-asset blob directory.
+pub const ASSETS_DISK_SERVICE_NAME: &str = "assets-disk";
+
+/// Cap'n Proto service name of workerd's persistent D1 Durable Object storage directory.
+pub const D1_DO_STORAGE_SERVICE_NAME: &str = "d1-do-storage";
+
+/// Absolute local directory mapped to one named workerd disk or cache service.
 #[derive(Clone, Eq, PartialEq)]
 pub struct DirectoryServicePath {
     name: String,
@@ -104,19 +121,58 @@ impl Debug for DirectoryServicePath {
 impl DirectoryServicePath {
     /// Validate an already-created absolute local directory mapping.
     pub fn local(name: &str, path: &Path) -> Result<Self, PlatformError> {
+        Self::validated(name, path, directory_invalid)
+    }
+
+    /// Validate the per-instance local directory backing workerd's `CacheDirectory` service.
+    pub fn cache_dir(path: &Path) -> Result<Self, PlatformError> {
+        Self::validated(CACHE_DIR_SERVICE_NAME, path, cache_directory_invalid)
+    }
+
+    /// Validate the per-instance local directory backing workerd's built-in KV DO SQLite storage.
+    pub fn kv_do_storage(path: &Path) -> Result<Self, PlatformError> {
+        Self::validated(KV_DO_STORAGE_SERVICE_NAME, path, kv_directory_invalid)
+    }
+
+    /// Validate the per-instance local directory backing workerd's built-in KV large-value blobs.
+    pub fn kv_blobs(path: &Path) -> Result<Self, PlatformError> {
+        Self::validated(KV_BLOBS_SERVICE_NAME, path, kv_directory_invalid)
+    }
+
+    /// Validate the per-instance read-only local directory backing materialized static assets.
+    pub fn assets_disk(path: &Path) -> Result<Self, PlatformError> {
+        Self::validated(ASSETS_DISK_SERVICE_NAME, path, assets_directory_invalid)
+    }
+
+    /// Validate the per-instance local directory backing workerd's built-in D1 DO SQLite storage.
+    pub fn d1_do_storage(path: &Path) -> Result<Self, PlatformError> {
+        Self::validated(D1_DO_STORAGE_SERVICE_NAME, path, d1_directory_invalid)
+    }
+
+    /// Service name in the workerd configuration.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn validated(
+        name: &str,
+        path: &Path,
+        invalid: fn() -> PlatformError,
+    ) -> Result<Self, PlatformError> {
         validate_service_name(name)?;
         if !path.is_absolute() {
-            return Err(directory_invalid());
+            return Err(invalid());
         }
-        let metadata = std::fs::metadata(path).map_err(|_| directory_invalid())?;
+        let metadata = std::fs::metadata(path).map_err(|_| invalid())?;
         if !metadata.is_dir() {
-            return Err(directory_invalid());
+            return Err(invalid());
         }
-        let canonical = std::fs::canonicalize(path).map_err(|_| directory_invalid())?;
+        let canonical = std::fs::canonicalize(path).map_err(|_| invalid())?;
         #[cfg(windows)]
         let canonical = crate::fsutil::normalize_disk_path(&canonical);
         if canonical.to_str().is_none() {
-            return Err(directory_invalid());
+            return Err(invalid());
         }
         Ok(Self {
             name: name.to_owned(),
@@ -214,6 +270,34 @@ fn directory_invalid() -> PlatformError {
     PlatformError::new(
         ErrorCode::DoStorageUnavailable,
         "workerd Durable Object directory mapping is invalid",
+    )
+}
+
+fn cache_directory_invalid() -> PlatformError {
+    PlatformError::new(
+        ErrorCode::CacheUnavailable,
+        "workerd CacheDirectory mapping is invalid",
+    )
+}
+
+fn kv_directory_invalid() -> PlatformError {
+    PlatformError::new(
+        ErrorCode::KvUnavailable,
+        "workerd KV directory mapping is invalid",
+    )
+}
+
+fn assets_directory_invalid() -> PlatformError {
+    PlatformError::new(
+        ErrorCode::AssetStorageUnavailable,
+        "workerd static-asset directory mapping is invalid",
+    )
+}
+
+fn d1_directory_invalid() -> PlatformError {
+    PlatformError::new(
+        ErrorCode::ResourceUnavailable,
+        "workerd D1 directory mapping is invalid",
     )
 }
 
@@ -345,6 +429,10 @@ where
 
 enum Command {
     Start,
+    EnterDormant,
+    EnsureStarted {
+        reply: oneshot::Sender<Result<WorkerdEndpoint, PlatformError>>,
+    },
     /// Bridge-level suspicion for one generation. The actor verifies the [`StartupId`]
     /// against the current Running child and answers with one functional probe; it never
     /// tears down on suspicion alone.
@@ -420,6 +508,7 @@ pub struct WorkerdSupervisor {
     task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     owners: OwnerRegistry,
     drain: Arc<drain::DrainTracker>,
+    startup_timeout: Duration,
     diagnostics: Arc<std::sync::Mutex<Option<ProcessDiagnostics>>>,
     #[cfg(windows)]
     active_mtls: Arc<std::sync::Mutex<Option<Arc<crate::mtls::GenerationMtls>>>>,
@@ -488,6 +577,7 @@ impl WorkerdSupervisor {
     {
         let now = opts.clock.now();
         let snap = SupervisorSnapshot::initial(now, opts.runtime.binary_sha256().to_owned());
+        let startup_timeout = Duration::from_millis(opts.config.startup_timeout_ms);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (watch_tx, watch_rx) = watch::channel(snap.clone());
         let clock: Arc<dyn Clock> = opts.clock;
@@ -531,6 +621,9 @@ impl WorkerdSupervisor {
             probe_flight: None,
             probe_failures: 0,
             next_periodic_probe_at: None,
+            pending_ensure_started: Vec::new(),
+            idle_since: None,
+            last_activity_seq: 0,
             #[cfg(windows)]
             active_mtls: active_mtls.clone(),
             #[cfg(windows)]
@@ -543,6 +636,7 @@ impl WorkerdSupervisor {
             task: std::sync::Mutex::new(Some(task)),
             owners,
             drain,
+            startup_timeout,
             diagnostics,
             #[cfg(windows)]
             active_mtls,
@@ -567,6 +661,7 @@ impl WorkerdSupervisor {
     {
         let now = opts.clock.now();
         let snap = SupervisorSnapshot::initial(now, opts.runtime.binary_sha256().to_owned());
+        let startup_timeout = Duration::from_millis(opts.config.startup_timeout_ms);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (watch_tx, watch_rx) = watch::channel(snap.clone());
         let owners = OwnerRegistry::default();
@@ -604,6 +699,9 @@ impl WorkerdSupervisor {
             probe_flight: None,
             probe_failures: 0,
             next_periodic_probe_at: None,
+            pending_ensure_started: Vec::new(),
+            idle_since: None,
+            last_activity_seq: 0,
             active_mtls: active_mtls.clone(),
             preset_mtls: Some(mtls),
         };
@@ -614,6 +712,7 @@ impl WorkerdSupervisor {
             task: std::sync::Mutex::new(Some(task)),
             owners,
             drain,
+            startup_timeout,
             diagnostics,
             active_mtls,
             #[cfg(any(test, feature = "test-support"))]
@@ -631,9 +730,75 @@ impl WorkerdSupervisor {
             .clone()
     }
 
-    /// Start the runtime if stopped.
+    /// Configured startup timeout budget for one workerd generation.
+    #[must_use]
+    pub fn startup_timeout(&self) -> Duration {
+        self.startup_timeout
+    }
+
+    /// Start the runtime if stopped, dormant, or failed.
     pub fn start(&self) {
         let _ = self.tx.send(Command::Start);
+    }
+
+    /// Mark the verified supervisor dormant without spawning a workerd child yet.
+    pub fn mark_dormant(&self) {
+        let _ = self.tx.send(Command::EnterDormant);
+    }
+
+    /// Ensure a single workerd generation is running and return a leased endpoint.
+    ///
+    /// Concurrent callers arriving while dormant or starting coalesce onto one
+    /// spawn attempt while preserving `RestartBudget` and crash-quarantine state.
+    pub async fn ensure_started(
+        &self,
+        timeout: Duration,
+    ) -> Result<WorkerdEndpoint, PlatformError> {
+        if let Some(endpoint) = self.try_acquire_running_endpoint() {
+            return Ok(endpoint);
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(Command::EnsureStarted { reply: reply_tx })
+            .map_err(|_| runtime_unavailable())?;
+        tokio::time::timeout(timeout, reply_rx)
+            .await
+            .map_err(|_| runtime_unavailable())?
+            .map_err(|_| runtime_unavailable())?
+    }
+
+    /// Acquire an already-running endpoint without starting a dormant runtime or bypassing teardown seals.
+    #[must_use]
+    pub fn try_acquire_running_endpoint(&self) -> Option<WorkerdEndpoint> {
+        let snapshot = self.rx.borrow().clone();
+        if snapshot.state != SupervisorState::Running {
+            return None;
+        }
+        let work_guard = self.drain.try_enter()?;
+        let confirmed = self.rx.borrow().clone();
+        if confirmed.state != SupervisorState::Running
+            || confirmed.startup_id != snapshot.startup_id
+        {
+            return None;
+        }
+        endpoint_from_snapshot(&confirmed, work_guard)
+    }
+
+    /// Acquire a running endpoint for routine maintenance without resetting the idle shutdown deadline.
+    #[must_use]
+    pub fn try_acquire_maintenance_endpoint(&self) -> Option<WorkerdEndpoint> {
+        let snapshot = self.rx.borrow().clone();
+        if snapshot.state != SupervisorState::Running {
+            return None;
+        }
+        let work_guard = self.drain.try_enter_maintenance()?;
+        let confirmed = self.rx.borrow().clone();
+        if confirmed.state != SupervisorState::Running
+            || confirmed.startup_id != snapshot.startup_id
+        {
+            return None;
+        }
+        endpoint_from_snapshot(&confirmed, work_guard)
     }
 
     /// Subscribe to snapshot updates.
@@ -763,6 +928,37 @@ fn runtime_rotation_failed() -> PlatformError {
         ErrorCode::RuntimeUnavailable,
         "workerd generation rotation did not complete",
     )
+}
+
+fn runtime_unavailable() -> PlatformError {
+    PlatformError::new(
+        ErrorCode::RuntimeUnavailable,
+        "workerd runtime is unavailable",
+    )
+}
+
+fn endpoint_from_snapshot(
+    snapshot: &SupervisorSnapshot,
+    work_guard: ActiveWorkGuard,
+) -> Option<WorkerdEndpoint> {
+    #[cfg(unix)]
+    let (socket_path, ingress) = {
+        let socket_path = snapshot.ingress_socket.clone()?;
+        let ingress = snapshot
+            .ingress_endpoint
+            .clone()
+            .unwrap_or_else(|| IngressEndpoint::Unix(socket_path.clone()));
+        (socket_path, ingress)
+    };
+    #[cfg(windows)]
+    let ingress = snapshot.ingress_endpoint.clone()?;
+    Some(WorkerdEndpoint {
+        #[cfg(unix)]
+        socket_path,
+        ingress,
+        startup_id: snapshot.startup_id,
+        work_guard,
+    })
 }
 
 impl Drop for WorkerdSupervisor {

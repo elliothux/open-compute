@@ -251,6 +251,21 @@ impl R2StorageClass {
     }
 }
 
+/// Selector for a single caller-requested checksum algorithm without digest bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum R2ChecksumKind {
+    /// 16-byte MD5.
+    Md5,
+    /// 20-byte SHA-1.
+    Sha1,
+    /// 32-byte SHA-256.
+    Sha256,
+    /// 48-byte SHA-384.
+    Sha384,
+    /// 64-byte SHA-512.
+    Sha512,
+}
+
 /// Exactly one caller-supplied checksum algorithm.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum R2ChecksumAlgorithm {
@@ -266,22 +281,48 @@ pub enum R2ChecksumAlgorithm {
     Sha512([u8; 64]),
 }
 
-/// All checksums computed from staged object bytes.
+impl R2ChecksumAlgorithm {
+    /// Return the algorithm selector corresponding to this checksum value.
+    #[must_use]
+    pub const fn kind(&self) -> R2ChecksumKind {
+        match self {
+            Self::Md5(_) => R2ChecksumKind::Md5,
+            Self::Sha1(_) => R2ChecksumKind::Sha1,
+            Self::Sha256(_) => R2ChecksumKind::Sha256,
+            Self::Sha384(_) => R2ChecksumKind::Sha384,
+            Self::Sha512(_) => R2ChecksumKind::Sha512,
+        }
+    }
+}
+
+/// Checksums computed from staged object bytes: always MD5, plus at most one requested SHA digest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct R2ComputedChecksums {
     /// MD5 of the staged bytes.
     pub md5: [u8; 16],
-    /// SHA-1 of the staged bytes.
-    pub sha1: [u8; 20],
-    /// SHA-256 of the staged bytes.
-    pub sha256: [u8; 32],
-    /// SHA-384 of the staged bytes.
-    pub sha384: [u8; 48],
-    /// SHA-512 of the staged bytes.
-    pub sha512: [u8; 64],
+    /// Optional SHA-1 of the staged bytes, present only when requested.
+    pub sha1: Option<[u8; 20]>,
+    /// Optional SHA-256 of the staged bytes, present only when requested.
+    pub sha256: Option<[u8; 32]>,
+    /// Optional SHA-384 of the staged bytes, present only when requested.
+    pub sha384: Option<[u8; 48]>,
+    /// Optional SHA-512 of the staged bytes, present only when requested.
+    pub sha512: Option<[u8; 64]>,
 }
 
 impl R2ComputedChecksums {
+    /// Whether the given checksum algorithm was computed for these staged bytes.
+    #[must_use]
+    pub const fn has_algorithm(&self, kind: R2ChecksumKind) -> bool {
+        match kind {
+            R2ChecksumKind::Md5 => true,
+            R2ChecksumKind::Sha1 => self.sha1.is_some(),
+            R2ChecksumKind::Sha256 => self.sha256.is_some(),
+            R2ChecksumKind::Sha384 => self.sha384.is_some(),
+            R2ChecksumKind::Sha512 => self.sha512.is_some(),
+        }
+    }
+
     pub(crate) fn exposed(&self, requested: Option<&R2ChecksumAlgorithm>) -> R2Checksums {
         let mut checksums = R2Checksums {
             md5: Some(hex::encode(self.md5)),
@@ -290,16 +331,16 @@ impl R2ComputedChecksums {
         match requested {
             None | Some(R2ChecksumAlgorithm::Md5(_)) => {}
             Some(R2ChecksumAlgorithm::Sha1(_)) => {
-                checksums.sha1 = Some(hex::encode(self.sha1));
+                checksums.sha1 = self.sha1.map(hex::encode);
             }
             Some(R2ChecksumAlgorithm::Sha256(_)) => {
-                checksums.sha256 = Some(hex::encode(self.sha256));
+                checksums.sha256 = self.sha256.map(hex::encode);
             }
             Some(R2ChecksumAlgorithm::Sha384(_)) => {
-                checksums.sha384 = Some(hex::encode(self.sha384));
+                checksums.sha384 = self.sha384.map(hex::encode);
             }
             Some(R2ChecksumAlgorithm::Sha512(_)) => {
-                checksums.sha512 = Some(hex::encode(self.sha512));
+                checksums.sha512 = self.sha512.map(hex::encode);
             }
         }
         checksums
@@ -310,10 +351,10 @@ impl R2ComputedChecksums {
     pub fn matches(&self, expected: &R2ChecksumAlgorithm) -> bool {
         match expected {
             R2ChecksumAlgorithm::Md5(value) => self.md5 == *value,
-            R2ChecksumAlgorithm::Sha1(value) => self.sha1 == *value,
-            R2ChecksumAlgorithm::Sha256(value) => self.sha256 == *value,
-            R2ChecksumAlgorithm::Sha384(value) => self.sha384 == *value,
-            R2ChecksumAlgorithm::Sha512(value) => self.sha512 == *value,
+            R2ChecksumAlgorithm::Sha1(value) => self.sha1 == Some(*value),
+            R2ChecksumAlgorithm::Sha256(value) => self.sha256 == Some(*value),
+            R2ChecksumAlgorithm::Sha384(value) => self.sha384 == Some(*value),
+            R2ChecksumAlgorithm::Sha512(value) => self.sha512 == Some(*value),
         }
     }
 }

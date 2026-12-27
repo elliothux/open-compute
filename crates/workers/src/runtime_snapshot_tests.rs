@@ -497,3 +497,112 @@ async fn version_pipeline_uploads_validates_promotes_and_replays() {
         ErrorCode::VersionInvariantViolation
     );
 }
+
+#[tokio::test]
+async fn d1_binding_payload_forwards_limits_without_changing_worker_code_digest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = Arc::new(
+        PlatformStorage::bootstrap(&storage_config(&tmp.path().join("data")), &SystemClock)
+            .unwrap(),
+    );
+    let account = storage.identity().instance_id;
+    let db_resource = open_compute_storage::resources::ResourceRepository::new(storage.db())
+        .reserve_create(
+            &open_compute_storage::resources::ReserveResourceCreate {
+                instance_id: account,
+                kind: BindingKind::D1Database,
+                name: "limits-db",
+                idempotency_key: "limits-db",
+                fingerprint_key_id: storage.crypto().fingerprint_key_id(),
+                request_fingerprint: &[9; 32],
+                resource_id: open_compute_core::ResourceId::generate(),
+                driver_schema_version: 1,
+                request_id: RequestId::generate(),
+                now_ms: 1,
+                expires_at_ms: 1_000,
+            },
+            100,
+        )
+        .unwrap();
+    let open_compute_storage::resources::ResourceCreateReservation::Reserved(db_record) =
+        db_resource
+    else {
+        panic!("expected reserved D1 resource");
+    };
+    let db_quota = 128 * 1024 * 1024_u64;
+    open_compute_storage::d1::D1DatabaseRepository::new(storage.db())
+        .ensure_database(&db_record, "d1/test/limits-db/data.sqlite", 1, db_quota)
+        .unwrap();
+    open_compute_storage::resources::ResourceRepository::new(storage.db())
+        .mark_ready(db_record.id, 2)
+        .unwrap();
+
+    let (worker, _) = WorkerRepository::new(storage.db())
+        .create_worker(account, "d1-limits-worker", RequestId::generate(), 3, 100)
+        .unwrap();
+    let mock = MockS3::spawn("open-compute").await;
+    let artifacts = artifact_store(&mock);
+    let mut request = version_request(account, worker.id, "d1-limits-v1", "secret-val");
+    request.now_ms = 4;
+    request.bindings.insert(
+        "DB".to_owned(),
+        VersionBindingInput {
+            kind: BindingKind::D1Database,
+            id: db_record.id,
+            permissions: open_compute_core::CanonicalPermissions {
+                read: true,
+                write: true,
+            },
+            config: open_compute_core::CanonicalBindingConfig::default(),
+        },
+    );
+    let CreateVersionOutcome::Applied(created) = VersionController::new(
+        &storage,
+        artifacts.clone(),
+        Arc::new(AcceptAllValidator),
+        BundleLimits::default(),
+    )
+    .create_version(request)
+    .await
+    .unwrap() else {
+        panic!("expected applied version");
+    };
+    let digest_hex = hex::encode(created.version.worker_code_sha256);
+    let key = loader_key(account, worker.id, created.version.id);
+    let pin = python_runtime_pin();
+
+    let without_cfg = RuntimeSource::new(
+        storage.clone(),
+        artifacts.clone(),
+        BundleLimits::default(),
+        pin.clone(),
+    )
+    .unwrap()
+    .resolve(&key, &digest_hex, RuntimeScope::Runtime)
+    .await
+    .unwrap();
+    let d1_cfg = open_compute_core::D1Config {
+        max_result_rows: 42,
+        max_result_bytes: 65_536,
+        ..Default::default()
+    };
+    let with_cfg = RuntimeSource::new(storage, artifacts, BundleLimits::default(), pin)
+        .unwrap()
+        .with_d1_limits(&d1_cfg)
+        .resolve(&key, &digest_hex, RuntimeScope::Runtime)
+        .await
+        .unwrap();
+
+    assert_eq!(without_cfg.worker_code_sha256, digest_hex);
+    assert_eq!(with_cfg.worker_code_sha256, digest_hex);
+    let payload = RuntimeSource::internal_payload(&with_cfg).unwrap();
+    let wire: serde_json::Value = serde_json::from_slice(payload.expose()).unwrap();
+    assert_eq!(
+        wire["bindings"][0]["limits"],
+        serde_json::json!({
+            "maxResultRows": 42,
+            "maxResultBytes": 65536,
+            "maxDatabaseBytes": db_quota,
+        })
+    );
+}

@@ -107,7 +107,13 @@ pub fn platform_capabilities(
 pub fn platform_release_metadata(
     loaded: &LoadedConfig,
 ) -> Result<PlatformReleaseMetadataV1, PlatformError> {
-    let release = platform_capabilities(&loaded.config)?.release;
+    platform_release_metadata_from_release(platform_capabilities(&loaded.config)?.release)
+}
+
+/// Build the current release metadata from an already-computed release identity.
+pub fn platform_release_metadata_from_release(
+    release: PlatformReleaseIdentityV1,
+) -> Result<PlatformReleaseMetadataV1, PlatformError> {
     let metadata = PlatformReleaseMetadataV1 {
         schema_version: 1,
         release,
@@ -368,8 +374,12 @@ fn platform_limits(config: &PlatformConfig) -> BTreeMap<String, u64> {
         .pool(open_compute_core::SchedulerKind::Cron);
     BTreeMap::from([
         (
-            "workers.max_bundle_bytes".to_owned(),
-            config.workers.max_bundle_bytes,
+            "workers.official_max_total_module_bytes".to_owned(),
+            WorkersConfig::OFFICIAL_MAX_TOTAL_MODULE_BYTES,
+        ),
+        (
+            "workers.max_total_module_bytes".to_owned(),
+            config.workers.max_total_module_bytes,
         ),
         (
             "observability.retention_ms".to_owned(),

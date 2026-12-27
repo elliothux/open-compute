@@ -354,3 +354,202 @@ fn delete_reservations_replay_continue_complete_and_reject_conflicts() {
         ErrorCode::ResourceInvariantViolation
     );
 }
+
+#[test]
+fn public_id_v29_backfill_unique_index_and_explain_query_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("control.sqlite");
+    let instance_id = InstanceId::generate();
+    let kv_id = ResourceId::generate();
+    let d1_id = ResourceId::generate();
+    let do_id = ResourceId::generate();
+    let r2_id = ResourceId::generate();
+
+    // Build a pre-V29 (V28) database with existing resources across kinds.
+    {
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        crate::schema_migrations::apply_to_version(
+            &mut conn,
+            crate::schema_migrations::DatabaseKind::Control,
+            28,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO instance_identity (instance_id, created_at_ms) VALUES (?1, 10)",
+            [instance_id],
+        )
+        .unwrap();
+        for (id, kind, name) in [
+            (kv_id, "kv_namespace", "kv-pre-v29"),
+            (d1_id, "d1_database", "d1-pre-v29"),
+            (do_id, "do_namespace", "do-pre-v29"),
+            (r2_id, "r2_bucket", "r2-pre-v29"),
+        ] {
+            conn.execute(
+                "INSERT INTO resources
+                 (id, kind, name, state, availability, availability_code,
+                  spec_generation, driver_schema_version, created_at_ms, updated_at_ms, deleted_at_ms)
+                 VALUES (?1, ?2, ?3, 'ready', 'healthy', NULL, 1, 1, 10, 10, NULL)",
+                params![id, kind, name],
+            )
+            .unwrap();
+        }
+    }
+
+    // Apply V29 migration + backfill via standard ControlDb startup.
+    let db = ControlDb::open(&db_path, 5_000).unwrap();
+    crate::migrations::apply(&db, &SystemClock).unwrap();
+    let repo = ResourceRepository::new(&db);
+
+    // Independently verify exact v4 SHA-256 derivation is preserved verbatim.
+    let expected_v4 = |scope: &str, id: ResourceId| -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"open-compute/cloudflare-v4/v1\0");
+        hasher.update(scope.as_bytes());
+        hasher.update([0]);
+        hasher.update(instance_id.as_uuid().as_bytes());
+        hasher.update([0]);
+        hasher.update(id.to_string().as_bytes());
+        hex::encode(hasher.finalize())[..32].to_owned()
+    };
+
+    for (kind, scope, id) in [
+        (BindingKind::KvNamespace, "kv-namespace", kv_id),
+        (BindingKind::D1Database, "d1-database", d1_id),
+        (BindingKind::DoNamespace, "durable-object-namespace", do_id),
+    ] {
+        let public = expected_v4(scope, id);
+        assert_eq!(
+            public_resource_id(instance_id, kind, id).as_deref(),
+            Some(public.as_str())
+        );
+        let found = repo.get_by_public_id(instance_id, kind, &public).unwrap();
+        assert_eq!(found.id, id);
+        assert_eq!(found.kind, kind);
+        // Wrong instance, wrong kind, and malformed public IDs return ResourceNotFound.
+        assert_eq!(
+            repo.get_by_public_id(InstanceId::generate(), kind, &public)
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceNotFound
+        );
+        assert_eq!(
+            repo.get_by_public_id(instance_id, BindingKind::R2Bucket, &public)
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceNotFound
+        );
+        assert_eq!(
+            repo.get_by_public_id(instance_id, kind, "not-a-valid-32-hex-id")
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceNotFound
+        );
+    }
+
+    // Kinds without v4 public IDs keep NULL public_id.
+    let r2_public: Option<String> = db
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT public_id FROM resources WHERE id = ?1",
+                [r2_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| db_error())
+        })
+        .unwrap();
+    assert_eq!(r2_public, None);
+
+    // Direct create populates public_id without writing control_idempotency, and fail_create_direct tombstones it.
+    let direct_id = ResourceId::generate();
+    let created = repo
+        .reserve_create_direct(
+            instance_id,
+            BindingKind::KvNamespace,
+            "direct-kv",
+            direct_id,
+            1,
+            RequestId::generate(),
+            20,
+            100,
+        )
+        .unwrap();
+    assert_eq!(created.id, direct_id);
+    let direct_public =
+        public_resource_id(instance_id, BindingKind::KvNamespace, direct_id).unwrap();
+    assert_eq!(
+        repo.get_by_public_id(instance_id, BindingKind::KvNamespace, &direct_public)
+            .unwrap()
+            .id,
+        direct_id
+    );
+    let idempotency_rows: i64 = db
+        .with_read(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM control_idempotency", [], |row| {
+                row.get(0)
+            })
+            .map_err(|_| db_error())
+        })
+        .unwrap();
+    assert_eq!(idempotency_rows, 0);
+    repo.fail_create_direct(
+        instance_id,
+        direct_id,
+        ErrorCode::Internal,
+        RequestId::generate(),
+        21,
+    )
+    .unwrap();
+    assert_eq!(
+        repo.get(instance_id, direct_id).unwrap().state,
+        ResourceState::Tombstoned
+    );
+
+    // EXPLAIN QUERY PLAN must prove index usage (resources_public_id) with zero table scan on resources.
+    let sample_public = expected_v4("kv-namespace", kv_id);
+    db.with_read(|conn| {
+        for sql in [
+            "EXPLAIN QUERY PLAN
+             SELECT id FROM resources
+             WHERE kind = ?1 AND public_id = ?2 AND public_id IS NOT NULL
+               AND (SELECT instance_id FROM instance_identity) = ?3",
+            "EXPLAIN QUERY PLAN
+             SELECT r.id FROM resources r JOIN kv_namespaces k ON k.resource_id = r.id
+             WHERE r.kind = 'kv_namespace' AND r.public_id = ?2 AND r.public_id IS NOT NULL
+               AND r.state != 'tombstoned'
+               AND (SELECT instance_id FROM instance_identity) = ?3",
+            "EXPLAIN QUERY PLAN
+             SELECT r.id FROM resources r JOIN d1_databases d ON d.resource_id = r.id
+             WHERE r.kind = 'd1_database' AND r.public_id = ?2 AND r.public_id IS NOT NULL
+               AND r.state != 'tombstoned'
+               AND (SELECT instance_id FROM instance_identity) = ?3",
+            "EXPLAIN QUERY PLAN
+             SELECT r.id FROM resources r JOIN do_namespaces n ON n.resource_id = r.id
+             WHERE r.kind = 'do_namespace' AND r.public_id = ?2 AND r.public_id IS NOT NULL
+               AND r.state != 'tombstoned' AND n.lifecycle_state = 'active'
+               AND (SELECT instance_id FROM instance_identity) = ?3",
+        ] {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let details: Vec<String> = stmt
+                .query_map(
+                    params!["kv_namespace", &sample_public, instance_id],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let joined = details.join(" | ");
+            assert!(
+                joined.contains("USING INDEX resources_public_id")
+                    || joined.contains("USING COVERING INDEX resources_public_id"),
+                "expected resources_public_id index in plan, got: {joined}"
+            );
+            assert!(
+                !joined.contains("SCAN resources"),
+                "unexpected full table scan on resources: {joined}"
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+}

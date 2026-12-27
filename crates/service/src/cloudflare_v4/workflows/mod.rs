@@ -116,10 +116,7 @@ fn authenticated(
     let context = context(request, permission)?;
     let account = account(state, public_account)
         .map_err(|error| error_response(error, context.request_id()))?;
-    let api = state
-        .workflow_api()
-        .cloned()
-        .ok_or_else(|| error_response(V4Error::Unavailable, context.request_id()))?;
+    let api = state.workflow_api().clone();
     Ok((context, account, api))
 }
 
@@ -129,20 +126,10 @@ fn definition(
     name: &str,
 ) -> Result<WorkflowDefinition, V4Error> {
     valid_name(name)?;
-    let page = WorkflowRepository::new(api.storage().db())
-        .definitions(
-            account,
-            Some(name),
-            Some(ResourceState::Ready),
-            CatalogSort::Name,
-            CatalogDirection::Asc,
-            None,
-            100,
-        )
-        .map_err(|error| V4Error::from(&error))?;
-    page.items
-        .into_iter()
-        .find(|definition| definition.name == name)
+    WorkflowRepository::new(api.storage().db())
+        .definition_by_name(account, name)
+        .map_err(|error| V4Error::from(&error))?
+        .filter(|definition| definition.state == ResourceState::Ready)
         .ok_or(V4Error::Official(V4OfficialError::WorkflowNotFound))
 }
 

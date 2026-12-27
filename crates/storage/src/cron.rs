@@ -11,6 +11,12 @@ use sha2::{Digest as _, Sha256};
 /// Normalization identity version; the a/b scheduling fix preserves version-1 declaration hashes.
 pub const CRON_PARSER_VERSION: u32 = 1;
 
+/// Compute the canonical SHA-256 digest of a parsed Cron schedule's normalized form.
+#[must_use]
+pub fn expression_sha256(schedule: &open_compute_core::CronSchedule) -> [u8; 32] {
+    Sha256::digest(schedule.normalized().as_bytes()).into()
+}
+
 /// Frozen Cron config inserted with a staging version.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NewCronConfig {
@@ -20,6 +26,30 @@ pub struct NewCronConfig {
     pub descriptor_sha256: [u8; 32],
     /// Exact validated declarations for replacement mode.
     pub declarations: Vec<NewCronDeclaration>,
+}
+
+impl NewCronConfig {
+    /// Build a version-1 Cron config using the shared canonical descriptor encoding.
+    pub fn from_declarations(declarations: Vec<NewCronDeclaration>) -> Result<Self, PlatformError> {
+        let capability_version = 1;
+        let descriptor_sha256 = canonical_descriptor_sha256(
+            capability_version,
+            declarations
+                .iter()
+                .map(|declaration| CanonicalCronDeclaration {
+                    expression: &declaration.expression,
+                    expression_sha256: hex::encode(declaration.expression_sha256),
+                    parser_version: declaration.parser_version,
+                    scheduled_handler: declaration.scheduled_handler,
+                    workflow_bindings: &declaration.workflow_bindings,
+                }),
+        )?;
+        Ok(Self {
+            capability_version,
+            descriptor_sha256,
+            declarations,
+        })
+    }
 }
 
 /// One exact validated Cron expression.
@@ -76,23 +106,53 @@ impl CronVersionConfig {
         {
             return Err(invariant());
         }
-        let descriptor = serde_json::json!({
-            "capabilityVersion": self.capability_version,
-            "declarations": self.declarations.iter().map(|declaration| serde_json::json!({
-                "expression": declaration.expression,
-                "expressionSha256": hex::encode(declaration.expression_sha256),
-                "parserVersion": declaration.parser_version,
-                "scheduledHandler": declaration.scheduled_handler,
-                "workflowBindings": declaration.workflow_bindings,
-            })).collect::<Vec<_>>(),
-        });
-        let actual: [u8; 32] =
-            Sha256::digest(serde_json::to_vec(&descriptor).map_err(|_| invariant())?).into();
+        let actual = canonical_descriptor_sha256(
+            self.capability_version,
+            self.declarations
+                .iter()
+                .map(|declaration| CanonicalCronDeclaration {
+                    expression: &declaration.expression,
+                    expression_sha256: hex::encode(declaration.expression_sha256),
+                    parser_version: declaration.parser_version,
+                    scheduled_handler: declaration.scheduled_handler,
+                    workflow_bindings: &declaration.workflow_bindings,
+                }),
+        )?;
         if actual != self.descriptor_sha256 {
             return Err(invariant());
         }
         Ok(())
     }
+}
+
+// Field order matches alphabetical JSON keys from `serde_json::json!` to preserve v1 digests.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CanonicalCronDescriptor<'a> {
+    capability_version: u32,
+    declarations: Vec<CanonicalCronDeclaration<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CanonicalCronDeclaration<'a> {
+    expression: &'a str,
+    expression_sha256: String,
+    parser_version: u32,
+    scheduled_handler: bool,
+    workflow_bindings: &'a [String],
+}
+
+fn canonical_descriptor_sha256<'a>(
+    capability_version: u32,
+    declarations: impl IntoIterator<Item = CanonicalCronDeclaration<'a>>,
+) -> Result<[u8; 32], PlatformError> {
+    let descriptor = CanonicalCronDescriptor {
+        capability_version,
+        declarations: declarations.into_iter().collect(),
+    };
+    let encoded = serde_json::to_vec(&descriptor).map_err(|_| invariant())?;
+    Ok(Sha256::digest(encoded).into())
 }
 
 /// Immutable Cron expression declaration.
@@ -353,7 +413,7 @@ fn valid_declaration(
         return false;
     };
     parser_version == CRON_PARSER_VERSION
-        && Sha256::digest(parsed.normalized().as_bytes()).as_slice() == expression_sha256
+        && self::expression_sha256(&parsed) == *expression_sha256
         && (scheduled_handler || !workflow_bindings.is_empty())
         && workflow_bindings.len() <= 100
         && !workflow_bindings.iter().any(|name| {
@@ -443,13 +503,23 @@ mod tests {
             }],
         };
         config.validate().unwrap();
+        let schedule =
+            open_compute_core::CronSchedule::parse(&config.declarations[0].expression).unwrap();
         assert_eq!(
-            open_compute_core::CronSchedule::parse(&config.declarations[0].expression)
-                .unwrap()
-                .next_after_ms(5 * 60_000)
-                .unwrap(),
-            10 * 60_000
+            expression_sha256(&schedule),
+            config.declarations[0].expression_sha256
         );
+        let built = NewCronConfig::from_declarations(vec![NewCronDeclaration {
+            id: config.declarations[0].id,
+            expression: config.declarations[0].expression.clone(),
+            expression_sha256: expression_sha256(&schedule),
+            parser_version: CRON_PARSER_VERSION,
+            scheduled_handler: true,
+            workflow_bindings: Vec::new(),
+        }])
+        .unwrap();
+        assert_eq!(built.descriptor_sha256, config.descriptor_sha256);
+        assert_eq!(schedule.next_after_ms(5 * 60_000).unwrap(), 10 * 60_000);
         config.declarations[0].parser_version = 2;
         assert_eq!(
             config.validate().unwrap_err().code(),

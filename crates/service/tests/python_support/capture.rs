@@ -163,10 +163,10 @@ impl Capture {
         )
         .unwrap();
         assert_eq!(sdk["package"], "workers-runtime-sdk");
-        assert_eq!(sdk["version"], "1.9.2");
+        assert_eq!(sdk["version"], "1.9.7");
         assert_eq!(
             sdk["wheelSha256"],
-            "f928e20afddaaf01f216b3ced8884ca1e7675681bb44692add753317fc9ce89d"
+            "2bda7f2d640aef09cb7c3d2f3c07ad87e649340b313b80b08a06a85b2202bd1e"
         );
         let lock: toml::Value = toml::from_str(
             &fs::read_to_string(directory.join("pylock.toml"))
@@ -188,7 +188,7 @@ impl Capture {
             sdk["wheelSha256"].as_str()
         );
         let expected = sdk["modules"].as_array().unwrap();
-        assert_eq!(expected.len(), 19);
+        assert_eq!(expected.len(), 21);
         for expected in expected {
             let module = inventory
                 .iter()

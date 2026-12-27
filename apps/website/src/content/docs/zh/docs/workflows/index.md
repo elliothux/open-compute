@@ -37,6 +37,7 @@ export default defineConfig({
   worker: {
     name: "flow-app",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     exports: {
       MyWorkflow: {
         type: "workflow",
@@ -65,6 +66,6 @@ export default defineConfig({
 | 步骤回调          | —                                                                    | 结果提交前可能重复执行；已持久化的步骤在重放时跳过                                                                               |
 | 外部副作用        | —                                                                    | 不随 Workflow 快照回滚                                                                                                           |
 | 控制台 / 可观测性 | 提供                                                                 | 不提供                                                                                                                           |
-| 绑定              | cf                                                                   | 标准 `bindings.workflow({name, worker, exportName})`，必须指定 `class_name`                                                      |
+| 绑定              | `bindings.workflow({ name, worker, exportName })` + `worker.exports` | 协议层序列化为 `name`、`class_name`、`script_name`（必须指定 `class_name`）                                                      |
 
 下一步：[使用 bindings 开发](/zh/docs/develop/) · [兼容性与限制](/zh/docs/reference/)

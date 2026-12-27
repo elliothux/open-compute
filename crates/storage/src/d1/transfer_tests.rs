@@ -1,40 +1,11 @@
 use super::*;
-use crate::resources::ResourceRecord;
-use open_compute_core::{
-    BindingKind, D1Config, InstanceId, ResourceAvailability, ResourceId, ResourceState,
-};
+use open_compute_core::{D1Config, InstanceId, ResourceId};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const QUOTA: u64 = 256 * 1024 * 1024;
 
 fn limits() -> D1QueryLimits {
     D1QueryLimits::batch(&D1Config::default()).unwrap()
-}
-
-fn record(account: InstanceId, resource: ResourceId) -> D1DatabaseRecord {
-    D1DatabaseRecord {
-        resource: ResourceRecord {
-            id: resource,
-            instance_id: account,
-            kind: BindingKind::D1Database,
-            name: "transfer-source".to_owned(),
-            state: ResourceState::Ready,
-            availability: ResourceAvailability::Healthy,
-            availability_code: None,
-            spec_generation: 1,
-            driver_schema_version: super::super::D1_DATABASE_SCHEMA_VERSION,
-            created_at_ms: 10,
-            updated_at_ms: 10,
-            deleted_at_ms: None,
-        },
-        storage_key: "private".to_owned(),
-        schema_version: super::super::D1_DATABASE_SCHEMA_VERSION,
-        quota_bytes: QUOTA,
-        last_opened_at_ms: None,
-        last_quick_check_ms: None,
-        last_backup_at_ms: None,
-        restore_backup_id: None,
-    }
 }
 
 #[test]
@@ -69,23 +40,18 @@ fn verified_sql_export_round_trips_through_fenced_import() {
         .unwrap();
     let snapshot = temp.path().join("snapshot.sqlite");
     source.online_backup(&snapshot).unwrap();
-    let version = source.session_version().unwrap();
-    let sql = D1Engine::export_sql(
+    let sql = D1Engine::export_sqlite_to_sql(
         &snapshot,
-        &record(source_account, source_resource),
-        version,
         &D1ExportOptions::default(),
         super::super::D1_MAX_TRANSFER_SQL_BYTES,
     )
     .unwrap();
     let sql = String::from_utf8(sql).unwrap();
-    assert!(!sql.contains("__open_compute_"));
+    assert!(!sql.contains("__open_compute_meta") && !sql.contains("refinery_schema_history"));
 
     let schema_only = String::from_utf8(
-        D1Engine::export_sql(
+        D1Engine::export_sqlite_to_sql(
             &snapshot,
-            &record(source_account, source_resource),
-            version,
             &D1ExportOptions {
                 no_schema: false,
                 no_data: true,
@@ -99,10 +65,8 @@ fn verified_sql_export_round_trips_through_fenced_import() {
     assert!(schema_only.contains("CREATE TABLE items"));
     assert!(!schema_only.contains("INSERT INTO \"items\""));
     let data_only = String::from_utf8(
-        D1Engine::export_sql(
+        D1Engine::export_sqlite_to_sql(
             &snapshot,
-            &record(source_account, source_resource),
-            version,
             &D1ExportOptions {
                 no_schema: true,
                 no_data: false,
@@ -116,10 +80,8 @@ fn verified_sql_export_round_trips_through_fenced_import() {
     assert!(!data_only.contains("CREATE TABLE"));
     assert!(data_only.contains("INSERT INTO \"items\""));
     assert!(
-        D1Engine::export_sql(
+        D1Engine::export_sqlite_to_sql(
             &snapshot,
-            &record(source_account, source_resource),
-            version,
             &D1ExportOptions {
                 no_schema: false,
                 no_data: false,
@@ -151,7 +113,6 @@ fn verified_sql_export_round_trips_through_fenced_import() {
     assert_eq!(count.rows_read, 0);
     assert!(count.rows_written >= 2);
     assert!(count.size_after > 0);
-    assert_eq!(destination.session_version().unwrap(), 1);
     let connection = destination.open().unwrap();
     let row: (String, Vec<u8>, String) = connection
         .query_row("SELECT value, payload, derived FROM items", [], |row| {
@@ -197,7 +158,6 @@ fn import_rolls_back_before_and_after_the_external_fence() {
             .is_err()
     );
     assert_eq!(called.load(Ordering::Acquire), 0);
-    assert_eq!(engine.session_version().unwrap(), 0);
 
     let rejected = PlatformError::new(ErrorCode::ResourceInvariantViolation, "fence rejected");
     assert_eq!(
@@ -209,7 +169,6 @@ fn import_rolls_back_before_and_after_the_external_fence() {
             .code(),
         ErrorCode::ResourceInvariantViolation
     );
-    assert_eq!(engine.session_version().unwrap(), 0);
     let connection = engine.open().unwrap();
     let tables: i64 = connection
         .query_row(
@@ -220,4 +179,48 @@ fn import_rolls_back_before_and_after_the_external_fence() {
         )
         .unwrap();
     assert_eq!(tables, 0);
+}
+
+#[test]
+fn export_sqlite_to_sql_preserves_implicit_rowid_and_sqlite_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_path = dir.path().join("src.sqlite");
+    let src = Connection::open(&src_path).unwrap();
+    src.execute_batch(
+        "CREATE TABLE implicit_rows (body TEXT);
+         INSERT INTO implicit_rows (rowid, body) VALUES (7, 'kept');
+         CREATE TABLE auto_rows (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT);
+         INSERT INTO auto_rows (id, body) VALUES (41, 'gone');
+         DELETE FROM auto_rows;",
+    )
+    .unwrap();
+    drop(src);
+
+    let sql_bytes =
+        D1Engine::export_sqlite_to_sql(&src_path, &D1ExportOptions::default(), 1024 * 1024)
+            .unwrap();
+    let sql = String::from_utf8(sql_bytes).unwrap();
+    let dst = Connection::open_in_memory().unwrap();
+    dst.execute_batch(&sql).unwrap();
+
+    let rowid: i64 = dst
+        .query_row(
+            "SELECT _rowid_ FROM implicit_rows WHERE body = 'kept'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rowid, 7, "3B-R11: implicit rowid must be preserved");
+
+    dst.execute("INSERT INTO auto_rows (body) VALUES ('next')", [])
+        .unwrap();
+    let next_id: i64 = dst
+        .query_row("SELECT id FROM auto_rows WHERE body = 'next'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        next_id, 42,
+        "3B-R11: sqlite_sequence must be preserved for emptied AUTOINCREMENT table"
+    );
 }

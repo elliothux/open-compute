@@ -1,9 +1,99 @@
-@source "../node_modules/@cloudflare/kumo/dist/**/*.{js,jsx,ts,tsx}";
-@import "@cloudflare/kumo/styles/tailwind";
 @import "tailwindcss";
-@import "@wooorm/starry-night/style/core";
 
-@theme {
+:root {
+  --bg-canvas: #f8f9fb;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f1f4f8;
+  --bg-elevated: #ffffff;
+  --bg-code: #f4f6fa;
+  --border-default: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --accent: #f38020;
+  --accent-hover: #d96b0e;
+  --accent-soft: #fff3e8;
+  --accent-text: #9a4700;
+  --link: #0055ff;
+  --link-hover: #0041c4;
+  --success: #15803d;
+  --success-soft: #ecfdf5;
+  --warning: #b45309;
+  --warning-soft: #fffbeb;
+  --danger: #dc2626;
+  --danger-hover: #b91c1c;
+  --danger-soft: #fef2f2;
+  --info: #1d4ed8;
+  --info-soft: #eff6ff;
+  --syntax-keyword: #c92a2a;
+  --syntax-string: #0b5394;
+  --syntax-number: #0f766e;
+  --syntax-comment: #64748b;
+  --syntax-key: #6d28d9;
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #0b0e14;
+  --bg-surface: #121722;
+  --bg-subtle: #192130;
+  --bg-elevated: #1c2536;
+  --bg-code: #0f141e;
+  --border-default: #263145;
+  --border-strong: #374662;
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --accent: #f6821f;
+  --accent-hover: #ff993e;
+  --accent-soft: rgb(246 130 31 / 16%);
+  --accent-text: #ffba7a;
+  --link: #60a5fa;
+  --link-hover: #93c5fd;
+  --success: #4ade80;
+  --success-soft: rgb(34 197 94 / 14%);
+  --warning: #fbbf24;
+  --warning-soft: rgb(245 158 11 / 15%);
+  --danger: #f87171;
+  --danger-hover: #ef4444;
+  --danger-soft: rgb(239 68 68 / 15%);
+  --info: #60a5fa;
+  --info-soft: rgb(59 130 246 / 15%);
+  --syntax-keyword: #ff7b72;
+  --syntax-string: #a5d6ff;
+  --syntax-number: #79c0ff;
+  --syntax-comment: #8b949e;
+  --syntax-key: #d2a8ff;
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-subtle: var(--bg-subtle);
+  --color-elevated: var(--bg-elevated);
+  --color-code: var(--bg-code);
+  --color-line: var(--border-default);
+  --color-line-strong: var(--border-strong);
+  --color-fg: var(--text-primary);
+  --color-fg-secondary: var(--text-secondary);
+  --color-fg-muted: var(--text-muted);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-text: var(--accent-text);
+  --color-link: var(--link);
+  --color-link-hover: var(--link-hover);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-danger: var(--danger);
+  --color-danger-hover: var(--danger-hover);
+  --color-danger-soft: var(--danger-soft);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
   --color-login-accent: #0055ff;
   --color-login-muted: #c5c7ca;
   --background-image-login-overlay:
@@ -22,74 +112,6 @@
     );
 }
 
-/* GitHub prettylights palette; dark values follow the dashboard theme toggle. */
-:root {
-  --color-prettylights-syntax-brackethighlighter-angle: #59636e;
-  --color-prettylights-syntax-brackethighlighter-unmatched: #82071e;
-  --color-prettylights-syntax-carriage-return-bg: #cf222e;
-  --color-prettylights-syntax-carriage-return-text: #f6f8fa;
-  --color-prettylights-syntax-comment: #59636e;
-  --color-prettylights-syntax-constant: #0550ae;
-  --color-prettylights-syntax-constant-other-reference-link: #0a3069;
-  --color-prettylights-syntax-entity: #6639ba;
-  --color-prettylights-syntax-entity-tag: #0550ae;
-  --color-prettylights-syntax-invalid-illegal-bg: #82071e;
-  --color-prettylights-syntax-invalid-illegal-text: #f6f8fa;
-  --color-prettylights-syntax-keyword: #cf222e;
-  --color-prettylights-syntax-markup-changed-bg: #ffd8b5;
-  --color-prettylights-syntax-markup-changed-text: #953800;
-  --color-prettylights-syntax-markup-deleted-bg: #ffebe9;
-  --color-prettylights-syntax-markup-deleted-text: #82071e;
-  --color-prettylights-syntax-markup-heading: #0550ae;
-  --color-prettylights-syntax-markup-ignored-bg: #0550ae;
-  --color-prettylights-syntax-markup-ignored-text: #d1d9e0;
-  --color-prettylights-syntax-markup-inserted-bg: #dafbe1;
-  --color-prettylights-syntax-markup-inserted-text: #116329;
-  --color-prettylights-syntax-markup-list: #3b2300;
-  --color-prettylights-syntax-meta-diff-range: #8250df;
-  --color-prettylights-syntax-string: #0a3069;
-  --color-prettylights-syntax-string-regexp: #116329;
-  --color-prettylights-syntax-sublimelinter-gutter-mark: #818b98;
-  --color-prettylights-syntax-variable: #953800;
-  --color-prettylights-syntax-markup-bold: #1f2328;
-  --color-prettylights-syntax-markup-italic: #1f2328;
-  --color-prettylights-syntax-storage-modifier-import: #1f2328;
-}
-
-[data-mode="dark"] {
-  --color-prettylights-syntax-brackethighlighter-angle: #9198a1;
-  --color-prettylights-syntax-brackethighlighter-unmatched: #f85149;
-  --color-prettylights-syntax-carriage-return-bg: #b62324;
-  --color-prettylights-syntax-carriage-return-text: #f0f6fc;
-  --color-prettylights-syntax-comment: #9198a1;
-  --color-prettylights-syntax-constant: #79c0ff;
-  --color-prettylights-syntax-constant-other-reference-link: #a5d6ff;
-  --color-prettylights-syntax-entity: #d2a8ff;
-  --color-prettylights-syntax-entity-tag: #7ee787;
-  --color-prettylights-syntax-invalid-illegal-bg: #8e1519;
-  --color-prettylights-syntax-invalid-illegal-text: #f0f6fc;
-  --color-prettylights-syntax-keyword: #ff7b72;
-  --color-prettylights-syntax-markup-bold: #f0f6fc;
-  --color-prettylights-syntax-markup-changed-bg: #5a1e02;
-  --color-prettylights-syntax-markup-changed-text: #ffdfb6;
-  --color-prettylights-syntax-markup-deleted-bg: #67060c;
-  --color-prettylights-syntax-markup-deleted-text: #ffdcd7;
-  --color-prettylights-syntax-markup-heading: #1f6feb;
-  --color-prettylights-syntax-markup-ignored-bg: #1158c7;
-  --color-prettylights-syntax-markup-ignored-text: #f0f6fc;
-  --color-prettylights-syntax-markup-inserted-bg: #033a16;
-  --color-prettylights-syntax-markup-inserted-text: #aff5b4;
-  --color-prettylights-syntax-markup-list: #f2cc60;
-  --color-prettylights-syntax-meta-diff-range: #d2a8ff;
-  --color-prettylights-syntax-string: #a5d6ff;
-  --color-prettylights-syntax-string-regexp: #7ee787;
-  --color-prettylights-syntax-sublimelinter-gutter-mark: #3d444d;
-  --color-prettylights-syntax-variable: #ffa657;
-  --color-prettylights-syntax-markup-bold: #f0f6fc;
-  --color-prettylights-syntax-markup-italic: #f0f6fc;
-  --color-prettylights-syntax-storage-modifier-import: #f0f6fc;
-}
-
 html,
 body,
 #root {
@@ -97,21 +119,36 @@ body,
 }
 
 body {
-  @apply bg-kumo-canvas text-kumo-default text-sm;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue",
+    Arial, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
 }
 
-[data-mode="dark"] {
-  color-scheme: dark;
+.syntax-keyword {
+  color: var(--syntax-keyword);
+  font-weight: 500;
 }
 
-[data-mode="light"] {
-  color-scheme: light;
+.syntax-string {
+  color: var(--syntax-string);
 }
 
-body:has(.r2-delete-dialog)
-  [data-base-ui-portal]
-  > [role="presentation"][data-open] {
-  @apply bg-kumo-contrast/70;
+.syntax-number {
+  color: var(--syntax-number);
+}
+
+.syntax-comment {
+  color: var(--syntax-comment);
+  font-style: italic;
+}
+
+.syntax-key {
+  color: var(--syntax-key);
 }
 
 .login-marquee__track {
@@ -133,7 +170,7 @@ body:has(.r2-delete-dialog)
   width: 0.3em;
   height: 0.92em;
   margin-left: 0.1em;
-  @apply bg-login-accent;
+  background-color: #0055ff;
   translate: 0 0.08em;
   animation: login-caret-blink 0.72s steps(1) infinite;
 }
@@ -150,10 +187,7 @@ body:has(.r2-delete-dialog)
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .login-marquee__track {
-    animation: none;
-  }
-
+  .login-marquee__track,
   .login-slogan__caret {
     animation: none;
   }

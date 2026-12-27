@@ -40,6 +40,7 @@ pub(super) fn read_manifest(root: &Path) -> Result<OcdManifest, PlatformError> {
     }
     manifest.artifacts.validate()?;
     manifest.metrics.validate()?;
+    manifest.logging.validate()?;
     Ok(manifest)
 }
 

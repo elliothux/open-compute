@@ -31,9 +31,7 @@ use open_compute_service::runtime_bridge::{
 };
 use open_compute_service::workers_http::WorkerApiState;
 use open_compute_service::workflow_http::WorkflowApiState;
-use open_compute_service::{
-    HealthCoordinator, MetricsRegistry, SqliteKvBindingExecutor, serve_binding_backend,
-};
+use open_compute_service::{HealthCoordinator, MetricsRegistry, serve_binding_backend};
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::scheduler::{QueueContentType, SchedulerStore};
 use open_compute_storage::worker_repository::{VersionState, WorkerRepository};
@@ -859,6 +857,7 @@ fn runtime_config() -> RuntimeConfig {
         restart_window_ms: 60_000,
         restart_backoff_initial_ms: 10,
         restart_backoff_max_ms: 100,
+        ..RuntimeConfig::default()
     }
 }
 

@@ -17,6 +17,7 @@ pub mod process;
 pub mod supervisor;
 mod verify;
 #[rustfmt::skip]
+#[allow(clippy::unwrap_used)]
 mod workerd_capnp;
 
 mod digest;
@@ -37,9 +38,9 @@ pub use fsutil::open_host_directory;
 pub use lease::assert_no_live_orphan;
 #[cfg(any(test, feature = "test-support"))]
 pub use lease::{recover_orphan_for_test, set_lease_write_fail};
-pub use lock::{
-    CompatibilityCatalogPin, RuntimeLock, RuntimeSourcePin, RuntimeTarget, load_runtime_lock,
-};
+#[cfg(any(test, feature = "test-support"))]
+pub use lock::load_runtime_lock;
+pub use lock::{CompatibilityCatalogPin, RuntimeLock, RuntimeSourcePin, RuntimeTarget};
 pub use persistent_process::{
     PersistentHostProcess, PersistentHostProcessOutcome, PersistentHostProcessSpec,
 };
@@ -49,12 +50,13 @@ pub use process::{clear_signal_log, set_reap_probe_fail, take_signal_log};
 #[cfg(any(test, feature = "test-support"))]
 pub use supervisor::FnCompiler;
 pub use supervisor::{
-    ActiveWorkGuard, ConfigCompiler, DirectoryServicePath, ExternalServiceAddress,
-    HostExtensionBrokerRegistry, IngressEndpoint, JitterRng, LIVE_PATH, OsJitter,
-    ProcessDiagnostics, PythonPreparationOptions, PythonPreparationProcess, READY_PATH,
-    RuntimeFailureEvidence, StaticConfigCompiler, SupervisorSnapshot, SupervisorState,
-    WatchdogConfig, WorkerdSupervisor, WorkerdSupervisorOptions, probe_ready, probe_ready_endpoint,
-    serve_argv,
+    ASSETS_DISK_SERVICE_NAME, ActiveWorkGuard, CACHE_DIR_SERVICE_NAME, ConfigCompiler,
+    D1_DO_STORAGE_SERVICE_NAME, DirectoryServicePath, ExternalServiceAddress,
+    HostExtensionBrokerRegistry, IngressEndpoint, JitterRng, KV_BLOBS_SERVICE_NAME,
+    KV_DO_STORAGE_SERVICE_NAME, LIVE_PATH, OsJitter, ProcessDiagnostics, PythonPreparationOptions,
+    PythonPreparationProcess, READY_PATH, RuntimeFailureEvidence, StaticConfigCompiler,
+    SupervisorSnapshot, SupervisorState, WatchdogConfig, WorkerdEndpoint, WorkerdSupervisor,
+    WorkerdSupervisorOptions, probe_ready, probe_ready_endpoint, serve_argv,
 };
 pub use verify::VerifiedRuntime;
 #[cfg(any(test, feature = "test-support"))]

@@ -5,21 +5,23 @@ use crate::bundle::{BundleLimits, CanonicalBundle, ModuleType};
 use crate::descriptor::{
     BindingDescriptorV1, BuiltinBindingDescriptorKindV1, BuiltinBindingDescriptorV1,
     CacheEntrypointPolicyV1, CachePolicyDescriptorV1, QueueProducerBindingDescriptorV1,
-    SecretDescriptor, ServiceDescriptor, WorkerCodeDescriptorV1, ciphertext_sha256,
-    parse_loader_key,
+    SecretDescriptor, ServiceDescriptor, WorkerCodeDescriptor, ciphertext_sha256, parse_loader_key,
 };
 use crate::environment::{MAX_VARIABLES, canonicalize_vars};
 use crate::worker_loader::{RuntimeWorkerLoaderBinding, worker_loader_namespace_key};
 use base64::Engine as _;
 use open_compute_artifacts::{ARTIFACT_KEY_VERSION, ArtifactCache, ArtifactRef, ArtifactStore};
 use open_compute_core::{
-    BindingKind, CanonicalBindingConfig, ErrorCode, PlatformError, SecretString,
+    BindingKind, CanonicalBindingConfig, ErrorCode, PlatformError, RuntimeCompatibilityV1,
+    SecretString,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::durable_objects::DurableObjectRepository;
 use open_compute_storage::runtime_features::BuiltinBindingKind;
-use open_compute_storage::worker_repository::EffectiveResourceLimits;
-use open_compute_storage::worker_repository::{VersionContentKind, VersionState, WorkerRepository};
+use open_compute_storage::worker_repository::{
+    EffectiveResourceLimits, LOADER_SCHEMA_VERSION, VersionContentKind, VersionSnapshot,
+    VersionState, WorkerRepository,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -28,9 +30,93 @@ use zeroize::Zeroize;
 mod containers;
 mod model;
 mod python;
-mod resolution;
+pub(crate) mod resolution;
 
 pub use model::*;
+
+/// Whether this runtime can directly execute a Version stored with `loader_schema_version`.
+///
+/// Checked independently from `worker_code_sha256` so immutable deployment identity stays
+/// decoupled from platform Loader internals.
+#[must_use]
+pub const fn is_loader_schema_compatible(loader_schema_version: u32) -> bool {
+    (loader_schema_version as i64) == LOADER_SCHEMA_VERSION
+}
+
+/// Validate that the current runtime can execute a Version's loader, bundle, and compatibility settings.
+pub fn validate_version_runtime_compatibility(
+    snapshot: &VersionSnapshot,
+    compatibility: Option<&RuntimeCompatibilityV1>,
+) -> Result<(), PlatformError> {
+    if !is_loader_schema_compatible(snapshot.version.loader_schema_version) {
+        return Err(PlatformError::new(
+            ErrorCode::CompatibilityUnsupported,
+            "stored Worker loader schema is not supported by this runtime",
+        ));
+    }
+    if snapshot.version.content_kind == VersionContentKind::Worker
+        && snapshot.version.artifact_schema_version
+            != Some(crate::bundle::WORKER_BUNDLE_SCHEMA_VERSION)
+    {
+        return Err(PlatformError::new(
+            ErrorCode::CompatibilityUnsupported,
+            "stored Worker bundle schema is not supported by this runtime",
+        ));
+    }
+    if let Some(catalog) = compatibility {
+        validate_compatibility_catalog(
+            &snapshot.version.compatibility_date,
+            &snapshot.version.compatibility_flags,
+            catalog,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_compatibility_catalog(
+    compatibility_date: &str,
+    compatibility_flags: &[String],
+    catalog: &RuntimeCompatibilityV1,
+) -> Result<(), PlatformError> {
+    if !catalog.validate() {
+        return Err(PlatformError::new(
+            ErrorCode::CompatibilityUnsupported,
+            "runtime compatibility catalog is invalid",
+        ));
+    }
+    if compatibility_date.len() != 10
+        || compatibility_date.as_bytes()[4] != b'-'
+        || compatibility_date.as_bytes()[7] != b'-'
+        || !compatibility_date
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
+        || compatibility_date > catalog.binary_maximum_date.as_str()
+    {
+        return Err(PlatformError::new(
+            ErrorCode::CompatibilityUnsupported,
+            "stored Worker compatibility date is not supported by this runtime",
+        ));
+    }
+    for flag in compatibility_flags {
+        let Some(feature) = catalog.features.iter().find(|feature| {
+            feature.enable_flag.as_deref() == Some(flag.as_str())
+                || feature.disable_flag.as_deref() == Some(flag.as_str())
+        }) else {
+            return Err(PlatformError::new(
+                ErrorCode::CompatibilityUnsupported,
+                "stored Worker compatibility flag is not supported by this runtime",
+            ));
+        };
+        if feature.experimental && !catalog.experimental_enabled {
+            return Err(PlatformError::new(
+                ErrorCode::CompatibilityUnsupported,
+                "stored Worker requires experimental compatibility flags disabled on this runtime",
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// `RuntimeSource` authority over typed storage and `ArtifactStore`.
 #[derive(Clone)]
@@ -40,6 +126,7 @@ pub struct RuntimeSource {
     cache: Option<Arc<ArtifactCache>>,
     cache_fail_open: bool,
     limits: BundleLimits,
+    d1_limits: Option<(u64, u64)>,
     python_runtime_pin: crate::python_artifact::PythonRuntimePin,
 }
 
@@ -68,8 +155,16 @@ impl RuntimeSource {
             cache: None,
             cache_fail_open: true,
             limits,
+            d1_limits: None,
             python_runtime_pin,
         })
+    }
+
+    /// Forward configured D1 query limits (`max_result_rows`, `max_result_bytes`) to the runtime binding host.
+    #[must_use]
+    pub const fn with_d1_limits(mut self, config: &open_compute_core::D1Config) -> Self {
+        self.d1_limits = Some((config.max_result_rows as u64, config.max_result_bytes));
+        self
     }
 
     /// Resolve verified artifacts through the platform's bounded local cache.
@@ -107,6 +202,7 @@ impl RuntimeSource {
             ),
         )?;
         resolution::validate_scope(&snapshot, scope)?;
+        validate_version_runtime_compatibility(&snapshot, None)?;
 
         let observability = if scope == RuntimeScope::Runtime {
             let settings = repo.get_observability_settings(instance_id, worker_id)?;
@@ -158,7 +254,7 @@ impl RuntimeSource {
         let (container_declarations, container_classes) =
             containers::resolve(&self.storage, instance_id, worker_id, version_id)?;
 
-        let descriptor = WorkerCodeDescriptorV1::new(
+        let descriptor = WorkerCodeDescriptor::new_with_validated_assets(
             instance_id,
             worker_id,
             version_id,
@@ -180,7 +276,6 @@ impl RuntimeSource {
             services.descriptors,
             cache_policy.clone(),
             builtins.descriptors,
-            snapshot.version.loader_schema_version,
         )?
         .with_containers(container_declarations)?;
         let actual_descriptor = descriptor.sha256()?;
@@ -208,7 +303,7 @@ impl RuntimeSource {
             resolution::decrypt_secrets(self, &snapshot, scope, identity, &environment.vars)?;
         let asset_binding = assets
             .as_ref()
-            .and_then(|(_, routing)| routing.binding.clone())
+            .and_then(|(_, routing)| routing.routing().binding.clone())
             .map(|name| RuntimeAssetBinding { name });
         Ok(RuntimeSnapshot {
             loader_key: key.to_owned(),
@@ -245,19 +340,29 @@ impl RuntimeSource {
             browser_bindings: builtins.browser_bindings,
             version_metadata_binding: builtins.version_metadata_binding,
             asset_binding,
-            assets: assets.map(|(manifest, routing)| RuntimeAssets { manifest, routing }),
+            assets: assets.map(|(manifest, routing)| RuntimeAssets {
+                manifest: manifest.into_manifest(),
+                routing: routing.into_routing(),
+            }),
         })
     }
 
     /// Encode the scoped snapshot for the authenticated loader-host bridge.
     pub fn internal_payload(snapshot: &RuntimeSnapshot) -> Result<RuntimePayload, PlatformError> {
+        struct Base64Bytes<'a>(&'a [u8]);
+        impl Serialize for Base64Bytes<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(self.0);
+                serializer.serialize_str(&encoded)
+            }
+        }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Module<'a> {
             name: &'a str,
             #[serde(rename = "type")]
             module_type: ModuleType,
-            bytes_base64: String,
+            bytes_base64: Base64Bytes<'a>,
         }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -307,6 +412,8 @@ impl RuntimeSource {
             namespace_prefix: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             namespace_name_key: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            limits: Option<&'a RuntimeD1Limits>,
         }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -322,13 +429,24 @@ impl RuntimeSource {
             Queue(QueueBindingPayload<'a>),
             Workflow(&'a RuntimeWorkflowBinding),
         }
+        let estimated_b64_bytes = snapshot
+            .modules
+            .iter()
+            .map(|module| module.bytes.len().div_ceil(3).saturating_mul(4))
+            .chain(
+                snapshot
+                    .module_bindings
+                    .iter()
+                    .map(|binding| binding.bytes.len().div_ceil(3).saturating_mul(4)),
+            )
+            .fold(4096_usize, usize::saturating_add);
         let modules = snapshot
             .modules
             .iter()
             .map(|module| Module {
                 name: &module.name,
                 module_type: module.module_type,
-                bytes_base64: base64::engine::general_purpose::STANDARD.encode(&module.bytes),
+                bytes_base64: Base64Bytes(&module.bytes),
             })
             .collect();
         let module_bindings = snapshot
@@ -337,7 +455,7 @@ impl RuntimeSource {
             .map(|binding| Module {
                 name: &binding.name,
                 module_type: binding.module_type,
-                bytes_base64: base64::engine::general_purpose::STANDARD.encode(&binding.bytes),
+                bytes_base64: Base64Bytes(&binding.bytes),
             })
             .collect();
         let mut env: BTreeMap<&str, serde_json::Value> = snapshot
@@ -366,6 +484,7 @@ impl RuntimeSource {
                         .durable_object_identity
                         .as_ref()
                         .map(|identity| identity.namespace_name_key.expose()),
+                    limits: binding.limits.as_ref(),
                 })
             })
             .chain(snapshot.queue_bindings.iter().map(|binding| {
@@ -381,7 +500,7 @@ impl RuntimeSource {
                     .map(BindingPayload::Workflow),
             )
             .collect();
-        let bytes = serde_json::to_vec(&Payload {
+        let payload = Payload {
             schema_version: 1,
             loader_key: &snapshot.loader_key,
             worker_code_sha256: &snapshot.worker_code_sha256,
@@ -408,8 +527,9 @@ impl RuntimeSource {
             version_metadata_binding: snapshot.version_metadata_binding.as_ref(),
             asset_binding: snapshot.asset_binding.as_ref(),
             assets: snapshot.assets.as_ref(),
-        })
-        .map_err(|_| invariant())?;
+        };
+        let mut bytes = Vec::with_capacity(estimated_b64_bytes);
+        serde_json::to_writer(&mut bytes, &payload).map_err(|_| invariant())?;
         Ok(RuntimePayload { bytes })
     }
 }

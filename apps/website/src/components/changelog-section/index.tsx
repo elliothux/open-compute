@@ -12,29 +12,8 @@ interface Release {
   url: string;
 }
 
-const fallbackReleases: readonly Release[] = [
-  {
-    publishedAt: "2026-09-10T09:53:01Z",
-    summary:
-      "0.1.4 adds a complete Cloudflare Artifacts implementation for self-hosted open-compute installations. Operators can create namespaces and repositories, use Wrangler and Worker bindings, push and clone through Git Smart HTTP, and include repository data in the existing snapshot and restore lifecycle.",
-    tagName: "0.1.4",
-    url: "https://github.com/elliothux/open-compute/releases",
-  },
-  {
-    publishedAt: "2026-09-09T13:57:41Z",
-    summary:
-      "0.1.3 adds a project-native Wrangler workflow for teams running Cloudflare-compatible Workers on a self-hosted open-compute instance. A repository can now keep an ordinary wrangler.jsonc, select a named open-compute target, and use pinned Wrangler commands without copying control-plane URLs or credentials into project files.",
-    tagName: "0.1.3",
-    url: "https://github.com/elliothux/open-compute/releases",
-  },
-  {
-    publishedAt: "2026-09-08T05:59:16Z",
-    summary:
-      "0.1.2 is the first release with a complete day-to-day operator workflow for a single-machine open-compute installation. You can now initialize an instance, run it as an OS service, inspect it, open its Dashboard, upgrade it, and uninstall it safely.",
-    tagName: "0.1.2",
-    url: "https://github.com/elliothux/open-compute/releases",
-  },
-];
+const officialReleasesUrl =
+  "https://github.com/elliothux/open-compute/releases";
 
 function isRelease(value: unknown): value is Release {
   if (typeof value !== "object" || value === null) return false;
@@ -76,8 +55,7 @@ export function ChangelogSection({
   locale: Locale;
   messages: HomeMessages["changelog"];
 }) {
-  const [releases, setReleases] =
-    useState<readonly Release[]>(fallbackReleases);
+  const [releases, setReleases] = useState<readonly Release[]>([]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -104,11 +82,23 @@ export function ChangelogSection({
         setReleases(payload.releases.slice(0, 3));
       })
       .catch(() => {
-        // Keep the server-rendered fallback when GitHub is unavailable.
+        // Keep the localized official GitHub Releases link when the live feed is unavailable.
       });
 
     return () => controller.abort();
   }, []);
+
+  const displayReleases: readonly Release[] =
+    releases.length > 0
+      ? releases
+      : [
+          {
+            publishedAt: "",
+            summary: messages.fallbackSummary,
+            tagName: messages.fallbackTitle,
+            url: officialReleasesUrl,
+          },
+        ];
 
   return (
     <section className={`changelog ${styles.module}`} id="changelog">
@@ -120,25 +110,29 @@ export function ChangelogSection({
               <h2 className="display-heading">{messages.heading}</h2>
             </div>
             <div className="changelog__copy">
-              <ActionButton href="https://github.com/elliothux/open-compute/releases">
+              <ActionButton href={officialReleasesUrl}>
                 {messages.viewAll}
               </ActionButton>
             </div>
           </div>
           <div className="changelog__right">
             <div className="changelog__list">
-              {releases.map((release, index) => {
-                const date = formatReleaseDate(
-                  release.publishedAt,
-                  locale,
-                  messages.released,
-                );
-                const summary = messages.summaryTemplate
-                  ? messages.summaryTemplate.replace(
-                      "{version}",
-                      release.tagName,
-                    )
-                  : release.summary;
+              {displayReleases.map((release, index) => {
+                const isFallback = releases.length === 0;
+                const date = isFallback
+                  ? messages.fallbackDate
+                  : formatReleaseDate(
+                      release.publishedAt,
+                      locale,
+                      messages.released,
+                    );
+                const summary =
+                  !isFallback && messages.summaryTemplate
+                    ? messages.summaryTemplate.replace(
+                        "{version}",
+                        release.tagName,
+                      )
+                    : release.summary;
                 return (
                   <div className="changelog__item" key={release.tagName}>
                     <div className="changelog__line changelog__line--title">

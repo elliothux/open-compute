@@ -98,7 +98,6 @@ time = { version = "0.3.55", features = ["parsing"] }
 tokenizers = { version = "=0.20.4", default-features = false, features = ["unstable_wasm"] }
 axum = { version = "0.8.4", default-features = false, features = ["http1", "json", "matched-path", "multipart", "query", "tokio", "ws"] }
 hyper = { version = "1.7.0", features = ["client", "http1"] }
-hyper-rustls = { version = "0.27.9", default-features = false, features = ["aws-lc-rs", "http1", "tls12", "webpki-tokio"] }
 rustls = { version = "0.23.43", default-features = false, features = ["aws_lc_rs", "std"] }
 hyper-util = { version = "0.1.16", features = ["client", "client-legacy", "http1", "tokio"] }
 http-body-util = "0.1.3"

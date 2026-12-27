@@ -30,6 +30,15 @@ impl OpenAiVisionClient {
         config: &AiConfig,
         contract: &ResolvedVlmModelContract,
     ) -> Result<Self, AiProviderError> {
+        Self::new_with_env(config, contract, &InstanceEnv::empty())
+    }
+
+    /// Resolve one VLM contract preferring explicit instance `.env` values.
+    pub fn new_with_env(
+        config: &AiConfig,
+        contract: &ResolvedVlmModelContract,
+        env: &InstanceEnv,
+    ) -> Result<Self, AiProviderError> {
         crate::tls::install_default_provider();
         let resolved = config
             .resolve_default_vlm_model()
@@ -50,7 +59,7 @@ impl OpenAiVisionClient {
                 .parse()
                 .map_err(|_| AiProviderError::ContractMismatch)?,
             remote_model: contract.remote_model.clone(),
-            headers: resolve_backend_headers(backend, None)?,
+            headers: resolve_backend_headers(backend, None, env)?,
             max_request_bytes: usize::try_from(config.max_vlm_request_bytes)
                 .map_err(|_| AiProviderError::ContractMismatch)?,
             max_response_bytes: usize::try_from(config.max_vlm_response_bytes)

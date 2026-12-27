@@ -3,8 +3,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use open_compute_artifacts::{MapEnv, ObjectBackend, resolve_s3_credentials_with};
 use open_compute_core::{
-    BindingKind, ImagesConfig, MetricsConfig, PlatformConfig, RequestId, ResourceId,
-    ResponseCacheConfig, SecretString,
+    BindingKind, ImagesConfig, MetricsConfig, PlatformConfig, RequestId, ResourceId, SecretString,
 };
 use open_compute_storage::durable_objects::{DO_NAMESPACE_SCHEMA_VERSION, DurableObjectRepository};
 use open_compute_storage::resources::{
@@ -99,9 +98,7 @@ request_timeout_ms = 1000
     .unwrap();
     let artifacts =
         ArtifactStore::new(ObjectBackend::connect_s3(&s3, &credentials, 1024 * 1024).unwrap());
-    let cache = Arc::new(
-        CacheManager::open(storage.data_dir().root(), ResponseCacheConfig::default()).unwrap(),
-    );
+    let transport = WorkerdTransport::new(Arc::new(std::sync::Mutex::new(None)));
     let images = Arc::new(ImageBindingService::new(
         storage.clone(),
         ImagesConfig::default(),
@@ -110,7 +107,7 @@ request_timeout_ms = 1000
         Arc::new(MetricsRegistry::new(&MetricsConfig::default(), "test", "workerd").unwrap());
     let api = CacheImagesApiState::new(
         storage.clone(),
-        cache,
+        transport,
         images,
         artifacts,
         WorkersConfig::default(),
@@ -119,7 +116,7 @@ request_timeout_ms = 1000
     );
 
     assert!(format!("{api:?}").contains("CacheImagesApiState"));
-    assert_eq!(api.cache_stats().unwrap().entries, 0);
+    assert_eq!(api.cache_stats().await.unwrap().entries, 0);
     let capacity = api.image_capacity().unwrap();
     assert_eq!(capacity.active_sessions, 0);
     assert_eq!(capacity.active_transforms, 0);
@@ -133,7 +130,7 @@ request_timeout_ms = 1000
         )
         .with_platform_storage(storage)
         .with_cache_images_api(api);
-    let public_account = state.v4_instance_context().unwrap().public_id().to_owned();
+    let public_account = state.v4_instance_context().public_id().to_owned();
     let worker_endpoints =
         format!("/client/v4/accounts/{public_account}/open-compute/workers/cache-worker/endpoints");
     let unavailable = crate::http::admin_router(
@@ -181,6 +178,19 @@ request_timeout_ms = 1000
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
     for operation in ["pause", "resume", "repair"] {
+        let forbidden = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/client/v4/open-compute/scheduler/{operation}"))
+                    .header(header::AUTHORIZATION, "Bearer read-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
         let response = app
             .clone()
             .oneshot(
@@ -193,7 +203,7 @@ request_timeout_ms = 1000
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.status(), StatusCode::OK);
     }
     let invalid_cache_query = app
         .clone()

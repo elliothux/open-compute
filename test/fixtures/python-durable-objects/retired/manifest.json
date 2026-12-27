@@ -1,11 +1,11 @@
 {
-  "cf": "1.0.0-rc.7",
-  "cliSha256": "48b44ab41bc56054f64db01fdbb6f46b91bed9cb065edee229d8732ed8ef0d9d",
-  "buildOutputConfigSha256": "8caa878085500275303e7a4e1ca633805cf9477bc870ff1b216f02d4eedbb15d",
+  "cf": "1.4.0",
+  "cliSha256": "a34f370cec5983ffd8db5f3bfcadd09f987381d3b3062237a150175ba01f4aee",
+  "buildOutputConfigSha256": "7e5f15f3f2b4637ee70c872a518c72759776e1bae809988941079e85b0d1154e",
   "producer": "cf workers versions create --prebuilt",
-  "contentType": "multipart/form-data; boundary=----formdata-undici-046155441974",
-  "size": 116017,
-  "sha256": "355a168b7314f5e881b11a39ddc5c210150e41ae1857aec4ab7469d777621a03",
+  "contentType": "multipart/form-data; boundary=----formdata-undici-088475346302",
+  "size": 122287,
+  "sha256": "1301fb3a3d5ce671272878afc8e054667ceaa3389bed7fa1ae6f89eeddd3e49e",
   "metadata": {
     "main_module": "main.py",
     "bindings": [
@@ -67,8 +67,8 @@
       "name": "python_modules/_workers_sdk_entropy_import_context.py",
       "uploadName": "python_modules/_workers_sdk_entropy_import_context.py",
       "mime": "application/octet-stream",
-      "size": 7113,
-      "sha256": "604040e7befae759261369fe48987c88e969728c366a0929693cf60659e14a6b"
+      "size": 8237,
+      "sha256": "df8774fd26c3da798fe91629e6fbdebb289458c3784628861f793c4772286bb8"
     },
     {
       "name": "python_modules/_workers_sdk_package_patches.py",
@@ -95,8 +95,8 @@
       "name": "python_modules/.synced",
       "uploadName": "python_modules/.synced",
       "mime": "application/octet-stream",
-      "size": 6,
-      "sha256": "4e41cd2b43269ea713945f41b40fe08149bcbcbc461f00c9dd6c2f6047e33450"
+      "size": 7,
+      "sha256": "20fb7481423a5363e022c8b4548f5470eb80e06fa9aed7ca29ffc35ad2ec3eaf"
     },
     {
       "name": "python_modules/asgi.py",
@@ -113,39 +113,46 @@
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
-      "name": "python_modules/workers_runtime_sdk-1.9.2.dist-info/INSTALLER",
-      "uploadName": "python_modules/workers_runtime_sdk-1.9.2.dist-info/INSTALLER",
+      "name": "python_modules/workers_runtime_sdk-1.9.7.dist-info/INSTALLER",
+      "uploadName": "python_modules/workers_runtime_sdk-1.9.7.dist-info/INSTALLER",
       "mime": "application/octet-stream",
       "size": 2,
       "sha256": "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"
     },
     {
-      "name": "python_modules/workers_runtime_sdk-1.9.2.dist-info/METADATA",
-      "uploadName": "python_modules/workers_runtime_sdk-1.9.2.dist-info/METADATA",
+      "name": "python_modules/workers_runtime_sdk-1.9.7.dist-info/licenses/LICENSE",
+      "uploadName": "python_modules/workers_runtime_sdk-1.9.7.dist-info/licenses/LICENSE",
       "mime": "application/octet-stream",
-      "size": 521,
-      "sha256": "2d37a49978a7eb478ec31b696f5447f65c0d1d0fdfa2da9406671e3c57590546"
+      "size": 1073,
+      "sha256": "19a7b85046eb77c8ab308c68569abbbb59235814297b9c95dc90480f71ec7198"
     },
     {
-      "name": "python_modules/workers_runtime_sdk-1.9.2.dist-info/RECORD",
-      "uploadName": "python_modules/workers_runtime_sdk-1.9.2.dist-info/RECORD",
+      "name": "python_modules/workers_runtime_sdk-1.9.7.dist-info/METADATA",
+      "uploadName": "python_modules/workers_runtime_sdk-1.9.7.dist-info/METADATA",
       "mime": "application/octet-stream",
-      "size": 2138,
-      "sha256": "cee5fcd69dd0a7945289a6660c554ad7bb68df9ed2ab56e9bd787b24894e8efe"
+      "size": 567,
+      "sha256": "1758892ed933d8d370d781aaf8925dd8ac980a4e4b85f73e13f2517116cd743d"
     },
     {
-      "name": "python_modules/workers_runtime_sdk-1.9.2.dist-info/REQUESTED",
-      "uploadName": "python_modules/workers_runtime_sdk-1.9.2.dist-info/REQUESTED",
+      "name": "python_modules/workers_runtime_sdk-1.9.7.dist-info/RECORD",
+      "uploadName": "python_modules/workers_runtime_sdk-1.9.7.dist-info/RECORD",
+      "mime": "application/octet-stream",
+      "size": 2413,
+      "sha256": "cf565ed306c552721023a696ce22c7c1295cc677985a66606392246af93d4b7e"
+    },
+    {
+      "name": "python_modules/workers_runtime_sdk-1.9.7.dist-info/REQUESTED",
+      "uploadName": "python_modules/workers_runtime_sdk-1.9.7.dist-info/REQUESTED",
       "mime": "application/octet-stream",
       "size": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
-      "name": "python_modules/workers_runtime_sdk-1.9.2.dist-info/WHEEL",
-      "uploadName": "python_modules/workers_runtime_sdk-1.9.2.dist-info/WHEEL",
+      "name": "python_modules/workers_runtime_sdk-1.9.7.dist-info/WHEEL",
+      "uploadName": "python_modules/workers_runtime_sdk-1.9.7.dist-info/WHEEL",
       "mime": "application/octet-stream",
       "size": 87,
-      "sha256": "5b77e4a649bbfb07fdbc123967eeecd1e5a478cfaca6eefc23c35e6fdf037848"
+      "sha256": "da266b2640c891e0e1d24f528a428ca85b913feb9aea66f822bd40b04478044c"
     },
     {
       "name": "python_modules/workers/__init__.py",
@@ -158,8 +165,8 @@
       "name": "python_modules/workers/asgi.py",
       "uploadName": "python_modules/workers/asgi.py",
       "mime": "application/octet-stream",
-      "size": 17891,
-      "sha256": "f606250b2087c7bfffcdcae8a9dd95f080954820e457e932daa77803c4fdd35d"
+      "size": 18586,
+      "sha256": "dc50b5f4b3e8b815f963ecd8d8706bfea5f2d5bc72a26a94602ed8665ca8af5a"
     },
     {
       "name": "python_modules/workers/blob.py",
@@ -186,8 +193,22 @@
       "name": "python_modules/workers/formdata.py",
       "uploadName": "python_modules/workers/formdata.py",
       "mime": "application/octet-stream",
-      "size": 3025,
-      "sha256": "54c4efc11b7c94a774a60b94fe0943c8e34b22568e44409e74a4624a21019aff"
+      "size": 3036,
+      "sha256": "26b1486acea214de48fffdccbf72897cc537e426f2a1626fa92d9be5a623088e"
+    },
+    {
+      "name": "python_modules/workers/gateway/__init__.py",
+      "uploadName": "python_modules/workers/gateway/__init__.py",
+      "mime": "application/octet-stream",
+      "size": 148,
+      "sha256": "58031699ae603054721df1f861913c3afb2ec3bd89263699f155403b113b31d9"
+    },
+    {
+      "name": "python_modules/workers/gateway/options.py",
+      "uploadName": "python_modules/workers/gateway/options.py",
+      "mime": "application/octet-stream",
+      "size": 1054,
+      "sha256": "c3b5ba0954cb5b12f45f5b1de02a377659f28de2b79c795230b82814345da76e"
     },
     {
       "name": "python_modules/workers/py.typed",
@@ -249,8 +270,8 @@
       "name": "python_modules/workers/wsgi.py",
       "uploadName": "python_modules/workers/wsgi.py",
       "mime": "application/octet-stream",
-      "size": 13426,
-      "sha256": "64738dbf226a764a1085befaefa8f69c8aee47a1a7ac22ac33458315eb33e97f"
+      "size": 14567,
+      "sha256": "7eaba54345c5898e34fba1f236bebb42b5ad42c7aa0da7c8f2221c602b6da045"
     }
   ]
 }

@@ -137,6 +137,18 @@ pub fn inspect_current_schema(
             ResourceState::Creating | ResourceState::Deleting => continue,
             ResourceState::Tombstoned => return Err(schema_invalid()),
         }
+        if database_kind == DatabaseKind::Kv
+            && check_hybrid_kv_schema(data_dir.root(), instance, resource, busy_timeout_ms)?
+        {
+            *count = count.checked_add(1).ok_or_else(schema_invalid)?;
+            continue;
+        }
+        if database_kind == DatabaseKind::D1
+            && check_hybrid_d1_schema(data_dir.root(), instance, resource)?
+        {
+            *count = count.checked_add(1).ok_or_else(schema_invalid)?;
+            continue;
+        }
         let product_root = data_dir.root().join(product);
         let instance_root = product_root.join(instance.to_string());
         let resource_root = instance_root.join(resource.to_string());
@@ -154,6 +166,90 @@ pub fn inspect_current_schema(
         *count = count.checked_add(1).ok_or_else(schema_invalid)?;
     }
     Ok(state)
+}
+
+fn check_hybrid_kv_schema(
+    data_root: &Path,
+    instance: InstanceId,
+    resource: ResourceId,
+    busy_timeout_ms: u64,
+) -> Result<bool, PlatformError> {
+    let ns_name = crate::kv::workerd_kv_namespace_name(instance, resource);
+    let actor_hex = crate::kv::workerd_actor_id_hex(crate::kv::KV_DO_UNIQUE_KEY, &ns_name);
+    let do_root = crate::kv::workerd_kv_do_storage_root(data_root);
+    let do_db_path = crate::kv::workerd_kv_actor_sqlite_path(&do_root, &actor_hex);
+    let legacy_path = data_root
+        .join("kv")
+        .join(instance.to_string())
+        .join(resource.to_string())
+        .join("data.sqlite");
+    if std::fs::symlink_metadata(&do_db_path).is_err() {
+        if std::fs::symlink_metadata(&legacy_path).is_ok() {
+            return Ok(false);
+        }
+        return Ok(do_root.is_dir());
+    }
+    crate::fs::validate_contained(data_root, &do_db_path)?;
+    crate::fs::validate_owned_file(&do_db_path)?;
+    let connection = open_readonly_checked(&do_db_path, busy_timeout_ms)?;
+    let blobs_root = crate::kv::workerd_kv_blobs_root(data_root);
+    crate::kv::verify_workerd_kv_do_preflight_snapshot(&connection, &blobs_root, &actor_hex)
+        .map_err(|_| schema_invalid())?;
+    Ok(true)
+}
+
+fn check_hybrid_d1_schema(
+    data_root: &Path,
+    instance: InstanceId,
+    resource: ResourceId,
+) -> Result<bool, PlatformError> {
+    let db_name = crate::d1::workerd_d1_database_name(instance, resource);
+    let actor_hex = crate::d1::workerd_actor_id_hex(crate::d1::D1_DO_UNIQUE_KEY, &db_name);
+    let do_root = crate::d1::workerd_d1_do_storage_root(data_root);
+    let do_db_path = crate::d1::workerd_d1_actor_sqlite_path(&do_root, &actor_hex);
+    let legacy_path = data_root
+        .join("d1")
+        .join(instance.to_string())
+        .join(resource.to_string())
+        .join("data.sqlite");
+    if std::fs::symlink_metadata(&do_db_path).is_err() {
+        if std::fs::symlink_metadata(&legacy_path).is_ok() {
+            return Ok(false);
+        }
+        return Ok(do_root.is_dir());
+    }
+    crate::fs::validate_contained(data_root, &do_db_path)?;
+    crate::fs::validate_owned_file(&do_db_path)?;
+    // `check_d1_compound_select_compatibility` snapshots via online backup (spilling >64 MiB to
+    // a private temp file) so views/triggers can be probed without mutating the on-disk file,
+    // while preserving operational errors such as timeout or disk full.
+    let compat = crate::d1::check_d1_compound_select_compatibility(&do_db_path)?;
+    if !compat.is_compatible() {
+        return Err(schema_invalid());
+    }
+    Ok(true)
+}
+
+fn open_readonly_checked(path: &Path, busy_timeout_ms: u64) -> Result<Connection, PlatformError> {
+    let open_path = crate::control_db::canonical_database_path(path)?;
+    let connection = Connection::open_with_flags(
+        open_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| schema_invalid())?;
+    connection
+        .busy_timeout(std::time::Duration::from_millis(busy_timeout_ms))
+        .map_err(|_| schema_invalid())?;
+    connection
+        .pragma_update(None, "trusted_schema", "OFF")
+        .map_err(|_| schema_invalid())?;
+    let value: String = connection
+        .pragma_query_value(None, "quick_check", |row| row.get(0))
+        .map_err(|_| schema_invalid())?;
+    if value != "ok" {
+        return Err(schema_invalid());
+    }
+    Ok(connection)
 }
 
 fn sqlite_migrate_and_check(

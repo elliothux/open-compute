@@ -17,9 +17,7 @@ pub(crate) async fn delete_script(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(api) = state.worker_api().cloned() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.worker_api().clone();
     let worker = match domain::worker_by_name(&api, account, &script) {
         Ok(value) => value,
         Err(error) => return platform_error(context.request_id(), &error),
@@ -65,8 +63,8 @@ pub(crate) async fn delete_script(
         }
         return platform_error(context.request_id(), &error);
     }
-    if let Some(cache) = &api.response_cache
-        && let Err(error) = cache.purge_worker(account, worker.id, now)
+    if api.transport.current_generation().is_some()
+        && let Err(error) = api.transport.purge_worker_cache(account, worker.id).await
     {
         if !force {
             for version in &versions {

@@ -125,15 +125,6 @@ impl<'a> ServiceRepository<'a> {
         Self { db }
     }
 
-    /// Read declarations in canonical binding-name order.
-    pub fn version_services(
-        &self,
-        version_id: VersionId,
-    ) -> Result<Vec<VersionServiceRecord>, PlatformError> {
-        self.db
-            .with_read(|conn| read_version_services_conn(conn, version_id))
-    }
-
     /// Re-authorize a declaration and select the target's current active version.
     pub fn resolve(
         &self,

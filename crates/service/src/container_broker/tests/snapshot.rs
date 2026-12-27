@@ -25,7 +25,12 @@ async fn snapshot_qualification_proves_export_semantics_and_cleans_every_failed_
             crate::container_broker::engine::Engine::new(&broker.config.engine_socket, "/_ping")
                 .await
                 .unwrap();
-        let result = engine.qualify(&broker.config).await;
+        let journal = crate::container_broker::journal::Journal::open(
+            &broker.config.state_dir,
+            broker.config.max_leases,
+        )
+        .unwrap();
+        let result = engine.qualify(&broker.config, &journal).await;
         if matches!(failure, Some("identity" | "pause" | "export" | "unpause")) {
             assert!(result.is_err());
         } else {
@@ -53,16 +58,40 @@ fn pivot_enospc_response() -> Vec<u8> {
 async fn assert_resource_probe_cleaned(broker: &RestartBroker, exported: bool) {
     assert!(broker.state.containers.lock().await.is_empty());
     let requests = broker.state.requests.lock().await;
+    let created_name = requests
+        .iter()
+        .find_map(|request| {
+            request
+                .strip_prefix("GET /containers/")
+                .and_then(|rest| rest.strip_suffix("/json"))
+                .filter(|name| name.starts_with("oc-qualification-"))
+        })
+        .expect("probe inspect request must exist");
+    // `recovery.rs` sends `DELETE /containers/<attested-docker-id>?force=true`;
+    // `MockEngine` records `method` + URI path without query string.
     let removed = requests
         .iter()
-        .position(|request| request.starts_with("DELETE /containers/oc-qualification-"))
+        .position(|request| {
+            request
+                .strip_prefix("DELETE /containers/")
+                .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .expect("probe delete must target the attested 64-hex Docker container ID");
+    let id = requests[removed]
+        .strip_prefix("DELETE /containers/")
         .unwrap();
-    let path = requests[removed].strip_prefix("DELETE ").unwrap();
+    let follow_ups: Vec<&str> = requests[removed + 1..]
+        .iter()
+        .filter(|request| request.starts_with("GET /containers/"))
+        .map(String::as_str)
+        .collect();
     assert_eq!(
-        requests[removed + 1..]
-            .iter()
-            .find(|request| request.starts_with("GET /containers/")),
-        Some(&format!("GET {path}/json"))
+        follow_ups.first().copied(),
+        Some(format!("GET /containers/{created_name}/json").as_str())
+    );
+    assert_eq!(
+        follow_ups.get(1).copied(),
+        Some(format!("GET /containers/{id}/json").as_str())
     );
     assert_eq!(
         requests.iter().any(|request| request.ends_with("/export")),
@@ -82,7 +111,12 @@ async fn resource_probe_retries_only_transient_archive_pivot_enospc() {
         crate::container_broker::engine::Engine::new(&broker.config.engine_socket, "/_ping")
             .await
             .unwrap();
-    let contract = engine.qualify(&broker.config).await.unwrap();
+    let journal = crate::container_broker::journal::Journal::open(
+        &broker.config.state_dir,
+        broker.config.max_leases,
+    )
+    .unwrap();
+    let contract = engine.qualify(&broker.config, &journal).await.unwrap();
     assert!(contract.qualified && contract.snapshots);
     assert_eq!(broker.state.marker_archive_calls.load(Ordering::SeqCst), 2);
     assert_resource_probe_cleaned(&broker, true).await;
@@ -122,10 +156,17 @@ async fn resource_probe_persistent_archive_pivot_enospc_keeps_original_deadline(
             .with_subscriber(dispatch.clone())
             .await
             .unwrap();
+    let journal = crate::container_broker::journal::Journal::open(
+        &broker.config.state_dir,
+        broker.config.max_leases,
+    )
+    .unwrap();
     let started = std::time::Instant::now();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        engine.qualify(&broker.config).with_subscriber(dispatch),
+        engine
+            .qualify(&broker.config, &journal)
+            .with_subscriber(dispatch),
     )
     .await
     .unwrap();
@@ -198,7 +239,12 @@ async fn resource_probe_archive_errors_reject_other_status_and_invalid_classific
             crate::container_broker::engine::Engine::new(&broker.config.engine_socket, "/_ping")
                 .await
                 .unwrap();
-        assert!(engine.qualify(&broker.config).await.is_err());
+        let journal = crate::container_broker::journal::Journal::open(
+            &broker.config.state_dir,
+            broker.config.max_leases,
+        )
+        .unwrap();
+        assert!(engine.qualify(&broker.config, &journal).await.is_err());
         assert_eq!(broker.state.marker_archive_calls.load(Ordering::SeqCst), 1);
         assert_resource_probe_cleaned(&broker, false).await;
     }
@@ -216,7 +262,12 @@ async fn resource_probe_pivot_enospc_cannot_hide_an_exited_container() {
         crate::container_broker::engine::Engine::new(&broker.config.engine_socket, "/_ping")
             .await
             .unwrap();
-    let contract = engine.qualify(&broker.config).await.unwrap();
+    let journal = crate::container_broker::journal::Journal::open(
+        &broker.config.state_dir,
+        broker.config.max_leases,
+    )
+    .unwrap();
+    let contract = engine.qualify(&broker.config, &journal).await.unwrap();
     assert!(!contract.qualified && !contract.snapshots);
     assert_eq!(broker.state.marker_archive_calls.load(Ordering::SeqCst), 1);
     assert_resource_probe_cleaned(&broker, false).await;
@@ -744,7 +795,12 @@ async fn resource_probe_waits_for_published_marker_health_before_archive() {
         crate::container_broker::engine::Engine::new(&broker.config.engine_socket, "/_ping")
             .await
             .unwrap();
-    let contract = engine.qualify(&broker.config).await.unwrap();
+    let journal = crate::container_broker::journal::Journal::open(
+        &broker.config.state_dir,
+        broker.config.max_leases,
+    )
+    .unwrap();
+    let contract = engine.qualify(&broker.config, &journal).await.unwrap();
     assert!(contract.qualified && contract.snapshots);
     assert_eq!(broker.state.marker_archive_calls.load(Ordering::SeqCst), 1);
     assert_resource_probe_cleaned(&broker, true).await;
@@ -787,7 +843,12 @@ async fn resource_probe_rejects_missing_or_unknown_marker_health_without_archive
             crate::container_broker::engine::Engine::new(&broker.config.engine_socket, "/_ping")
                 .await
                 .unwrap();
-        assert!(engine.qualify(&broker.config).await.is_err());
+        let journal = crate::container_broker::journal::Journal::open(
+            &broker.config.state_dir,
+            broker.config.max_leases,
+        )
+        .unwrap();
+        assert!(engine.qualify(&broker.config, &journal).await.is_err());
         assert_eq!(broker.state.marker_archive_calls.load(Ordering::SeqCst), 0);
         assert_resource_probe_cleaned(&broker, false).await;
     }
@@ -801,10 +862,15 @@ async fn resource_probe_pending_marker_health_keeps_original_deadline_without_ar
         crate::container_broker::engine::Engine::new(&broker.config.engine_socket, "/_ping")
             .await
             .unwrap();
+    let journal = crate::container_broker::journal::Journal::open(
+        &broker.config.state_dir,
+        broker.config.max_leases,
+    )
+    .unwrap();
     let started = std::time::Instant::now();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        engine.qualify(&broker.config),
+        engine.qualify(&broker.config, &journal),
     )
     .await
     .unwrap();

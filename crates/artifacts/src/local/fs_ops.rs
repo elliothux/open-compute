@@ -3,7 +3,16 @@ use super::*;
 #[cfg(unix)]
 pub(super) type DirHandle = OwnedFd;
 #[cfg(unix)]
-pub(super) type LockHandle = File;
+pub(super) struct LockHandle(File);
+
+#[cfg(unix)]
+impl Drop for LockHandle {
+    fn drop(&mut self) {
+        // Release the open-file-description flock before close so a sibling thread's
+        // transient fork/posix_spawn fd copy cannot keep the directory locked past drop.
+        let _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
 
 #[cfg(windows)]
 #[derive(Clone, Debug)]
@@ -518,7 +527,7 @@ pub(super) fn open_lock_handle(root: &OwnedFd, name: &str) -> Result<LockHandle,
             "local object authority is already owned by another process",
         )
     })?;
-    Ok(lock_file)
+    Ok(LockHandle(lock_file))
 }
 
 #[cfg(windows)]

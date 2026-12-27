@@ -633,6 +633,7 @@ fn resolve_loaded_config_rejects_mutual_exclusive() {
     let selector: InstanceSelector = TEST_INSTANCE_ID.parse().unwrap();
     let err = resolve_loaded_config(
         Some(Path::new("/tmp/x.toml")),
+        None,
         Some(&selector),
         temp.path(),
         Some(&deps.registry),
@@ -650,6 +651,7 @@ fn default_config_selection_uses_only_registered_instances() {
     let error = resolve_loaded_config(
         None,
         None,
+        None,
         temp.path(),
         Some(&deps.registry),
         ServiceScope::User,
@@ -662,6 +664,7 @@ fn default_config_selection_uses_only_registered_instances() {
         .unwrap();
     assert_eq!(
         resolve_loaded_config(
+            None,
             None,
             None,
             temp.path(),
@@ -686,6 +689,7 @@ async fn offline_restore_checks_the_same_ocd_data_boundary_as_registration() {
         resolve_loaded_config(
             Some(&allowed),
             None,
+            None,
             temp.path(),
             Some(&deps.registry),
             ServiceScope::User,
@@ -699,6 +703,7 @@ async fn offline_restore_checks_the_same_ocd_data_boundary_as_registration() {
     assert_eq!(
         resolve_loaded_config(
             Some(&denied),
+            None,
             None,
             temp.path(),
             Some(&deps.registry),
@@ -1189,9 +1194,16 @@ async fn upgrade_preflight_requires_one_initialized_explicit_config() {
 
     let missing = parse_from(["ocd", "--no-update-check", "__upgrade_preflight"]).unwrap();
     assert_eq!(
-        run_upgrade_preflight(&missing, &mut Vec::new(), temp.path())
-            .unwrap_err()
-            .code(),
+        run_upgrade_preflight(
+            &missing,
+            false,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            temp.path()
+        )
+        .await
+        .unwrap_err()
+        .code(),
         ErrorCode::ConfigPathInvalid
     );
     let mut conflicting = parse_from([
@@ -1204,9 +1216,16 @@ async fn upgrade_preflight_requires_one_initialized_explicit_config() {
     .unwrap();
     conflicting.instance = Some(TEST_INSTANCE_ID.parse().unwrap());
     assert_eq!(
-        run_upgrade_preflight(&conflicting, &mut Vec::new(), temp.path())
-            .unwrap_err()
-            .code(),
+        run_upgrade_preflight(
+            &conflicting,
+            false,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            temp.path()
+        )
+        .await
+        .unwrap_err()
+        .code(),
         ErrorCode::ConfigPathInvalid
     );
 }

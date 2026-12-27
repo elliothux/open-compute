@@ -33,19 +33,10 @@ export default defineConfig({
   worker: {
     name: "search-app",
     entrypoint: "src/index.ts",
-    ai_search_namespaces: [
-      {
-        binding: "SEARCH_NS",
-        namespace: "team",
-      },
-    ],
-    ai_search: [
-      {
-        binding: "SEARCH",
-        instance_name: "docs",
-      },
-    ],
+    compatibilityDate: "2026-09-08",
     env: {
+      SEARCH_NS: bindings.aiSearchNamespace({ namespace: "team" }),
+      SEARCH: bindings.aiSearch({ name: "docs" }),
       AI: bindings.ai(),
     },
   },

@@ -11,7 +11,7 @@ impl WorkerdTransport {
         durable_object_class: bool,
         probe: bool,
     ) -> Result<Response, PlatformError> {
-        let mut endpoint = self.endpoint()?;
+        let mut endpoint = self.ensure_endpoint().await?;
         let mut work_guard = endpoint.work_guard.take();
         let websocket = match websocket::WebSocketHandshake::capture(&mut request) {
             Ok(value) => value,
@@ -118,6 +118,30 @@ impl WorkerdTransport {
         };
         *internal.uri_mut() = uri;
         *internal.headers_mut() = headers;
+        let mut dispatch_slot = if !validation && !probe && !durable_object_class {
+            match (work_guard.take(), self.service_invocations.clone()) {
+                (Some(guard), Some(registry)) => {
+                    let request_id = target.request_id.to_string();
+                    match registry.begin_dispatch(request_id.clone(), endpoint.startup_id, guard) {
+                        Some(returned) => {
+                            work_guard = Some(returned);
+                            None
+                        }
+                        None => Some(DispatchSlotGuard {
+                            registry,
+                            request_id,
+                            active: true,
+                        }),
+                    }
+                }
+                (guard, _) => {
+                    work_guard = guard;
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut response = match tokio::time::timeout(
             RESPONSE_HEADER_TIMEOUT,
             self.request_endpoint(&endpoint.ingress, internal),
@@ -131,6 +155,11 @@ impl WorkerdTransport {
             Ok(Err(_)) | Err(_) => return Err(runtime_unavailable()),
         };
         let upgraded = response.status() == StatusCode::SWITCHING_PROTOCOLS;
+        let wait_until_pending = !upgraded
+            && response
+                .headers()
+                .get("x-open-compute-wait-until-pending")
+                .is_some_and(|value| value == "1");
         let service_websocket_handoffs = service_websocket_handoff_handles(response.headers())?;
         if !upgraded && !service_websocket_handoffs.is_empty() {
             return Err(runtime_unavailable());
@@ -146,11 +175,16 @@ impl WorkerdTransport {
             )
         };
         if upgraded {
+            let ws_guard = work_guard.take().or_else(|| {
+                dispatch_slot
+                    .as_mut()
+                    .and_then(DispatchSlotGuard::take_work_guard)
+            });
             websocket.ok_or_else(runtime_unavailable)?.connect(
                 &mut response,
                 service_websocket_lease,
                 execution_pin.take(),
-                work_guard.take(),
+                ws_guard,
             )?;
         }
         let (mut parts, body) = response.into_parts();
@@ -188,14 +222,118 @@ impl WorkerdTransport {
         }
         let response = Response::from_parts(parts, Body::new(body));
         let response = match execution_pin {
-            Some(pin) => crate::asset_backend::pin_response(response, pin),
+            Some(pin) => pin_response(response, pin),
             None => response,
         };
-        Ok(match work_guard {
+        if wait_until_pending && let Some(mut slot) = dispatch_slot.take() {
+            slot.active = false;
+            return Ok(guard_dispatch_response(
+                response,
+                slot.registry.clone(),
+                slot.request_id.clone(),
+            ));
+        }
+        let body_guard = work_guard.or_else(|| {
+            dispatch_slot
+                .as_mut()
+                .and_then(DispatchSlotGuard::take_work_guard)
+        });
+        Ok(match body_guard {
             Some(guard) => guard_response(response, guard),
             None => response,
         })
     }
+}
+
+struct DispatchSlotGuard {
+    registry: crate::service_invocations::ServiceInvocationRegistry,
+    request_id: String,
+    active: bool,
+}
+
+impl DispatchSlotGuard {
+    fn take_work_guard(&mut self) -> Option<open_compute_runtime::ActiveWorkGuard> {
+        if !self.active {
+            return None;
+        }
+        self.active = false;
+        self.registry.take_dispatch_guard(&self.request_id)
+    }
+}
+
+impl Drop for DispatchSlotGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.registry.take_dispatch_guard(&self.request_id);
+        }
+    }
+}
+
+struct DispatchBodyGuard {
+    registry: crate::service_invocations::ServiceInvocationRegistry,
+    request_id: String,
+}
+
+impl Drop for DispatchBodyGuard {
+    fn drop(&mut self) {
+        self.registry.finish_dispatch_body(&self.request_id);
+    }
+}
+
+struct DispatchGuardedBody {
+    inner: Body,
+    body_guard: Option<DispatchBodyGuard>,
+}
+
+impl hyper::body::Body for DispatchGuardedBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let frame = Pin::new(&mut self.inner).poll_frame(cx);
+        let finished = match &frame {
+            std::task::Poll::Ready(None | Some(Err(_))) => true,
+            std::task::Poll::Ready(Some(Ok(_))) => self.inner.is_end_stream(),
+            std::task::Poll::Pending => false,
+        };
+        if finished {
+            self.body_guard.take();
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+fn guard_dispatch_response(
+    response: Response,
+    registry: crate::service_invocations::ServiceInvocationRegistry,
+    request_id: String,
+) -> Response {
+    if response.body().is_end_stream() {
+        registry.finish_dispatch_body(&request_id);
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    Response::from_parts(
+        parts,
+        Body::new(DispatchGuardedBody {
+            inner: body,
+            body_guard: Some(DispatchBodyGuard {
+                registry,
+                request_id,
+            }),
+        }),
+    )
 }
 
 struct GuardedBody {
@@ -245,6 +383,51 @@ fn guard_response(
         Body::new(GuardedBody {
             inner: body,
             work_guard: Some(work_guard),
+        }),
+    )
+}
+
+struct PinnedBody {
+    inner: Body,
+    pin: Option<open_compute_workers::VersionPin>,
+}
+
+impl hyper::body::Body for PinnedBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let frame = Pin::new(&mut self.inner).poll_frame(cx);
+        let finished = match &frame {
+            std::task::Poll::Ready(None | Some(Err(_))) => true,
+            std::task::Poll::Ready(Some(Ok(_))) => self.inner.is_end_stream(),
+            std::task::Poll::Pending => false,
+        };
+        if finished {
+            self.pin.take();
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+pub(crate) fn pin_response(response: Response, pin: open_compute_workers::VersionPin) -> Response {
+    let (parts, body) = response.into_parts();
+    Response::from_parts(
+        parts,
+        Body::new(PinnedBody {
+            inner: body,
+            pin: Some(pin),
         }),
     )
 }

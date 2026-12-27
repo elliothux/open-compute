@@ -72,7 +72,6 @@ const imports = Object.fromEntries(
     "../durable-objects/stub.js",
     "../queues/publisher.js",
     "../durable-objects/output-gate.js",
-    "../services/facade.js",
     "../workflows/facade.js",
     "../workflows/runner.js",
     "./wrappers/durable-object.js",
@@ -83,22 +82,13 @@ const imports = Object.fromEntries(
 );
 const {
   default: hostPolicy,
-  createServiceBinding,
   createDurableObjectStubPolicy,
   createBindingChannelCallbacks,
 } = await importRuntime("loader/host-policy.ts", {
   ...imports,
   "./policy.js": policyModule,
 });
-test("native Service stub factory is provided by the INTERNAL host closure", () => {
-  const env = { fetcher: {} };
-  assert.deepEqual(createServiceBinding(env), { native: env });
-  const [, control, admit] = calls.find((call) => call[0] === "service-policy");
-  assert.equal(control.control, env.fetcher);
-  admit();
-  assert.equal(calls.at(-1)[0], "admit");
-});
-test("native DO transfer uses the same INTERNAL capability factory", () => {
+test("native DO transfer uses the INTERNAL capability factory", () => {
   const env = { fetcher: {}, id: "a".repeat(64) };
   assert.deepEqual(createDurableObjectStubPolicy(env), { native: env });
 });
@@ -454,19 +444,15 @@ test("module assembly keeps the original Python main and excludes platform sourc
     );
 });
 
-test("native channel factory accepts only issued private DO and Service policies", async () => {
-  const { serviceChannels, objectChannels } = await import(factories);
+test("native channel factory accepts only issued private DO policies", async () => {
+  const { objectChannels } = await import(factories);
   const callbacks = { fetch() {}, connect() {} };
-  const service = {};
   const object = {};
-  serviceChannels.set(service, callbacks);
   objectChannels.set(object, callbacks);
-  assert.equal(createBindingChannelCallbacks(service).issued, callbacks);
   assert.equal(createBindingChannelCallbacks(object).issued, callbacks);
   assert.throws(
     () => createBindingChannelCallbacks({ fetch() {}, connect() {} }),
     /SERVICE_BINDING_DENIED/,
   );
-  assert.deepEqual(Reflect.ownKeys(service), []);
   assert.deepEqual(Reflect.ownKeys(object), []);
 });

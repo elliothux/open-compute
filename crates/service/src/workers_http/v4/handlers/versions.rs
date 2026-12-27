@@ -24,7 +24,7 @@ pub(super) async fn list_beta_versions(
         let query = query::version_list(request.uri().query(), false)?;
         let account = domain::resolve_instance(&state, &account)?;
         let api = worker_api(&state)?;
-        let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
+        let authority = state.v4_instance_context();
         let repository = WorkerRepository::new(api.storage.db());
         let worker = worker_by_identifier(repository, authority, account, &identifier)
             .map_err(|error| V4Error::from(&error))?;
@@ -82,7 +82,7 @@ pub(super) async fn get_beta_version(
         };
         let account = domain::resolve_instance(&state, &account)?;
         let api = worker_api(&state)?;
-        let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
+        let authority = state.v4_instance_context();
         let repository = WorkerRepository::new(api.storage.db());
         let worker = worker_by_identifier(repository, authority, account, &identifier)
             .map_err(|error| V4Error::from(&error))?;
@@ -150,8 +150,11 @@ async fn beta_version_modules(
         .open(&artifact)
         .await
         .map_err(|error| V4Error::from(&error))?;
-    let bundle = open_compute_workers::CanonicalBundle::parse(bytes.to_vec(), api.bundle_limits)
-        .map_err(|error| V4Error::from(&error))?;
+    let bundle = open_compute_workers::CanonicalBundle::parse(
+        bytes.to_vec(),
+        open_compute_workers::BundleLimits::DEFAULT,
+    )
+    .map_err(|error| V4Error::from(&error))?;
     let modules = bundle
         .manifest()
         .modules
@@ -180,7 +183,7 @@ pub(super) async fn delete_beta_worker(
     let resolved = (|| {
         let instance = domain::resolve_instance(&state, &account)?;
         let api = worker_api(&state)?;
-        let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
+        let authority = state.v4_instance_context();
         worker_by_identifier(
             WorkerRepository::new(api.storage.db()),
             authority,
@@ -222,9 +225,7 @@ pub(super) async fn get_beta_worker(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(authority) = state.v4_instance_context() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let authority = state.v4_instance_context();
     let worker = match worker_by_identifier(
         WorkerRepository::new(api.storage.db()),
         authority,
@@ -293,9 +294,7 @@ pub(super) async fn delete_beta_version(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(authority) = state.v4_instance_context() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let authority = state.v4_instance_context();
     let repository = WorkerRepository::new(api.storage.db());
     let worker = match worker_by_identifier(repository, authority, account, &worker) {
         Ok(value) => value,
@@ -311,8 +310,15 @@ pub(super) async fn delete_beta_version(
     let storage = api.storage.clone();
     let worker_id = worker.id;
     let version_id = version.id;
+    let delete_now_ms = now_ms();
+    let rollback_policy = api.version_rollback_policy(delete_now_ms);
     let begin = tokio::task::spawn_blocking(move || {
-        WorkerRepository::new(storage.db()).begin_version_delete(account, worker_id, version_id)
+        WorkerRepository::new(storage.db()).begin_version_delete_checked(
+            account,
+            worker_id,
+            version_id,
+            Some(rollback_policy),
+        )
     })
     .await;
     match begin {
@@ -330,13 +336,16 @@ pub(super) async fn delete_beta_version(
         return platform_error(context.request_id(), &error);
     }
     let storage = api.storage.clone();
+    let finish_now_ms = now_ms();
+    let finish_policy = api.version_rollback_policy(finish_now_ms);
     let finish = tokio::task::spawn_blocking(move || {
-        WorkerRepository::new(storage.db()).finalize_version_delete(
+        WorkerRepository::new(storage.db()).finalize_version_delete_checked(
             account,
             worker_id,
             version_id,
+            Some(finish_policy),
             context.request_id(),
-            now_ms(),
+            finish_now_ms,
         )
     })
     .await;

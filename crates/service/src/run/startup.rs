@@ -33,8 +33,10 @@ pub(super) struct ObjectPlatform {
 pub(super) struct PreparedPlatform {
     pub(super) base: ObjectPlatform,
     pub(super) cache: Arc<ArtifactCache>,
-    pub(super) response_cache: Arc<CacheBindingService>,
-    pub(super) response_cache_manager: Arc<CacheManager>,
+    pub(super) workerd_cache_dir: std::path::PathBuf,
+    pub(super) workerd_kv_dirs: crate::workerd_kv::WorkerdKvDirs,
+    pub(super) workerd_d1_dir: std::path::PathBuf,
+    pub(super) workerd_assets_dir: std::path::PathBuf,
     pub(super) images: Arc<ImageBindingService>,
     pub(super) document_parser: Arc<DocumentParserBindingService>,
     #[cfg(unix)]
@@ -85,6 +87,7 @@ struct InitialPlatform {
 }
 
 fn initialize(loaded: LoadedConfig, opts: RunInner) -> Result<InitialPlatform, PlatformError> {
+    crate::operator_log::register_instance_env(&loaded.env);
     let metrics = Arc::new(MetricsRegistry::new(
         &loaded.config.metrics,
         env!("CARGO_PKG_VERSION"),
@@ -95,12 +98,11 @@ fn initialize(loaded: LoadedConfig, opts: RunInner) -> Result<InitialPlatform, P
     #[cfg(any(test, feature = "test-support"))]
     fail_after(&opts, FailAfter::Config, &metrics, StartStage::Config)?;
     metrics.inc_start(StartResult::Success, StartStage::Config);
-    if let (Ok(capabilities), Ok(release_metadata)) = (
-        platform_capabilities(&loaded.config),
-        platform_release_metadata(&loaded),
-    ) {
+    if let Ok(capabilities) = platform_capabilities(&loaded.config)
+        && let Ok(release_metadata) = platform_release_metadata_from_release(capabilities.release)
+    {
         metrics.set_release_identity(
-            &capabilities.release.workerd_lock_sha256,
+            &release_metadata.release.workerd_lock_sha256,
             &release_metadata.conformance_result,
         )?;
     }
@@ -120,9 +122,31 @@ fn initialize(loaded: LoadedConfig, opts: RunInner) -> Result<InitialPlatform, P
 
 async fn open_storage(initial: InitialPlatform) -> Result<StoredPlatform, PlatformError> {
     let storage_started = Instant::now();
+    let expected_workerd = open_compute_runtime::embedded_runtime_lock()
+        .ok()
+        .map(|(lock, _)| lock.expected_version_output);
     let result = tokio::task::spawn_blocking({
         let config = initial.loaded.config.clone();
-        move || storage_bootstrap::bootstrap(&config)
+        let env = initial.loaded.env.clone();
+        move || {
+            // Check existing DO workerd marker before storage_bootstrap runs its single
+            // shared preflight_data_root + migration pass, avoiding a duplicate SQLite backup.
+            if let Some(workerd_version) = expected_workerd.as_deref() {
+                let marker = config.data.path.join("do").join("format.json");
+                if marker.is_file()
+                    && let Ok(bytes) = std::fs::read(&marker)
+                    && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    && let Some(inst) = value.get("instanceId").and_then(serde_json::Value::as_str)
+                {
+                    open_compute_storage::data_dir::inspect_durable_object_storage(
+                        &config.data.path,
+                        inst,
+                        workerd_version,
+                    )?;
+                }
+            }
+            storage_bootstrap::bootstrap_with_env(&config, &env)
+        }
     })
     .await;
     let (storage, scheduler_store) = match result {
@@ -147,9 +171,10 @@ async fn open_storage(initial: InitialPlatform) -> Result<StoredPlatform, Platfo
         );
     }
     let observability = open_observability(&initial, &storage)?;
-    let local_extensions = Arc::new(LocalExtensionRegistry::load(
+    let local_extensions = Arc::new(LocalExtensionRegistry::load_with_env(
         &initial.loaded.config.extensions,
         &initial.loaded.config.private_services,
+        &initial.loaded.env,
     )?);
     let workers = WorkerRepository::new(storage.db());
     for name in local_extensions.names() {
@@ -269,7 +294,8 @@ fn mark_storage_healthy(health: &HealthCoordinator) -> Result<(), PlatformError>
     reason = "test-only package materialization returns a value"
 )]
 async fn verify_runtime(base: StoredPlatform) -> Result<RuntimePlatform, PlatformError> {
-    let redactor = Redactor::new();
+    let mut redactor = Redactor::new();
+    base.loaded.env.register_with_redactor(&mut redactor);
     let runtime_lease_path = base.storage.data_dir().runtime_dir().join("child.lease");
     let package = match base.opts.shared_package.clone() {
         Some(package) => package,
@@ -344,13 +370,19 @@ async fn verify_runtime(base: StoredPlatform) -> Result<RuntimePlatform, Platfor
 }
 
 async fn connect_objects(mut base: RuntimePlatform) -> Result<ObjectPlatform, PlatformError> {
-    let connected = connect_object_backend(&base.base.loaded.config, base.base.storage.identity())
-        .map_err(|error| object_failure(&base.base.metrics, error))?;
+    let connected = crate::object_storage::connect_object_backend_with_env(
+        &base.base.loaded.config,
+        base.base.storage.identity(),
+        &base.base.loaded.env,
+    )
+    .map_err(|error| object_failure(&base.base.metrics, error))?;
     if let Some(credentials) = &connected.credentials {
         base.redactor
             .register_secret_string(credentials.access_key_id());
         base.redactor
             .register_secret_string(credentials.secret_access_key());
+        crate::operator_log::register_secret(credentials.access_key_id());
+        crate::operator_log::register_secret(credentials.secret_access_key());
     }
     let backend = connected.backend;
     preflight_objects(&base, &backend).await?;
@@ -473,6 +505,56 @@ async fn load_pins(
 }
 
 async fn open_cache(base: ObjectPlatform) -> Result<PreparedCache, PlatformError> {
+    let data_root = base.base.base.storage.data_dir().root();
+    crate::workerd_cache::retire_legacy_response_cache_dirs(data_root).inspect_err(|_| {
+        base.base
+            .base
+            .metrics
+            .inc_start(StartResult::Failure, StartStage::Cache);
+    })?;
+    let workerd_cache_dir = crate::workerd_cache::prepare_workerd_cache_dir(data_root)
+        .inspect_err(|_| {
+            base.base
+                .base
+                .metrics
+                .inc_start(StartResult::Failure, StartStage::Cache);
+        })?;
+    let storage_for_kv = base.base.base.storage.clone();
+    let (workerd_kv_dirs, _kv_migration_summary) = tokio::task::spawn_blocking(move || {
+        crate::workerd_kv::prepare_and_migrate_workerd_kv(&storage_for_kv)
+    })
+    .await
+    .map_err(|_| {
+        PlatformError::new(
+            ErrorCode::KvUnavailable,
+            "KV workerd storage migration task failed",
+        )
+    })
+    .and_then(|res| res)
+    .inspect_err(|_| {
+        base.base
+            .base
+            .metrics
+            .inc_start(StartResult::Failure, StartStage::Cache);
+    })?;
+    let storage_for_d1 = base.base.base.storage.clone();
+    let (workerd_d1_dir, _d1_migration_summary) = tokio::task::spawn_blocking(move || {
+        crate::workerd_d1::prepare_and_migrate_workerd_d1(&storage_for_d1)
+    })
+    .await
+    .map_err(|_| {
+        PlatformError::new(
+            ErrorCode::ResourceUnavailable,
+            "D1 workerd storage migration task failed",
+        )
+    })
+    .and_then(|res| res)
+    .inspect_err(|_| {
+        base.base
+            .base
+            .metrics
+            .inc_start(StartResult::Failure, StartStage::Cache);
+    })?;
     let cache = ArtifactCache::open(
         base.base.base.storage.data_dir().artifact_cache_dir(),
         base.base.base.loaded.config.cache.clone(),
@@ -485,16 +567,26 @@ async fn open_cache(base: ObjectPlatform) -> Result<PreparedCache, PlatformError
             .metrics
             .inc_start(StartResult::Failure, StartStage::Cache);
     })?;
-    let response_cache = Arc::new(
-        CacheBindingService::new(
-            base.base.base.storage.clone(),
-            base.store.clone(),
-            cache.clone(),
-            base.base.base.loaded.config.response_cache.clone(),
-        )?
-        .with_metrics(base.base.base.metrics.clone()),
-    );
-    let response_cache_manager = response_cache.manager();
+    let workerd_assets_dir = crate::workerd_assets::prepare_workerd_assets_dir(data_root)
+        .inspect_err(|_| {
+            base.base
+                .base
+                .metrics
+                .inc_start(StartResult::Failure, StartStage::Cache);
+        })?;
+    crate::workerd_assets::materialize_instance_assets(
+        data_root,
+        &base.base.base.storage,
+        &base.store,
+        Some(&cache),
+    )
+    .await
+    .inspect_err(|_| {
+        base.base
+            .base
+            .metrics
+            .inc_start(StartResult::Failure, StartStage::Cache);
+    })?;
     let images = Arc::new(
         ImageBindingService::new(
             base.base.base.storage.clone(),
@@ -502,10 +594,11 @@ async fn open_cache(base: ObjectPlatform) -> Result<PreparedCache, PlatformError
         )
         .with_metrics(base.base.base.metrics.clone()),
     );
-    let document_parser = Arc::new(DocumentParserBindingService::new(
+    let document_parser = Arc::new(DocumentParserBindingService::new_with_env(
         base.base.base.storage.clone(),
         base.base.base.loaded.config.document_parser.clone(),
         &base.base.base.loaded.config.ai,
+        &base.base.base.loaded.env,
     )?);
     base.base
         .base
@@ -531,8 +624,10 @@ async fn open_cache(base: ObjectPlatform) -> Result<PreparedCache, PlatformError
     Ok(PreparedCache {
         base,
         cache,
-        response_cache,
-        response_cache_manager,
+        workerd_cache_dir,
+        workerd_kv_dirs,
+        workerd_d1_dir,
+        workerd_assets_dir,
         images,
         document_parser,
     })
@@ -541,8 +636,10 @@ async fn open_cache(base: ObjectPlatform) -> Result<PreparedCache, PlatformError
 struct PreparedCache {
     base: ObjectPlatform,
     cache: Arc<ArtifactCache>,
-    response_cache: Arc<CacheBindingService>,
-    response_cache_manager: Arc<CacheManager>,
+    workerd_cache_dir: std::path::PathBuf,
+    workerd_kv_dirs: crate::workerd_kv::WorkerdKvDirs,
+    workerd_d1_dir: std::path::PathBuf,
+    workerd_assets_dir: std::path::PathBuf,
     images: Arc<ImageBindingService>,
     document_parser: Arc<DocumentParserBindingService>,
 }
@@ -654,8 +751,10 @@ async fn bind_private_runtime(base: PreparedCache) -> Result<PreparedPlatform, P
     Ok(PreparedPlatform {
         base: base.base,
         cache: base.cache,
-        response_cache: base.response_cache,
-        response_cache_manager: base.response_cache_manager,
+        workerd_cache_dir: base.workerd_cache_dir,
+        workerd_kv_dirs: base.workerd_kv_dirs,
+        workerd_d1_dir: base.workerd_d1_dir,
+        workerd_assets_dir: base.workerd_assets_dir,
         images: base.images,
         document_parser: base.document_parser,
         runtime_source_listener,

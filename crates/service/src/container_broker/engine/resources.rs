@@ -1,7 +1,16 @@
 //! One owned probe proves resource enforcement and snapshot mount semantics.
 
 use super::*;
-use crate::container_broker::{contract::process_identity, policy};
+use crate::container_broker::{
+    contract::process_identity,
+    journal::{
+        Journal, PROBE_LABEL_BROKER, PROBE_LABEL_ID, PROBE_LABEL_ROLE, ProbeJournalEntry,
+        QualificationProbeRole, RESOURCE_PROBE_RESOURCES,
+    },
+    policy,
+    server::recovery::reconcile_qualification_probe,
+};
+use sha2::{Digest as _, Sha256};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::PathBuf;
 
@@ -13,6 +22,7 @@ impl Engine {
     pub(super) async fn probe_resources(
         &self,
         config: &BrokerConfig,
+        journal: &Journal,
     ) -> Result<(bool, bool), PlatformError> {
         let sidecar = config.sidecar_image.as_ref().ok_or_else(invalid)?;
         for image in [&config.qualification_image, sidecar] {
@@ -24,10 +34,26 @@ impl Engine {
             }
         }
         let name = format!("oc-qualification-{}", uuid::Uuid::new_v4());
+        let probe_id = hex::encode(Sha256::digest(uuid::Uuid::new_v4().as_bytes()));
         let nonce = uuid::Uuid::new_v4().to_string();
+        let entry = ProbeJournalEntry {
+            version: 1,
+            probe_id: probe_id.clone(),
+            broker_id: journal.broker_id().to_owned(),
+            role: QualificationProbeRole::Resource,
+            container_name: name.clone(),
+            image: config.qualification_image.clone(),
+            resources: RESOURCE_PROBE_RESOURCES,
+            helper_volume: Some(config.exec_helper_volume.clone()),
+        };
         let request = json!({
             "Image":config.qualification_image, "User":"0", "Entrypoint":["/bin/sh"], "Cmd":["-c",RESOURCE_PROBE_COMMAND],
             "Env":[format!("OPEN_COMPUTE_QUALIFICATION_NONCE={nonce}")],
+            "Labels":{
+                PROBE_LABEL_ID: probe_id,
+                PROBE_LABEL_ROLE: QualificationProbeRole::Resource.as_str(),
+                PROBE_LABEL_BROKER: journal.broker_id(),
+            },
             "Healthcheck":{"Test":["CMD-SHELL",format!("test -f /{ROOT_MARKER}")],
                 "Interval":1_000_000_000_u64,"Timeout":1_000_000_000_u64,"Retries":1},
             "HostConfig":{"NetworkMode":"none","NanoCpus":62_500_000,"Memory":67_108_864,"MemorySwap":67_108_864,
@@ -35,6 +61,7 @@ impl Engine {
                 "StorageOpt":{"size":"16777216"},"LogConfig":{"Type":"none"},"SecurityOpt":["no-new-privileges:true"],
                 "Mounts":crate::container_broker::helper::mount(&config.exec_helper_volume)}
         });
+        journal.begin_probe(&entry)?;
         let created = self
             .json(
                 Method::POST,
@@ -43,87 +70,72 @@ impl Engine {
             )
             .await;
         let mut phase = "create";
-        let outcome = tokio::time::timeout(Duration::from_secs(180), async {
-            let (status, created) = created?;
-            if status != 201 {
-                return Ok((false, false));
-            }
-            let id = created
-                .get("Id")
-                .and_then(Value::as_str)
-                .filter(|id| crate::container_broker::contract::opaque(id))
-                .ok_or_else(invalid)?;
-            phase = "helper";
-            self.verify_helper_volume(config).await?;
-            self.verify_helper_bytes(id, &config.exec_helper_sha256)
-                .await?;
-            phase = "start";
-            let (status, _) = self
-                .json(
-                    Method::POST,
-                    &format!("/containers/{id}/start"),
-                    Value::Null,
-                )
-                .await?;
-            if status != 204 {
-                return Ok((false, false));
-            }
-            phase = "marker";
-            if !self.await_resource_marker(id, &nonce).await? {
-                return Ok((false, false));
-            }
-            phase = "source";
-            let before = self
-                .snapshot_source(id, &config.qualification_image, &config.exec_helper_volume)
-                .await?;
-            phase = "capture";
-            let (file, _) = self
-                .capture_rootfs(id, &config.spool_dir, config.max_image_bytes)
-                .await?;
-            phase = "source_recheck";
-            if self
-                .snapshot_source(id, &config.qualification_image, &config.exec_helper_volume)
-                .await?
-                != before
-            {
-                return Err(invalid());
-            }
-            phase = "archive";
-            let mut file = file.into_std().await;
-            let snapshots = tokio::task::spawn_blocking(move || {
-                file.seek(SeekFrom::Start(0)).map_err(|_| invalid())?;
-                archive_proof(&mut file, &nonce, true)
+        let outcome = if created.is_err() {
+            Err(invalid())
+        } else {
+            tokio::time::timeout(Duration::from_secs(180), async {
+                let (status, created) = created?;
+                if status != 201 {
+                    return Ok((false, false));
+                }
+                let id = created
+                    .get("Id")
+                    .and_then(Value::as_str)
+                    .filter(|id| crate::container_broker::contract::opaque(id))
+                    .ok_or_else(invalid)?;
+                phase = "helper";
+                self.verify_helper_volume(config).await?;
+                self.verify_helper_bytes(id, &config.exec_helper_sha256)
+                    .await?;
+                phase = "start";
+                let (status, _) = self
+                    .json(
+                        Method::POST,
+                        &format!("/containers/{id}/start"),
+                        Value::Null,
+                    )
+                    .await?;
+                if status != 204 {
+                    return Ok((false, false));
+                }
+                phase = "marker";
+                if !self.await_resource_marker(id, &nonce).await? {
+                    return Ok((false, false));
+                }
+                phase = "source";
+                let before = self
+                    .snapshot_source(id, &config.qualification_image, &config.exec_helper_volume)
+                    .await?;
+                phase = "capture";
+                let (file, _) = self
+                    .capture_rootfs(id, &config.spool_dir, config.max_image_bytes)
+                    .await?;
+                phase = "source_recheck";
+                if self
+                    .snapshot_source(id, &config.qualification_image, &config.exec_helper_volume)
+                    .await?
+                    != before
+                {
+                    return Err(invalid());
+                }
+                phase = "archive";
+                let mut file = file.into_std().await;
+                let snapshots = tokio::task::spawn_blocking(move || {
+                    file.seek(SeekFrom::Start(0)).map_err(|_| invalid())?;
+                    archive_proof(&mut file, &nonce, true)
+                })
+                .await
+                .map_err(|_| invalid())??;
+                Ok((true, snapshots))
             })
             .await
-            .map_err(|_| invalid())??;
-            Ok((true, snapshots))
-        })
-        .await
-        .map_err(|_| invalid())
-        .and_then(std::convert::identity);
+            .map_err(|_| invalid())
+            .and_then(std::convert::identity)
+        };
         if !matches!(&outcome, Ok((true, true))) {
             tracing::warn!(phase, "Container resource qualification failed");
         }
-        let (removed, _) = self
-            .json(
-                Method::DELETE,
-                &format!("/containers/{name}?force=true"),
-                Value::Null,
-            )
-            .await?;
-        if !matches!(removed, 204 | 404) {
-            return Err(invalid());
-        }
-        let (status, _) = self
-            .json(
-                Method::GET,
-                &format!("/containers/{name}/json"),
-                Value::Null,
-            )
-            .await?;
-        if status != 404 {
-            return Err(invalid());
-        }
+        reconcile_qualification_probe(self, journal, &entry).await?;
         outcome
     }
 

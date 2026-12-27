@@ -521,25 +521,26 @@ async fn handle_object_route(
                     let raced_checksums = crate::hash_bytes(&raced_body);
                     let mut raced_metadata = metadata.clone();
                     raced_metadata.insert("oc-r2-md5".to_owned(), hex::encode(raced_checksums.md5));
-                    raced_metadata
-                        .insert("oc-r2-sha1".to_owned(), hex::encode(raced_checksums.sha1));
                     raced_metadata.insert(
-                        "oc-r2-sha256".to_owned(),
-                        hex::encode(raced_checksums.sha256),
+                        "oc-r2-sha1".to_owned(),
+                        hex::encode(raced_checksums.sha1.expect("hash_bytes computes sha1")),
                     );
+                    let raced_sha256 =
+                        hex::encode(raced_checksums.sha256.expect("hash_bytes computes sha256"));
+                    raced_metadata.insert("oc-r2-sha256".to_owned(), raced_sha256.clone());
                     raced_metadata.insert(
                         "oc-r2-sha384".to_owned(),
-                        hex::encode(raced_checksums.sha384),
+                        hex::encode(raced_checksums.sha384.expect("hash_bytes computes sha384")),
                     );
                     raced_metadata.insert(
                         "oc-r2-sha512".to_owned(),
-                        hex::encode(raced_checksums.sha512),
+                        hex::encode(raced_checksums.sha512.expect("hash_bytes computes sha512")),
                     );
-                    let raced_etag = hex::encode(md5::Md5::digest(&raced_body));
+                    let raced_etag = hex::encode(raced_checksums.md5);
                     g.objects.insert(
                         key.clone(),
                         StoredObject {
-                            sha256: hex::encode(raced_checksums.sha256),
+                            sha256: raced_sha256,
                             body: raced_body.into(),
                             etag: raced_etag,
                             metadata: raced_metadata,

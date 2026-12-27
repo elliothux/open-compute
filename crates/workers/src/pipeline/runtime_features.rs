@@ -144,9 +144,8 @@ pub(super) fn validate_asset_content(
     let Some(assets) = content.assets() else {
         return Ok(());
     };
-    assets.manifest.validate()?;
-    assets.routing.validate()?;
-    if let Some(binding) = assets.routing.binding.as_deref()
+    let routing = assets.routing.routing();
+    if let Some(binding) = routing.binding.as_deref()
         && (vars.contains_key(binding)
             || request.secrets.contains_key(binding)
             || request.bindings.contains_key(binding))
@@ -163,7 +162,7 @@ pub(super) fn validate_asset_content(
             || !request.queue_consumers.is_empty()
             || !request.crons.is_empty()
             || matches!(
-                assets.routing.run_worker_first,
+                routing.run_worker_first,
                 RunWorkerFirst::All(true) | RunWorkerFirst::Rules(_)
             ))
     {

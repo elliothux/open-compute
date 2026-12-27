@@ -1,3 +1,5 @@
+import type { D1DatabaseNamespace } from "../builtin/d1.js";
+import type { KvShardNamespace } from "../builtin/kv.js";
 import type { DoPolicyEnv, DoRouterRpc } from "../durable-objects/protocol.js";
 import type { QueueTransportEnv } from "../queues/protocol.js";
 
@@ -7,6 +9,11 @@ export interface LoaderEnv extends QueueTransportEnv, DoPolicyEnv {
   WORKER_LOADER_FACTORY: NativeWorkerLoaderFactory;
   HOST_EXTENSION_FACTORY: NativeHostExtensionFactory;
   RUNTIME_SOURCE: Fetcher;
+  CACHE_DIR: Fetcher;
+  SHARD: KvShardNamespace;
+  BLOBS: Fetcher;
+  DATABASE: D1DatabaseNamespace;
+  ASSETS_DISK: Fetcher;
   DO_ROUTER: DoRouterRpc;
   OUTBOUND_NETWORK: Fetcher;
   SYSTEM_COMPATIBILITY_DATE: string;
@@ -125,6 +132,11 @@ interface RuntimeBindingBase {
   descriptorSha256: string;
   capabilityVersion: number;
 }
+export interface RuntimeD1Limits {
+  maxResultRows?: number;
+  maxResultBytes?: number;
+  maxDatabaseBytes?: number;
+}
 export interface RuntimeResourceBinding extends RuntimeBindingBase {
   kind:
     | "kv_namespace"
@@ -140,6 +152,7 @@ export interface RuntimeResourceBinding extends RuntimeBindingBase {
   permissions: { read: boolean; write: boolean };
   namespacePrefix?: string;
   namespaceNameKey?: string;
+  limits?: RuntimeD1Limits;
 }
 export interface RuntimeQueueBinding extends RuntimeBindingBase {
   kind: "queue_producer";
@@ -241,6 +254,14 @@ export interface RuntimeAssetManifest {
   schemaVersion: 1;
   entries: RuntimeAssetEntry[];
 }
+export interface RuntimeAssetHeaderOperation {
+  name: string;
+  value?: string | null;
+}
+export interface RuntimeAssetHeaderRule {
+  pattern: string;
+  operations: RuntimeAssetHeaderOperation[];
+}
 export interface RuntimeAssetRouting {
   schemaVersion: 1;
   binding?: string;
@@ -251,7 +272,7 @@ export interface RuntimeAssetRouting {
     | "drop-trailing-slash"
     | "none";
   notFoundHandling: "none" | "404-page" | "single-page-application";
-  headers: unknown[];
+  headers: RuntimeAssetHeaderRule[];
   redirects: Array<{ from: string; to: string; status: number }>;
 }
 export interface RuntimeAssets {

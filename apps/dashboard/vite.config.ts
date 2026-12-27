@@ -11,9 +11,17 @@ import tailwindcss from "@tailwindcss/vite";
 import { tanstackRouter } from "@tanstack/router-plugin/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+import { buildCompactOpenApiCatalogData } from "./openapi-catalog-projection";
 
 const stagedDist = resolve(import.meta.dirname, "../../.temp/dashboard-build");
 const dist = resolve(import.meta.dirname, "dist");
+const OPENAPI_VIRTUAL_ID = "virtual:openapi-catalog";
+const RESOLVED_OPENAPI_VIRTUAL_ID = `\0${OPENAPI_VIRTUAL_ID}`;
+
+function buildCompactOpenApiCatalog(): string {
+  const { version, operations } = buildCompactOpenApiCatalogData();
+  return `export const openApiVersion = ${JSON.stringify(version)};\nexport const openApiOperations = ${JSON.stringify(operations)};\n`;
+}
 
 const devApiOrigin = process.env.OPEN_COMPUTE_DASHBOARD_DEV_API_ORIGIN;
 const devPort = Number(process.env.OPEN_COMPUTE_DASHBOARD_DEV_PORT ?? 5173);
@@ -21,6 +29,19 @@ const devPort = Number(process.env.OPEN_COMPUTE_DASHBOARD_DEV_PORT ?? 5173);
 export default defineConfig({
   base: "/operator/",
   plugins: [
+    {
+      name: "openapi-catalog-virtual",
+      resolveId(id) {
+        if (id === OPENAPI_VIRTUAL_ID) return RESOLVED_OPENAPI_VIRTUAL_ID;
+        return null;
+      },
+      load(id) {
+        if (id === RESOLVED_OPENAPI_VIRTUAL_ID) {
+          return buildCompactOpenApiCatalog();
+        }
+        return null;
+      },
+    },
     tanstackRouter({
       target: "react",
       autoCodeSplitting: true,
@@ -79,6 +100,7 @@ export default defineConfig({
               changeOrigin: true,
             },
             "/operator/session": { target: devApiOrigin, changeOrigin: true },
+            "/operator/api": { target: devApiOrigin, changeOrigin: true },
           },
         }),
   },

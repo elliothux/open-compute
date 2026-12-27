@@ -31,7 +31,10 @@ async fn drained_workflow_allows_worker_delete_and_leaves_a_deletable_inactive_d
             entered.notify_one(); finish.notified().await;
             axum::Json(serde_json::json!({"result":{"outcome":"complete","finalOrdinal":0,"outputBase64":"T0NEVgECAA=="},"loaderOutcome":"warm","drainIncomplete":false}))
         }}
-    })).route("/internal/worker-loaders/revoke", axum::routing::post(|| async { StatusCode::NO_CONTENT }));
+    })).route("/internal/worker-loaders/revoke", axum::routing::post(|| async { StatusCode::NO_CONTENT }))
+        .route("/internal/admin/cache/purge", axum::routing::post(|| async {
+            axum::Json(serde_json::json!({ "success": true, "deleted": 0 }))
+        }));
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         axum::serve(listener, runtime)
@@ -41,7 +44,7 @@ async fn drained_workflow_allows_worker_delete_and_leaves_a_deletable_inactive_d
             .await
             .unwrap();
     });
-    let mut api = state.worker_api().unwrap().as_ref().clone();
+    let mut api = state.worker_api().as_ref().clone();
     let pins = api.pins.clone();
     let transport = WorkerdTransport::for_test_endpoint(&socket).with_version_pins(pins.clone());
     api.transport = transport.clone();
@@ -64,7 +67,7 @@ async fn drained_workflow_allows_worker_delete_and_leaves_a_deletable_inactive_d
     let prefix = format!("/client/v4/accounts/{}", authority.public_id());
     let state = state
         .with_worker_api(api)
-        .with_workflow_api(Some(workflow_api))
+        .with_workflow_api(workflow_api)
         .with_platform_storage(storage.clone())
         .with_v4_tokens(
             SecretString::new("deployer-token"),

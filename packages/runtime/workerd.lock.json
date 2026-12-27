@@ -29,8 +29,8 @@
   },
   "workersSdk": {
     "revision": "b1e0183c6755fc52e9a09739ddf768d582cd4e99",
-    "cfVersion": "1.0.0-rc.7",
-    "vitePluginVersion": "2.0.0-rc.8"
+    "cfVersion": "1.4.0",
+    "vitePluginVersion": "2.2.3"
   },
   "targets": {
     "darwin-arm64": {

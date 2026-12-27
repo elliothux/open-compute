@@ -2,7 +2,7 @@
 
 use crate::D1ApiState;
 use crate::artifact_api::ArtifactApiState;
-use crate::auth::{bearer_matches, resolve_admin_auth, resolve_bearer_auth};
+use crate::auth::bearer_matches;
 use crate::cache_images_http::CacheImagesApiState;
 use crate::cloudflare_v4::accounts::V4InstanceContext;
 use crate::dashboard_auth::DashboardAuth;
@@ -52,8 +52,11 @@ pub(crate) struct ProductErrorCode(pub ErrorCode);
 mod shared;
 /// Shared HTTP state.
 mod state;
+#[cfg(any(test, feature = "test-support"))]
+mod test_builder;
 
 pub(crate) use shared::{RouteLease, SharedRoutes};
+pub(crate) use state::HttpProducts;
 pub use state::HttpState;
 
 /// Public routes only.
@@ -435,10 +438,9 @@ async fn bounds_middleware(
             .and_then(|service| usize::try_from(service.registry_request_bytes()).ok())
             .unwrap_or(MAX_BODY)
     } else if request.uri().path().starts_with("/git/") {
-        state
-            .artifact_api()
-            .and_then(|api| usize::try_from(api.max_request_bytes()).ok())
-            .unwrap_or(MAX_V4_BODY)
+        usize::try_from(state.artifact_api().max_request_bytes()).unwrap_or(MAX_V4_BODY)
+    } else if is_worker_upload_route(request.method(), request.extensions().get::<MatchedPath>()) {
+        workers_http::v4::multipart::MAX_BODY_BYTES
     } else if request.uri().path().starts_with("/client/v4/") {
         MAX_V4_BODY
     } else {
@@ -530,6 +532,19 @@ async fn local_worker_host_first(
     }
 }
 
+fn is_worker_upload_route(method: &Method, matched: Option<&MatchedPath>) -> bool {
+    matches!(
+        (method, matched.map(MatchedPath::as_str)),
+        (
+            &Method::PUT,
+            Some("/client/v4/accounts/{account}/workers/scripts/{script}")
+        ) | (
+            &Method::POST,
+            Some("/client/v4/accounts/{account}/workers/scripts/{script}/versions")
+        )
+    )
+}
+
 fn product_operation(path: &str) -> Option<OperationClass> {
     if path.contains("/workers") {
         Some(OperationClass::Workers)
@@ -555,6 +570,10 @@ fn bound_route(path: &str) -> &'static str {
         "/metrics" => "/metrics",
         _ if path.starts_with("/client/v4/accounts/") => "/client/v4/accounts/:account/*",
         _ if path.starts_with("/client/v4/open-compute/") => "/client/v4/open-compute/*",
+        _ if path.starts_with("/client/v4/deploy-hooks/") => "/client/v4/deploy-hooks/[REDACTED]",
+        _ if path.starts_with("/client/v4/builds/webhooks/") => {
+            "/client/v4/builds/webhooks/:provider/:connection"
+        }
         _ => "/other",
     }
 }

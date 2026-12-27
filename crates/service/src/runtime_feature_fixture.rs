@@ -26,7 +26,6 @@ pub(super) struct RuntimeFeatureFixture {
     pub(super) account: InstanceId,
     pub(super) worker: WorkerId,
     pub(super) version: VersionId,
-    pub(super) descriptor_sha256: String,
     #[cfg(unix)]
     pub(super) ai_descriptor_sha256: Option<String>,
     pub(super) images_descriptor_sha256: Option<String>,
@@ -126,7 +125,6 @@ impl RuntimeFeatureFixture {
             account,
             worker,
             version: result.version.id,
-            descriptor_sha256: hex::encode(result.version.worker_code_sha256),
             #[cfg(unix)]
             ai_descriptor_sha256,
             images_descriptor_sha256,

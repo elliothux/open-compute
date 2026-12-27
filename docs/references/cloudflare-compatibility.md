@@ -27,7 +27,7 @@ revision 与四目标 binary/archive digest 一起固定。`ocd capabilities --j
 平台 system Workers 继续使用 formal lock 中独立的 `systemCompatibilityDate` / `systemCompatibilityFlags`，这些值不会注入 tenant
 Version。compatibility date 只选择当前 binary 内的运行时行为，不选择旧 binary、旧 schema、旧 artifact 或旧持久化模型。
 
-管理合同使用固定 cf `1.0.0-rc.7`、Cloudflare OpenAPI revision `6ec8f104045b1c32c5f2e58975fb32f274d403a6`（blob
+管理合同使用固定 cf `1.4.0`、Cloudflare OpenAPI revision `6ec8f104045b1c32c5f2e58975fb32f274d403a6`（blob
 `4b57e9066e4054417fd2ad3b48b041d22b64852d`）与官方 SDK `cloudflare@7.5.0`。Script/Version
 上传统一使用一个 JSON `metadata` multipart part 加具名 module parts；SDK 扩展覆盖官方 SDK 尚未声明的
 Artifacts binding。正式 runtime lock 的 `workersSdk` 字段记录 integration reference 与 cf/Vite pin；CLI 版本只有
@@ -50,21 +50,17 @@ Artifacts binding。正式 runtime lock 的 `workersSdk` 字段记录 integratio
   AI Search 音视频 chunk 字段）不在本地产生；它们在 schema 中都是可选字段或本地不会出现的错误。
 - cf `1.0.0-beta.21` 新增的 `access` 配置字段按 `unsupported` 失败关闭。
 
-Worker bundle 使用通用本地结构限制：4096 modules、总 module bytes 32 MiB、manifest 1 MiB，
-canonical artifact 默认 34 MiB。与 Cloudflare 相同，单个 module 不另设上限，可以使用全部 module 预算。multipart streaming、离线 base64 encoder 和 framework importer 保持同一预算；
-扩大 `workers.max_bundle_bytes` 不解除结构限制。Cloudflare 当前声明 64 MiB uncompressed Worker size，
-本地差异记录于 [`OC-WKR-LIMIT-001`](p1-deviations.md)，不声明 hosted quota parity。Python 普通部署的已记录资格证据使用正式 R4 workerd pin、Pyodide `314.0.6_2026-08-17_6` 与未修改 SDK 1.9.2。
+Worker bundle 使用与 Cloudflare 2026-09-04 公告一致的语言无关未压缩上限：4096 modules、总未压缩原始 module bytes **64 MiB（67,108,864 字节）**、manifest 1 MiB，以及按溢出检查推导的 canonical artifact 上限 **68,157,452 字节**（64 MiB + 1 MiB manifest + 12 字节头部）。与 Cloudflare 相同，单个 module 不另设上限，可以使用全部 module 预算，压缩后大小不参与判定。实例配置使用 `workers.max_total_module_bytes`（`1..=67108864`，仅允许下调；已删除的 `workers.max_bundle_bytes` 在配置预检失败关闭），`ocd capabilities --json` 同时返回 `workers.official_max_total_module_bytes` 与有效 `workers.max_total_module_bytes`；调低准入上限不影响既有持久化大版本的装载、重启、回滚、下载与克隆。multipart 流式上传执行并发与暂存字节预准入（4 并发、256 MiB 暂存预算、单共享暂存 blob 保持 O(1) 文件描述符），离线 base64 encoder、framework importer 与大包冷加载内存均保持有界；托管 plan/account 配额与超出 64 MiB 失败关闭仍记录于 [`OC-WKR-LIMIT-001`](p1-deviations.md)。
 
-Main、三种框架、Services、Queues、self-owned DO、Workflows 与 Runtime 共九个 ordinary case。Main 集中验证 admission、preparation、完整性与恢复；三种框架验证 HTTP/WSGI/ASGI。
-Django/FastAPI 包含流式响应，Flask 仅声明普通 HTTP/template。
+Python 普通部署的基线资格使用正式 R4 workerd pin、嵌入 Pyodide `314.0.6_2026-08-17_13` 与未修改 `workers-runtime-sdk@1.9.7`。Main、三种框架、Services、Queues、DO、Workflows 与 Runtime 共九个 ordinary case 覆盖 admission、preparation、HTTP/WSGI/ASGI 与恢复；Django/FastAPI/Flask 均包含流式响应验证。固定输入与测试合同见 [Python Workers](testing.md#python-workers)。
 
-固定输入与测试合同见 [Python Workers](testing.md#python-workers)。最终未插桩 workspace 验收与具体报告由阶段完成记录拥有。
+Python #128 应用验证已在 [I203](../implemented/i203-worker-languages.md)（`952c3cf`）补齐：在原有 `requests 2.33.1` 与 `httpx 0.28.1` 基线上，新增受控回环服务下的 OpenAI 兼容 AI SDK 与 Streamable HTTP MCP（JSON/SSE、取消清理、子请求上限、会话 `DELETE`）、经 `cloudflare:sockets` 原生 `startTls()` / `secureTransport="on"` 的 PostgreSQL v3.0 与 MySQL v10 驱动及 TLS 验证（参数化查询、事务提交/回滚、错误主机名与不受信任证书拒绝、连接拒绝/超时/取消与零泄漏）、`django-cf` 风格 Django 6.1.1（D1 + 跨脚本 Python SQLite DO + R2，跨 `ocd` 重启），以及邻居绑定/密钥/故障隔离与递归 Service 委托上限。嵌入 Pyodide 3.14 标准库 `ssl.wrap_bio` 抛出 `NotImplementedError`，Python 出站 TCP TLS 须使用 `cloudflare:sockets` 原生路径。Dynamic Python 直接冷加载在 P21、R8.2 与 I203 均复现超出官方 1 s 启动 CPU 上限，平台保持 fail closed、不放宽 1 s 限制；R8.2 另已验证专用快照 prepare/restore 可行，生产 Dynamic Python 支持仍留在 [#126](https://github.com/elliothux/open-compute/issues/126) 与 [`OC-WKR-LIMIT-001`](p1-deviations.md)。
 
-Python Runtime 的单轮产品 case 包含原版 Pyodide requests 2.33.1 与同步/异步 httpx 0.28.1 的实际 HTTP 路径、HTTP exception、流、超时、连接拒绝、取消后的有界清理、native subrequest quota。重启和 rollback 另验证 Python 临时文件系统与 prepared artifact，产品检查不随重启和 rollback 重复运行。取消 Python task 不作为底层 Fetch 立即 abort 的保证；TLS、数据库驱动、AI/API client 与 HTTP MCP 仍留在 [#128](https://github.com/elliothux/open-compute/issues/128)。当前 Dynamic 基线另记录 fresh child、cached-key 尝试、普通 preparation 后和 daemon restart 后的结果；不拿普通 snapshot 或缓存 key 当成功 warm child。正式输入、执行结果与复现命令由 [P21](../implemented/p21-python-workers.md) 拥有，Dynamic 支持仍留在 [#126](https://github.com/elliothux/open-compute/issues/126)。
+Python Queue 的 ordinary case 覆盖 json/text/bytes/V8 Date、50,000 中文字符、metadata、ack/retry/DLQ、暂停、持久消息跨 fresh restart 后由 Python 解码，以及 Python/JS consumer 切换。正式 fork 使用官方单 batch 参数调用 Python handler；force 只授权 backlog purge，不绕过 live referrer 删除保护。Python Cron 除既有 source/SDK 组件资格外，I203 已验证真实 `scheduled()` 调度写入 KV/D1 并跨 `ocd` 重启恢复。
 
-Python Queue 的 ordinary case 覆盖 json/text/bytes/V8 Date、50,000 中文字符、metadata、ack/retry/DLQ、暂停、持久消息跨 fresh restart 后由 Python 解码，以及 Python/JS consumer 切换。正式 fork 使用官方单 batch 参数调用 Python handler；force 只授权 backlog purge，不绕过 live referrer 删除保护。Python scheduled 的 controller/env/ctx、type/noRetry/waitUntil、短签名与输入拒绝已有 source/SDK 组件资格；这些组件不单独证明完整 Python Cron scheduler recovery。
+Durable Object 与 Workflow 公开上传现同时支持自拥有命名空间/定义与**同实例跨脚本** `durable_object_namespace` / `workflow` 绑定（`script_name` 指向同实例活跃所有者 Worker，`public_bindings` 仅对跨脚本绑定投影 `script_name`）：跨脚本 DO 调用始终按所有者当前活跃部署执行，生产者升级与调用方回滚均自动生效，非强制删除仍被跨脚本引用的生产者或退役其 DO 类会被拒绝，跨实例引用与同脚本劫持已有 Workflow 定义均失败关闭。通用 DO 覆盖 native ID/name、fetch/RPC、SQL/KV、abort replacement、持久 alarm、WebSocket 消息/attachment/close、SIGKILL orphan recovery 及 JS ↔ Python 双向跨脚本调用；不声明 PITR、hibernation eviction 或 live socket 跨进程死亡。
 
-普通 Python DO case 分别使用两个语言各自 self-owned namespace，覆盖 native ID/name、fetch/RPC、SQL/KV、abort replacement、持久 alarm、WebSocket 消息/attachment/close、alarm/attachment 重放和 Python 类的 promotion/rollback。通用 SIGKILL orphan recovery 由进程 Gate 验证。公开上传拒绝 cross-Script DO/Workflow，不声明 PITR、hibernation eviction 或 live socket 跨进程死亡。
+Rust（`workers-rs` 0.10.0 / `worker-build` 0.10.0 / `wasm-bindgen-cli` 0.2.131）与独立原始 `.wasm`（`application/wasm` `WebAssembly.Module`）已在 [I203](../implemented/i203-worker-languages.md) 通过真实 `ocd` 集成验证：运行时包装层将未继承 `DurableObject` 的经典 DO 类（含 `workers-rs` `#[durable_object]`）补齐为官方兼容 `DurableObject` 子类，覆盖 HTTP/`axum 0.8`、流、WebSocket、KV/D1/R2、Queues 生产与消费、SQLite DO（含 `alarm()` 与休眠 WebSocket）、`/error`/`/panic`/`/trap` Live Tail 观测与故障恢复、线性内存与有界 `memory.grow`，以及 `JS ↔ Python ↔ Rust/Wasm` 四语言跨脚本/Service/Queue/共享存储互通与重启回滚。开发侧 `cf` 预检以只读方式识别 `Cargo.toml`/`pyproject.toml` 入口与缺失工具提示，生产启动保持零工具链离线合同。
 
 Dynamic Worker 的 `WorkerCode.compatibilityDate` / `compatibilityFlags` 是独立的官方
 [Loader API 合同](https://developers.cloudflare.com/dynamic-workers/api-reference/)，并经过与普通 Version 相同的 pinned workerd
@@ -518,42 +514,36 @@ qualification 仍是有效证据，但当前 token 不能生成新的合并报�
 workerd、SQLite 与选定的 Local/S3 object authority、restart/crash tests 和最终 workspace/coverage 共同组成。最终命令、报告和
 实际限制记录在归档完成报告中；机器可读 capability/catalog 仍是支持状态的唯一 authority。
 
-[P20](../implemented/p20-cf-cli-migration.md) 当前应用入口为项目内 cf 与官方 Vite 插件 v2，配置为 `cloudflare.config.ts`，构建产物为 Cloudflare Build Output。内部 CI 固定 cf 1.0.0-rc.7；用户的非 1.0.x 版本警告后仍执行。旧 Wrangler 项目需显式使用 `cf migrate <exact-file> --bundler vite`。终端流式 tail 尚无等价 cf 入口，使用 Dashboard Live Tail。
+[P20](../implemented/p20-cf-cli-migration.md) 当前应用入口为项目内 cf 与官方 Vite 插件 v2，配置为 `cloudflare.config.ts`，构建产物为 Cloudflare Build Output。内部 CI 固定 cf 1.4.0；用户版本与 1.4.0 不同时警告后仍执行。旧 Wrangler 项目需显式使用 `cf migrate --wrangler-config <exact-file> --dry-run` / `cf migrate --wrangler-config <exact-file>`。终端流式 tail 尚无等价 cf 入口，使用 Dashboard Live Tail。
 
 P21 临时例外只限开发侧 Python 构建：调用用户安装的 PyWrangler，不校验版本、不自动安装；
 Worker 配置仍为 `cloudflare.config.ts`，上游构建的 Build Output 只由 cf `--prebuilt` 上传/部署。
 认证与资源管理保持 cf。官方 cf Python builder 可用且资格通过后删除桥接，不保留双构建路径；
-fresh sync/build 与 cf loopback prebuilt capture 已通过并保留真实静态输入；七类 ordinary 场景已在完整 workspace coverage 中执行。Flask context-bearing stream 仍受 SDK 1.9.2 gap 影响并按已知问题暂缓。
-移除 TODO 与具体资格边界见 [P28 构建桥接移除待办](../p28-platform-follow-ups.md)。
+fresh sync/build 与 cf loopback prebuilt capture 已通过并保留真实静态输入；七类 ordinary 场景已随 `cf@1.4.0` 与 `workers-runtime-sdk@1.9.7` 重新验证。
+当前桥接继续依赖的状态与已验收边界记录在归档文档 [I202 官方构建工具链与双语文档](../implemented/i202-cf-python-and-docs.md)（`pywrangler` 仍依赖 `scripts/build-python.ts` 生成临时配置）。
 支持范围以本页的普通部署合同和已接受限制为准。
 
 2026-10-04 的 P21 扩展源码审查核对了 shared materializer、核心 binding policy 与 prepared artifact 的
 authority/加密/恢复边界，未发现已审路径的新确定性 mismatch；逐表面证据与未验收项目保留于
 `.temp/p21-cf-full-review/iteration-01/review-01.md`。这不代表全部 diff 或完整 Python contract 已通过。
-各 ordinary case 的完整生命周期和 workspace coverage 已验证；最终未插桩验收记录与 coverage 报告分别保留。当前补充复核包含 Fetcher 构造、Workflow FFI rejection、Cache API scope 与工具边界，逐项证据保留在 `.temp/p21-final-preflight/`。Flask 流式上下文限制见下述已知问题。
+各 ordinary case 的完整生命周期和 workspace coverage 已验证；最终未插桩验收记录与 coverage 报告分别保留。当前补充复核包含 Fetcher 构造、Workflow FFI rejection、Cache API scope 与工具边界，逐项证据保留在 `.temp/p21-final-preflight/`。
 
-### Python 已知上游问题：Flask 流式上下文
+### Python SDK 1.9.7：Flask 流式上下文与 FormData 复验
 
-2026-10-04 用户明确暂缓处理 [cloudflare/workers-py#287](https://github.com/cloudflare/workers-py/issues/287)。
-SDK 1.9.2 的 WSGI adapter 在首次读取与异步 `pull`/`cancel` 之间未保持同一个 Python Context，
-Flask `stream_with_context` 因此出现 request/app ContextVar 错误，可能截断响应或使清理失败。
-官方 stock workerd `v1.20260929.1` 配合未修改 SDK、直接 service binding 已复现；这不是托管端验证。
-Flask 带 request/app context 的流式响应暂不在本轮支持与验收范围，不能从普通 Flask HTTP/template
-Gate 推断 streaming 已通过。原应用路由、失败日志与诊断补丁保留，正式 SDK 不改动。
-Flask 用例验证 HTTP、模板与日志安全；Main 用例验证不可变部署、restart/rollback 和密文损坏拒绝。
-TODO(P28)：上游发布修复后重新验证该路由的完整 body、并发上下文与 cancellation cleanup，恢复流式验收并移除该限制。
-证据见 `.temp/p20-python-flask/diagnostic-01.json` 和 `.temp/p21-flask-context-diagnostic/qualification-01.json`。
+2026-10-04 记录的 [cloudflare/workers-py#287](https://github.com/cloudflare/workers-py/issues/287)（SDK 1.9.2 的 WSGI `stream_with_context` 上下文丢失）已在 2026-12-26 随 `workers-runtime-sdk@1.9.7`（含 1.9.6 WSGI 修复与 1.9.7 FormData `File` 修复）与 `cf@1.4.0` 重新构建捕获并在真实 `ocd` Gate 中验证通过：
+`python-frameworks` 覆盖 Flask `/stream`（`@stream_with_context`）、4 路并发流式上下文隔离与原始 TCP 客户端提前断开回收（`closed` 递增），`python-main` 覆盖 `POST /formdata` 的 `request.form_data()` 与 `FormData`/`File` 往返；嵌入 Pyodide 保持 `314.0.6_2026-08-17_13` 不变。
+历史 SDK 1.9.2 诊断证据保留于 `.temp/p20-python-flask/diagnostic-01.json` 和 `.temp/p21-flask-context-diagnostic/qualification-01.json`。
 
-P20 支持 cf 当前 Beta Version GET/list 的扁平响应、分页与 `include=modules`；模块来自校验后的不可变 artifact，secret 只返回 binding 名称。版本与 Service 元数据以 `open-compute` 标识平台 producer，不冒充某个客户端品牌或 Cloudflare Dashboard。cf/Vite 动态导入分片的 `./` 模块前缀在上传入口规范化；路径穿越与规范化后的重复名称仍拒绝。Workflow export 与同 Script binding 引用复用现有 definition reservation 和 WorkerId，不开放跨 Script 引用。
+P20 支持 cf 当前 Beta Version GET/list 的扁平响应、分页与 `include=modules`；模块来自校验后的不可变 artifact，secret 只返回 binding 名称。版本与 Service 元数据以 `open-compute` 标识平台 producer，不冒充某个客户端品牌或 Cloudflare Dashboard。cf/Vite 动态导入分片的 `./` 模块前缀在上传入口规范化；路径穿越与规范化后的重复名称仍拒绝。Workflow export 与同 Script binding 引用复用现有 definition reservation 和 WorkerId；同实例跨 Script Workflow（与 DO）引用由 [I203](../implemented/i203-worker-languages.md) 开放，并保持所有者存活校验、非强制删除保护、禁止同脚本劫持已有定义与跨实例拒绝。
 
 P20 的应用 Env 由官方 cf 生成（其 runtime types 输入为 workerd 1.20261001.1）；这不替换平台固定 stable workers-types 或扩大 runtime inventory。新声明全集尚未资格化；实际绑定仍受服务端 admission 和既有 capability 子集约束。
 
 ### cf/Vite 构建配置类型检查
 
-开发构建使用 cf 1.0.0-rc.7 和 Vite 插件 2.0.0-rc.8，生成 `.cloudflare/output/v1/`。
+开发构建使用 cf 1.4.0 和 Vite 插件 2.2.3，生成 `.cloudflare/output/v1/`。
 Container surface fixture 分开检查 Cloudflare 配置与 Vite 配置。Cloudflare 配置使用 `cf workers types`
 生成的 runtime 声明，Vite 配置使用 Node 类型。两项检查均启用 strict 并检查依赖声明。
 
 历史记录中的 cf 1.0.0-beta.21 已有 Worker redeploy 先 POST Version（带 observability），再创建 Deployment 并 PATCH script-settings。该非版本化字段在上传入口完整验证；单独 Version POST 不更改现有 Script 日志策略，Script PUT 或显式 script-settings PATCH 才更新。正式 OpenAPI 的 Version POST metadata 尚未列出该字段；该差异来自 beta.21 的记录。
 
-AI Search 实例创建使用 `cf ai-search create <namespace> <id> --body '{"id":"<id>","embedding_model":"<operator-alias>","chunk_size":64}'`。当前 cf 的逐项 flags 自动加入已明确不支持的 hosted cache / hybrid 字段，并将 `@cf/…` 形式的模型别名按文件参数读取；显式 JSON body 保留已声明配置，服务端仍拒绝 unsupported 字段，不静默剥除或忽略。其余 instance 查询、更新、搜索及 jobs 操作按官方命令执行。
+AI Search 实例创建使用 `cf ai-search create <id> --namespace <namespace> --body '{"id":"<id>","embedding_model":"<operator-alias>","chunk_size":64}'`。`cf@1.4.0` 通过 `--<flag>:file <path>` 读取文件参数（不再把 `@cf/…` 误判为文件），逐项 flags 仍可能带入已明确不支持的 hosted cache / hybrid 字段；显式 JSON body 保留已声明配置，服务端仍拒绝 unsupported 字段，不静默剥除或忽略。其余 instance 查询、更新、搜索及 jobs 操作按官方命令执行。

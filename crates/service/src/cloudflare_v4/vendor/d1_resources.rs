@@ -39,15 +39,12 @@ async fn checkpoints(
         &state,
         &account_public,
         &database_public,
-        V4ResourceKind::D1Database,
         BindingKind::D1Database,
     ) {
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(api) = state.d1_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.d1_api();
     match D1SnapshotRepository::new(api.storage().db()).checkpoint_times(account, database) {
         Ok(checkpoints_ms) => success_response(context, CheckpointResult { checkpoints_ms }),
         Err(error) => platform_error(&error, context),
@@ -73,7 +70,6 @@ async fn rename(
         &state,
         &account_public,
         &database_public,
-        V4ResourceKind::D1Database,
         BindingKind::D1Database,
     ) {
         Ok(value) => value,
@@ -86,9 +82,7 @@ async fn rename(
             Ok(value) => value,
             Err(response) => return response.into_response(),
         };
-    let Some(api) = state.d1_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.d1_api();
     let driver = D1ResourceDriver::new(api.storage(), api.config().database_quota_bytes);
     match ResourceController::new(api.storage(), api.pins().clone(), driver).rename(
         account,

@@ -27,8 +27,8 @@ use open_compute_service::runtime_bridge::{
 };
 use open_compute_service::scheduler::SchedulerService;
 use open_compute_service::{
-    D1ApiState, D1BindingService, HealthCoordinator, KvApiState, MetricsRegistry, R2ApiState,
-    R2BindingService, SqliteKvBindingExecutor, serve_binding_backend,
+    D1ApiState, D1Coordinator, HealthCoordinator, KvApiState, MetricsRegistry, R2ApiState,
+    R2BindingService, serve_binding_backend,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::d1::{D1DatabaseRepository, D1Paths};
@@ -175,7 +175,7 @@ pub(super) struct GateStack {
     pub(super) transport: WorkerdTransport,
     pub(super) supervisor: Arc<WorkerdSupervisor>,
     pub(super) scheduler: Arc<SchedulerService>,
-    pub(super) d1: Arc<D1BindingService>,
+    pub(super) d1: Arc<D1Coordinator>,
     _sockets: tempfile::TempDir,
     shutdown: tokio::sync::watch::Sender<bool>,
     source_task: JoinHandle<Result<(), open_compute_core::PlatformError>>,
@@ -207,11 +207,6 @@ impl GateStack {
         let external_services = listeners.external_services;
         #[cfg(windows)]
         let mtls = listeners.mtls;
-        let d1 = Arc::new(D1BindingService::new(
-            storage.clone(),
-            pins.clone(),
-            d1_config(),
-        ));
         let r2 = Arc::new(
             R2BindingService::new(storage.clone(), pins.clone(), objects, r2_config()).unwrap(),
         );
@@ -235,23 +230,15 @@ impl GateStack {
         });
         let binding_task = tokio::spawn({
             let backend_storage = storage.clone();
-            let executor_storage = storage.clone();
-
             let backend_pins = pins.clone();
-            let d1 = d1.clone();
             let scheduler_store = scheduler_store.clone();
             async move {
                 serve_binding_backend(
                     binding_listener,
                     backend_storage,
                     backend_pins,
-                    Arc::new(SqliteKvBindingExecutor::new(
-                        executor_storage,
-                        Arc::new(SystemClock),
-                    )),
                     None,
                     Some(r2),
-                    Some(d1),
                     durable_objects_config(),
                     open_compute_core::QueuesConfig::default(),
                     open_compute_core::WorkflowsConfig::default(),
@@ -278,6 +265,12 @@ impl GateStack {
         let supervisor_slot = Arc::new(Mutex::new(None));
         let transport = WorkerdTransport::new(supervisor_slot.clone())
             .with_test_request_body_limit(32 * 1024 * 1024);
+        let d1 = Arc::new(D1Coordinator::new(
+            storage.clone(),
+            pins.clone(),
+            transport.clone(),
+            d1_config(),
+        ));
         let do_storage = storage
             .data_dir()
             .prepare_durable_object_storage(
@@ -285,6 +278,28 @@ impl GateStack {
                 runtime.version_output(),
             )
             .unwrap();
+        let cache_dir = open_compute_service::workerd_cache::prepare_workerd_cache_dir(
+            storage.data_dir().root(),
+        )
+        .unwrap();
+        let kv_dirs =
+            open_compute_service::workerd_kv::prepare_workerd_kv_dirs(storage.data_dir().root())
+                .unwrap();
+        let d1_dir =
+            open_compute_service::workerd_d1::prepare_workerd_d1_dir(storage.data_dir().root())
+                .unwrap();
+        let assets_dir = open_compute_service::workerd_assets::prepare_workerd_assets_dir(
+            storage.data_dir().root(),
+        )
+        .unwrap();
+        let directory_services = vec![
+            DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+            DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+            DirectoryServicePath::kv_do_storage(&kv_dirs.do_storage).unwrap(),
+            DirectoryServicePath::kv_blobs(&kv_dirs.blobs).unwrap(),
+            DirectoryServicePath::d1_do_storage(&d1_dir).unwrap(),
+            DirectoryServicePath::assets_disk(&assets_dir).unwrap(),
+        ];
         #[cfg(unix)]
         let supervisor = Arc::new(WorkerdSupervisor::new(
             WorkerdSupervisorOptions {
@@ -296,7 +311,7 @@ impl GateStack {
                 lease_path: Some(storage.data_dir().runtime_dir().join("p0-exit-gate.lease")),
             },
             external_services,
-            vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+            directory_services,
         ));
         #[cfg(windows)]
         let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
@@ -309,7 +324,7 @@ impl GateStack {
                 lease_path: Some(storage.data_dir().runtime_dir().join("p0-exit-gate.lease")),
             },
             external_services,
-            vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+            directory_services,
             Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
             mtls,
         ));
@@ -369,10 +384,6 @@ pub(super) fn admin_router(
     let metrics = Arc::new(
         MetricsRegistry::new(&MetricsConfig::default(), "p0-exit-gate", "pinned-workerd").unwrap(),
     );
-    let kv_executor = Arc::new(SqliteKvBindingExecutor::new(
-        storage.clone(),
-        Arc::new(SystemClock),
-    ));
     let state = HttpState::for_test(
         HealthCoordinator::new(),
         metrics,
@@ -383,7 +394,7 @@ pub(super) fn admin_router(
         storage.clone(),
         artifacts.clone(),
         pins.clone(),
-        kv_executor,
+        stack.transport.clone(),
         kv_config(),
         1_000,
         Duration::from_secs(2),
@@ -399,13 +410,13 @@ pub(super) fn admin_router(
         storage.clone(),
         artifacts,
         pins.clone(),
-        stack.d1.clone(),
+        stack.transport.clone(),
         d1_config(),
         1_000,
         Duration::from_secs(2),
     ))
     .with_platform_storage(storage)
-    .with_scheduler(Some(stack.scheduler.clone()));
+    .with_scheduler(stack.scheduler.clone());
     http::admin_router(state)
 }
 

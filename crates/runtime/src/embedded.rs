@@ -5,6 +5,10 @@ use crate::fsutil::{
     StagingDir, create_dir_secure, fsync_dir, open_dir, open_file, rename_noreplace,
     write_atomic_new,
 };
+use crate::lock::{
+    CompatibilityCatalogPin, PyodideBundlePin, RuntimeSourcePin, RuntimeTarget, WorkersSdkPin,
+    WorkersTypesPin,
+};
 use crate::{RuntimeLock, VerifiedLaunchImage, VerifiedRuntime};
 use flate2::read::GzDecoder;
 use open_compute_core::{
@@ -23,7 +27,7 @@ const CADDY_FILE_NAME: &str = "caddy.exe";
 const CADDY_FILE_NAME: &str = "caddy";
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -38,13 +42,75 @@ pub use cache_clean::{RuntimeCacheCleanReport, clean_embedded_runtime_cache};
 const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_PYODIDE_BUNDLE_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Parse the formal lock compiled into this executable, without filesystem access.
+/// Return the build-time validated formal lock compiled into this executable, without filesystem access or JSON parsing.
 pub fn embedded_runtime_lock() -> Result<(RuntimeLock, &'static [u8]), PlatformError> {
     let bytes = payload::FILES
         .iter()
         .find_map(|(name, bytes)| (*name == "runtime/workerd.lock.json").then_some(*bytes))
         .ok_or_else(|| invalid("embedded runtime lock is missing"))?;
-    let lock = RuntimeLock::parse(bytes)?;
+    let lock = RuntimeLock {
+        schema_version: payload::LOCK_SCHEMA_VERSION,
+        release: payload::LOCK_RELEASE.to_owned(),
+        revision: payload::LOCK_REVISION.to_owned(),
+        source: RuntimeSourcePin {
+            repository: payload::LOCK_SOURCE_REPOSITORY.to_owned(),
+            upstream_base: payload::LOCK_SOURCE_UPSTREAM_BASE.to_owned(),
+            build_inputs: payload::LOCK_SOURCE_BUILD_INPUTS
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect::<BTreeMap<_, _>>(),
+        },
+        expected_version_output: payload::LOCK_EXPECTED_VERSION_OUTPUT.to_owned(),
+        system_compatibility_date: payload::LOCK_SYSTEM_COMPATIBILITY_DATE.to_owned(),
+        system_compatibility_flags: payload::LOCK_SYSTEM_COMPATIBILITY_FLAGS
+            .iter()
+            .map(|flag| (*flag).to_owned())
+            .collect(),
+        binary_maximum_compatibility_date: payload::LOCK_BINARY_MAXIMUM_COMPATIBILITY_DATE
+            .to_owned(),
+        compatibility_catalog: CompatibilityCatalogPin {
+            schema_version: payload::LOCK_COMPAT_CATALOG_SCHEMA_VERSION,
+            sha256: payload::LOCK_COMPAT_CATALOG_SHA256.to_owned(),
+        },
+        process_flags: payload::LOCK_PROCESS_FLAGS
+            .iter()
+            .map(|flag| (*flag).to_owned())
+            .collect(),
+        pyodide_bundle: PyodideBundlePin {
+            version: payload::LOCK_PYODIDE_VERSION.to_owned(),
+            file_name: payload::LOCK_PYODIDE_FILE_NAME.to_owned(),
+            archive_name: payload::LOCK_PYODIDE_ARCHIVE_NAME.to_owned(),
+            archive_sha256: payload::LOCK_PYODIDE_ARCHIVE_SHA256.to_owned(),
+            bundle_sha256: payload::LOCK_PYODIDE_BUNDLE_SHA256.to_owned(),
+        },
+        workers_types: WorkersTypesPin {
+            version: payload::LOCK_WORKERS_TYPES_VERSION.to_owned(),
+            git_head: payload::LOCK_WORKERS_TYPES_GIT_HEAD.to_owned(),
+            package_sha256: payload::LOCK_WORKERS_TYPES_PACKAGE_SHA256.to_owned(),
+            ast_sha256: payload::LOCK_WORKERS_TYPES_AST_SHA256.to_owned(),
+        },
+        workers_sdk: WorkersSdkPin {
+            revision: payload::LOCK_WORKERS_SDK_REVISION.to_owned(),
+            cf_version: payload::LOCK_WORKERS_SDK_CF_VERSION.to_owned(),
+            vite_plugin_version: payload::LOCK_WORKERS_SDK_VITE_PLUGIN_VERSION.to_owned(),
+        },
+        targets: payload::LOCK_TARGETS
+            .iter()
+            .map(
+                |(name, archive_name, archive_url, archive_sha256, binary_sha256)| {
+                    (
+                        (*name).to_owned(),
+                        RuntimeTarget {
+                            archive_name: (*archive_name).to_owned(),
+                            archive_url: (*archive_url).to_owned(),
+                            archive_sha256: (*archive_sha256).to_owned(),
+                            binary_sha256: (*binary_sha256).to_owned(),
+                        },
+                    )
+                },
+            )
+            .collect::<BTreeMap<_, _>>(),
+    };
     if lock.current_target()?.0 != payload::TARGET {
         return Err(invalid(
             "embedded runtime target does not match this executable",
@@ -87,21 +153,20 @@ struct WorkerdCatalogImplication {
 /// Return tenant and system-Worker compatibility from the embedded formal runtime payload.
 pub fn embedded_runtime_compatibility()
 -> Result<(RuntimeCompatibilityV1, SystemWorkerCompatibilityV1), PlatformError> {
-    let (lock, _) = embedded_runtime_lock()?;
     let bytes = payload::FILES
         .iter()
         .find_map(|(name, bytes)| (*name == "runtime/compatibility-catalog.json").then_some(*bytes))
         .ok_or_else(|| invalid("embedded compatibility catalog is missing"))?;
-    if hex::encode(Sha256::digest(bytes)) != lock.compatibility_catalog.sha256 {
+    if hex::encode(Sha256::digest(bytes)) != payload::LOCK_COMPAT_CATALOG_SHA256 {
         return Err(invalid(
             "embedded compatibility catalog does not match its formal pin",
         ));
     }
     let catalog: WorkerdCatalog = serde_json::from_slice(bytes)
         .map_err(|_| invalid("embedded compatibility catalog is invalid"))?;
-    if catalog.schema_version != lock.compatibility_catalog.schema_version
+    if catalog.schema_version != payload::LOCK_COMPAT_CATALOG_SCHEMA_VERSION
         || catalog.validation != "code_version"
-        || catalog.binary_maximum_date != lock.binary_maximum_compatibility_date
+        || catalog.binary_maximum_date != payload::LOCK_BINARY_MAXIMUM_COMPATIBILITY_DATE
         || catalog.future_dates_allowed
     {
         return Err(invalid(
@@ -112,10 +177,7 @@ pub fn embedded_runtime_compatibility()
         validation: "workerd_code_version".to_owned(),
         binary_maximum_date: catalog.binary_maximum_date,
         future_dates_allowed: catalog.future_dates_allowed,
-        experimental_enabled: lock
-            .process_flags
-            .iter()
-            .any(|flag| flag == "--experimental"),
+        experimental_enabled: payload::LOCK_PROCESS_FLAGS.contains(&"--experimental"),
         features: catalog
             .features
             .into_iter()
@@ -137,11 +199,14 @@ pub fn embedded_runtime_compatibility()
                     .collect(),
             })
             .collect(),
-        catalog_sha256: lock.compatibility_catalog.sha256,
+        catalog_sha256: payload::LOCK_COMPAT_CATALOG_SHA256.to_owned(),
     };
     let system_workers = SystemWorkerCompatibilityV1 {
-        compatibility_date: lock.system_compatibility_date,
-        compatibility_flags: lock.system_compatibility_flags,
+        compatibility_date: payload::LOCK_SYSTEM_COMPATIBILITY_DATE.to_owned(),
+        compatibility_flags: payload::LOCK_SYSTEM_COMPATIBILITY_FLAGS
+            .iter()
+            .map(|flag| (*flag).to_owned())
+            .collect(),
     };
     if !compatibility.validate() {
         return Err(invalid("embedded compatibility catalog is invalid"));
@@ -225,8 +290,10 @@ impl RuntimePackage {
     ) -> Result<VerifiedRuntime, PlatformError> {
         embedded_runtime_compatibility()?;
         let pyodide_bundle_cache = self.pyodide_bundle_cache_dir();
+        let (lock, lock_bytes) = embedded_runtime_lock()?;
         crate::verify::verify_runtime_binary_inner(
-            embedded_runtime_lock()?.1,
+            lock,
+            lock_bytes.to_vec(),
             &self.root.join(WORKERD_FILE_NAME),
             deadline,
             redactor,
@@ -256,7 +323,6 @@ pub fn materialize_embedded_runtime(runtime_dir: &Path) -> Result<RuntimePackage
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(invalid("embedded runtime package is inaccessible")),
     }
-    let (lock, _) = embedded_runtime_lock()?;
     let mut staging = StagingDir::create(&packages, ".partial-runtime")?;
     unpack_payload(
         payload::ARCHIVE,
@@ -271,7 +337,7 @@ pub fn materialize_embedded_runtime(runtime_dir: &Path) -> Result<RuntimePackage
     directories.insert(pyodide_cache.clone());
     unpack_payload(
         payload::PYODIDE_ARCHIVE,
-        &pyodide_cache.join(&lock.pyodide_bundle.file_name),
+        &pyodide_cache.join(payload::LOCK_PYODIDE_FILE_NAME),
         MAX_PYODIDE_BUNDLE_BYTES,
         false,
     )?;

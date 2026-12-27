@@ -1,6 +1,7 @@
 /** Backend capability available only to platform-owned transport entrypoints. */
 export interface BindingEnv {
   BINDING_BACKEND: Fetcher;
+  CACHE_DIR?: Fetcher;
 }
 
 /** Resource authority selected from the persisted version descriptor. */
@@ -12,6 +13,8 @@ export interface BindingProps {
 export interface AssetBindingProps {
   versionId: string;
   descriptorSha256: string;
+  loaderKey?: string;
+  routeGeneration?: number;
 }
 export interface CacheTransportProps {
   instanceId: string;
@@ -39,6 +42,8 @@ export interface ServiceBindingProps {
   bindingName: string;
   descriptorSha256: string;
   entrypoint?: string;
+  depth?: number;
+  parentFrame?: string;
 }
 export interface ResourceBindingProps extends BindingProps {
   instanceId: string;

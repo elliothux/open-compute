@@ -113,11 +113,12 @@ pub struct AuthorizedDurableObjectDelete {
 }
 
 pub(super) struct DispatchAuthorityRow {
-    pub(super) worker_id: WorkerId,
-    pub(super) active_version_id: VersionId,
-    pub(super) route_generation: i64,
-    pub(super) worker_storage_id: String,
-    pub(super) worker_code_sha256: Vec<u8>,
+    pub(super) caller_worker_id: WorkerId,
+    pub(super) owner_worker_id: WorkerId,
+    pub(super) owner_active_version_id: Option<VersionId>,
+    pub(super) owner_route_generation: i64,
+    pub(super) owner_storage_id: String,
+    pub(super) owner_worker_code_sha256: Option<Vec<u8>>,
     pub(super) class_name: String,
     pub(super) namespace_storage_id: String,
     pub(super) namespace_storage_key: String,

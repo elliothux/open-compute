@@ -218,14 +218,15 @@ pub(super) async fn clone_version(
             .collect(),
     );
     let validator: Arc<dyn RuntimeValidator> = Arc::new(api.transport.clone());
+    let workflow_reservations = std::mem::take(&mut input.workflow_reservations);
     let controller = VersionController::new(
         &api.storage,
         api.artifacts.clone(),
         validator,
-        api.bundle_limits,
+        open_compute_workers::BundleLimits::DEFAULT,
     )
-    .with_queue_consumer_limit(api.max_queue_consumer_concurrency);
-    let workflow_reservations = std::mem::take(&mut input.workflow_reservations);
+    .with_queue_consumer_limit(api.max_queue_consumer_concurrency)
+    .with_workflow_reservations(workflow_reservations.clone());
     let outcome = controller
         .create_version(CreateVersionRequest {
             instance_id: worker.instance_id,

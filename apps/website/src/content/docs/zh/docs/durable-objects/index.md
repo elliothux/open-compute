@@ -40,6 +40,7 @@ export default defineConfig({
   worker: {
     name: "do-app",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     exports: {
       Counter: {
         type: "durable-object",
@@ -56,17 +57,18 @@ export default defineConfig({
 });
 ```
 
-class 随 Worker 上传；Durable Object migration 使用 cf 标准 `migrations` 字段。语法见[绑定](/zh/docs/workers/configuration/bindings/)。
+class 随 Worker 上传；Durable Object 生命周期在 `cloudflare.config.ts` 中通过 `worker.exports` 声明（在 `/client/v4` 上传协议层序列化为 `migrations`、`name`、`class_name` 与 `script_name`）。语法见[绑定](/zh/docs/workers/configuration/bindings/)。
 
 ## 兼容性
 
-| 主题                | Cloudflare                                                                    | open-compute                                                                                                                                                    |
-| ------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Worker / class API  | [Durable Objects API](https://developers.cloudflare.com/durable-objects/api/) | 相同：namespace `idFromName` / `newUniqueId` / `idFromString` / `get` / `getByName`、stub `fetch` / RPC、`state.storage` 的 KV 与 SQL、transaction、output gate |
-| 对象位置            | 按地区调度，`locationHint` / jurisdiction / migration                         | 全部位于所属实例的本机 workerd；`locationHint` / jurisdiction / migration 不产生地理效果                                                                        |
-| Alarms              | 提供                                                                          | 提供：`getAlarm` / `setAlarm` / `deleteAlarm` 与 `alarm()`                                                                                                      |
-| Hibernation         | 提供                                                                          | 提供                                                                                                                                                            |
-| 绑定                | cf `bindings.durableObject`                                                   | 标准 `name` 与 `class_name`，必须指定 `class_name`                                                                                                              |
-| `Fetcher.connect()` | 通用出站                                                                      | 使用绑定声明的连接，而非第二条通用出站通道                                                                                                                      |
+| 主题                      | Cloudflare                                                                    | open-compute                                                                                                                                                    |
+| ------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Worker / class API        | [Durable Objects API](https://developers.cloudflare.com/durable-objects/api/) | 相同：namespace `idFromName` / `newUniqueId` / `idFromString` / `get` / `getByName`、stub `fetch` / RPC、`state.storage` 的 KV 与 SQL、transaction、output gate |
+| namespace 重试 / 超时选项 | `retry`、`maxRetries`、`timeoutMs`                                            | 保持阻塞（118 项跟踪 DO 成员中占 3 项，因此 `ocd capabilities --json` 中 `durable_objects` 聚合状态为 `blocked`）                                               |
+| 对象位置                  | 按地区调度，`locationHint` / jurisdiction / migration                         | 全部位于所属实例的本机 workerd；`locationHint` / jurisdiction / migration 不产生地理效果                                                                        |
+| Alarms                    | 提供                                                                          | 提供：`getAlarm` / `setAlarm` / `deleteAlarm` 与 `alarm()`                                                                                                      |
+| Hibernation               | 提供                                                                          | 提供                                                                                                                                                            |
+| 绑定                      | `bindings.durableObject({ worker, exportName })` + `worker.exports`           | 协议层序列化为 `name`、`class_name`、`script_name`（必须指定 `class_name`）                                                                                     |
+| `Fetcher.connect()`       | 通用出站                                                                      | 使用绑定声明的连接，而非第二条通用出站通道                                                                                                                      |
 
 下一步：[Alarms](/zh/docs/durable-objects/alarms/) · [使用 bindings 开发](/zh/docs/develop/) · [兼容性与限制](/zh/docs/reference/)

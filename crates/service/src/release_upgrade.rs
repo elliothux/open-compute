@@ -22,6 +22,9 @@ use std::time::SystemTime;
 use uuid::Uuid;
 
 mod backups;
+pub mod preflight;
+pub mod state;
+pub mod workflow;
 use backups::UpgradeBackups;
 #[cfg(test)]
 use backups::backup_path;
@@ -269,6 +272,18 @@ pub async fn run_upgrade(
     manager: &dyn ServiceManager,
     out: &mut impl Write,
 ) -> Result<(), PlatformError> {
+    run_upgrade_with_env(options, http, registry, manager, None, out).await
+}
+
+/// Execute upgrade with an optional explicit `--env-file` forwarded to preflight checks.
+pub async fn run_upgrade_with_env(
+    options: &UpgradeOptions,
+    http: &dyn ReleaseHttp,
+    registry: &InstanceRegistry,
+    manager: &dyn ServiceManager,
+    env_file: Option<&Path>,
+    out: &mut impl Write,
+) -> Result<(), PlatformError> {
     let receipt = require_upgradeable_receipt(&options.receipt_path, &options.binary_path)?;
     UpgradeBackups::new(options)?.ensure_absent()?;
     let (manifest, artifact, base) = resolve_release(
@@ -300,11 +315,13 @@ pub async fn run_upgrade(
         }
     }
 
-    let instances = registry.list_scope(options.scope)?;
+    let targets = enumerate_scope_upgrade_targets(registry, options.scope)?;
     let daemon_active = manager.is_active(options.scope)?;
     let restart = !options.no_restart && daemon_active;
-    for record in &instances {
-        if let Err(error) = registry.validate_registered_config(record) {
+    for target in &targets {
+        if let Some(record) = &target.healthy_record
+            && let Err(error) = registry.validate_registered_config(record)
+        {
             writeln!(
                 out,
                 "UPGRADE_INVALID_INSTANCE {} config={} error={} recovery='restore the config or stop the daemon and edit ocd.toml'",
@@ -325,17 +342,17 @@ pub async fn run_upgrade(
         options.current_version,
         manifest.version,
         options.binary_path.display(),
-        instances.len(),
+        targets.len(),
         restart,
         options.dry_run
     )
     .map_err(|_| io_failed())?;
-    for record in &instances {
+    for target in &targets {
         writeln!(
             out,
             "UPGRADE_INSTANCE {} {}",
-            record.instance_id,
-            record.config_path().display()
+            target.instance_id.as_deref().unwrap_or("unverified"),
+            target.config_path.display()
         )
         .map_err(|_| io_failed())?;
     }
@@ -363,12 +380,45 @@ pub async fn run_upgrade(
     })?;
     let staged = options.staging_dir.join(staged_binary_name(".ocd-upgrade"));
     write_staged_binary(&staged, &bytes)?;
-    verify_staged_version(&staged, &manifest.version)?;
-    if daemon_active {
-        for record in &instances {
-            verify_staged_instance(&staged, record.config_path())?;
+    if let Err(error) = verify_staged_version(&staged, &manifest.version) {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
+
+    // Always preflight EVERY registered instance in the selected scope, regardless of
+    // daemon state, individual instance stopped state, --no-restart, or --dry-run.
+    let mut online_states = Vec::with_capacity(targets.len());
+    let mut first_preflight_error: Option<PlatformError> = None;
+    for target in &targets {
+        if let Err(error) =
+            verify_staged_instance(&staged, &target.config_path, env_file, daemon_active)
+        {
+            let _ = writeln!(
+                out,
+                "UPGRADE_PREFLIGHT_FAILED instance={} config={} error={}",
+                target.instance_id.as_deref().unwrap_or("unknown"),
+                target.config_path.display(),
+                error.code().as_str(),
+            );
+            if first_preflight_error.is_none() {
+                first_preflight_error = Some(error);
+            }
+        } else {
+            online_states.push(
+                capture_instance_manifest_state(
+                    &target.config_path,
+                    env_file,
+                    registry.root_for(options.scope),
+                )
+                .await,
+            );
         }
     }
+    if let Some(error) = first_preflight_error {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
+
     if options.dry_run {
         fs::remove_file(&staged).map_err(|_| {
             PlatformError::new(
@@ -380,9 +430,73 @@ pub async fn run_upgrade(
         return Ok(());
     }
 
-    let backups = UpgradeBackups::create(options)?;
-    if let Err(error) = atomic_replace_binary(&staged, &options.binary_path) {
+    // Prepare recoverable backups BEFORE stopping an active daemon so backup errors leave it up.
+    let backups = match UpgradeBackups::create(options) {
+        Ok(backups) => backups,
+        Err(error) => {
+            let _ = fs::remove_file(&staged);
+            return Err(error);
+        }
+    };
+
+    // Capture the exact set of currently running instances before quiescence so stopped
+    // autostart instances stay stopped and manually started ones resume afterward.
+    let running_instances = if restart && !targets.is_empty() {
+        workflow::capture_running_instance_ids(registry, options.scope)
+    } else {
+        None
+    };
+
+    // Quiesce writes and schedules before real switchover whenever restarting an active daemon,
+    // even if zero instances are registered so the new binary always replaces the running process (1-R9).
+    let mut daemon_was_stopped = false;
+    if restart {
+        if let Err(error) = manager
+            .stop(options.scope)
+            .and_then(|()| wait_scoped_daemon_state(registry, manager, options.scope, false))
+        {
+            let _ = fs::remove_file(&staged);
+            let _ = backups.remove();
+            return Err(error);
+        }
+        daemon_was_stopped = true;
+    }
+    if (restart || !daemon_active)
+        && !targets.is_empty()
+        && let Err(error) = reverify_quiesced_targets(
+            &staged,
+            &targets,
+            &online_states,
+            env_file,
+            registry.root_for(options.scope),
+            out,
+        )
+        .await
+    {
+        let _ = fs::remove_file(&staged);
         let _ = backups.remove();
+        if daemon_was_stopped {
+            let _ = restart_and_restore_instances(
+                registry,
+                manager,
+                options.scope,
+                running_instances.as_deref(),
+            );
+        }
+        return Err(error);
+    }
+
+    if let Err(error) = atomic_replace_binary(&staged, &options.binary_path) {
+        let _ = fs::remove_file(&staged);
+        let _ = backups.remove();
+        if daemon_was_stopped {
+            let _ = restart_and_restore_instances(
+                registry,
+                manager,
+                options.scope,
+                running_instances.as_deref(),
+            );
+        }
         return Err(error);
     }
     let updated = InstallReceipt {
@@ -398,6 +512,14 @@ pub async fn run_upgrade(
         if backups.restore(options).is_ok() {
             let _ = backups.remove();
         }
+        if daemon_was_stopped {
+            let _ = restart_and_restore_instances(
+                registry,
+                manager,
+                options.scope,
+                running_instances.as_deref(),
+            );
+        }
         return Err(error);
     }
 
@@ -412,15 +534,24 @@ pub async fn run_upgrade(
         return Ok(());
     }
 
-    if restart {
-        if let Err(error) = manager
-            .restart(options.scope)
-            .and_then(|()| wait_scoped_daemon_state(registry, manager, options.scope, true))
-        {
+    if daemon_was_stopped {
+        if let Err(error) = restart_and_restore_instances(
+            registry,
+            manager,
+            options.scope,
+            running_instances.as_deref(),
+        ) {
             let recovery = backups.restore(options).and_then(|()| {
-                manager
-                    .restart(options.scope)
-                    .and_then(|()| wait_scoped_daemon_state(registry, manager, options.scope, true))
+                if manager.is_active(options.scope)? {
+                    manager.stop(options.scope)?;
+                    wait_scoped_daemon_state(registry, manager, options.scope, false)?;
+                }
+                restart_and_restore_instances(
+                    registry,
+                    manager,
+                    options.scope,
+                    running_instances.as_deref(),
+                )
             });
             if let Err(recovery) = recovery {
                 writeln!(
@@ -764,23 +895,86 @@ fn write_staged_binary(path: &Path, bytes: &[u8]) -> Result<(), PlatformError> {
     Ok(())
 }
 
+fn run_command_with_timeout(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+    capture_stdout: bool,
+    spawn_err_code: ErrorCode,
+    err_msg: &'static str,
+) -> Result<(std::process::ExitStatus, Vec<u8>), PlatformError> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let mut child = command
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| PlatformError::new(spawn_err_code, err_msg))?;
+    let stdout_handle = if capture_stdout {
+        child.stdout.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.by_ref().take(64 * 1024).read_to_end(&mut buf);
+                buf
+            })
+        })
+    } else {
+        None
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(handle) = stdout_handle {
+                        let _ = handle.join();
+                    }
+                    return Err(PlatformError::new(
+                        ErrorCode::PlatformUnavailable,
+                        "staged binary verification timed out",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = stdout_handle {
+                    let _ = handle.join();
+                }
+                return Err(PlatformError::new(spawn_err_code, err_msg));
+            }
+        }
+    };
+    let stdout = stdout_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    Ok((status, stdout))
+}
+
 fn verify_staged_version(path: &Path, expected: &str) -> Result<(), PlatformError> {
-    let output = std::process::Command::new(path)
-        .arg("--version")
-        .output()
-        .map_err(|_| {
-            PlatformError::new(
-                ErrorCode::ReleaseUnsupported,
-                "staged binary failed to execute --version",
-            )
-        })?;
-    if !output.status.success() {
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg("--version");
+    let (status, stdout) = run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(15),
+        true,
+        ErrorCode::ReleaseUnsupported,
+        "staged binary failed to execute --version",
+    )?;
+    if !status.success() {
         return Err(PlatformError::new(
             ErrorCode::ReleaseUnsupported,
             "staged binary --version exited unsuccessfully",
         ));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     if text
         .split_whitespace()
         .nth(1)
@@ -795,23 +989,174 @@ fn verify_staged_version(path: &Path, expected: &str) -> Result<(), PlatformErro
     Ok(())
 }
 
-fn verify_staged_instance(path: &Path, config: &Path) -> Result<(), PlatformError> {
-    let status = std::process::Command::new(path)
-        .args(["--no-update-check", "--config"])
-        .arg(config)
-        .arg("__upgrade_preflight")
-        .status()
-        .map_err(|_| {
-            PlatformError::new(
+struct ScopeUpgradeTarget {
+    instance_id: Option<String>,
+    config_path: PathBuf,
+    healthy_record: Option<crate::instance_registry::InstanceRecord>,
+}
+
+fn enumerate_scope_upgrade_targets(
+    registry: &InstanceRegistry,
+    scope: ServiceScope,
+) -> Result<Vec<ScopeUpgradeTarget>, PlatformError> {
+    let entries = registry.inspect_scope_entries(scope)?;
+    let root = registry.root_for(scope);
+    let mut targets = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            crate::instance_registry::RegisteredEntryInspection::Healthy(record) => {
+                targets.push(ScopeUpgradeTarget {
+                    instance_id: Some(record.instance_id.clone()),
+                    config_path: record.config_path().to_owned(),
+                    healthy_record: Some(record),
+                });
+            }
+            crate::instance_registry::RegisteredEntryInspection::MissingData {
+                config_path,
+                ..
+            } => {
+                targets.push(ScopeUpgradeTarget {
+                    instance_id: None,
+                    config_path,
+                    healthy_record: None,
+                });
+            }
+            crate::instance_registry::RegisteredEntryInspection::Invalid { config_path, error } => {
+                // Config TOML must be loadable; if only storage is incompatible with the old
+                // binary, let the staged target binary evaluate it during preflight.
+                let loaded = crate::config_load::load_platform_config_from(&config_path, root)
+                    .map_err(|_| error)?;
+                targets.push(ScopeUpgradeTarget {
+                    instance_id: None,
+                    config_path: loaded.path,
+                    healthy_record: None,
+                });
+            }
+        }
+    }
+    Ok(targets)
+}
+
+struct OnlinePreflightState {
+    fingerprint: Option<String>,
+    deferred_object_verification: bool,
+    status: Option<open_compute_storage::upgrade_preflight::PreflightStatus>,
+}
+
+async fn capture_instance_manifest_state(
+    config_path: &Path,
+    env_file: Option<&Path>,
+    startup_cwd: &Path,
+) -> OnlinePreflightState {
+    let Ok(report) = preflight::preflight_instance_config_with_env(
+        config_path,
+        env_file,
+        startup_cwd,
+        open_compute_storage::upgrade_preflight::PreflightLimits {
+            require_initialized: true,
+            min_free_bytes: 0,
+            ..Default::default()
+        },
+    )
+    .await
+    else {
+        return OnlinePreflightState {
+            fingerprint: None,
+            deferred_object_verification: true,
+            status: None,
+        };
+    };
+    OnlinePreflightState {
+        fingerprint: report.manifest_fingerprint,
+        deferred_object_verification: report.deferred_object_verification,
+        status: Some(report.status),
+    }
+}
+
+async fn reverify_quiesced_targets(
+    staged: &Path,
+    targets: &[ScopeUpgradeTarget],
+    online_states: &[OnlinePreflightState],
+    env_file: Option<&Path>,
+    startup_cwd: &Path,
+    out: &mut impl Write,
+) -> Result<(), PlatformError> {
+    use open_compute_storage::upgrade_preflight::PreflightStatus;
+    let mut source_locks = Vec::with_capacity(targets.len());
+    for (index, target) in targets.iter().enumerate() {
+        let loaded = crate::config_load::load_platform_config_with_env_from(
+            &target.config_path,
+            env_file,
+            startup_cwd,
+        )?;
+        if loaded.config.data.data_lock_path().exists() {
+            source_locks.push(
+                open_compute_storage::data_dir::DataDir::acquire_existing_offline(
+                    &loaded.config.data,
+                )?,
+            );
+        }
+        let quiesced =
+            capture_instance_manifest_state(&target.config_path, env_file, startup_cwd).await;
+        if matches!(
+            quiesced.status,
+            None | Some(PreflightStatus::Corrupt | PreflightStatus::Blocked)
+        ) {
+            return Err(PlatformError::new(
                 ErrorCode::MigrationFailed,
-                "staged binary upgrade preflight failed to execute",
-            )
-        })?;
+                "instance failed quiesced service preflight",
+            ));
+        }
+        if quiesced.deferred_object_verification {
+            return Err(PlatformError::new(
+                ErrorCode::ObjectStorageIntegrityError,
+                "object reference verification remained deferred under quiescence",
+            ));
+        }
+        let online = online_states.get(index);
+        let online_fp = online.and_then(|s| s.fingerprint.clone());
+        let online_deferred = online.is_none_or(|s| s.deferred_object_verification);
+        let has_hybrid = workflow::has_hybrid_or_do_stores(&loaded.config.data.path);
+        if online_deferred || has_hybrid || quiesced.fingerprint != online_fp {
+            let _ = writeln!(
+                out,
+                "UPGRADE_QUIESCED_RECHECK instance={} config={}",
+                target.instance_id.as_deref().unwrap_or("unknown"),
+                target.config_path.display(),
+            );
+            verify_staged_instance(staged, &target.config_path, env_file, false)?;
+        }
+    }
+    drop(source_locks);
+    Ok(())
+}
+
+fn verify_staged_instance(
+    path: &Path,
+    config: &Path,
+    env_file: Option<&Path>,
+    daemon_active: bool,
+) -> Result<(), PlatformError> {
+    let mut cmd = std::process::Command::new(path);
+    cmd.args(["--no-update-check", "--config"]).arg(config);
+    if let Some(env_path) = env_file {
+        cmd.arg("--env-file").arg(env_path);
+    }
+    cmd.arg("__upgrade_preflight");
+    let (status, _) = run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(120),
+        false,
+        ErrorCode::MigrationFailed,
+        "staged binary upgrade preflight failed to execute",
+    )?;
     if !status.success() {
-        return Err(PlatformError::new(
-            ErrorCode::MigrationFailed,
-            "staged binary rejected an active instance during upgrade preflight",
-        ));
+        let message = if daemon_active {
+            "staged binary rejected an active instance during upgrade preflight"
+        } else {
+            "staged binary rejected a registered instance during upgrade preflight"
+        };
+        return Err(PlatformError::new(ErrorCode::MigrationFailed, message));
     }
     Ok(())
 }
@@ -1133,13 +1478,21 @@ fn spawn_self_delete_helper(old_path: &Path) -> bool {
         .is_ok()
 }
 
+fn restart_and_restore_instances(
+    registry: &InstanceRegistry,
+    manager: &dyn ServiceManager,
+    scope: ServiceScope,
+    running_instances: Option<&[String]>,
+) -> Result<(), PlatformError> {
+    manager.start(scope)?;
+    wait_scoped_daemon_state(registry, manager, scope, true)?;
+    workflow::restore_running_instance_set(registry, scope, running_instances)
+}
 fn io_failed() -> PlatformError {
     PlatformError::new(ErrorCode::Internal, "failed to write upgrade output")
 }
-
-#[cfg(test)]
-mod tests;
-
 #[cfg(test)]
 #[path = "release_upgrade_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+mod tests;

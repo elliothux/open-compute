@@ -1,7 +1,7 @@
 //! Worker v4 management API state and public route ingress.
 
-use crate::asset_backend::pin_response;
 use crate::http::HttpState;
+use crate::runtime_bridge::pin_response;
 use crate::runtime_bridge::{DispatchTarget, WorkerdTransport};
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
@@ -24,15 +24,18 @@ pub struct WorkerApiState {
     artifacts: ArtifactStore,
     browser: Option<Arc<crate::browser::BrowserService>>,
     containers: Option<Arc<crate::containers::ContainerService>>,
-    response_cache: Option<Arc<open_compute_storage::cache::CacheManager>>,
     transport: WorkerdTransport,
     pins: VersionPins,
     bundle_limits: BundleLimits,
     delete_drain_timeout: Duration,
+    version_min_retention_ms: u64,
+    retain_ready_versions: u32,
+    retain_rejected_versions: u32,
     max_queue_consumer_concurrency: u32,
     observability: Option<Arc<crate::observability::ObservabilityService>>,
     traffic: Arc<WorkerTrafficRegistry>,
     upload_serial: Arc<tokio::sync::Mutex<()>>,
+    upload_admission: Arc<v4::multipart::UploadAdmission>,
     local_extensions: Arc<crate::local_extensions::LocalExtensionRegistry>,
 }
 
@@ -67,21 +70,49 @@ impl WorkerApiState {
         bundle_limits: BundleLimits,
         delete_drain_timeout: Duration,
     ) -> Self {
+        let defaults = open_compute_core::WorkersConfig::default();
         Self {
             storage,
             artifacts,
-            response_cache: None,
             browser: None,
             containers: None,
             transport,
             pins,
             bundle_limits,
             delete_drain_timeout,
+            version_min_retention_ms: defaults.version_min_retention_ms,
+            retain_ready_versions: defaults.retain_ready_versions,
+            retain_rejected_versions: defaults.retain_rejected_versions,
             max_queue_consumer_concurrency: 32,
             observability: None,
             traffic: Arc::new(WorkerTrafficRegistry::default()),
             upload_serial: Arc::new(tokio::sync::Mutex::new(())),
+            upload_admission: Arc::new(v4::multipart::UploadAdmission::default()),
             local_extensions: Arc::new(crate::local_extensions::LocalExtensionRegistry::empty()),
+        }
+    }
+
+    pub(crate) fn with_version_retention(
+        mut self,
+        min_age_ms: u64,
+        retain_ready: u32,
+        retain_rejected: u32,
+    ) -> Self {
+        self.version_min_retention_ms = min_age_ms;
+        self.retain_ready_versions = retain_ready;
+        self.retain_rejected_versions = retain_rejected;
+        self
+    }
+
+    pub(crate) const fn version_rollback_policy(
+        &self,
+        now_ms: i64,
+    ) -> open_compute_storage::worker_repository::VersionRollbackPolicy {
+        open_compute_storage::worker_repository::VersionRollbackPolicy {
+            now_ms,
+            min_age_ms: self.version_min_retention_ms,
+            retain_ready: self.retain_ready_versions,
+            retain_rejected: self.retain_rejected_versions,
         }
     }
 
@@ -153,16 +184,6 @@ impl WorkerApiState {
             .service_target(name, account_id, worker_id, version_id, entrypoint)
     }
 
-    /// Attach the response-cache authority for Script deletion fencing and cleanup.
-    #[must_use]
-    pub fn with_response_cache(
-        mut self,
-        response_cache: Arc<open_compute_storage::cache::CacheManager>,
-    ) -> Self {
-        self.response_cache = Some(response_cache);
-        self
-    }
-
     /// Apply the installation-local Queue consumer concurrency ceiling.
     #[must_use]
     pub fn with_queue_consumer_limit(mut self, maximum: u32) -> Self {
@@ -196,6 +217,26 @@ impl WorkerApiState {
     #[must_use]
     pub fn pins(&self) -> &VersionPins {
         &self.pins
+    }
+
+    pub(crate) fn storage(&self) -> &Arc<PlatformStorage> {
+        &self.storage
+    }
+
+    pub(crate) const fn artifacts(&self) -> &ArtifactStore {
+        &self.artifacts
+    }
+
+    pub(crate) const fn transport(&self) -> &WorkerdTransport {
+        &self.transport
+    }
+
+    pub(crate) const fn bundle_limits(&self) -> BundleLimits {
+        self.bundle_limits
+    }
+
+    pub(crate) fn upload_serial(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.upload_serial
     }
 }
 
@@ -357,13 +398,18 @@ async fn dispatch_ingress(
             crate::http::platform_error_response(error, request_id)
         }
     };
-    let Some(api) = state.worker_api() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let api = state.worker_api();
     let repo = WorkerRepository::new(api.storage.db());
     let snapshot = match repo.resolve_route(&hostname, request.uri().path(), transport) {
         Ok(snapshot) => snapshot,
-        Err(error) if error.code() == ErrorCode::RouteNotFound => return not_found(&error),
+        Err(error) if error.code() == ErrorCode::RouteNotFound => {
+            if let Some(response) =
+                try_dispatch_preview_route(&state, api, &hostname, request_id, request).await
+            {
+                return response;
+            }
+            return not_found(&error);
+        }
         Err(error) => return crate::http::platform_error_response(&error, request_id),
     };
     // External origins check the public port in Host against the binding, not the listener.
@@ -420,6 +466,46 @@ async fn dispatch_ingress(
     api.traffic
         .observe(worker_id, response.status().as_u16(), started.elapsed());
     response
+}
+
+async fn try_dispatch_preview_route(
+    state: &HttpState,
+    api: &WorkerApiState,
+    hostname: &str,
+    request_id: RequestId,
+    request: Request,
+) -> Option<Response> {
+    let instance_id = state.v4_instance_context().instance_id();
+    let builds_repo = open_compute_storage::deploy_builds::BuildsRepository::new(api.storage.db());
+    let preview = builds_repo
+        .get_preview_route_by_hostname(instance_id, hostname)
+        .ok()??;
+    let worker_repo = WorkerRepository::new(api.storage.db());
+    let worker = worker_repo
+        .get_worker(instance_id, preview.worker_id)
+        .ok()?;
+    if worker.deleted_at_ms.is_some() {
+        return None;
+    }
+    let version = worker_repo
+        .get_version(instance_id, preview.worker_id, preview.version_id)
+        .ok()?;
+    let pin = api.pins.pin(version.id).ok()?;
+    let route_generation = i64::try_from(worker.route_generation).ok()?;
+    let target = DispatchTarget {
+        instance_id,
+        worker_id: preview.worker_id,
+        version_id: version.id,
+        worker_code_sha256: hex::encode(version.worker_code_sha256),
+        entrypoint: None,
+        route_generation,
+        request_id,
+    };
+    let response = match api.transport.dispatch(target, request).await {
+        Ok(response) => pin_response(response, pin),
+        Err(error) => crate::http::platform_error_response(&error, request_id),
+    };
+    Some(response)
 }
 
 fn request_id(request: &Request) -> RequestId {

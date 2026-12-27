@@ -123,7 +123,7 @@ async fn list_queue_consumers(
     };
     let result = (|| {
         let account_id = domain::resolve_instance(&state, &account)?;
-        let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
+        let authority = state.v4_instance_context();
         let api = worker_api(&state)?;
         let worker = domain::worker_by_name(api, account_id, &script)
             .map_err(|error| V4Error::from(&error))?;
@@ -209,7 +209,7 @@ async fn get_service_metadata(
     };
     let result = (|| {
         let account = domain::resolve_instance(&state, &account)?;
-        let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
+        let authority = state.v4_instance_context();
         let api = worker_api(&state)?;
         let worker =
             domain::worker_by_name(api, account, &script).map_err(|error| V4Error::from(&error))?;
@@ -451,10 +451,7 @@ pub(super) fn authorize(
 pub(super) fn worker_api(
     state: &HttpState,
 ) -> Result<&crate::workers_http::WorkerApiState, V4Error> {
-    state
-        .worker_api()
-        .map(AsRef::as_ref)
-        .ok_or(V4Error::Unavailable)
+    Ok(state.worker_api().as_ref())
 }
 
 pub(super) fn respond<T: Serialize>(

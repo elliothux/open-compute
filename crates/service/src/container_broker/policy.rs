@@ -272,7 +272,12 @@ pub(super) fn prepare_create(
         "StorageOpt".into(),
         json!({"size":resources.disk_bytes.to_string()}),
     );
-    host.insert("LogConfig".into(), json!({"Type":"none"}));
+    let log_config = if !sidecar && lease.observability_logs {
+        json!({"Type":"json-file","Config":{"max-size":"4m","max-file":"2"}})
+    } else {
+        json!({"Type":"none"})
+    };
+    host.insert("LogConfig".into(), log_config);
     if !sidecar {
         host.insert("SecurityOpt".into(), json!(["no-new-privileges:true"]));
         host.insert("CapDrop".into(), json!(["NET_RAW"]));
@@ -469,6 +474,7 @@ pub(super) fn verify_inspect(
                 })
             })
         || host.get("NetworkMode").and_then(Value::as_str) != Some(expected_network.as_str())
+        || !valid_log_config(host, role == "application" && lease.observability_logs)
         || role == "proxy"
             && (host
                 .get("Mounts")
@@ -480,6 +486,23 @@ pub(super) fn verify_inspect(
         return Err(invalid());
     }
     Ok(())
+}
+
+fn valid_log_config(host: &Map<String, Value>, enabled: bool) -> bool {
+    let Some(log) = host.get("LogConfig").and_then(Value::as_object) else {
+        return false;
+    };
+    if enabled {
+        matches!(
+            log.get("Type").and_then(Value::as_str),
+            Some("json-file" | "local")
+        ) && log.get("Config") == Some(&json!({"max-size": "4m", "max-file": "2"}))
+    } else {
+        log.get("Type").and_then(Value::as_str) == Some("none")
+            && log
+                .get("Config")
+                .is_none_or(|config| config.is_null() || config == &json!({}))
+    }
 }
 
 pub(super) fn run_tmpfs(memory_bytes: u64) -> Value {

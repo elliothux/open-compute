@@ -156,6 +156,56 @@ impl WorkerRepository<'_> {
                 )
                 .map_err(|_| invariant())?;
             }
+            for binding in products.bindings {
+                if binding.kind == open_compute_core::BindingKind::DoNamespace {
+                    let row: Option<(WorkerId, String, String, Option<i64>, Option<i64>)> = tx
+                        .query_row(
+                            "SELECT n.owner_worker_id, n.lifecycle_state, r.state,
+                                    r.deleted_at_ms, owner.deleted_at_ms
+                             FROM do_namespaces n
+                             JOIN resources r ON r.id = n.resource_id
+                             JOIN workers owner ON owner.id = n.owner_worker_id
+                             WHERE n.resource_id = ?1
+                               AND (SELECT instance_id FROM instance_identity) = ?2",
+                            params![binding.resource_id, input.instance_id],
+                            |row| {
+                                Ok((
+                                    row.get(0)?,
+                                    row.get(1)?,
+                                    row.get(2)?,
+                                    row.get(3)?,
+                                    row.get(4)?,
+                                ))
+                            },
+                        )
+                        .optional()
+                        .map_err(|_| db_error())?;
+                    let Some((
+                        owner_worker_id,
+                        lifecycle_state,
+                        resource_state,
+                        resource_deleted,
+                        owner_deleted,
+                    )) = row
+                    else {
+                        return Err(PlatformError::new(
+                            ErrorCode::DoNamespaceNotFound,
+                            "Durable Object namespace was not found",
+                        ));
+                    };
+                    if owner_worker_id != input.worker_id
+                        && (resource_state != "ready"
+                            || resource_deleted.is_some()
+                            || lifecycle_state != "active"
+                            || owner_deleted.is_some())
+                    {
+                        return Err(PlatformError::new(
+                            ErrorCode::DoNamespaceNotFound,
+                            "Durable Object namespace owner is unavailable",
+                        ));
+                    }
+                }
+            }
             crate::bindings::insert_staging_bindings(
                 tx,
                 input.id,

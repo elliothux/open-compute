@@ -83,6 +83,38 @@ impl<'a> QueueRepository<'a> {
         })
     }
 
+    /// Atomically validate quota and insert a new Queue in creating state without idempotency state.
+    pub fn reserve_create_direct(
+        &self,
+        instance_id: InstanceId,
+        queue_id: QueueId,
+        name: &str,
+        config: QueueConfig,
+        now_ms: i64,
+        max_live: u32,
+    ) -> Result<QueueRecord, PlatformError> {
+        validate_name(name)?;
+        let config = config.validate()?;
+        self.db.with_immediate(|tx| {
+            require_instance(tx, instance_id)?;
+            let live_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM queues
+                     WHERE state != 'tombstoned'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|_| db_error())?;
+            if live_count >= i64::from(max_live) {
+                return Err(PlatformError::new(
+                    ErrorCode::QuotaExceeded,
+                    "instance Queue count quota was exceeded",
+                ));
+            }
+            insert_creating_tx(tx, instance_id, queue_id, name, config, now_ms)
+        })
+    }
+
     /// Insert a new Queue in projection-pending state.
     pub fn insert_creating(
         &self,

@@ -7,11 +7,14 @@ pub(super) async fn dispatch(
     request: Request,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<Response<Body>, PlatformError> {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    if method == Method::GET && path.ends_with("/logs") {
+        return logs::collect(state, request, &path).await;
+    }
     if request.uri().query().is_some() {
         return Err(invalid());
     }
-    let method = request.method().clone();
-    let path = request.uri().path().to_owned();
     if method == Method::POST && path.contains("/directories/") {
         return directory::stage(state, request, &path).await;
     }

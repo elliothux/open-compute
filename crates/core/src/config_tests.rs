@@ -139,8 +139,12 @@ fn checked_in_default_config_matches_the_current_schema() {
         .validate()
         .expect("checked-in default config validates");
     assert_eq!(
-        config.workers.max_bundle_bytes,
-        WorkersConfig::default().max_bundle_bytes
+        config.workers.max_total_module_bytes,
+        WorkersConfig::default().max_total_module_bytes
+    );
+    assert_eq!(
+        config.workers.max_total_module_bytes,
+        WorkersConfig::OFFICIAL_MAX_TOTAL_MODULE_BYTES
     );
 }
 
@@ -903,7 +907,7 @@ fn remaining_authority_and_worker_limit_boundaries_fail_closed() {
         "[storage]\nbackend = \"s3\"\nbucket = \"\"\n",
         "[runtime]\nrestart_backoff_initial_ms = 0\n",
         "[runtime]\nrestart_backoff_max_ms = 0\n",
-        "[workers]\nmax_bundle_bytes = 0\n",
+        "[workers]\nmax_total_module_bytes = 0\n",
         "[workers]\ndelete_drain_timeout_ms = 0\n",
         "[workers]\nartifact_gc_grace_ms = 0\n",
         "[workers]\nartifact_gc_interval_ms = 0\n",
@@ -911,7 +915,7 @@ fn remaining_authority_and_worker_limit_boundaries_fail_closed() {
         "[workers]\nretain_ready_versions = 0\n",
         "[workers]\nretain_rejected_versions = 0\n",
         "[workers]\nversion_min_retention_ms = 0\n",
-        "[workers]\nmax_bundle_bytes = 67108865\n",
+        "[workers]\nmax_total_module_bytes = 67108865\n",
         "[workers]\ndelete_recovery_batch = 10001\n",
         "[scheduler]\npoll_interval_ms = 0\n",
         "[scheduler]\nmax_in_flight = 0\n",
@@ -935,6 +939,50 @@ fn remaining_authority_and_worker_limit_boundaries_fail_closed() {
         let input = format!("[storage]\nbackend = \"s3\"\nendpoint = {endpoint:?}\n");
         assert_eq!(parse_err(&input).code(), ErrorCode::ConfigInvalid);
     }
+}
+
+#[test]
+fn workers_max_total_module_bytes_allows_lowering_only_and_rejects_removed_max_bundle_bytes() {
+    assert_eq!(
+        parse_ok("").workers.max_total_module_bytes,
+        64 * 1024 * 1024
+    );
+    assert_eq!(
+        parse_ok("[workers]\nmax_total_module_bytes = 1\n")
+            .workers
+            .max_total_module_bytes,
+        1
+    );
+    assert_eq!(
+        parse_ok("[workers]\nmax_total_module_bytes = 33554432\n")
+            .workers
+            .max_total_module_bytes,
+        32 * 1024 * 1024
+    );
+    assert_eq!(
+        parse_ok("[workers]\nmax_total_module_bytes = 67108864\n")
+            .workers
+            .max_total_module_bytes,
+        64 * 1024 * 1024
+    );
+    assert_eq!(
+        parse_err("[workers]\nmax_total_module_bytes = 0\n").code(),
+        ErrorCode::LimitInvalid
+    );
+    assert_eq!(
+        parse_err("[workers]\nmax_total_module_bytes = 67108865\n").code(),
+        ErrorCode::LimitInvalid
+    );
+
+    let removed = parse_err("[workers]\nmax_bundle_bytes = 35651584\n");
+    assert_eq!(removed.code(), ErrorCode::ConfigParseFailed);
+    assert!(
+        removed.message().contains("max_bundle_bytes")
+            && removed.message().contains("workers.max_total_module_bytes")
+            && removed.message().contains("64 MiB"),
+        "unexpected migration message: {}",
+        removed.message()
+    );
 }
 
 #[test]
@@ -1337,5 +1385,130 @@ backend = "local"
         .unwrap_err()
         .code(),
         ErrorCode::PathInvalid
+    );
+}
+
+#[test]
+fn instance_env_file_validates_strict_explicit_paths_without_ambient_discovery() {
+    let default_cfg = parse_ok("");
+    assert!(default_cfg.instance.env_file.is_none());
+
+    let explicit = parse_ok(&format!(
+        "[instance]\nenv_file = {:?}\n",
+        fixtures::TMP_SECRET
+    ));
+    assert_eq!(
+        explicit.instance.env_file.as_deref(),
+        Some(Path::new(fixtures::TMP_SECRET))
+    );
+
+    let resolved = PlatformConfig::from_toml_str_at(
+        &complete_config("[instance]\nenv_file = \"./secrets/instance.env\"\n"),
+        Path::new(fixtures::SRV_CONFIG_NESTED),
+    )
+    .expect("config-relative instance.env_file resolves against config base");
+    assert_eq!(
+        resolved.instance.env_file,
+        Some(Path::new(fixtures::SRV_CONFIG_NESTED).join("secrets/instance.env"))
+    );
+
+    for bad in [
+        "",
+        "relative.env",
+        "~",
+        "~/.env",
+        "~\\.env",
+        "$HOME/.env",
+        "${HOME}/.env",
+        "%USERPROFILE%\\.env",
+    ] {
+        assert_eq!(
+            parse_err(&format!("[instance]\nenv_file = {bad:?}\n")).code(),
+            ErrorCode::PathInvalid,
+            "expected PathInvalid for {bad:?}"
+        );
+    }
+
+    for ambient in ["~", "~/.env", "$HOME/.env", "${HOME}/.env", ""] {
+        assert_eq!(
+            PlatformConfig::from_toml_str_at(
+                &complete_config(&format!("[instance]\nenv_file = {ambient:?}\n")),
+                Path::new(fixtures::SRV_CONFIG_NESTED),
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::PathInvalid,
+            "expected from_toml_str_at rejection for {ambient:?}"
+        );
+        assert_eq!(
+            validate_bootstrap_env_file_path(Path::new(ambient))
+                .unwrap_err()
+                .code(),
+            ErrorCode::ConfigPathInvalid,
+            "expected ConfigPathInvalid for --env-file {ambient:?}"
+        );
+    }
+    validate_bootstrap_env_file_path(Path::new(fixtures::TMP_SECRET)).unwrap();
+}
+
+#[test]
+fn logging_config_defaults_and_bounds_validate() {
+    let default_cfg = LoggingConfig::default();
+    assert_eq!(default_cfg.level, LogLevel::Info);
+    assert_eq!(default_cfg.format, LogFormat::Json);
+    assert_eq!(default_cfg.max_file_bytes, DEFAULT_LOG_FILE_BYTES);
+    assert_eq!(default_cfg.max_rotated_files, DEFAULT_LOG_ROTATED_FILES);
+    assert!(default_cfg.validate().is_ok());
+
+    let custom: LoggingConfig = toml::from_str(
+        "level = \"debug\"\nformat = \"text\"\nmax_file_bytes = 4096\nmax_rotated_files = 0\n",
+    )
+    .unwrap();
+    assert_eq!(custom.level, LogLevel::Debug);
+    assert_eq!(custom.format, LogFormat::Text);
+    assert_eq!(custom.max_file_bytes, 4096);
+    assert_eq!(custom.max_rotated_files, 0);
+    assert!(custom.validate().is_ok());
+
+    assert!(toml::from_str::<LoggingConfig>("level = \"verbose\"\n").is_err());
+    assert!(toml::from_str::<LoggingConfig>("format = \"yaml\"\n").is_err());
+    assert_eq!(
+        toml::from_str::<LoggingConfig>("max_file_bytes = 0\n")
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .code(),
+        ErrorCode::LimitInvalid
+    );
+    assert_eq!(
+        toml::from_str::<LoggingConfig>("max_file_bytes = 512\n")
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .code(),
+        ErrorCode::LimitInvalid
+    );
+    assert_eq!(
+        toml::from_str::<LoggingConfig>("max_file_bytes = 536870912\n")
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .code(),
+        ErrorCode::LimitInvalid
+    );
+    assert_eq!(
+        toml::from_str::<LoggingConfig>("max_rotated_files = 51\n")
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .code(),
+        ErrorCode::LimitInvalid
+    );
+    assert!(toml::from_str::<LoggingConfig>("unknown = true\n").is_err());
+
+    // Instance configs must reject `[logging]` so the daemon manifest remains the sole authority.
+    assert_eq!(
+        parse_err("[logging]\nlevel = \"debug\"\n").code(),
+        ErrorCode::ConfigParseFailed
     );
 }

@@ -454,3 +454,278 @@ fn reject_resource_restore_faults(
         );
     }
 }
+
+#[test]
+fn hybrid_kv_d1_pass_schema_inspection_and_platform_snapshot_restore_round_trip() {
+    let (tmp, root) = unique_root();
+    let config = storage_config(&root);
+    let storage = PlatformStorage::bootstrap(&config, &SystemClock).unwrap();
+    let instance_id = storage.identity().instance_id;
+    drop(
+        crate::scheduler::SchedulerStore::open(
+            &storage.data_dir().control_db_path(),
+            5_000,
+            1,
+            instance_id,
+        )
+        .unwrap(),
+    );
+    storage
+        .bind_object_authority(ObjectStorageKind::Local, &[0xaa; 32])
+        .unwrap();
+
+    let kv_id = ResourceId::generate();
+    let d1_id = ResourceId::generate();
+    let resources = ResourceRepository::new(storage.db());
+    for (id, kind, name, key) in [
+        (kv_id, BindingKind::KvNamespace, "hkv", "hkv"),
+        (d1_id, BindingKind::D1Database, "hd1", "hd1"),
+    ] {
+        let fp = storage.crypto().fingerprint_request(key.as_bytes());
+        let created = match resources
+            .reserve_create(
+                &ReserveResourceCreate {
+                    instance_id,
+                    resource_id: id,
+                    kind,
+                    name,
+                    idempotency_key: key,
+                    fingerprint_key_id: storage.crypto().fingerprint_key_id(),
+                    request_fingerprint: &fp,
+                    driver_schema_version: 1,
+                    request_id: open_compute_core::RequestId::generate(),
+                    now_ms: 10,
+                    expires_at_ms: 10_000,
+                },
+                100,
+            )
+            .unwrap()
+        {
+            ResourceCreateReservation::Reserved(rec) => rec,
+            other => panic!("unexpected reservation: {other:?}"),
+        };
+        if kind == BindingKind::KvNamespace {
+            crate::kv::KvNamespaceRepository::new(storage.db())
+                .ensure_namespace(
+                    &created,
+                    &crate::kv::KvPaths::storage_key(instance_id, id),
+                    crate::kv::KV_SCHEMA_VERSION,
+                    256 * 1024 * 1024,
+                )
+                .unwrap();
+        } else {
+            crate::d1::D1DatabaseRepository::new(storage.db())
+                .ensure_database(
+                    &created,
+                    &crate::d1::D1Paths::storage_key(instance_id, id),
+                    crate::d1::D1_DATABASE_SCHEMA_VERSION,
+                    64 * 1024 * 1024,
+                )
+                .unwrap();
+        }
+        resources.mark_ready(id, 11).unwrap();
+    }
+
+    // Materialize Hybrid KV DO (inline + external blob + alarm metadata) with NO legacy data.sqlite.
+    let kv_ns_name = crate::kv::workerd_kv_namespace_name(instance_id, kv_id);
+    let kv_actor = crate::kv::workerd_actor_id_hex(crate::kv::KV_DO_UNIQUE_KEY, &kv_ns_name);
+    let kv_do_root = crate::kv::workerd_kv_do_storage_root(&root);
+    let kv_do_db = crate::kv::workerd_kv_actor_sqlite_path(&kv_do_root, &kv_actor);
+    fs::create_dir_all(kv_do_db.parent().unwrap()).unwrap();
+    sfs::chmod(kv_do_db.parent().unwrap(), 0o700).unwrap();
+    let blob_hex = "a".repeat(64);
+    let blob_rel = format!("{kv_actor}/b/{blob_hex}");
+    let blob_path = crate::kv::workerd_kv_blobs_root(&root)
+        .join(&kv_actor)
+        .join("b")
+        .join(&blob_hex);
+    fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+    let blob_bytes = vec![0x42_u8; 70_000];
+    fs::write(&blob_path, &blob_bytes).unwrap();
+    sfs::chmod(&blob_path, 0o600).unwrap();
+    {
+        let conn = Connection::open(&kv_do_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE schema (v INTEGER NOT NULL);
+             INSERT INTO schema VALUES (1);
+             CREATE TABLE clock (v INTEGER NOT NULL);
+             INSERT INTO clock VALUES (2);
+             CREATE TABLE entries (
+               key TEXT PRIMARY KEY,
+               value BLOB,
+               blob TEXT,
+               expiration INTEGER,
+               metadata TEXT
+             ) WITHOUT ROWID;
+             INSERT INTO entries VALUES ('inline', X'6869', NULL, NULL, NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries VALUES ('large', NULL, ?1, NULL, NULL)",
+            [&blob_rel],
+        )
+        .unwrap();
+    }
+    sfs::chmod(&kv_do_db, 0o600).unwrap();
+    let kv_meta_db = crate::kv::workerd_kv_alarm_metadata_path(&kv_do_root);
+    {
+        let conn = Connection::open(&kv_meta_db).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE alarms(id INTEGER PRIMARY KEY);")
+            .unwrap();
+    }
+    sfs::chmod(&kv_meta_db, 0o600).unwrap();
+
+    // Materialize Hybrid D1 DO (with post-cutover WAL write + acft user table + history/1.sqlite)
+    // and NO legacy data.sqlite.
+    let d1_name = crate::d1::workerd_d1_database_name(instance_id, d1_id);
+    let d1_actor = crate::d1::workerd_actor_id_hex(crate::d1::D1_DO_UNIQUE_KEY, &d1_name);
+    let d1_do_root = crate::d1::workerd_d1_do_storage_root(&root);
+    let d1_do_db = crate::d1::workerd_d1_actor_sqlite_path(&d1_do_root, &d1_actor);
+    fs::create_dir_all(d1_do_db.parent().unwrap()).unwrap();
+    sfs::chmod(d1_do_db.parent().unwrap(), 0o700).unwrap();
+    let d1_conn = Connection::open(&d1_do_db).unwrap();
+    d1_conn
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE acft(id INTEGER PRIMARY KEY, val TEXT);
+             INSERT INTO acft VALUES (1, 'post-cutover-d1');",
+        )
+        .unwrap();
+    sfs::chmod(&d1_do_db, 0o600).unwrap();
+    let hist_dir = root.join(format!("d1/{instance_id}/{d1_id}/history"));
+    fs::create_dir_all(&hist_dir).unwrap();
+    sfs::chmod(&hist_dir, 0o700).unwrap();
+    let hist_file = hist_dir.join("1.sqlite");
+    fs::write(
+        &hist_file,
+        b"CREATE TABLE acft(id INTEGER PRIMARY KEY, val TEXT);\n",
+    )
+    .unwrap();
+    sfs::chmod(&hist_file, 0o600).unwrap();
+
+    // Keep d1_conn open so post-cutover write may sit in WAL while inspecting schema!
+    let inspection =
+        crate::schema_inspection::inspect_current_schema(storage.data_dir(), storage.db(), 5_000)
+            .unwrap();
+    assert_eq!(inspection.kv_files, 1);
+    assert_eq!(inspection.d1_files, 1);
+    drop(d1_conn);
+    drop(storage);
+
+    // Ensure legacy data.sqlite files truly do not exist anywhere.
+    assert!(
+        !root
+            .join(format!("kv/{instance_id}/{kv_id}/data.sqlite"))
+            .exists()
+    );
+    assert!(
+        !root
+            .join(format!("d1/{instance_id}/{d1_id}/data.sqlite"))
+            .exists()
+    );
+
+    // Round-trip offline platform snapshot -> fresh-host restore.
+    let data_dir = DataDir::acquire_existing_offline(&config).unwrap();
+    let key = crate::inspect::inspect_master_key(&config).unwrap();
+    let snapshot_id = uuid::Uuid::now_v7().hyphenated().to_string();
+    let hardening = HardeningConfig::default();
+    let request = crate::platform_snapshot::PreparePlatformSnapshotRequest {
+        snapshot_id: &snapshot_id,
+        label: "hybrid-roundtrip",
+        created_at_ms: 20,
+        release: p1_release_identity(),
+        master_key_fingerprint: key.fingerprint(),
+        object_backend_kind: ObjectStorageKind::Local,
+        object_authority_fingerprint: &"a".repeat(64),
+        r2_prefix_fingerprint: &"e".repeat(64),
+        config_policy_sha256: &"f".repeat(64),
+        object_prefix: &format!("system/snapshots/v1/{instance_id}/{snapshot_id}/objects/"),
+        hardening: &hardening,
+        sqlite_busy_timeout_ms: 5_000,
+    };
+    let mut prepared =
+        crate::platform_snapshot::prepare_platform_snapshot(&data_dir, &request).unwrap();
+    crate::platform_snapshot::sign_snapshot_manifest(&mut prepared.manifest, &key).unwrap();
+    let paths: Vec<_> = prepared
+        .manifest
+        .files
+        .iter()
+        .map(|f| f.restore_path.as_str())
+        .collect();
+    assert!(
+        paths.contains(
+            &format!(
+                "kv/workerd-do/{}/{kv_actor}.sqlite",
+                crate::kv::KV_DO_UNIQUE_KEY
+            )
+            .as_str()
+        )
+    );
+    assert!(paths.contains(&format!("kv/workerd-blobs/{blob_rel}").as_str()));
+    assert!(
+        paths.contains(
+            &format!(
+                "kv/workerd-do/{}/metadata.sqlite",
+                crate::kv::KV_DO_UNIQUE_KEY
+            )
+            .as_str()
+        )
+    );
+    assert!(
+        paths.contains(
+            &format!(
+                "d1/workerd-do/{}/{d1_actor}.sqlite",
+                crate::d1::D1_DO_UNIQUE_KEY
+            )
+            .as_str()
+        )
+    );
+    assert!(paths.contains(&format!("d1/{instance_id}/{d1_id}/history/1.sqlite").as_str()));
+
+    let restored_target = sfs::canonicalize_local(tmp.path())
+        .unwrap()
+        .join("restored-hybrid");
+    let restore = crate::platform_restore::RestoreTarget::acquire(&restored_target).unwrap();
+    for file in &prepared.files {
+        let dest = restore.destination_for(&file.entry.restore_path).unwrap();
+        fs::copy(&file.staging_path, &dest).unwrap();
+        sfs::chmod(&dest, file.entry.mode).unwrap();
+    }
+    let published = restore
+        .validate_and_publish(&prepared.manifest, key.fingerprint(), 5_000, b"{}")
+        .unwrap();
+    drop(prepared);
+    drop(data_dir);
+
+    let restored_kv_db = crate::kv::workerd_kv_actor_sqlite_path(
+        &crate::kv::workerd_kv_do_storage_root(&published),
+        &kv_actor,
+    );
+    let restored_kv = Connection::open(&restored_kv_db).unwrap();
+    let val: Vec<u8> = restored_kv
+        .query_row("SELECT value FROM entries WHERE key='inline'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(val, b"hi");
+    assert_eq!(
+        fs::read(crate::kv::workerd_kv_blobs_root(&published).join(&blob_rel)).unwrap(),
+        blob_bytes
+    );
+
+    let restored_d1_db = crate::d1::workerd_d1_actor_sqlite_path(
+        &crate::d1::workerd_d1_do_storage_root(&published),
+        &d1_actor,
+    );
+    let restored_d1 = Connection::open(&restored_d1_db).unwrap();
+    let d1_val: String = restored_d1
+        .query_row("SELECT val FROM acft WHERE id=1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(d1_val, "post-cutover-d1");
+    assert!(
+        published
+            .join(format!("d1/{instance_id}/{d1_id}/history/1.sqlite"))
+            .is_file()
+    );
+}

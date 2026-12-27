@@ -2,7 +2,7 @@
 
 use open_compute_core::{
     DaemonExternalIngressConfig, DaemonGatewayConfig, DaemonServerConfig, ErrorCode, InstanceId,
-    InstanceSelector, ObjectStorageConfig, PlatformError,
+    InstanceSelector, LoggingConfig, ObjectStorageConfig, PlatformError,
 };
 use open_compute_storage::fs::ensure_dir_secure;
 use open_compute_storage::inspect::{inspect_control_db, inspect_external_hostnames};
@@ -134,6 +134,8 @@ struct OcdManifest {
     artifacts: DaemonArtifactsConfig,
     #[serde(default)]
     metrics: DaemonMetricsConfig,
+    #[serde(default)]
+    logging: LoggingConfig,
     #[serde(default)]
     instances: Vec<InstanceRegistration>,
 }
@@ -282,6 +284,11 @@ impl InstanceRegistry {
         scope: ServiceScope,
     ) -> Result<DaemonMetricsConfig, PlatformError> {
         Ok(read_manifest(self.root_for(scope))?.metrics)
+    }
+
+    /// Read the operator-facing logging contract for this OCD scope.
+    pub fn logging_config(&self, scope: ServiceScope) -> Result<LoggingConfig, PlatformError> {
+        Ok(read_manifest(self.root_for(scope))?.logging)
     }
 
     /// List only the instances explicitly registered in one OCD scope.
@@ -555,9 +562,10 @@ fn load_record(
             "instance configuration path must be absolute",
         ));
     }
-    let loaded = crate::config_load::load_platform_config_from(
+    let loaded = crate::config_load::load_platform_config_for_scope_from(
         config_path,
         config_base_dir(config_path, ocd_root),
+        scope,
     )
     .map_err(|_| manifest_invalid("registered instance config is unavailable or invalid"))?;
     let data_path = validate_instance_data_path(ocd_root, &loaded.config.data.path)?;

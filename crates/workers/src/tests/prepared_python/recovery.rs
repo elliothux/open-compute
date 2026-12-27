@@ -69,8 +69,7 @@ async fn prepared_publication_recovers_abandoned_upload_and_disk_pressure_withou
         .unwrap();
         panic!("unreachable publication return");
     }
-    let base =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.temp/prepared-python-run");
+    let base = prepared_python_run_dir();
     fs::create_dir_all(&base).unwrap();
     let base = canonicalize_local(&base).unwrap();
     let evidence = Evidence(Some(
@@ -301,8 +300,7 @@ async fn prepared_publication_after_sql_crash_reuses_committed_identity_without_
         panic!("unreachable publication return");
     }
 
-    let base =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.temp/prepared-python-run");
+    let base = prepared_python_run_dir();
     fs::create_dir_all(&base).unwrap();
     let evidence = Evidence(Some(
         tempfile::Builder::new()

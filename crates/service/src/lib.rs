@@ -7,14 +7,13 @@ pub mod ai_search_coordinator;
 mod ai_tokenizer;
 pub(crate) mod artifact_api;
 mod artifact_git_http;
-pub mod asset_backend;
 pub mod auth;
 mod backup_attestation;
 pub mod backup_cli;
 mod backup_retention;
 pub mod binding_backend;
 pub mod browser;
-pub mod cache_backend;
+pub mod builds;
 pub(crate) mod cache_images_http;
 mod caddy_cli;
 pub mod capabilities;
@@ -29,14 +28,12 @@ pub(crate) mod containers;
 pub use containers::ContainerService;
 pub(crate) mod container_images;
 mod d1_api;
-pub mod d1_backend;
 mod d1_backup;
-mod d1_coordinator;
-mod d1_protocol;
-mod d1_session;
+pub mod d1_coordinator;
 pub mod dashboard_auth;
 #[cfg(test)]
 mod dashboard_tests;
+pub mod deploy;
 pub mod do_lifecycle;
 pub mod doctor;
 pub mod document_parser_backend;
@@ -59,7 +56,6 @@ pub mod instance_ops;
 mod instance_purge;
 pub mod instance_registry;
 pub mod kv_api;
-pub mod kv_backend;
 mod local_extensions;
 pub mod metrics;
 mod object_storage;
@@ -67,6 +63,7 @@ mod observability;
 mod observability_backend;
 mod observability_filter;
 mod operator_http;
+pub mod operator_log;
 pub mod operator_session;
 mod queue_api;
 pub mod queue_backend;
@@ -96,12 +93,17 @@ pub mod target_cli;
 pub mod target_http;
 pub mod target_registry;
 mod task_workspace;
+pub mod templates;
 mod tls;
 pub mod update_check;
 pub mod upgrade_api;
 pub mod vectorize_backend;
 pub mod vectorize_coordinator;
 mod worker_cli;
+pub mod workerd_assets;
+pub mod workerd_cache;
+pub mod workerd_d1;
+pub mod workerd_kv;
 pub mod workers_http;
 pub mod workflow_backend;
 pub mod workflow_http;
@@ -129,19 +131,17 @@ pub fn cloudflare_v4_for_test(
     )
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub use binding_backend::UnavailableKvBindingExecutor;
 #[cfg(unix)]
 pub use binding_backend::bind_binding_backend;
 #[cfg(any(test, feature = "test-support"))]
 pub use binding_backend::serve_binding_backend_with_ai_search;
 pub use binding_backend::{
-    KvBindingExecutor, serve_binding_backend, serve_binding_backend_with_assets,
-    serve_binding_backend_with_document_parser,
+    serve_binding_backend, serve_binding_backend_with_document_parser,
+    serve_binding_backend_with_services,
 };
 pub use cli::{Cli, Command, execute};
 pub use d1_api::D1ApiState;
-pub use d1_backend::D1BindingService;
+pub use d1_coordinator::D1Coordinator;
 pub use do_lifecycle::DurableObjectLifecycleService;
 pub use embedded_dashboard::embedded_dashboard_files;
 pub use exit::{ExitClass, emit_failure};
@@ -149,7 +149,6 @@ pub use health::{HealthCoordinator, map_supervisor};
 #[cfg(feature = "test-support")]
 pub use host_extension_broker::LocalExtensionRuntimeForTest;
 pub use kv_api::KvApiState;
-pub use kv_backend::{KvCommand, KvCommandResult, KvStreamPart, SqliteKvBindingExecutor};
 pub use metrics::MetricsRegistry;
 pub use queue_api::QueueApiState;
 pub use r2_api::R2ApiState;

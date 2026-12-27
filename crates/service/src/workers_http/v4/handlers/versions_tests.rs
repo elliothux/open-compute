@@ -69,8 +69,14 @@ async fn beta_delete_tombstones_only_non_active_versions_and_replays() {
         "/client/v4/accounts/{}/workers/workers/versions/versions/",
         authority.public_id()
     );
+    let api = state
+        .worker_api()
+        .as_ref()
+        .clone()
+        .with_version_retention(1, 1, 1);
     let app = crate::http::admin_router(
         state
+            .with_worker_api(api)
             .with_platform_storage(storage.clone())
             .with_v4_tokens(
                 SecretString::new("deployer-token"),
@@ -263,7 +269,7 @@ async fn beta_version_reads_use_current_shapes_and_verified_immutable_modules() 
     use std::sync::Arc;
     let (_temp, _mock, state, account, storage) =
         crate::tests::initialized_worker_http_fixture().await;
-    let api = state.worker_api().unwrap();
+    let api = state.worker_api();
     let repository = WorkerRepository::new(storage.db());
     let worker = repository
         .create_worker(account, "current-versions", RequestId::generate(), 1, 100)

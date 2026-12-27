@@ -13,6 +13,7 @@ use base64::Engine as _;
 use open_compute_core::{ErrorCode, InstanceId, PlatformError, RequestId, SecretString, StartupId};
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use tower::ServiceExt;
 
@@ -22,6 +23,7 @@ pub(crate) struct SharedRoutes {
     daemon: Option<crate::run::daemon_control::DaemonApi>,
     dashboard_auth: Arc<crate::dashboard_auth::DashboardAuth>,
     metrics: Arc<MetricSeriesBudget>,
+    starting: Arc<AtomicBool>,
 }
 
 struct InstanceRoutes {
@@ -57,6 +59,7 @@ impl SharedRoutes {
                 StartupId::generate(),
             )),
             metrics: Arc::new(MetricSeriesBudget::new(max_series)),
+            starting: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -151,6 +154,7 @@ impl SharedRoutes {
                 read_only_secret: state.auth.read_only_secret,
             },
         );
+        self.starting.store(false, Ordering::Release);
         Ok(RouteLease {
             routes: self.clone(),
             instance_id,
@@ -727,11 +731,33 @@ fn invalid_routes() -> PlatformError {
     )
 }
 
+fn starting_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(serde_json::json!({
+            "code": open_compute_core::ReadinessReason::Starting.as_str()
+        })),
+    )
+        .into_response()
+}
+
 async fn shared_ready(routes: &SharedRoutes) -> Response {
     let Ok(entries) = routes.inner.read() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     if entries.is_empty() {
+        if let Some(daemon) = &routes.daemon {
+            let Ok(instances) = daemon.list() else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            if instances.iter().any(|view| view.state == "starting") {
+                return starting_unavailable();
+            }
+            return StatusCode::OK.into_response();
+        }
+        if routes.starting.load(Ordering::Acquire) {
+            return starting_unavailable();
+        }
         return StatusCode::OK.into_response();
     }
     if entries

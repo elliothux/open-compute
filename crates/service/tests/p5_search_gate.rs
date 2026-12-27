@@ -29,7 +29,6 @@ use open_compute_runtime::{
     WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
 };
 use open_compute_service::ai_search_config::AiSearchCreateInput;
-use open_compute_service::asset_backend::AssetBindingService;
 use open_compute_service::document_parser_backend::DocumentParserBindingService;
 mod common;
 
@@ -37,9 +36,7 @@ use open_compute_service::runtime_bridge::{
     DispatchTarget, WorkerdTransport, serve_runtime_source,
 };
 use open_compute_service::service_invocations::ServiceInvocationRegistry;
-use open_compute_service::{
-    R2BindingService, SqliteKvBindingExecutor, serve_binding_backend_with_ai_search,
-};
+use open_compute_service::{R2BindingService, serve_binding_backend_with_ai_search};
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::ai_search::{
     AI_SEARCH_NAMESPACE_SCHEMA_VERSION, AI_SEARCH_SCHEMA_VERSION,
@@ -746,15 +743,8 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
     }
     let binding_task = tokio::spawn({
         let storage = storage.clone();
-
         let pins = version_pins.clone();
         let resources = resource_pins.clone();
-        let assets = Arc::new(AssetBindingService::new(
-            storage.clone(),
-            artifacts.clone(),
-            artifact_cache,
-            pins.clone(),
-        ));
         let services = Arc::new(ServiceInvocationRegistry::new(storage.clone(), pins));
         let ai = ai.clone();
         let objects = AiSearchObjectStore::new(s3_client);
@@ -764,22 +754,15 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
         async move {
             serve_binding_backend_with_ai_search(
                 binding_listener,
-                storage.clone(),
+                storage,
                 resources,
-                Arc::new(SqliteKvBindingExecutor::new(
-                    storage.clone(),
-                    Arc::new(SystemClock),
-                )),
                 None,
                 Some(r2),
-                None,
                 open_compute_core::DurableObjectsConfig::default(),
                 open_compute_core::QueuesConfig::default(),
                 open_compute_core::WorkflowsConfig::default(),
                 None,
-                assets,
                 services,
-                None,
                 None,
                 parser,
                 ai,
@@ -815,6 +798,26 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
             runtime.version_output(),
         )
         .unwrap();
+    let cache_dir =
+        open_compute_service::workerd_cache::prepare_workerd_cache_dir(storage.data_dir().root())
+            .unwrap();
+    let kv_dirs =
+        open_compute_service::workerd_kv::prepare_workerd_kv_dirs(storage.data_dir().root())
+            .unwrap();
+    let d1_dir =
+        open_compute_service::workerd_d1::prepare_workerd_d1_dir(storage.data_dir().root())
+            .unwrap();
+    let assets_dir =
+        open_compute_service::workerd_assets::prepare_workerd_assets_dir(storage.data_dir().root())
+            .unwrap();
+    let directory_services = vec![
+        DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+        DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+        DirectoryServicePath::kv_do_storage(&kv_dirs.do_storage).unwrap(),
+        DirectoryServicePath::kv_blobs(&kv_dirs.blobs).unwrap(),
+        DirectoryServicePath::d1_do_storage(&d1_dir).unwrap(),
+        DirectoryServicePath::assets_disk(&assets_dir).unwrap(),
+    ];
     #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
         WorkerdSupervisorOptions {
@@ -826,7 +829,7 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
             lease_path: Some(storage.data_dir().runtime_dir().join("p5-search.lease")),
         },
         external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        directory_services,
     ));
     #[cfg(windows)]
     let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
@@ -839,7 +842,7 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
             lease_path: Some(storage.data_dir().runtime_dir().join("p5-search.lease")),
         },
         external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        directory_services,
         Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
         mtls,
     ));

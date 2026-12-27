@@ -213,6 +213,16 @@ impl Engine {
         path: &str,
         body: Value,
     ) -> Result<(u16, Value), PlatformError> {
+        self.json_with_limit(method, path, body, 1 << 20).await
+    }
+
+    pub(super) async fn json_with_limit(
+        &self,
+        method: Method,
+        path: &str,
+        body: Value,
+        max_bytes: usize,
+    ) -> Result<(u16, Value), PlatformError> {
         let response = self
             .send(
                 method,
@@ -226,7 +236,7 @@ impl Engine {
             )
             .await?;
         let status = response.status().as_u16();
-        let bytes = bounded_response(response, 1 << 20).await?;
+        let bytes = bounded_response(response, max_bytes).await?;
         let value = if bytes.is_empty() {
             Value::Null
         } else {
@@ -238,6 +248,7 @@ impl Engine {
     pub(super) async fn qualify(
         &self,
         config: &BrokerConfig,
+        journal: &super::journal::Journal,
     ) -> Result<ProviderContract, PlatformError> {
         let (status, info) = self.json(Method::GET, "/info", Value::Null).await?;
         if status != 200 {
@@ -277,8 +288,8 @@ impl Engine {
             && supports_stop_signal(&api);
         let (qualified, snapshots) = if eligible && config.sidecar_image.is_some() {
             self.verify_helper_volume(config).await?;
-            let (resources, snapshots) = self.probe_resources(config).await?;
-            let qualified = resources && self.probe_sidecar(config).await?;
+            let (resources, snapshots) = self.probe_resources(config, journal).await?;
+            let qualified = resources && self.probe_sidecar(config, journal).await?;
             (qualified, qualified && snapshots)
         } else {
             (false, false)

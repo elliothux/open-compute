@@ -35,6 +35,7 @@ export default defineConfig({
   worker: {
     name: "r2-app",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     env: {
       BUCKET: bindings.r2({ name: "files" }),
     },
@@ -42,7 +43,7 @@ export default defineConfig({
 });
 ```
 
-`bucket_name` 必须指向 account 中已有的逻辑 bucket。语法见[绑定](/zh/docs/workers/configuration/bindings/)。bucket 与 object 操作使用固定 cf 或官方 SDK。
+在 `cloudflare.config.ts` 中，`bindings.r2({ name })` 的 `name` 指向 account 中已有的逻辑 bucket（在 `/client/v4` 上传协议层序列化为 `bucket_name`）。语法见[绑定](/zh/docs/workers/configuration/bindings/)。bucket 与 object 操作使用固定 cf 或官方 SDK。
 
 ## 兼容性
 

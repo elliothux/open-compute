@@ -504,3 +504,170 @@ recovery_backoff_ms = 100
         ocd_root,
     }
 }
+
+#[allow(
+    dead_code,
+    reason = "shared test support is consumed by a subset of integration targets"
+)]
+pub(crate) struct PortableProcess {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+    lease_path: PathBuf,
+    origin: String,
+    account_id: String,
+    deployer_token: String,
+    log_path: PathBuf,
+    _data_dir: tempfile::TempDir,
+    _stdout_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[allow(
+    dead_code,
+    reason = "shared test support is consumed by a subset of integration targets"
+)]
+impl PortableProcess {
+    pub(crate) fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub(crate) fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    pub(crate) fn deployer_token(&self) -> &str {
+        &self.deployer_token
+    }
+
+    pub(crate) async fn stop(&mut self) {
+        let runtime_pid = lease_pid(&self.lease_path);
+        drop(self.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = self.child.try_wait().expect("wait for ocd portable exit") {
+                assert!(
+                    status.success(),
+                    "ocd portable graceful shutdown failed: {status}\nstderr={}",
+                    fs::read_to_string(&self.log_path).unwrap_or_default()
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "ocd portable graceful shutdown timed out\nstderr={}",
+                fs::read_to_string(&self.log_path).unwrap_or_default()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !self.lease_path.exists(),
+            "normal portable shutdown left the workerd child lease"
+        );
+        assert_pid_gone(runtime_pid, "stock workerd after ocd portable shutdown");
+    }
+}
+
+impl Drop for PortableProcess {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        if let Err(error) = open_compute_runtime::recover_orphan_for_test(&self.lease_path) {
+            if std::thread::panicking() {
+                eprintln!("portable gate orphan cleanup failed: {}", error.code());
+            } else {
+                panic!("portable gate orphan cleanup failed: {}", error.code());
+            }
+        }
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "shared test support is consumed by a subset of integration targets"
+)]
+pub(crate) fn spawn_portable(log: &Path) -> PortableProcess {
+    use std::io::{BufRead, BufReader};
+
+    let data_dir = {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("ocd-p-");
+        #[cfg(unix)]
+        let dir = builder.tempdir_in("/tmp");
+        #[cfg(windows)]
+        let dir = builder.tempdir();
+        dir.unwrap()
+    };
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let stderr_file = options.open(log).unwrap();
+    #[cfg(windows)]
+    set_private_file(log);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ocd"))
+        .args(["portable", "--data-dir"])
+        .arg(data_dir.path())
+        .args(["--listen", "127.0.0.1:0", "--lifetime-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(stderr_file)
+        .spawn()
+        .expect("spawn ocd portable");
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().expect("ocd portable stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let _ = tx.send(std::mem::take(&mut line));
+        }
+    });
+    let line = rx
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|_| {
+            let status = child.try_wait().ok().flatten();
+            let _ = child.kill();
+            let _ = child.wait();
+            let stderr = fs::read_to_string(log).unwrap_or_default();
+            panic!("ocd portable did not emit ready (status={status:?}): {stderr}");
+        });
+    let event: serde_json::Value =
+        serde_json::from_str(line.trim_end()).expect("ocd portable ready JSON");
+    assert_eq!(event["v"], 1, "unexpected portable ready version: {event}");
+    assert_eq!(
+        event["event"], "ready",
+        "unexpected portable event: {event}"
+    );
+    let account_id = event["instanceId"]
+        .as_str()
+        .expect("portable ready instanceId")
+        .to_owned();
+    let origin = event["origin"]
+        .as_str()
+        .expect("portable ready origin")
+        .to_owned();
+    let deployer_token = fs::read_to_string(data_dir.path().join("run/keys/deployer.token"))
+        .expect("read portable deployer token")
+        .trim()
+        .to_owned();
+    assert!(!deployer_token.is_empty());
+    let lease_path = data_dir.path().join("data/runtime/child.lease");
+    PortableProcess {
+        child,
+        stdin,
+        lease_path,
+        origin,
+        account_id,
+        deployer_token,
+        log_path: log.to_owned(),
+        _data_dir: data_dir,
+        _stdout_thread: Some(stdout_thread),
+    }
+}

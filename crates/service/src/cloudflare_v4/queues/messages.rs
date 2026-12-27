@@ -318,8 +318,8 @@ mod tests {
         );
         let app = crate::http::admin_router(
             state
-                .with_queue_api(Some(api))
-                .with_scheduler(Some(scheduler))
+                .with_queue_api(api)
+                .with_scheduler(scheduler)
                 .with_platform_storage(storage)
                 .with_v4_tokens(
                     SecretString::new("deployer-token"),

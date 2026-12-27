@@ -100,6 +100,7 @@ pub(crate) struct AiSearchBindingService {
     storage: Arc<PlatformStorage>,
     pins: ResourcePins,
     ai: AiConfig,
+    env: crate::config_load::InstanceEnv,
     tokenizers: AiTokenizerRegistry,
     objects: AiSearchObjectStore,
     r2_objects: Option<open_compute_artifacts::R2ObjectStore>,
@@ -144,6 +145,7 @@ impl AiSearchBindingService {
             storage,
             pins,
             ai,
+            env: crate::config_load::InstanceEnv::empty(),
             tokenizers,
             objects,
             r2_objects: None,
@@ -174,6 +176,13 @@ impl AiSearchBindingService {
     /// Operator-selected document upload cap shared by every AI Search ingress.
     pub(crate) fn document_max_input_bytes(&self) -> u64 {
         self.parser.max_input_bytes()
+    }
+
+    /// Attach explicit instance `.env` values for AI provider credential resolution.
+    #[must_use]
+    pub(crate) fn with_env(mut self, env: crate::config_load::InstanceEnv) -> Self {
+        self.env = env;
+        self
     }
 
     /// Attach fixed-cardinality AI Search metrics.
@@ -688,6 +697,7 @@ impl AiSearchBindingService {
         ManualAiSearchSourceReader::new(
             source.provider_id.clone(),
             config,
+            &self.env,
             Duration::from_millis(self.ai.provider_timeout_ms),
         )
     }

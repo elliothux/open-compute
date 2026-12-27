@@ -172,7 +172,7 @@ impl AiSearchBindingService {
             let query_vector = if let Some(shared) = shared_embeddings {
                 cached_query_embedding(shared, key, || async {
                     let _permit = self.provider_permit().await?;
-                    OpenAiProviderClient::new(&self.ai, &contract)
+                    OpenAiProviderClient::new_with_env(&self.ai, &contract, &self.env)
                         .map_err(provider_error)?
                         .embeddings(std::slice::from_ref(&query))
                         .await
@@ -185,7 +185,7 @@ impl AiSearchBindingService {
                 .await?
             } else {
                 let _permit = self.provider_permit().await?;
-                OpenAiProviderClient::new(&self.ai, &contract)
+                OpenAiProviderClient::new_with_env(&self.ai, &contract, &self.env)
                     .map_err(provider_error)?
                     .embeddings(std::slice::from_ref(&query))
                     .await
@@ -324,7 +324,7 @@ impl AiSearchBindingService {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let _permit = self.provider_permit().await?;
-            let results = RerankClient::new(&self.ai, alias)
+            let results = RerankClient::new_with_env(&self.ai, alias, &self.env)
                 .map_err(provider_error)?
                 .rerank(&query, &texts)
                 .await
@@ -426,7 +426,7 @@ impl AiSearchBindingService {
             .or(config.ai_search_model.as_deref())
             .ok_or_else(unsupported)?;
         let _permit = self.provider_permit().await?;
-        OpenAiChatClient::new(&self.ai, alias, AiGenerationCapability::Rewrite)
+        OpenAiChatClient::new_with_env(&self.ai, alias, AiGenerationCapability::Rewrite, &self.env)
             .map_err(provider_error)?
             .rewrite_query(&query)
             .await

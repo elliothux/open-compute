@@ -1,4 +1,7 @@
 # Example operator config. Secrets are referenced, never inlined.
+# Optional explicit instance .env input (0600, no symlinks, never auto-discovered):
+# [instance]
+# env_file = "/etc/open-compute/instance.env"
 
 [auth]
 deployer_auth = { env = "OPEN_COMPUTE_DEPLOYER_TOKEN" }
@@ -37,6 +40,8 @@ partial_grace_ms = 3600000
 [runtime]
 startup_timeout_ms = 20000
 shutdown_grace_ms = 10000
+startup_mode = "eager"
+# idle_shutdown_ms = 300000
 
 [cache]
 max_bytes = 10737418240
@@ -150,6 +155,8 @@ query_timeout_ms = 15000
 enabled = true
 max_label_value_bytes = 64
 
+# Operator logging is configured once in the daemon manifest (`ocd.toml` under the OCD root).
+
 [observability]
 retention_ms = 604800000
 max_database_bytes = 1073741824
@@ -165,7 +172,7 @@ external_control_origin = "http://127.0.0.1:8787"
 tail_session_ttl_ms = 3600000
 
 [workers]
-max_bundle_bytes = 35651584
+max_total_module_bytes = 67108864
 delete_drain_timeout_ms = 5000
 artifact_gc_grace_ms = 86400000
 artifact_gc_interval_ms = 60000

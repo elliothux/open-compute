@@ -15,8 +15,8 @@ use open_compute_core::{
     VersionId, WorkerId,
 };
 use open_compute_document_parser::{
-    HtmlConversionOptions, InputHeader, PARSER_CONTRACT_SHA256, ParseOutput, ParseRequest,
-    ParseSuccess, ParsedContentKind, VisionCandidate, decode_output_frame, encode_input_frame,
+    HtmlConversionOptions, InputHeader, PARSER_CONTRACT_SHA256, ParseOutput, ParseSuccess,
+    ParsedContentKind, VisionCandidate, decode_output_frame, encode_new_input_frame,
     markdown_conversion_formats, materialize_tessdata,
 };
 use open_compute_images::ImageEngine;
@@ -124,11 +124,26 @@ impl DocumentParserBindingService {
         config: DocumentParserConfig,
         ai: &AiConfig,
     ) -> Result<Self, PlatformError> {
+        Self::new_with_env(
+            storage,
+            config,
+            ai,
+            &crate::config_load::InstanceEnv::empty(),
+        )
+    }
+
+    /// Compose the binding service preferring explicit instance `.env` values.
+    pub fn new_with_env(
+        storage: Arc<PlatformStorage>,
+        config: DocumentParserConfig,
+        ai: &AiConfig,
+        env: &crate::config_load::InstanceEnv,
+    ) -> Result<Self, PlatformError> {
         let executable = std::env::current_exe().map_err(|_| unavailable())?;
         if !executable.is_absolute() {
             return Err(unavailable());
         }
-        Self::with_executable(storage, config, ai, executable)
+        Self::with_executable_with_env(storage, config, ai, executable, env)
     }
 
     /// Compose a service with an explicit executable, primarily for real-process fixtures.
@@ -138,6 +153,23 @@ impl DocumentParserBindingService {
         ai: &AiConfig,
         executable: PathBuf,
     ) -> Result<Self, PlatformError> {
+        Self::with_executable_with_env(
+            storage,
+            config,
+            ai,
+            executable,
+            &crate::config_load::InstanceEnv::empty(),
+        )
+    }
+
+    /// Compose a service with an explicit executable and instance `.env` overlay.
+    pub fn with_executable_with_env(
+        storage: Arc<PlatformStorage>,
+        config: DocumentParserConfig,
+        ai: &AiConfig,
+        executable: PathBuf,
+        env: &crate::config_load::InstanceEnv,
+    ) -> Result<Self, PlatformError> {
         let executable = std::fs::File::open(executable).map_err(|_| unavailable())?;
         let tmp_root = storage.data_dir().prepare_tmp_dir()?;
         crate::task_workspace::recover(&tmp_root, &["document-parser-"], "child.lease")?;
@@ -146,7 +178,7 @@ impl DocumentParserBindingService {
         let vlm_contract = ai.resolve_default_vlm_model()?;
         let vlm = vlm_contract
             .as_ref()
-            .map(|contract| OpenAiVisionClient::new(ai, contract))
+            .map(|contract| OpenAiVisionClient::new_with_env(ai, contract, env))
             .transpose()
             .map_err(|_| unavailable())?;
         let max_vlm_in_flight = usize::from(ai.max_vlm_in_flight);
@@ -178,12 +210,12 @@ impl DocumentParserBindingService {
             .clone()
             .try_acquire_owned()
             .map_err(|_| unavailable())?;
-        let request = ParseRequest {
-            header: InputHeader {
+        let frame = encode_new_input_frame(
+            InputHeader {
                 request_id: Uuid::now_v7().to_string(),
                 filename: filename.to_owned(),
                 declared_content_type: declared_content_type.to_owned(),
-                content_sha256: hex::encode(Sha256::digest(&body)),
+                content_sha256: String::new(),
                 parser_contract_sha256: PARSER_CONTRACT_SHA256.to_owned(),
                 max_input_bytes: self.config.max_input_bytes,
                 tessdata_path: Some(self.tessdata_path.to_string_lossy().into_owned()),
@@ -193,9 +225,9 @@ impl DocumentParserBindingService {
                     .map_or(0, |contract| contract.max_images_per_document),
                 html_options: None,
             },
-            body,
-        };
-        let frame = encode_input_frame(&request).map_err(|_| protocol())?;
+            &body,
+        )
+        .map_err(|_| protocol())?;
         let tmp_root = self.storage.data_dir().prepare_tmp_dir()?;
         let output = run_parser_child(
             &self.executable,
@@ -479,12 +511,12 @@ impl DocumentParserBindingService {
             .clone()
             .try_acquire_owned()
             .map_err(|_| ErrorCode::DocumentUnavailable)?;
-        let request = ParseRequest {
-            header: InputHeader {
+        let frame = encode_new_input_frame(
+            InputHeader {
                 request_id: Uuid::now_v7().to_string(),
                 filename: filename.to_owned(),
                 declared_content_type: declared_content_type.to_owned(),
-                content_sha256: hex::encode(Sha256::digest(&body)),
+                content_sha256: String::new(),
                 parser_contract_sha256: PARSER_CONTRACT_SHA256.to_owned(),
                 max_input_bytes: self.config.max_input_bytes,
                 tessdata_path: Some(self.tessdata_path.to_string_lossy().into_owned()),
@@ -494,9 +526,9 @@ impl DocumentParserBindingService {
                     .map_or(0, |contract| contract.max_images_per_document),
                 html_options,
             },
-            body,
-        };
-        let frame = encode_input_frame(&request).map_err(map_parser_protocol)?;
+            &body,
+        )
+        .map_err(map_parser_protocol)?;
         let tmp_root = self
             .storage
             .data_dir()

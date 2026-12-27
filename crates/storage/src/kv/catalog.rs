@@ -212,6 +212,41 @@ impl<'a> KvNamespaceRepository<'a> {
             .with_read(|conn| read_namespace_conn(conn, instance_id, resource_id))
     }
 
+    /// Read one live namespace by its indexed 32-hex Cloudflare v4 public ID.
+    pub fn get_by_public_id(
+        &self,
+        instance_id: InstanceId,
+        public_id: &str,
+    ) -> Result<KvNamespaceRecord, PlatformError> {
+        if !crate::resources::is_valid_public_resource_id(public_id) {
+            return Err(PlatformError::new(
+                ErrorCode::ResourceNotFound,
+                "KV namespace was not found",
+            ));
+        }
+        self.db.with_read(|conn| {
+            conn.query_row(
+                "SELECT r.id, (SELECT instance_id FROM instance_identity), r.kind, r.name, r.state, r.availability,
+                        r.availability_code, r.spec_generation, r.driver_schema_version,
+                        r.created_at_ms, r.updated_at_ms, r.deleted_at_ms,
+                        k.storage_key, k.schema_version, k.quota_bytes,
+                        k.last_opened_at_ms, k.last_quick_check_ms, k.last_backup_at_ms,
+                        k.restore_backup_id
+                 FROM resources r JOIN kv_namespaces k ON k.resource_id = r.id
+                 WHERE r.kind = 'kv_namespace' AND r.public_id = ?1 AND r.public_id IS NOT NULL
+                   AND r.state != 'tombstoned'
+                   AND (SELECT instance_id FROM instance_identity) = ?2",
+                params![public_id, instance_id],
+                map_namespace,
+            )
+            .optional()
+            .map_err(|_| invariant())?
+            .ok_or_else(|| {
+                PlatformError::new(ErrorCode::ResourceNotFound, "KV namespace was not found")
+            })
+        })
+    }
+
     /// List live product rows in stable display-name order.
     pub fn list(&self, instance_id: InstanceId) -> Result<Vec<KvNamespaceRecord>, PlatformError> {
         self.db.with_read(|conn| {
@@ -310,55 +345,6 @@ impl<'a> KvNamespaceRepository<'a> {
                 items: records,
                 next_cursor,
             })
-        })
-    }
-
-    /// Record a successful cold open without changing resource generation.
-    pub fn record_open(&self, resource_id: ResourceId, now_ms: i64) -> Result<(), PlatformError> {
-        self.update_time(resource_id, "last_opened_at_ms", now_ms)
-    }
-
-    /// Record a successful integrity check.
-    pub fn record_quick_check(
-        &self,
-        resource_id: ResourceId,
-        now_ms: i64,
-    ) -> Result<(), PlatformError> {
-        self.update_time(resource_id, "last_quick_check_ms", now_ms)
-    }
-
-    /// Record a successful immutable backup.
-    pub fn record_backup(&self, resource_id: ResourceId, now_ms: i64) -> Result<(), PlatformError> {
-        self.update_time(resource_id, "last_backup_at_ms", now_ms)
-    }
-
-    fn update_time(
-        self,
-        resource_id: ResourceId,
-        column: &'static str,
-        now_ms: i64,
-    ) -> Result<(), PlatformError> {
-        let sql = match column {
-            "last_opened_at_ms" => {
-                "UPDATE kv_namespaces SET last_opened_at_ms = ?1 WHERE resource_id = ?2"
-            }
-            "last_quick_check_ms" => {
-                "UPDATE kv_namespaces SET last_quick_check_ms = ?1 WHERE resource_id = ?2"
-            }
-            "last_backup_at_ms" => {
-                "UPDATE kv_namespaces SET last_backup_at_ms = ?1 WHERE resource_id = ?2"
-            }
-            _ => return Err(invariant()),
-        };
-        self.db.with_immediate(|tx| {
-            if tx
-                .execute(sql, params![now_ms, resource_id])
-                .map_err(|_| invariant())?
-                != 1
-            {
-                return Err(not_found());
-            }
-            Ok(())
         })
     }
 
@@ -534,40 +520,6 @@ impl<'a> KvNamespaceRepository<'a> {
                 records.push(row.map_err(|_| invariant())?);
             }
             Ok(records)
-        })
-    }
-
-    /// Permanently retire a failed backup or a ready backup whose object was deleted.
-    pub fn tombstone_backup(
-        &self,
-        instance_id: InstanceId,
-        backup_id: &str,
-        now_ms: i64,
-    ) -> Result<KvBackupRecord, PlatformError> {
-        self.db.with_immediate(|tx| {
-            let owned: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM kv_backups b JOIN resources r
-                   ON r.id = b.source_resource_id WHERE b.id = ?1 AND (SELECT instance_id FROM instance_identity) = ?2)",
-                    params![backup_id, instance_id],
-                    |row| row.get(0),
-                )
-                .map_err(|_| invariant())?;
-            if !owned {
-                return Err(not_found());
-            }
-            let changed = tx
-                .execute(
-                    "UPDATE kv_backups SET state = 'tombstoned', object_key = NULL,
-                        sha256 = NULL, size_bytes = NULL, completed_at_ms = ?1
-                 WHERE id = ?2 AND state IN ('ready', 'failed')",
-                    params![now_ms, backup_id],
-                )
-                .map_err(|_| invariant())?;
-            if changed != 1 {
-                return Err(invariant());
-            }
-            read_backup_conn(tx, backup_id)
         })
     }
 }

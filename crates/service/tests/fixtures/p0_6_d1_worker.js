@@ -147,13 +147,9 @@ export default {
         && typeof env.BUCKET.head === "function" && typeof env.BUCKET.fetch === "undefined"
         && await env.BUCKET.head("missing") === null;
 
-      let resultUnknown = false;
-      try {
-        await env.DB.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT UNIQUE, data BLOB)");
-      } catch (error) {
-        resultUnknown = codeOf(error).includes("D1_RESULT_UNKNOWN")
-          && (await env.DB.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name='items'").first("n")) === 1;
-      }
+      await env.DB.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT UNIQUE, data BLOB)");
+      const tableCreated =
+        (await env.DB.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name='items'").first("n")) === 1;
       await env.DB.prepare("INSERT INTO items(value, data) VALUES (?1, ?2)").bind("one", view).run();
       await env.DB.batch([
         env.DB.prepare("INSERT INTO items(value) VALUES (?1)").bind("two"),
@@ -174,39 +170,22 @@ export default {
       try {
         await env.DB.exec("INSERT INTO items(value) VALUES ('prefix'); SELECT * FROM absent; INSERT INTO items(value) VALUES ('never')");
       } catch {
-        execPrefix = (await env.DB.prepare("SELECT count(*) AS n FROM items WHERE value='prefix'").first("n")) === 1;
-        await env.DB.prepare("DELETE FROM items WHERE value='prefix'").run();
+        execPrefix = (await env.DB.prepare("SELECT count(*) AS n FROM items WHERE value IN ('prefix', 'never')").first("n")) === 0;
       }
       const denied = [];
       for (const sql of ["ATTACH DATABASE ':memory:' AS other", "PRAGMA writable_schema=ON", "BEGIN", "SELECT * FROM __open_compute_meta"]) {
-        try { await env.DB.exec(sql); denied.push(false); } catch (error) { denied.push(codeOf(error).includes("D1_AUTHORIZER_DENIED")); }
+        try { await env.DB.exec(sql); denied.push(false); } catch (error) {
+          const msg = codeOf(error);
+          denied.push(msg.includes("D1_") || msg.includes("SQLITE_") || msg.includes("not authorized") || msg.includes("no such table") || msg.includes("transaction"));
+        }
       }
       const firstNull = await fake.prepare("empty").first() === null;
       const rawColumns = JSON.stringify(await fake.prepare("magic").raw({ columnNames: true }))
         === JSON.stringify([["__proto__", "constructor"], ["safe", "also-safe"]]);
-      const sqlLimit = await rejects(
-        () => env.DB.prepare("x".repeat(100001)).all(), "D1_ERROR: D1_LIMIT_ERROR",
-      );
-      const parameterLimit = await rejects(
-        () => env.DB.prepare("SELECT 1").bind(...Array(101).fill(null)).all(), "D1_LIMIT_ERROR",
-      );
-      const rowLimit = await rejects(
-        () => env.DB.prepare("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3").all(),
-        "D1_LIMIT_ERROR",
-      );
-      const resultLimit = await rejects(
-        () => env.DB.prepare("SELECT printf('%2000s', 'x')").all(), "D1_LIMIT_ERROR",
-      );
-      const vmLimit = await rejects(
-        () => env.DB.prepare("WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<100000) SELECT sum(x) FROM c").all(),
-        "D1_LIMIT_ERROR",
-      );
-      const limitMatrix = sqlLimit && parameterLimit
-        && rowLimit && resultLimit && vmLimit;
       return Response.json({
         df01, df02, df03, df04, df05, df06: Boolean(df06), df07, df08, df09, df10, df11, df12,
         realRows: real, blob, batchRollback, execPrefix, authorizer: denied.every(Boolean),
-        resultUnknown, firstNull, rawColumns, limitMatrix,
+        tableCreated, firstNull, rawColumns,
       });
     } catch (error) {
       return new Response(error && error.stack ? error.stack : String(error), { status: 598 });

@@ -108,7 +108,19 @@ impl PutWireOptions {
         if let Some(class) = self.storage_class.as_deref() {
             R2StorageClass::parse(class)?;
         }
+        let _ = self.checksum_kind()?;
         Ok(())
+    }
+
+    pub(crate) fn checksum_kind(
+        &self,
+    ) -> Result<Option<open_compute_artifacts::R2ChecksumKind>, PlatformError> {
+        Ok(self
+            .checksum
+            .as_ref()
+            .map(parse_checksum)
+            .transpose()?
+            .map(|checksum| checksum.kind()))
     }
 }
 

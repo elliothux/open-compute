@@ -123,6 +123,52 @@ async fn p21_python_main_upload_prepare_dispatch_restart_rollback() {
         .await;
     assert_eq!(status, 200);
     assert_eq!(stream, b"first-second");
+    let formdata_body = concat!(
+        "--python-formdata-boundary\r\n",
+        "Content-Disposition: form-data; name=\"field\"\r\n\r\n",
+        "hello\r\n",
+        "--python-formdata-boundary\r\n",
+        "Content-Disposition: form-data; name=\"tag\"\r\n\r\n",
+        "alpha\r\n",
+        "--python-formdata-boundary\r\n",
+        "Content-Disposition: form-data; name=\"tag\"\r\n\r\n",
+        "beta\r\n",
+        "--python-formdata-boundary\r\n",
+        "Content-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\n",
+        "Content-Type: text/plain\r\n\r\n",
+        "formdata-file-body\r\n",
+        "--python-formdata-boundary--\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let (status, _, formdata) = fixture
+        .request(
+            "/formdata",
+            "POST",
+            "multipart/form-data; boundary=python-formdata-boundary",
+            formdata_body,
+            RequestTarget::Worker(SCRIPT),
+        )
+        .await;
+    assert_eq!(
+        status,
+        200,
+        "POST /formdata failed: {}",
+        String::from_utf8_lossy(&formdata)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&formdata).unwrap(),
+        json!({
+            "field": "hello",
+            "tags": ["alpha", "beta"],
+            "is_file": true,
+            "name": "note.txt",
+            "text": "formdata-file-body",
+            "roundtrip_is_file": true,
+            "roundtrip_name": "note.txt",
+            "roundtrip_text": "formdata-file-body"
+        })
+    );
     let (status, _, response) = fixture
         .request(
             "/outbound",

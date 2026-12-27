@@ -18,7 +18,7 @@ function dependencies(source, name) {
   );
 }
 
-function problems(modules) {
+function problems(modules, bundled = new Set()) {
   const result = [];
   for (const [name, source] of modules) {
     for (const specifier of dependencies(source, name)) {
@@ -34,7 +34,7 @@ function problems(modules) {
       const target = specifier.startsWith(".")
         ? posix.normalize(posix.join(posix.dirname(name), specifier))
         : specifier;
-      if (!modules.has(target))
+      if (!modules.has(target) && !bundled.has(target))
         result.push({ kind: "missing", name, specifier, target });
     }
   }
@@ -49,21 +49,29 @@ test("ordinary host module inventories have complete emitted import and export c
     assert.notEqual(start, -1, worker);
     const end = config.indexOf("  bindings = [", start);
     assert.ok(end > start, worker);
+    const section = config.slice(start, end);
     const entries = [
-      ...config
-        .slice(start, end)
-        .matchAll(/\(name = "([^"]+)", esModule = embed "([^"]+)"\)/g),
+      ...section.matchAll(/\(name = "([^"]+)", esModule = embed "([^"]+)"\)/g),
     ];
+    const bundled = new Set(
+      [
+        ...section.matchAll(
+          /\(name = "([^"]+)", bundled = "\/workerd\/[^"]+"\)/g,
+        ),
+      ].map((match) => match[1]),
+    );
     assert.ok(entries.length > 0, worker);
     const modules = new Map();
     for (const [, name, path] of entries) {
       assert.equal(modules.has(name), false, `${worker}: duplicate ${name}`);
       modules.set(name, await readFile(new URL(path, root), "utf8"));
     }
-    assert.deepEqual(problems(modules), [], worker);
+    assert.deepEqual(problems(modules, bundled), [], worker);
     const missing = new Map(modules);
     missing.delete("services/websocket-handoff.js");
-    assert.ok(problems(missing).some((item) => item.kind === "missing"));
+    assert.ok(
+      problems(missing, bundled).some((item) => item.kind === "missing"),
+    );
     const internal = new Map(modules);
     internal.set(
       "services/websocket-handoff.js",

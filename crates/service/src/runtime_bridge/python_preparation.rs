@@ -80,7 +80,7 @@ impl PythonPreparation {
         };
         ensure_not_cancelled(&mut cancelled)?;
         let deadline = Instant::now() + PREPARATION_TIMEOUT;
-        let endpoint = transport.endpoint()?;
+        let endpoint = transport.ensure_endpoint().await?;
         let generation = endpoint.startup_id.ok_or_else(runtime_unavailable)?;
         let key = loader_key(
             candidate.instance_id,

@@ -182,29 +182,6 @@ impl KvPaths {
         self.remove_owned_namespace_dir(path)
     }
 
-    /// Secure per-request value staging path, never derived from a tenant key.
-    pub fn create_write_staging(
-        &self,
-        resource: ResourceId,
-        request_id: &str,
-    ) -> Result<PathBuf, PlatformError> {
-        let request = uuid::Uuid::parse_str(request_id).map_err(|_| invariant())?;
-        if request.hyphenated().to_string() != request_id {
-            return Err(invariant());
-        }
-        let resource_dir = self.root.join(WRITE_STAGING_DIR).join(resource.to_string());
-        fs::create_dir_secure(&resource_dir)?;
-        let path = resource_dir.join(request_id);
-        let file = open_compute_host::open_regular_nofollow(&path, true, true, true)
-            .map_err(|_| PlatformError::new(ErrorCode::PathInvalid, "failed to stage KV value"))?;
-        file.sync_all().map_err(|_| {
-            PlatformError::new(ErrorCode::PathInvalid, "failed to sync KV staging file")
-        })?;
-        drop(file);
-        fs::validate_owned_file(&path)?;
-        Ok(path)
-    }
-
     /// Remove only canonical request staging files during single-owner startup.
     ///
     /// Callers must invoke this before serving requests, when no live staging

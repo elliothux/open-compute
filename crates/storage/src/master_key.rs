@@ -54,7 +54,10 @@ pub fn clear_test_env() {
     TEST_ENV.with(|map| map.borrow_mut().clear());
 }
 
-fn read_configured_env(name: &str) -> Result<String, PlatformError> {
+fn read_configured_env_with(
+    name: &str,
+    lookup: impl Fn(&str) -> Option<open_compute_core::SecretString>,
+) -> Result<open_compute_core::SecretString, PlatformError> {
     #[cfg(any(test, feature = "test-support"))]
     {
         if let Some(value) = TEST_ENV.with(|map| map.borrow().get(name).cloned()) {
@@ -64,30 +67,42 @@ fn read_configured_env(name: &str) -> Result<String, PlatformError> {
                     "master key environment value is empty",
                 ));
             }
-            return Ok(value);
+            return Ok(open_compute_core::SecretString::new(value));
         }
     }
-    match std::env::var(name) {
-        Ok(value) if !value.is_empty() => Ok(value),
-        Ok(_) => Err(PlatformError::new(
+    match lookup(name) {
+        Some(value) if !value.expose().is_empty() => Ok(value),
+        Some(_) => Err(PlatformError::new(
             ErrorCode::MasterKeyMismatch,
             "master key environment value is empty",
         )),
-        Err(std::env::VarError::NotPresent) => Err(PlatformError::new(
+        None => Err(PlatformError::new(
             ErrorCode::MasterKeyMismatch,
             "configured master key environment variable is missing",
-        )),
-        Err(_) => Err(PlatformError::new(
-            ErrorCode::MasterKeyMismatch,
-            "master key environment value is not valid UTF-8",
         )),
     }
 }
 
 /// Resolve the master key from env, file, both, or generate.
 pub fn resolve(config: &DataConfig) -> Result<MasterKey, PlatformError> {
+    resolve_with_env(config, |name| {
+        std::env::var(name)
+            .ok()
+            .map(open_compute_core::SecretString::new)
+    })
+}
+
+/// Resolve the master key using an explicit secret lookup overlay, file, both, or generate.
+///
+/// The overlay takes precedence over the inherited process environment.
+pub fn resolve_with_env(
+    config: &DataConfig,
+    lookup: impl Fn(&str) -> Option<open_compute_core::SecretString>,
+) -> Result<MasterKey, PlatformError> {
     let env_bytes = match &config.master_key_env {
-        Some(name) => Some(decode_key(&read_configured_env(name)?)?),
+        Some(name) => Some(decode_key(
+            read_configured_env_with(name, &lookup)?.expose(),
+        )?),
         None => None,
     };
 
@@ -130,8 +145,24 @@ pub fn resolve(config: &DataConfig) -> Result<MasterKey, PlatformError> {
 
 /// Resolve an already-provisioned master key. Never generates or writes a key file.
 pub fn inspect_existing(config: &DataConfig) -> Result<MasterKey, PlatformError> {
+    inspect_existing_with_env(config, |name| {
+        std::env::var(name)
+            .ok()
+            .map(open_compute_core::SecretString::new)
+    })
+}
+
+/// Resolve an already-provisioned master key using an explicit secret lookup overlay.
+///
+/// The overlay takes precedence over the inherited process environment. Never writes a key file.
+pub fn inspect_existing_with_env(
+    config: &DataConfig,
+    lookup: impl Fn(&str) -> Option<open_compute_core::SecretString>,
+) -> Result<MasterKey, PlatformError> {
     let env_bytes = match &config.master_key_env {
-        Some(name) => Some(decode_key(&read_configured_env(name)?)?),
+        Some(name) => Some(decode_key(
+            read_configured_env_with(name, &lookup)?.expose(),
+        )?),
         None => None,
     };
     let file_path = &config.master_key_file;

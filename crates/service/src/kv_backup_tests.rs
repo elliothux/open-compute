@@ -60,8 +60,9 @@ fn replayed_kv_backup_failure_maps_stored_error_code() {
     assert_eq!(replayed_backup_failure(&backup).code(), ErrorCode::Internal);
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
+async fn logical_restore_rejects_bad_backup_and_restores_legacy_and_hybrid_backups() {
     use open_compute_artifacts::{ArtifactStore, ObjectBackend};
     use open_compute_core::config::DataConfig;
     use open_compute_core::{LocalObjectStorageConfig, SystemClock};
@@ -69,11 +70,7 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
     use open_compute_workers::{CreateResourceRequest, KvResourceDriver, ResourceController};
 
     let temp = tempfile::tempdir().unwrap();
-    let root = if cfg!(unix) {
-        temp.path().canonicalize().unwrap().join("data")
-    } else {
-        temp.path().join("data")
-    };
+    let root = temp.path().canonicalize().unwrap().join("data");
     let storage = Arc::new(
         PlatformStorage::bootstrap(
             &DataConfig {
@@ -121,7 +118,15 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
     )
     .unwrap();
     engine
-        .put("tenant-data", b"kept", &KvPutOptions::default(), 1)
+        .put(
+            "tenant-data",
+            b"kept",
+            &KvPutOptions {
+                expires_at_ms: None,
+                metadata_json: Some(br#"{"origin":"legacy"}"#.to_vec()),
+            },
+            1,
+        )
         .unwrap();
     engine.online_backup(&snapshot).unwrap();
     drop(engine);
@@ -137,15 +142,13 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
         )
         .unwrap(),
     );
-    let executor = Arc::new(SqliteKvBindingExecutor::new(
-        storage.clone(),
-        Arc::new(SystemClock),
-    ));
+    let (_mock_dir, transport) =
+        crate::runtime_bridge::kv_test_mock::spawn_mock_kv_admin_transport().await;
     let api = KvApiState::new(
         storage.clone(),
         artifacts.clone(),
         pins,
-        executor,
+        transport.clone(),
         config,
         32,
         Duration::from_secs(1),
@@ -174,7 +177,6 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
             backup_id: backup_id.clone(),
             source_resource_id: source_id,
             kv_schema_version: KV_SCHEMA_VERSION,
-
             sha256: hex::encode(digest),
             size_bytes: size,
             created_at_ms: 1,
@@ -228,8 +230,9 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
         );
     }
 
+    // Corrupt SQLite backup fails closed before creating any namespace.
     let (backup_id, prefix) = ready_backup("direct-backup");
-    let key = artifacts
+    artifacts
         .put_kv_backup_file(
             &format!("{prefix}/data.sqlite"),
             &snapshot,
@@ -238,14 +241,6 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        catalog
-            .get_backup(instance, &backup_id)
-            .unwrap()
-            .object_key
-            .as_deref(),
-        Some(key.as_str())
-    );
     let operation = RestoreOperation {
         instance_id: instance,
         source_account: instance,
@@ -265,92 +260,47 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
         .execute("DELETE FROM kv_meta WHERE key='resource_id'", [])
         .unwrap();
     assert_eq!(
-        restore_downloaded_namespace(&storage, &invalid, &operation)
+        restore_downloaded_namespace(&api, &invalid, &operation)
+            .await
             .err()
             .unwrap()
             .code(),
         ErrorCode::KvCorrupt,
     );
-    let pending = catalog
-        .list(instance)
-        .unwrap()
-        .into_iter()
-        .find(|record| record.resource.name == operation.new_name)
-        .unwrap();
-    let id = pending.resource.id;
-    let live = paths.database_path(instance, id);
-    let assert_creating = || {
-        assert_eq!(
-            catalog.get(instance, id).unwrap().resource.state,
-            ResourceState::Creating
-        );
-    };
-    assert_creating();
-    assert!(!live.exists());
-    assert!(paths.namespace_staging_candidates(id).unwrap().is_empty());
+    assert_eq!(catalog.list(instance).unwrap().len(), 1);
 
-    let stale = paths.create_namespace_staging(id).unwrap();
-    std::fs::copy(&invalid, stale.join("data.sqlite")).unwrap();
-    let other = paths.create_namespace_staging(id).unwrap();
-    let error = restore_downloaded_namespace(&storage, &snapshot, &operation)
-        .err()
-        .unwrap();
-    assert_eq!(
-        error.message(),
-        "KV restore has multiple physical candidates"
-    );
-    assert_creating();
-    assert!(!live.exists());
-    assert_eq!(paths.namespace_staging_candidates(id).unwrap().len(), 2);
-    paths.remove_namespace_staging(&other).unwrap();
-
-    std::fs::create_dir(live.parent().unwrap()).unwrap();
-    let occupied = KvEngine::create(&live, instance, id, 3, quota_bytes).unwrap();
-    occupied
-        .put("occupied", b"preserve", &KvPutOptions::default(), 3)
-        .unwrap();
-    drop(occupied);
-    let error = restore_downloaded_namespace(&storage, &snapshot, &operation)
-        .err()
-        .unwrap();
-    assert_eq!(
-        error.message(),
-        "KV restore database does not match durable intent"
-    );
-    let occupied = KvEngine::from_record(
-        live.clone(),
-        &catalog.get(instance, id).unwrap(),
-        Arc::new(KvConnectionPool::new(2)),
-    )
-    .unwrap();
-    assert_eq!(
-        occupied.get("occupied", 4).unwrap().unwrap().value,
-        b"preserve"
-    );
-    assert!(occupied.get("tenant-data", 4).unwrap().is_none());
-    assert_eq!(occupied.restore_backup_id().unwrap(), None);
-    drop(occupied);
-    assert_creating();
-    assert_eq!(
-        hash_file(&stale.join("data.sqlite")).unwrap(),
-        hash_file(&invalid).unwrap()
-    );
-    std::fs::remove_dir_all(live.parent().unwrap()).unwrap();
-
+    // Valid legacy SQLite backup restores cleanly into Hybrid KV via WorkerdTransport.
     let CreateResourceOutcome::Applied(result) =
-        restore_downloaded_namespace(&storage, &snapshot, &operation).unwrap()
+        restore_downloaded_namespace(&api, &snapshot, &operation)
+            .await
+            .unwrap()
     else {
         panic!("unpublished restore replayed")
     };
-    assert_eq!(result.resource_id, id);
-    assert!(paths.namespace_staging_candidates(id).unwrap().is_empty());
+    let restored_id = result.resource_id;
     assert_eq!(
-        catalog.get(instance, id).unwrap().resource.state,
+        catalog.get(instance, restored_id).unwrap().resource.state,
         ResourceState::Ready
     );
-    let live_before = hash_file(&live).unwrap();
+    let restored_ns = kv_admin_namespace_name(instance, restored_id);
+    let fetched = transport
+        .kv_get_value(&restored_ns, "tenant-data")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.value, b"kept");
+    let meta = transport
+        .kv_get_metadata(&restored_ns, "tenant-data")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta, serde_json::json!({"origin": "legacy"}));
+
+    // Idempotent replay returns the exact same resource_id.
     let CreateResourceOutcome::Replay(bytes) =
-        restore_downloaded_namespace(&storage, &invalid, &operation).unwrap()
+        restore_downloaded_namespace(&api, &snapshot, &operation)
+            .await
+            .unwrap()
     else {
         panic!("completed restore applied again")
     };
@@ -358,22 +308,31 @@ async fn logical_restore_rejects_bad_backup_and_preserves_destination() {
         serde_json::from_slice::<CreateResourceResult>(&bytes)
             .unwrap()
             .resource_id,
-        id
+        restored_id
     );
-    assert_eq!(hash_file(&live).unwrap(), live_before);
-    assert_eq!(hash_file(&snapshot).unwrap(), (digest, size));
-    let engine = KvEngine::from_record(
-        live,
-        &catalog.get(instance, id).unwrap(),
-        Arc::new(KvConnectionPool::new(2)),
+
+    // Hybrid create_backup -> restore_backup round-trip via WorkerdTransport.
+    let created_backup = create_backup(&api, instance, restored_id, "hybrid-snap".into(), 10)
+        .await
+        .unwrap();
+    assert_eq!(created_backup.state, KvBackupState::Ready);
+    let restored_again = restore_backup(
+        &api,
+        &metrics,
+        instance,
+        created_backup.id,
+        "restored-from-hybrid".into(),
+        "hybrid-restore-key".into(),
+        RequestId::generate(),
+        20,
     )
+    .await
     .unwrap();
-    assert_eq!(
-        engine.get("tenant-data", 4).unwrap().unwrap().value,
-        b"kept"
-    );
-    assert_eq!(
-        engine.restore_backup_id().unwrap().as_deref(),
-        Some(operation.backup_id.as_str())
-    );
+    let again_ns = kv_admin_namespace_name(instance, restored_again);
+    let fetched_again = transport
+        .kv_get_value(&again_ns, "tenant-data")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched_again.value, b"kept");
 }

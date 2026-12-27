@@ -178,17 +178,24 @@ impl DurableObjectRepository<'_> {
                 prepare_namespace_rename(tx, worker_id, rename, &plan.new_tag, now_ms)?;
             }
             for class_name in &plan.deleted_classes {
-                let exists: bool = tx
+                let resource_id: Option<String> = tx
                     .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM do_namespaces
+                        "SELECT resource_id FROM do_namespaces
                          WHERE owner_worker_id = ?1 AND class_name = ?2
-                           AND lifecycle_state = 'active')",
+                           AND lifecycle_state = 'active'",
                         params![worker_id, class_name],
                         |row| row.get(0),
                     )
+                    .optional()
                     .map_err(|_| db_error())?;
-                if !exists {
+                let Some(resource_id) = resource_id else {
                     return Err(namespace_not_found());
+                };
+                if has_cross_script_do_referrers(tx, worker_id, &resource_id)? {
+                    return Err(PlatformError::new(
+                        ErrorCode::ResourceReferenced,
+                        "Durable Object class is retained by another Worker version",
+                    ));
                 }
             }
             Ok(DurableObjectMigrationPreparation::Pending)
@@ -220,6 +227,16 @@ impl DurableObjectRepository<'_> {
             .ok_or_else(namespace_not_found)
         })?;
         self.get_namespace(instance_id, resource_id)
+    }
+
+    /// Return active namespaces owned by `owner_worker_id` that have live cross-script referrers.
+    pub fn externally_referenced_classes_for_owner(
+        &self,
+        owner_worker_id: WorkerId,
+    ) -> Result<Vec<(ResourceId, String)>, PlatformError> {
+        self.storage
+            .db()
+            .with_read(|conn| externally_referenced_classes_for_owner_conn(conn, owner_worker_id))
     }
 
     /// Read the last committed Durable Object migration tag for one Worker.
@@ -465,32 +482,46 @@ pub(crate) fn publish_worker_migration_tx(
         }
     }
     for rename in &plan.renamed_classes {
-        let exact: bool = tx
+        let resource_id: Option<String> = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM do_namespaces
+                "SELECT resource_id FROM do_namespaces
                  WHERE owner_worker_id = ?1 AND class_name = ?2
                    AND lifecycle_state = 'pending' AND migration_tag = ?3
-                   AND previous_class_name = ?4)",
+                   AND previous_class_name = ?4",
                 params![worker_id, rename.to, plan.new_tag, rename.from],
                 |row| row.get(0),
             )
+            .optional()
             .map_err(|_| db_error())?;
-        if !exact {
+        let Some(resource_id) = resource_id else {
             return Err(invariant());
+        };
+        if has_cross_script_do_referrers(tx, worker_id, &resource_id)? {
+            return Err(PlatformError::new(
+                ErrorCode::ResourceReferenced,
+                "Durable Object class is retained by another Worker version",
+            ));
         }
     }
     for class_name in &plan.deleted_classes {
-        let exact: bool = tx
+        let resource_id: Option<String> = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM do_namespaces
+                "SELECT resource_id FROM do_namespaces
                  WHERE owner_worker_id = ?1 AND class_name = ?2
-                   AND lifecycle_state = 'active')",
+                   AND lifecycle_state = 'active'",
                 params![worker_id, class_name],
                 |row| row.get(0),
             )
+            .optional()
             .map_err(|_| db_error())?;
-        if !exact {
+        let Some(resource_id) = resource_id else {
             return Err(invariant());
+        };
+        if has_cross_script_do_referrers(tx, worker_id, &resource_id)? {
+            return Err(PlatformError::new(
+                ErrorCode::ResourceReferenced,
+                "Durable Object class is retained by another Worker version",
+            ));
         }
     }
 
@@ -567,6 +598,59 @@ fn read_migration_head(
         })
     })
     .transpose()
+}
+
+pub(crate) fn externally_referenced_classes_for_owner_conn(
+    conn: &rusqlite::Connection,
+    owner_worker_id: WorkerId,
+) -> Result<Vec<(ResourceId, String)>, PlatformError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT n.resource_id, n.class_name
+             FROM do_namespaces n
+             WHERE n.owner_worker_id = ?1
+               AND n.lifecycle_state = 'active'
+               AND EXISTS(
+                   SELECT 1 FROM version_bindings b
+                   JOIN worker_versions d ON d.id = b.version_id
+                   JOIN workers caller ON caller.id = d.worker_id
+                   WHERE b.resource_id = n.resource_id
+                     AND b.kind = 'do_namespace'
+                     AND caller.id != ?1
+                     AND caller.deleted_at_ms IS NULL
+                     AND d.deleted_at_ms IS NULL
+                     AND d.state IN ('staging', 'validating', 'ready')
+               )
+             ORDER BY n.class_name, n.resource_id",
+        )
+        .map_err(|_| db_error())?;
+    let rows = stmt
+        .query_map([owner_worker_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|_| db_error())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|_| db_error())
+}
+
+fn has_cross_script_do_referrers(
+    conn: &rusqlite::Connection,
+    owner_worker_id: WorkerId,
+    resource_id: &str,
+) -> Result<bool, PlatformError> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM version_bindings b
+            JOIN worker_versions d ON d.id = b.version_id
+            JOIN workers caller ON caller.id = d.worker_id
+            WHERE b.resource_id = ?1
+              AND b.kind = 'do_namespace'
+              AND caller.id != ?2
+              AND caller.deleted_at_ms IS NULL
+              AND d.deleted_at_ms IS NULL
+              AND d.state IN ('staging', 'validating', 'ready')
+        )",
+        params![resource_id, owner_worker_id],
+        |row| row.get(0),
+    )
+    .map_err(|_| db_error())
 }
 
 fn frame(bytes: &mut Vec<u8>, value: &str) -> Result<(), PlatformError> {
@@ -661,19 +745,29 @@ fn prepare_new_namespace(
         };
     }
     let resource_id = ResourceId::generate();
+    let instance_id: InstanceId = tx
+        .query_row(
+            "SELECT instance_id FROM instance_identity LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| db_error())?;
+    let public_id =
+        crate::resources::public_resource_id(instance_id, BindingKind::DoNamespace, resource_id);
     // Class names are Worker-scoped; the backing resource name must be instance-unique
     // and remain stable when a class is renamed.
     tx.execute(
         "INSERT INTO resources
          (id, kind, name, state, availability, availability_code,
-          spec_generation, driver_schema_version, created_at_ms, updated_at_ms, deleted_at_ms)
+          spec_generation, driver_schema_version, created_at_ms, updated_at_ms, deleted_at_ms, public_id)
          VALUES (?1, 'do_namespace', ?2, 'creating', 'healthy', NULL,
-                 1, ?3, ?4, ?4, NULL)",
+                 1, ?3, ?4, ?4, NULL, ?5)",
         params![
             resource_id,
             resource_id,
             i64::from(DO_NAMESPACE_SCHEMA_VERSION),
             now_ms,
+            public_id,
         ],
     )
     .map_err(|_| db_error())?;
@@ -737,6 +831,12 @@ fn prepare_namespace_rename(
         .optional()
         .map_err(|_| db_error())?
         .ok_or_else(namespace_not_found)?;
+    if has_cross_script_do_referrers(tx, worker_id, &resource_id)? {
+        return Err(PlatformError::new(
+            ErrorCode::ResourceReferenced,
+            "Durable Object class is retained by another Worker version",
+        ));
+    }
     let target_exists: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM do_namespaces

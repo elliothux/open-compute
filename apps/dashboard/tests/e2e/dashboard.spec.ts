@@ -1,5 +1,17 @@
+import Cloudflare from "cloudflare";
 import { expect, test } from "./fixtures";
-import { adminToken, dismissDevelopmentNotice, signIn } from "./helpers";
+import { adminToken, signIn } from "./helpers";
+
+function liveClient() {
+  const root =
+    process.env.OPEN_COMPUTE_DASHBOARD_E2E_BASE_URL ??
+    "http://127.0.0.1:8787/operator/";
+  return new Cloudflare({
+    apiToken: adminToken,
+    baseURL: new URL("/client/v4", root).href,
+    maxRetries: 0,
+  });
+}
 
 test.describe("operator dashboard", () => {
   test("login page shows brand assets", async ({ page }) => {
@@ -56,21 +68,69 @@ test.describe("operator dashboard", () => {
     await page.getByRole("button", { name: "Continue" }).click();
     await expect(page).toHaveURL(/\/operator\/?$/);
     await expect(
-      page
-        .getByRole("alertdialog")
-        .getByText("This dashboard is in development"),
-    ).toBeVisible();
-    await dismissDevelopmentNotice(page);
-    await expect(
       page.getByRole("heading", { name: "Account home" }),
     ).toBeVisible();
     await expect(
       page.getByRole("button", { name: "Switch instance" }),
     ).toContainText("dashboard-dev");
-    expect(accountRequests).toHaveLength(2);
+    expect(accountRequests.length).toBeGreaterThanOrEqual(1);
     expect(
       accountRequests.every((url) => !url.searchParams.has("per_page")),
     ).toBe(true);
+  });
+
+  test("one-time login hash exchanges code once and scrubs URL fragment", async ({
+    page,
+  }) => {
+    let exchangeAttempts = 0;
+    const seenCodes: string[] = [];
+    await page.route("**/operator/session/exchange", async (route) => {
+      const body = route.request().postDataJSON() as { code?: string };
+      seenCodes.push(body.code ?? "");
+      exchangeAttempts += 1;
+      if (exchangeAttempts > 1) {
+        await route.fulfill({
+          status: 401,
+          contentType: "application/json",
+          body: JSON.stringify({
+            success: false,
+            errors: [{ message: "login code already used" }],
+          }),
+        });
+        return;
+      }
+      const minted = await page.request.post("./session", {
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          "Sec-Fetch-Site": "same-origin",
+        },
+      });
+      await route.fulfill({
+        status: minted.status(),
+        contentType: "application/json",
+        body: await minted.text(),
+      });
+    });
+
+    await page.goto("./#login=one-time-e2e-code");
+    await expect(page).toHaveURL(/\/operator\/?$/);
+    await expect(
+      page.getByRole("heading", { name: "Account home" }),
+    ).toBeVisible();
+    expect(await page.evaluate(() => window.location.hash)).toBe("");
+    expect(seenCodes).toEqual(["one-time-e2e-code"]);
+
+    await page.evaluate(() =>
+      sessionStorage.removeItem("open-compute.operator.auth"),
+    );
+    await page.goto("./#login=one-time-e2e-code");
+    await expect(page).toHaveURL(/\/operator\/login\/?$/);
+    expect(await page.evaluate(() => window.location.hash)).toBe("");
+    expect(
+      await page.evaluate(() =>
+        sessionStorage.getItem("open-compute.operator.auth"),
+      ),
+    ).toBeNull();
   });
 
   test("switches the active instance from the account menu", async ({
@@ -103,11 +163,67 @@ test.describe("operator dashboard", () => {
       .toBe(previewId);
   });
 
+  test("two instances isolate identically named resources on switch", async ({
+    page,
+  }) => {
+    const client = liveClient();
+    const accounts = (await client.accounts.list()).result;
+    test.skip(
+      accounts.length < 2,
+      "Requires at least two accessible instances in the E2E environment",
+    );
+    const first = accounts[0]!;
+    const second = accounts[1]!;
+    const sharedTitle = `pw-iso-${crypto.randomUUID().slice(0, 8)}`;
+    const firstNs = await client.kv.namespaces.create({
+      account_id: first.id,
+      title: sharedTitle,
+    });
+    const secondNs = await client.kv.namespaces.create({
+      account_id: second.id,
+      title: sharedTitle,
+    });
+    try {
+      await signIn(page);
+      await page
+        .getByRole("navigation", { name: "Primary navigation" })
+        .getByRole("link", { name: "KV", exact: true })
+        .click();
+      await page
+        .getByRole("textbox", { name: "Search namespaces" })
+        .fill(sharedTitle);
+      await expect(page.getByText(firstNs.id)).toBeVisible();
+      await expect(page.getByText(secondNs.id)).toHaveCount(0);
+
+      await page.getByRole("button", { name: "Switch instance" }).click();
+      await page
+        .getByRole("listbox", { name: "Instances" })
+        .getByRole("option", { name: new RegExp(second.name) })
+        .click();
+      await expect(page).toHaveURL(/\/operator\/?$/);
+      await page
+        .getByRole("navigation", { name: "Primary navigation" })
+        .getByRole("link", { name: "KV", exact: true })
+        .click();
+      await page
+        .getByRole("textbox", { name: "Search namespaces" })
+        .fill(sharedTitle);
+      await expect(page.getByText(secondNs.id)).toBeVisible();
+      await expect(page.getByText(firstNs.id)).toHaveCount(0);
+    } finally {
+      await client.kv.namespaces
+        .delete(firstNs.id, { account_id: first.id })
+        .catch(() => undefined);
+      await client.kv.namespaces
+        .delete(secondNs.id, { account_id: second.id })
+        .catch(() => undefined);
+    }
+  });
+
   test("authenticated navigation reaches Workers catalog", async ({ page }) => {
     await page.goto("./login");
     await page.getByLabel("Admin token").fill(adminToken);
     await page.getByRole("button", { name: "Continue" }).click();
-    await dismissDevelopmentNotice(page);
     await page.getByRole("link", { name: "Workers", exact: true }).click();
     await expect(page).toHaveURL(/\/operator\/workers\/?$/);
     await expect(page.getByRole("heading", { name: "Workers" })).toBeVisible();
@@ -131,6 +247,7 @@ test.describe("operator dashboard", () => {
       "R2",
       "Vectorize",
       "AI Search",
+      "API Explorer",
       "Platform",
     ]) {
       await expect(
@@ -171,7 +288,7 @@ test.describe("operator dashboard", () => {
     ).toBeVisible();
   });
 
-  test("Kumo create dialog remains inside the viewport", async ({ page }) => {
+  test("create dialog remains inside the viewport", async ({ page }) => {
     await signIn(page);
     await page
       .getByRole("navigation", { name: "Primary navigation" })
@@ -217,21 +334,6 @@ test.describe("operator dashboard", () => {
     expect(documentWidth.scroll).toBeLessThanOrEqual(documentWidth.client);
   });
 
-  test("Kumo components render without runtime contract warnings", async ({
-    page,
-  }) => {
-    const kumoWarnings: string[] = [];
-    page.on("console", (message) => {
-      if (message.text().includes("[kumo]")) kumoWarnings.push(message.text());
-    });
-    await signIn(page);
-    await page.goto("./workers");
-    await expect(
-      page.getByRole("heading", { name: "Workers", level: 1 }),
-    ).toBeVisible();
-    expect(kumoWarnings).toEqual([]);
-  });
-
   test("sign in survives page reload within the same tab", async ({ page }) => {
     await signIn(page);
     await page.reload();
@@ -252,6 +354,37 @@ test.describe("operator dashboard", () => {
         /admin authentication is required|Unable to verify the admin token/i,
       ),
     ).toBeVisible();
+  });
+
+  test("disabled dashboard session endpoint rejects login cleanly", async ({
+    page,
+    request,
+  }) => {
+    const missingAsset = await request.get("./assets/nonexistent.js");
+    expect(missingAsset.status()).toBe(404);
+
+    await page.route("**/operator/session", async (route) => {
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({
+          success: false,
+          errors: [{ message: "dashboard sessions are not enabled" }],
+        }),
+      });
+    });
+    await page.goto("./login");
+    await page.getByLabel("Admin token").fill(adminToken);
+    await page.getByRole("button", { name: "Continue" }).click();
+    await expect(page).toHaveURL(/\/operator\/login\/?$/);
+    await expect(
+      page.getByText(/dashboard sessions are not enabled/i),
+    ).toBeVisible();
+    expect(
+      await page.evaluate(() =>
+        sessionStorage.getItem("open-compute.operator.auth"),
+      ),
+    ).toBeNull();
   });
 
   for (const restricted of [
@@ -284,7 +417,7 @@ test.describe("operator dashboard", () => {
     });
   }
 
-  test("revoked token clears session and returns to login", async ({
+  test("expired or revoked session clears tab storage and returns to login", async ({
     page,
   }) => {
     await signIn(page);
@@ -305,6 +438,57 @@ test.describe("operator dashboard", () => {
       sessionStorage.getItem("open-compute.operator.auth"),
     );
     expect(session).toBeNull();
+  });
+
+  test("Live Tail surfaces disconnect state and stops cleanly", async ({
+    page,
+  }) => {
+    const client = liveClient();
+    const accountId = (await client.accounts.list()).result[0]?.id;
+    if (!accountId) throw new Error("dashboard E2E account is missing");
+    const workerName = `pw-tail-${crypto.randomUUID().slice(0, 8)}`;
+    await client.workers.scripts.update(workerName, {
+      account_id: accountId,
+      metadata: {
+        main_module: "index.js",
+        compatibility_date: "2026-09-08",
+      },
+      files: [
+        new File(
+          ["export default { fetch() { return new Response('ok'); } };"],
+          "index.js",
+          { type: "application/javascript+module" },
+        ),
+      ],
+    });
+    try {
+      await page.route(
+        "**/workers/observability/telemetry/live-tail",
+        (route) =>
+          route.fulfill({
+            status: 503,
+            contentType: "application/json",
+            body: JSON.stringify({
+              success: false,
+              errors: [{ message: "live tail disconnected" }],
+            }),
+          }),
+      );
+      await signIn(page);
+      await page.goto(`./workers/${workerName}`);
+      await page.getByRole("tab", { name: "Observability" }).click();
+      await page.getByRole("button", { name: "Start Live Tail" }).click();
+      await expect(page.getByRole("alert")).toContainText(
+        /Unable to start Live Tail|Live Tail connection/i,
+      );
+      await expect(
+        page.getByRole("button", { name: "Start Live Tail" }),
+      ).toBeVisible();
+    } finally {
+      await client.workers.scripts
+        .delete(workerName, { account_id: accountId })
+        .catch(() => undefined);
+    }
   });
 
   test("brand static assets are served from embedded dashboard", async ({

@@ -35,7 +35,7 @@ pub(super) fn inspect_platform(
             None,
         );
     }
-    match inspect_ai_provider_config(&loaded.config.ai, scope) {
+    match inspect_ai_provider_config_with_env(&loaded.config.ai, scope, &loaded.env) {
         Ok(value) => checks.push(ok(
             "ai_provider_config",
             "AI provider, model, credential, and offline tokenizer contracts are ready",
@@ -113,7 +113,10 @@ pub(super) fn inspect_platform(
         }
     };
 
-    let inspected_key = inspect_master_key(&loaded.config.data);
+    let inspected_key =
+        open_compute_storage::master_key::inspect_existing_with_env(&loaded.config.data, |name| {
+            loaded.env.get_or_process(name)
+        });
 
     let db_ok = match inspect.as_ref() {
         Some(root) if !root.lock_available => {

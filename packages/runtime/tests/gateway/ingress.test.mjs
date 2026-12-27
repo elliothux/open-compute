@@ -112,10 +112,40 @@ test("delegated DO HTTP keeps identity and streams without credentials", async (
       null,
     );
     assert.equal(await forwarded.at(-1).text(), "prepare");
+    for (const path of [
+      "/internal/admin/kv/keys",
+      "/internal/admin/kv/values/get",
+      "/internal/admin/kv/metadata/get",
+      "/internal/admin/kv/values/put",
+      "/internal/admin/kv/values/delete",
+      "/internal/admin/kv/bulk/put",
+      "/internal/admin/kv/bulk/get",
+      "/internal/admin/kv/bulk/delete",
+      "/internal/admin/kv/namespace/delete",
+      "/internal/admin/kv/export",
+      "/internal/admin/kv/import",
+      "/internal/admin/d1/query",
+      "/internal/admin/d1/raw",
+      "/internal/admin/d1/export",
+      "/internal/admin/d1/import",
+      "/internal/admin/d1/restore",
+      "/internal/admin/d1/stats",
+      "/internal/admin/d1/delete",
+    ]) {
+      assert.equal(
+        await (await gateway.fetch(request(path, "POST", {}, "{}"))).text(),
+        "loader",
+      );
+      assert.equal(forwarded.at(-1).url, `http://loader-host${path}`);
+    }
     for (const req of [
       request("/internal/do/v1/fetch?extra=1"),
       request("/internal/do-delete"),
       request("/internal/container-start?extra=1", "POST", {}, "{}"),
+      request("/internal/admin/kv/keys", "GET"),
+      request("/internal/admin/kv/keys?extra=1", "POST", {}, "{}"),
+      request("/internal/admin/d1/query", "GET"),
+      request("/internal/admin/d1/query?extra=1", "POST", {}, "{}"),
     ]) {
       const count = forwarded.length;
       assert.equal((await gateway.fetch(req)).status, 404);

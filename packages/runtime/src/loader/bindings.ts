@@ -1,4 +1,5 @@
 // Assemble only capabilities resolved and verified by RuntimeSource.
+import { registerVersionAssets } from "../assets/host.js";
 import {
   nativeBinding,
   type NativeBinding,
@@ -64,11 +65,37 @@ function makeBinding(
   });
   switch (descriptor.kind) {
     case "kv_namespace":
-      return ctx.exports.KVNamespace({ props });
+      return ctx.exports.BuiltinKvEntrypoint({
+        props: Object.freeze({
+          namespace: `${instanceId}:${descriptor.resourceId}`,
+          permissions: props.permissions,
+        }),
+      });
     case "r2_bucket":
       return ctx.exports.R2Transport({ props });
-    case "d1_database":
-      return ctx.exports.D1Transport({ props });
+    case "d1_database": {
+      const limits =
+        descriptor.limits === undefined
+          ? undefined
+          : Object.freeze({
+              ...(descriptor.limits.maxResultRows === undefined
+                ? {}
+                : { maxResultRows: descriptor.limits.maxResultRows }),
+              ...(descriptor.limits.maxResultBytes === undefined
+                ? {}
+                : { maxResultBytes: descriptor.limits.maxResultBytes }),
+              ...(descriptor.limits.maxDatabaseBytes === undefined
+                ? {}
+                : { maxDatabaseBytes: descriptor.limits.maxDatabaseBytes }),
+            });
+      return ctx.exports.BuiltinD1Entrypoint({
+        props: Object.freeze({
+          database: `${instanceId}:${descriptor.resourceId}`,
+          permissions: props.permissions,
+          ...(limits === undefined ? {} : { limits }),
+        }),
+      });
+    }
     case "vectorize_index":
       return ctx.exports.VectorizeTransport({ props });
     case "ai_search_namespace":
@@ -149,6 +176,7 @@ export function tenantEnv(
   policy: DoPolicy,
   durableObject = false,
   currentEntrypoint = "default",
+  serviceDepth = 0,
 ): {
   env: Record<string, unknown>;
   openComputePrivateEnv: Record<string, unknown>;
@@ -206,10 +234,19 @@ export function tenantEnv(
     const name = snapshot.assetBinding.name;
     if (Object.prototype.hasOwnProperty.call(env, name))
       throw bindingError("VERSION_INVARIANT_VIOLATION");
+    if (snapshot.assets) {
+      registerVersionAssets(
+        versionId,
+        snapshot.workerCodeSha256,
+        snapshot.assets,
+      );
+    }
     env[name] = ctx.exports.AssetTransport({
       props: Object.freeze({
         versionId,
         descriptorSha256: snapshot.workerCodeSha256,
+        loaderKey: snapshot.loaderKey,
+        routeGeneration: snapshot.routeGeneration,
       }),
     });
     const native = nativeBinding("assets", env[name]);
@@ -220,7 +257,8 @@ export function tenantEnv(
   for (const service of snapshot.services) {
     if (Object.prototype.hasOwnProperty.call(env, service.name))
       throw bindingError("VERSION_INVARIANT_VIOLATION");
-    env[service.name] = ctx.exports.ServiceTransport({
+    // Stock transferable Fetcher directly in WorkerCode.env (no OPEN_COMPUTE_SERVICE_FETCHER).
+    env[service.name] = ctx.exports.DynamicServiceDispatcher({
       props: Object.freeze({
         versionId,
         bindingName: service.name,
@@ -228,12 +266,9 @@ export function tenantEnv(
         ...(service.entrypoint === undefined
           ? {}
           : { entrypoint: service.entrypoint }),
+        depth: serviceDepth + 1,
       }),
     });
-    const native = nativeBinding("service", env[service.name]);
-    if (!native) throw bindingError("VERSION_INVARIANT_VIOLATION");
-    openComputeBindings[service.name] = native;
-    privateNames.add(service.name);
   }
   const cacheTransports: Record<string, Fetcher> = {};
   const defaultCachePolicy = {
@@ -246,7 +281,7 @@ export function tenantEnv(
     [currentEntrypoint]:
       snapshot.cachePolicy.entrypoints[currentEntrypoint] ?? defaultCachePolicy,
   })) {
-    cacheTransports[cacheEntrypoint] = ctx.exports.CacheTransport({
+    cacheTransports[cacheEntrypoint] = ctx.exports.ScopedCacheTransport({
       props: Object.freeze({
         instanceId,
         workerId,

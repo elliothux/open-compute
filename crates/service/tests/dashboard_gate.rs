@@ -54,7 +54,7 @@ async fn dashboard_serves_embedded_spa_assets_and_cloudflare_v4_api() {
             )),
         },
     };
-    let state = HttpState::new(
+    let state = HttpState::for_test_with_auth(
         HealthCoordinator::new(),
         metrics,
         true,
@@ -184,7 +184,7 @@ async fn dashboard_serves_embedded_spa_assets_and_cloudflare_v4_api() {
     let meta_body = to_bytes(meta.into_body(), 64 * 1024).await.unwrap();
     let meta_json: serde_json::Value = serde_json::from_slice(&meta_body).unwrap();
     assert_eq!(meta_json["success"], true);
-    assert_eq!(meta_json["result"]["cf_version"], "1.0.0-rc.7");
+    assert_eq!(meta_json["result"]["cf_version"], "1.4.0");
     assert_dashboard_surface_excludes_admin_token(&meta_body, "dashboard-gate-admin");
 
     let unauthorized = router
@@ -198,6 +198,43 @@ async fn dashboard_serves_embedded_spa_assets_and_cloudflare_v4_api() {
         .await
         .unwrap();
     assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    assert_all_embedded_dashboard_files_are_release_safe("dashboard-gate-admin");
+}
+
+fn assert_all_embedded_dashboard_files_are_release_safe(token: &str) {
+    let files = embedded_dashboard_files();
+    assert!(
+        !files.is_empty(),
+        "embedded dashboard file list must not be empty"
+    );
+    let mut saw_js = false;
+    for (path, bytes) in files {
+        let lower_path = path.to_ascii_lowercase();
+        assert!(
+            !lower_path.ends_with(".wasm"),
+            "embedded dashboard must not ship .wasm artifacts: {path}"
+        );
+        assert!(
+            !lower_path.ends_with(".map"),
+            "embedded dashboard must not ship source maps: {path}"
+        );
+        if lower_path.ends_with(".js")
+            || lower_path.ends_with(".mjs")
+            || lower_path.ends_with(".css")
+            || lower_path.ends_with(".html")
+        {
+            if lower_path.ends_with(".js") || lower_path.ends_with(".mjs") {
+                saw_js = true;
+            }
+            assert_dashboard_surface_excludes_admin_token(bytes, token);
+            assert_dashboard_asset_is_release_safe(bytes);
+        }
+    }
+    assert!(
+        saw_js,
+        "embedded dashboard must include at least one JavaScript chunk"
+    );
 }
 
 fn sample_asset_url_path() -> String {
@@ -209,18 +246,46 @@ fn sample_asset_url_path() -> String {
 }
 
 fn assert_dashboard_surface_excludes_admin_token(body: &[u8], token: &str) {
-    let rendered = String::from_utf8_lossy(body).to_ascii_lowercase();
-    for forbidden in [token, "bearer ", "authorization:"] {
-        assert!(
-            !rendered.contains(&forbidden.to_ascii_lowercase()),
-            "dashboard surface leaked forbidden material: {forbidden}"
-        );
+    let rendered = String::from_utf8_lossy(body);
+    let lower = rendered.to_ascii_lowercase();
+    assert!(
+        !lower.contains(&token.to_ascii_lowercase()),
+        "dashboard surface leaked forbidden material: {token}"
+    );
+    // Reject hardcoded Bearer tokens or static Authorization header values while permitting
+    // dynamic JS template headers (`Authorization:\`Bearer ${...}\``) and UI placeholder labels.
+    for (idx, _) in lower.match_indices("bearer ") {
+        let after = &rendered[idx + "bearer ".len()..];
+        let after_lower = &lower[idx + "bearer ".len()..];
+        if after.starts_with("${") || after_lower.starts_with("token value") {
+            continue;
+        }
+        panic!("dashboard surface leaked hardcoded bearer material near byte {idx}");
+    }
+    for (idx, _) in lower.match_indices("authorization:") {
+        let after = rendered[idx + "authorization:".len()..].trim_start();
+        if after.starts_with("`Bearer ${") || after.starts_with("`bearer ${") {
+            continue;
+        }
+        panic!("dashboard surface leaked hardcoded authorization header near byte {idx}");
     }
 }
 
 fn assert_dashboard_asset_is_release_safe(body: &[u8]) {
     let rendered = String::from_utf8_lossy(body).to_ascii_lowercase();
-    for forbidden in ["localstorage", "sourcemappingurl", ".js.map"] {
+    for forbidden in [
+        "localstorage",
+        "sourcemappingurl",
+        ".js.map",
+        "wasm-unsafe-eval",
+        "https://esm.sh",
+        "https://cdn.",
+        "https://unpkg.com",
+        "https://cdn.jsdelivr.net",
+        "https://cdnjs.cloudflare.com",
+        "https://fonts.googleapis.com",
+        "https://fonts.gstatic.com",
+    ] {
         assert!(
             !rendered.contains(forbidden),
             "dashboard asset leaked forbidden material: {forbidden}"

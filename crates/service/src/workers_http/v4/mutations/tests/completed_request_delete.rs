@@ -32,6 +32,12 @@ async fn completed_request_releases_its_version_and_script_delete_drains_promptl
         .route(
             "/internal/worker-loaders/revoke",
             axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/internal/admin/cache/purge",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({ "success": true, "deleted": 0 }))
+            }),
         );
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
@@ -42,7 +48,7 @@ async fn completed_request_releases_its_version_and_script_delete_drains_promptl
             .await
             .unwrap();
     });
-    let mut api = state.worker_api().unwrap().as_ref().clone();
+    let mut api = state.worker_api().as_ref().clone();
     let pins = api.pins.clone();
     api.transport = crate::runtime_bridge::WorkerdTransport::for_test_endpoint(&socket)
         .with_version_pins(pins.clone());

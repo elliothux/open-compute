@@ -52,7 +52,7 @@ fn descriptor_env_date_and_secret_validation_matrix() {
         ciphertext_sha256: "ab".repeat(32),
     };
     let build = |vars: BTreeMap<String, serde_json::Value>, secrets: Vec<SecretDescriptor>| {
-        WorkerCodeDescriptorV1::new(
+        WorkerCodeDescriptor::new(
             account,
             worker,
             version,
@@ -70,7 +70,6 @@ fn descriptor_env_date_and_secret_validation_matrix() {
             Vec::new(),
             CachePolicyDescriptorV1::default(),
             Vec::new(),
-            1,
         )
     };
     assert_eq!(

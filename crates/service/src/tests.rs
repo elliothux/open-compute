@@ -21,7 +21,7 @@ use crate::metrics::{
 };
 use crate::run::{
     FailAfter, RunOptions, gc_worker_artifacts, join_listener, join_runtime_source, join_scheduler,
-    listener_plan, run_kv_maintenance, run_platform_with, update_local_object_storage_health,
+    listener_plan, run_platform_with, update_local_object_storage_health,
 };
 use crate::runtime_bridge::WorkerdTransport;
 use crate::workers_http::WorkerApiState;
@@ -488,8 +488,6 @@ mod run_real_workerd_with_separate_admin_listener_and_maintenance_tick;
 mod worker_artifact_gc_skips_when_final_reference_snapshot_fails;
 
 mod reused_old_artifact_commit_precedes_gc_reference_snapshot;
-
-mod kv_maintenance_gc_skip_checkpoint_and_corruption_isolation;
 
 #[cfg(unix)]
 mod run_real_workerd_on_merged_listener_serves_status_and_shuts_down;

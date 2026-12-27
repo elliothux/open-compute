@@ -22,14 +22,6 @@ pub(super) async fn run() {
     );
     let mock = MockS3::spawn("open-compute").await;
     let artifacts = artifact_store(&mock);
-    let cache = Arc::new(
-        ArtifactCache::open(
-            storage.data_dir().artifact_cache_dir(),
-            CacheConfig::default(),
-            StartupId::generate(),
-        )
-        .unwrap(),
-    );
     let runtime = verify_runtime_binary(
         &lock,
         &workerd,
@@ -72,30 +64,14 @@ pub(super) async fn run() {
     });
     let binding_task = tokio::spawn({
         let backend_storage = storage.clone();
-        let executor_storage = storage.clone();
-
         let pins = resource_pins.clone();
         let scheduler = scheduler_store.clone();
-        let artifacts = artifacts.clone();
-        let cache = cache.clone();
-        let version_pins = version_pins.clone();
         let services = service_invocations.clone();
         async move {
-            let assets = Arc::new(AssetBindingService::new(
-                backend_storage.clone(),
-                artifacts,
-                cache,
-                version_pins,
-            ));
-            serve_binding_backend_with_assets(
+            serve_binding_backend_with_services(
                 binding_listener,
                 backend_storage,
                 pins,
-                Arc::new(SqliteKvBindingExecutor::new(
-                    executor_storage,
-                    Arc::new(SystemClock),
-                )),
-                None,
                 None,
                 None,
                 DurableObjectsConfig {
@@ -106,9 +82,7 @@ pub(super) async fn run() {
                 open_compute_core::QueuesConfig::default(),
                 open_compute_core::WorkflowsConfig::default(),
                 Some(scheduler),
-                assets,
                 services,
-                None,
                 None,
                 async move {
                     let _ = binding_shutdown.changed().await;
@@ -138,6 +112,26 @@ pub(super) async fn run() {
             runtime.version_output(),
         )
         .unwrap();
+    let cache_dir =
+        open_compute_service::workerd_cache::prepare_workerd_cache_dir(storage.data_dir().root())
+            .unwrap();
+    let kv_dirs =
+        open_compute_service::workerd_kv::prepare_workerd_kv_dirs(storage.data_dir().root())
+            .unwrap();
+    let d1_dir =
+        open_compute_service::workerd_d1::prepare_workerd_d1_dir(storage.data_dir().root())
+            .unwrap();
+    let assets_dir =
+        open_compute_service::workerd_assets::prepare_workerd_assets_dir(storage.data_dir().root())
+            .unwrap();
+    let directory_services = vec![
+        DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+        DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+        DirectoryServicePath::kv_do_storage(&kv_dirs.do_storage).unwrap(),
+        DirectoryServicePath::kv_blobs(&kv_dirs.blobs).unwrap(),
+        DirectoryServicePath::d1_do_storage(&d1_dir).unwrap(),
+        DirectoryServicePath::assets_disk(&assets_dir).unwrap(),
+    ];
     #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
         WorkerdSupervisorOptions {
@@ -154,7 +148,7 @@ pub(super) async fn run() {
             ),
         },
         external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        directory_services,
     ));
     #[cfg(windows)]
     let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
@@ -172,7 +166,7 @@ pub(super) async fn run() {
             ),
         },
         external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        directory_services,
         Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
         mtls,
     ));

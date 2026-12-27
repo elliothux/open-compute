@@ -285,6 +285,29 @@ export function assertSnapshot(
             typeof binding.namespaceNameKey !== "string")
         )
           invalid();
+        if (binding.limits !== undefined) {
+          if (binding.kind !== "d1_database" || !record(binding.limits)) {
+            invalid();
+          }
+          for (const key of Object.keys(binding.limits)) {
+            if (
+              key !== "maxResultRows" &&
+              key !== "maxResultBytes" &&
+              key !== "maxDatabaseBytes"
+            ) {
+              invalid();
+            }
+            const limitValue = binding.limits[key];
+            if (
+              limitValue !== undefined &&
+              (typeof limitValue !== "number" ||
+                !Number.isSafeInteger(limitValue) ||
+                limitValue < 0)
+            ) {
+              invalid();
+            }
+          }
+        }
         break;
       default:
         invalid();

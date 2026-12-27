@@ -8,7 +8,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 mod handler;
-pub use handler::{AssetRequest, AssetResponsePlan, plan_asset_response};
+pub use handler::{
+    AssetRequest, AssetResponsePlan, plan_asset_response, plan_asset_response_validated,
+};
 
 /// Maximum number of logical asset paths in one version.
 pub const MAX_ASSET_FILES: usize = 20_000;
@@ -53,9 +55,135 @@ pub struct AssetManifestV1 {
     pub entries: Vec<AssetEntryV1>,
 }
 
+/// Already-validated static-asset manifest carrying its single-pass canonical JSON,
+/// SHA-256 digest, and logical byte total.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidatedAssetManifest {
+    manifest: AssetManifestV1,
+    canonical_bytes: Vec<u8>,
+    sha256: [u8; 32],
+    total_bytes: u64,
+}
+
+impl ValidatedAssetManifest {
+    /// Parse persisted manifest JSON and verify its canonical encoding and SHA-256 in one pass.
+    pub fn parse_and_verify(
+        raw_json: &[u8],
+        expected_sha256: &[u8; 32],
+    ) -> Result<Self, PlatformError> {
+        if raw_json.len() > MAX_ASSET_MANIFEST_BYTES {
+            return Err(asset_limit_exceeded());
+        }
+        let manifest: AssetManifestV1 =
+            serde_json::from_slice(raw_json).map_err(|_| manifest_invalid())?;
+        let validated = manifest.into_validated()?;
+        if validated.sha256() != expected_sha256 || validated.canonical_bytes() != raw_json {
+            return Err(manifest_invalid());
+        }
+        Ok(validated)
+    }
+
+    /// Borrow the validated manifest.
+    #[must_use]
+    pub const fn manifest(&self) -> &AssetManifestV1 {
+        &self.manifest
+    }
+
+    /// Consume and return the validated manifest.
+    #[must_use]
+    pub fn into_manifest(self) -> AssetManifestV1 {
+        self.manifest
+    }
+
+    /// Consume and return the validated manifest and its canonical JSON bytes.
+    #[must_use]
+    pub fn into_parts(self) -> (AssetManifestV1, Vec<u8>, [u8; 32], u64) {
+        (
+            self.manifest,
+            self.canonical_bytes,
+            self.sha256,
+            self.total_bytes,
+        )
+    }
+
+    /// Canonical UTF-8 JSON bytes generated during validation.
+    #[must_use]
+    pub fn canonical_bytes(&self) -> &[u8] {
+        &self.canonical_bytes
+    }
+
+    /// SHA-256 of the canonical manifest bytes.
+    #[must_use]
+    pub const fn sha256(&self) -> &[u8; 32] {
+        &self.sha256
+    }
+
+    /// Exact logical byte total before physical object deduplication.
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+}
+
 impl AssetManifestV1 {
+    /// Validate entries and canonical byte limit, returning the single-pass validated manifest.
+    pub fn into_validated(self) -> Result<ValidatedAssetManifest, PlatformError> {
+        let total_bytes = self.validate_entries()?;
+        let canonical_bytes = self.canonical_bytes_unchecked()?;
+        if canonical_bytes.len() > MAX_ASSET_MANIFEST_BYTES {
+            return Err(asset_limit_exceeded());
+        }
+        let sha256: [u8; 32] = Sha256::digest(&canonical_bytes).into();
+        Ok(ValidatedAssetManifest {
+            manifest: self,
+            canonical_bytes,
+            sha256,
+            total_bytes,
+        })
+    }
+
+    /// Validate entries, canonical byte limit, and digest without consuming `self`.
+    pub fn validate_canonical(&self) -> Result<(Vec<u8>, [u8; 32], u64), PlatformError> {
+        let total_bytes = self.validate_entries()?;
+        let canonical_bytes = self.canonical_bytes_unchecked()?;
+        if canonical_bytes.len() > MAX_ASSET_MANIFEST_BYTES {
+            return Err(asset_limit_exceeded());
+        }
+        let sha256: [u8; 32] = Sha256::digest(&canonical_bytes).into();
+        Ok((canonical_bytes, sha256, total_bytes))
+    }
+
     /// Validate a complete manifest and all fixed quotas.
     pub fn validate(&self) -> Result<(), PlatformError> {
+        let _ = self.canonical_bytes()?;
+        Ok(())
+    }
+
+    /// Canonical UTF-8 JSON bytes used as the persisted manifest object.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, PlatformError> {
+        let _ = self.validate_entries()?;
+        let bytes = self.canonical_bytes_unchecked()?;
+        if bytes.len() > MAX_ASSET_MANIFEST_BYTES {
+            return Err(asset_limit_exceeded());
+        }
+        Ok(bytes)
+    }
+
+    /// SHA-256 of the canonical manifest bytes.
+    pub fn sha256(&self) -> Result<[u8; 32], PlatformError> {
+        Ok(Sha256::digest(self.canonical_bytes()?).into())
+    }
+
+    /// Exact logical byte total before physical object deduplication.
+    pub fn total_bytes(&self) -> Result<u64, PlatformError> {
+        let total = self.validate_entries()?;
+        if self.canonical_bytes_unchecked()?.len() > MAX_ASSET_MANIFEST_BYTES {
+            return Err(asset_limit_exceeded());
+        }
+        Ok(total)
+    }
+
+    fn validate_entries(&self) -> Result<u64, PlatformError> {
         if self.schema_version != 1 || self.entries.is_empty() {
             return Err(manifest_invalid());
         }
@@ -91,31 +219,7 @@ impl AssetManifestV1 {
                 return Err(asset_limit_exceeded());
             }
         }
-        if self.canonical_bytes_unchecked()?.len() > MAX_ASSET_MANIFEST_BYTES {
-            return Err(asset_limit_exceeded());
-        }
-        Ok(())
-    }
-
-    /// Canonical UTF-8 JSON bytes used as the persisted manifest object.
-    pub fn canonical_bytes(&self) -> Result<Vec<u8>, PlatformError> {
-        self.validate()?;
-        self.canonical_bytes_unchecked()
-    }
-
-    /// SHA-256 of the canonical manifest bytes.
-    pub fn sha256(&self) -> Result<[u8; 32], PlatformError> {
-        Ok(Sha256::digest(self.canonical_bytes()?).into())
-    }
-
-    /// Exact logical byte total before physical object deduplication.
-    pub fn total_bytes(&self) -> Result<u64, PlatformError> {
-        self.validate()?;
-        self.entries.iter().try_fold(0_u64, |total, entry| {
-            total
-                .checked_add(entry.size)
-                .ok_or_else(asset_limit_exceeded)
-        })
+        Ok(total)
     }
 
     fn canonical_bytes_unchecked(&self) -> Result<Vec<u8>, PlatformError> {
@@ -292,6 +396,59 @@ impl AssetRoutingConfigV1 {
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, PlatformError> {
         self.validate()?;
         serde_json::to_vec(self).map_err(|_| config_unsupported())
+    }
+
+    /// Validate and serialize routing config once into a reusable handle.
+    pub fn into_validated(self) -> Result<ValidatedAssetRoutingConfig, PlatformError> {
+        let canonical_bytes = self.canonical_bytes()?;
+        Ok(ValidatedAssetRoutingConfig {
+            routing: self,
+            canonical_bytes,
+        })
+    }
+}
+
+/// Already-validated static-asset routing config carrying its single-pass canonical JSON.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidatedAssetRoutingConfig {
+    routing: AssetRoutingConfigV1,
+    canonical_bytes: Vec<u8>,
+}
+
+impl ValidatedAssetRoutingConfig {
+    /// Parse persisted routing config JSON and verify canonical encoding in one pass.
+    pub fn parse_and_verify(raw_json: &[u8]) -> Result<Self, PlatformError> {
+        let routing: AssetRoutingConfigV1 =
+            serde_json::from_slice(raw_json).map_err(|_| config_unsupported())?;
+        let validated = routing.into_validated()?;
+        if validated.canonical_bytes() != raw_json {
+            return Err(config_unsupported());
+        }
+        Ok(validated)
+    }
+
+    /// Borrow the validated routing config.
+    #[must_use]
+    pub const fn routing(&self) -> &AssetRoutingConfigV1 {
+        &self.routing
+    }
+
+    /// Consume and return the validated routing config.
+    #[must_use]
+    pub fn into_routing(self) -> AssetRoutingConfigV1 {
+        self.routing
+    }
+
+    /// Consume and return both the validated routing config and its canonical JSON bytes.
+    #[must_use]
+    pub fn into_parts(self) -> (AssetRoutingConfigV1, Vec<u8>) {
+        (self.routing, self.canonical_bytes)
+    }
+
+    /// Canonical UTF-8 JSON bytes generated during validation.
+    #[must_use]
+    pub fn canonical_bytes(&self) -> &[u8] {
+        &self.canonical_bytes
     }
 }
 

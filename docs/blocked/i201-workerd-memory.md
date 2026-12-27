@@ -1,6 +1,6 @@
 # I201：workerd 请求后的内存增长
 
-#201 仍然开放。主线已复用部署快照，并提供 Linux 内存采样；项目自己的 8–16 小时对照需要一台可用的原生 Linux x86_64 隔离主机。[问题报告](https://github.com/elliothux/open-compute/issues/201) · [同批已实现事项](../implemented/i200-201-d1-migrations-workerd-memory.md)
+GitHub 议题 [#201](https://github.com/elliothux/open-compute/issues/201) 已于 2026-12-08 依据 v0.4.0 与 v0.4.1（含 workerd R27）在 Linux x86_64 上的 4 小时 10 分钟对照结果关闭；但 8–16 小时长期验收仍阻塞于原生 Linux x86_64 隔离主机，本记录据此保留在 `docs/blocked/`。[问题报告](https://github.com/elliothux/open-compute/issues/201) · [同批已实现事项](../implemented/i200-201-d1-migrations-workerd-memory.md)
 
 ## 已知结果
 
@@ -8,8 +8,8 @@
 
 报告者在 x86_64 混合负载下测得，每千次调用的匿名内存增量从 v0.4.0 的 219 MB 降到主线的 164 MB。他们自行构建的定时 GC 版本在轻载下运行了 18 小时，期间没有 OOM 或重启。[报告者的测量](https://github.com/elliothux/open-compute/issues/201#issuecomment-7242960268)
 
+2026-12-08，在 Linux x86_64 同主机独立 1 GiB cgroup 限额下，v0.4.0 与 v0.4.1（已合入上游 [外部内存计量](https://github.com/cloudflare/workerd/pull/8496) 与 [空闲 GC](https://github.com/cloudflare/workerd/pull/8606) 的 R27）各自在约 4 小时 10 分钟的稀疏流量中处理了 251 次请求：v0.4.0 触及 1 GiB 上限并产生 swap，v0.4.1 的 workerd 私有脏页从 96 MiB 升至 101 MiB（峰值 103 MiB），均无重启。
+
 ## 待验证
 
-可先在 arm64 比较当前 R26 与包含上游外部内存计量、空闲 GC 改动的候选构建，并确认两个机制在测试配置中生效。分别测量仍在使用的原生内存和进程 RSS，以区分对象回收延迟与分配器保留内存的影响。[上游 Linux 分配器实验](https://github.com/cloudflare/workerd/issues/6894#issuecomment-5048907602) · [外部内存计量](https://github.com/cloudflare/workerd/pull/8496) · [空闲 GC](https://github.com/cloudflare/workerd/pull/8606)
-
-取得原生 Linux x86_64 隔离主机后，用相同的 Worker、绑定和容器内存上限对照正式包与候选包，覆盖空闲、连续请求和间隔请求。按相同请求数核对模块实例标识、workerd PID、私有脏页和 cgroup 匿名内存，在 8–16 小时窗口内检查内存是否趋稳、进程是否持续服务，并记录请求延迟。若正式包未复现，记录环境差异；若候选包仍增长，按相同负载继续定位保留内存的来源。
+取得原生 Linux x86_64 隔离主机后，用相同的 Worker、绑定和容器内存上限对比 v0.4.0 与当前 R27 正式包（或后续候选），覆盖空闲、连续请求和间隔请求，分别测量仍在使用的原生内存、私有脏页与 cgroup 匿名内存，以区分对象回收延迟与分配器保留内存的影响（参见[上游 Linux 分配器实验](https://github.com/cloudflare/workerd/issues/6894#issuecomment-5048907602)）。在 8–16 小时窗口内确认内存趋稳、进程持续服务并记录请求延迟；若仍持续增长，按相同负载继续定位保留内存来源。

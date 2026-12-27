@@ -2,11 +2,12 @@
 title: "磁盘压力"
 ---
 
-触发信号：readiness reason 为 `DISK_SOFT` 或 `DISK_HARD`、`platform_disk_emergency_headroom_bytes` 接近零，或 mutation 返回 `storage_pressure`/507。影响面是可能扩大本地状态的 Worker、KV、D1、DO、object staging 和 snapshot。使用 Local object backend 时，objects 固定在实例数据目录的 `<data.path>/objects`。
+触发信号：带认证 Bearer 的实例 `GET /health/status`（位于 `<instance_id>.localhost`）报告 readiness reason 为 `DISK_SOFT_LIMIT` 或 `DISK_HARD_LIMIT`、`platform_disk_emergency_headroom_bytes` 接近零，或 mutation 返回 `storage_pressure`/507。影响面是可能扩大本地状态的 Worker、KV、D1、DO、object staging 和 snapshot。使用 Local object backend 时，objects 固定在实例数据目录的 `<data.path>/objects`。
 
 只读诊断：
 
 ```sh
+ocd instances
 /opt/open-compute/ocd --config /var/lib/open-compute/instances/default/compute.toml doctor --json
 /usr/bin/df -k /var/lib/open-compute
 # Local objects 位于所选实例的数据目录下。

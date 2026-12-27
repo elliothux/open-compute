@@ -26,7 +26,7 @@ use open_compute_runtime::{
 use open_compute_service::runtime_bridge::{
     DispatchTarget, LoaderOutcome, WorkerdTransport, serve_runtime_source,
 };
-use open_compute_service::{R2BindingService, SqliteKvBindingExecutor, serve_binding_backend};
+use open_compute_service::{R2BindingService, serve_binding_backend};
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::r2::R2_SCHEMA_VERSION;
 use open_compute_storage::resources::{

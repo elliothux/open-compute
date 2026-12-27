@@ -356,6 +356,77 @@ fn workflow_creation_identity_quota_grace_and_referrer_guards() {
 }
 
 #[test]
+fn definition_by_name_finds_exact_match_beyond_first_100_catalog_entries() {
+    let (_tmp, storage, _version) = setup();
+    let account = storage.identity().instance_id;
+    let repo = WorkflowRepository::new(storage.db());
+    for index in 0..105_u32 {
+        let name = format!("a{index:03}-orders");
+        repo.create_definition(account, &name, i64::from(index) + 1)
+            .unwrap();
+    }
+    let exact = repo.create_definition(account, "orders", 200).unwrap();
+    let found = repo
+        .definition_by_name(account, "orders")
+        .unwrap()
+        .expect("exact lookup must not truncate at 100");
+    assert_eq!(found.id, exact.id);
+    assert_eq!(found.name, "orders");
+}
+
+#[test]
+fn cross_script_reference_blocks_workflow_class_name_switch() {
+    let (_tmp, storage, producer_v1) = setup();
+    let account = storage.identity().instance_id;
+    let workers = WorkerRepository::new(storage.db());
+    let repo = WorkflowRepository::new(storage.db());
+    let def = repo.create_definition(account, "billing", 1).unwrap();
+    let wf_v1 = repo
+        .stage_version(account, def.id, producer_v1, "BillingV1", 2)
+        .unwrap();
+    repo.finish_version(account, wf_v1.target.workflow_version_id, true, 3)
+        .unwrap();
+
+    let (caller, _) = workers
+        .create_worker(account, "wf-caller", RequestId::generate(), 4, 1_000_000)
+        .unwrap();
+    let caller_v1 = staging(&storage, caller.id);
+    let binding = repo
+        .prepare_binding(
+            account,
+            caller_v1,
+            "BILLING",
+            def.id,
+            "BillingV1",
+            None,
+            None,
+            Vec::new(),
+            5,
+        )
+        .unwrap();
+    storage
+        .db()
+        .with_immediate(|tx| {
+            bindings::insert_workflow_bindings(tx, caller_v1, std::slice::from_ref(&binding))
+        })
+        .unwrap();
+
+    let producer_worker_id = wf_v1.target.worker_id;
+    let producer_v2 = staging(&storage, producer_worker_id);
+    workers.begin_validation(producer_v2).unwrap();
+    workers.mark_ready(producer_v2, 6).unwrap();
+    let wf_v2 = repo
+        .stage_version(account, def.id, producer_v2, "BillingV2", 7)
+        .unwrap();
+    assert_eq!(
+        repo.finish_version(account, wf_v2.target.workflow_version_id, true, 8)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ResourceReferenced
+    );
+}
+
+#[test]
 fn workflow_binding_namespace_hash_and_catalog_reachability() {
     let (_tmp, storage, version) = setup();
     let repo = WorkflowRepository::new(storage.db());
@@ -650,4 +721,145 @@ fn deleting_workflow_owner_leaves_an_inactive_valid_definition() {
     storage.db().migrate(&SystemClock).unwrap();
     repository.delete(account, definition.id, 11).unwrap();
     repository.verify_catalog().unwrap();
+}
+
+#[test]
+fn cross_script_workflow_binding_blocks_non_force_delete_and_fails_closed_after_force_delete() {
+    use crate::worker_repository::NewVersionProducts;
+    use std::collections::BTreeMap;
+
+    let (_temp, storage, _) = setup();
+    let account = storage.identity().instance_id;
+    let workers = WorkerRepository::new(storage.db());
+    let repository = WorkflowRepository::new(storage.db());
+
+    let producer = workers
+        .create_worker(account, "wf-producer", RequestId::generate(), 1, 1_000_000)
+        .unwrap()
+        .0;
+    let caller = workers
+        .create_worker(account, "wf-caller", RequestId::generate(), 2, 1_000_000)
+        .unwrap()
+        .0;
+    let producer_v1 = staging(&storage, producer.id);
+    workers.begin_validation(producer_v1).unwrap();
+    workers.mark_ready(producer_v1, 3).unwrap();
+    let definition = repository
+        .create_definition(account, "cross-orders", 4)
+        .unwrap();
+    let wf_v1 = repository
+        .stage_version(account, definition.id, producer_v1, "OrderFlow", 5)
+        .unwrap();
+    repository
+        .finish_version(account, wf_v1.target.workflow_version_id, true, 6)
+        .unwrap();
+
+    // Caller binds the producer's ready Workflow definition cross-script (no reservation).
+    let caller_v1 = VersionId::generate();
+    let binding = repository
+        .prepare_binding(
+            account,
+            caller_v1,
+            "ORDERS",
+            definition.id,
+            "OrderFlow",
+            None,
+            None,
+            Vec::new(),
+            7,
+        )
+        .unwrap();
+    workers
+        .insert_staging_version(
+            &NewVersion {
+                id: caller_v1,
+                instance_id: account,
+                worker_id: caller.id,
+                content_kind: crate::worker_repository::VersionContentKind::Worker,
+                artifact_sha256: Some([11; 32]),
+                artifact_size: Some(1),
+                artifact_schema_version: Some(1),
+                main_module: Some("index.js".to_owned()),
+                worker_code_sha256: [12; 32],
+                compatibility_date: "2026-09-08".to_owned(),
+                compatibility_flags: Vec::new(),
+                resource_limits: EffectiveResourceLimits::standard_defaults(),
+                vars: BTreeMap::new(),
+                secrets: BTreeMap::new(),
+                request_id: RequestId::generate(),
+                now_ms: 8,
+            },
+            &NewVersionProducts {
+                workflow_bindings: std::slice::from_ref(&binding),
+                ..NewVersionProducts::default()
+            },
+            1_000_000,
+        )
+        .unwrap();
+    workers.begin_validation(caller_v1).unwrap();
+    workers.mark_ready(caller_v1, 9).unwrap();
+
+    // Cross-script binding authorizes cleanly while producer is live.
+    let (resolved_instance, authorized) = repository
+        .authorize_binding(
+            binding.descriptor.binding_id,
+            caller_v1,
+            &binding.descriptor_sha256,
+        )
+        .unwrap();
+    assert_eq!(resolved_instance, account);
+    assert_eq!(authorized.descriptor.definition_id, definition.id);
+
+    // Non-force delete of producer Worker is blocked by caller's cross-script Workflow binding.
+    assert_eq!(
+        workers
+            .delete_worker(
+                account,
+                producer.id,
+                &[producer_v1],
+                RequestId::generate(),
+                10
+            )
+            .unwrap_err()
+            .code(),
+        ErrorCode::WorkflowReferenced
+    );
+
+    // Force-delete of producer Worker succeeds and immediately fences caller authorization & new binds.
+    let force_req = RequestId::generate();
+    workers
+        .begin_force_delete(account, producer.id, force_req, 11)
+        .unwrap();
+    workers
+        .finish_force_delete(account, producer.id, &[producer_v1], force_req, 12)
+        .unwrap();
+    repository.verify_catalog().unwrap();
+    assert_eq!(
+        repository
+            .authorize_binding(
+                binding.descriptor.binding_id,
+                caller_v1,
+                &binding.descriptor_sha256,
+            )
+            .unwrap_err()
+            .code(),
+        ErrorCode::WorkflowBindingStale
+    );
+    assert_eq!(
+        repository
+            .prepare_binding(
+                account,
+                VersionId::generate(),
+                "ORDERS",
+                definition.id,
+                "OrderFlow",
+                None,
+                None,
+                Vec::new(),
+                13,
+            )
+            .unwrap_err()
+            .code(),
+        ErrorCode::WorkflowNotReady
+    );
 }

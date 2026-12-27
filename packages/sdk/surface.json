@@ -9,7 +9,7 @@
     "cloudflareSdkVersion": "7.5.0",
     "cloudflareSdkNpmIntegrity": "sha512-7r26p4k+FFZn766K/ItIV/XLZ40AUHcsgdMGfUeNvP81sVbIH69CNQE3q6Nwpt/+GBDomWANaYy0ctjnu+eKRg==",
     "subsetSha256": "d9783ee7e3cdd4ebb0dedc4f79eed9410edffb09cc3f6c273dec62f3937392c4",
-    "extensionSha256": "f8cd14d6e4f9585026d7e808cbf66e1f7e0bd66867c63aabf9eb58ddd136a448",
+    "extensionSha256": "bc979745bf08138dd89142e020568d9b6bc9705e34d14c7e10144290ec7d5a1b",
     "observedStandardSha256": "f7f365a0c3033166fd6263da179943040e00a58363bd74e0f8d1ccdd7090adde"
   },
   "operations": [

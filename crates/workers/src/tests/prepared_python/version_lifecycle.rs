@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
 async fn source_and_secret_rotation_restore_the_original_prepared_identity_after_rollback() {
-    let base =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.temp/prepared-python-run");
+    let base = prepared_python_run_dir();
     fs::create_dir_all(&base).unwrap();
     let evidence = recovery::Evidence(Some(
         tempfile::Builder::new()

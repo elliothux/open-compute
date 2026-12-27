@@ -122,21 +122,8 @@ fn namespace_catalog_round_trips_and_conceals_physical_locator() {
             .contains("storage_key")
     );
 
-    repo.record_open(resource.id, 20).unwrap();
-    repo.record_quick_check(resource.id, 21).unwrap();
-    repo.record_backup(resource.id, 22).unwrap();
-    let updated = repo.get(resource.instance_id, resource.id).unwrap();
-    assert_eq!(updated.last_opened_at_ms, Some(20));
-    assert_eq!(updated.last_quick_check_ms, Some(21));
-    assert_eq!(updated.last_backup_at_ms, Some(22));
     assert_eq!(
         repo.get(InstanceId::generate(), resource.id)
-            .unwrap_err()
-            .code(),
-        ErrorCode::ResourceNotFound
-    );
-    assert_eq!(
-        repo.record_open(ResourceId::generate(), 1)
             .unwrap_err()
             .code(),
         ErrorCode::ResourceNotFound
@@ -234,22 +221,6 @@ fn backup_catalog_enforces_state_scope_and_immutable_fields() {
     );
 
     assert_eq!(repo.list_backups(resource.instance_id).unwrap().len(), 2);
-    let tombstone = repo
-        .tombstone_backup(resource.instance_id, &ready_id, 40)
-        .unwrap();
-    assert_eq!(tombstone.state, KvBackupState::Tombstoned);
-    assert!(tombstone.object_key.is_none());
-    assert!(tombstone.sha256.is_none());
-    assert!(
-        repo.tombstone_backup(resource.instance_id, &ready_id, 41)
-            .is_err()
-    );
-    assert_eq!(
-        repo.tombstone_backup(InstanceId::generate(), &failed_id, 42)
-            .unwrap_err()
-            .code(),
-        ErrorCode::ResourceNotFound
-    );
 }
 
 #[test]

@@ -1,10 +1,9 @@
 //! Vectorize index catalog and lifecycle routes.
 
 use super::{ready_index, valid_index_name};
-use crate::cloudflare_v4::storage::{
-    account, context, iso_timestamp, json, now_ms, require_no_query,
-};
-use crate::cloudflare_v4::{V4Error, V4Permission, error_response, success_response};
+use crate::cloudflare_v4::extract::{ApiError, ProductWrite, Read, V4AccountNoQuery, json_body};
+use crate::cloudflare_v4::storage::{iso_timestamp, now_ms};
+use crate::cloudflare_v4::{V4Error, success_response};
 use crate::http::HttpState;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
@@ -12,10 +11,7 @@ use open_compute_core::BindingKind;
 use open_compute_storage::vectorize::{
     VECTORIZE_SCHEMA_VERSION, VectorizeIndexRecord, VectorizeIndexRepository,
 };
-use open_compute_workers::{
-    CreateResourceOutcome, CreateResourceRequest, ResourceController, VectorizeIndexSpec,
-    VectorizeResourceDriver,
-};
+use open_compute_workers::{ResourceController, VectorizeIndexSpec, VectorizeResourceDriver};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_VECTOR_QUOTA: u64 = 100_000;
@@ -54,36 +50,18 @@ struct DimensionConfig<'a> {
 
 pub(super) async fn create(
     State(state): State<HttpState>,
-    Path(account_id): Path<String>,
+    req: V4AccountNoQuery<ProductWrite>,
     request: Request,
-) -> Response {
-    let context = match context(&request, V4Permission::ProductWrite) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    if let Err(error) = require_no_query(&request) {
-        return error_response(error, context.request_id());
-    }
-    let account_id = match account(&state, &account_id) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
-    let body = match json::<CreateIndex>(request, context.request_id()).await {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
+) -> Result<Response, ApiError> {
+    let body = json_body::<CreateIndex>(request, req.request_id()).await?;
     if !valid_index_name(&body.name) {
-        return error_response(V4Error::InvalidRequest, context.request_id());
+        return Err(req.err(V4Error::InvalidRequest));
     }
-    let (dimensions, metric) = match resolve_config(body.config) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
-    let Some(api) = state.search_api().cloned() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let request_id = context.request_id();
-    let result = tokio::task::spawn_blocking(move || {
+    let (dimensions, metric) = resolve_config(body.config).map_err(|error| req.err(error))?;
+    let api = state.search_api().clone();
+    let account_id = req.account_id();
+    let request_id = req.request_id();
+    let record = tokio::task::spawn_blocking(move || {
         let driver = VectorizeResourceDriver::new(
             api.storage(),
             VectorizeIndexSpec {
@@ -95,105 +73,61 @@ pub(super) async fn create(
             api.busy_timeout_ms(),
         )
         .with_description(body.description);
-        let outcome = ResourceController::new(api.storage(), api.pins().clone(), driver)
-            .create(&CreateResourceRequest {
-                instance_id: account_id,
-                kind: BindingKind::VectorizeIndex,
-                name: body.name,
-                idempotency_key: request_id.to_string(),
-                driver_schema_version: VECTORIZE_SCHEMA_VERSION,
+        let created = ResourceController::new(api.storage(), api.pins().clone(), driver)
+            .create_direct(
+                account_id,
+                BindingKind::VectorizeIndex,
+                &body.name,
+                VECTORIZE_SCHEMA_VERSION,
                 request_id,
-                now_ms: now_ms(),
-            })
+                now_ms(),
+            )
             .map_err(|error| V4Error::from(&error))?;
-        match outcome {
-            CreateResourceOutcome::Applied(value) => {
-                VectorizeIndexRepository::new(api.storage().db())
-                    .get(account_id, value.resource_id)
-                    .map_err(|error| V4Error::from(&error))
-            }
-            CreateResourceOutcome::Replay(_) => Err(V4Error::Conflict),
-        }
+        VectorizeIndexRepository::new(api.storage().db())
+            .get(account_id, created.resource_id)
+            .map_err(|error| V4Error::from(&error))
     })
-    .await;
-    match result {
-        Ok(Ok(record)) => response(context, &record),
-        Ok(Err(error)) => error_response(error, request_id),
-        Err(_) => error_response(V4Error::Internal, request_id),
-    }
+    .await
+    .map_err(|_| req.err(V4Error::Internal))?
+    .map_err(|error| req.err(error))?;
+    response(req.context(), &record)
 }
 
 pub(super) async fn list(
     State(state): State<HttpState>,
-    Path(account_id): Path<String>,
-    request: Request,
-) -> Response {
-    let context = match context(&request, V4Permission::Read) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    if let Err(error) = require_no_query(&request) {
-        return error_response(error, context.request_id());
-    }
-    let account_id = match account(&state, &account_id) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
-    let Some(api) = state.search_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let records = match VectorizeIndexRepository::new(api.storage().db()).list(account_id) {
-        Ok(value) => value,
-        Err(error) => return error_response(V4Error::from(&error), context.request_id()),
-    };
-    let indexes = match records
+    req: V4AccountNoQuery<Read>,
+) -> Result<Response, ApiError> {
+    let records = VectorizeIndexRepository::new(state.search_api().storage().db())
+        .list(req.account_id())
+        .map_err(|error| req.platform_err(&error))?;
+    let indexes = records
         .iter()
         .filter(|record| record.resource.state == open_compute_core::ResourceState::Ready)
         .map(value)
         .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
-    success_response(context, indexes)
+        .map_err(|error| req.err(error))?;
+    Ok(success_response(req.context(), indexes))
 }
 
 pub(super) async fn get(
     State(state): State<HttpState>,
+    req: V4AccountNoQuery<Read>,
     Path((account_id, index_name)): Path<(String, String)>,
-    request: Request,
-) -> Response {
-    let context = match context(&request, V4Permission::Read) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    if let Err(error) = require_no_query(&request) {
-        return error_response(error, context.request_id());
-    }
-    match ready_index(&state, &account_id, &index_name) {
-        Ok((_, _, record)) => response(context, &record),
-        Err(error) => error_response(error, context.request_id()),
-    }
+) -> Result<Response, ApiError> {
+    let (_, _, record) =
+        ready_index(&state, &account_id, &index_name).map_err(|error| req.err(error))?;
+    response(req.context(), &record)
 }
 
 pub(super) async fn delete(
     State(state): State<HttpState>,
+    req: V4AccountNoQuery<ProductWrite>,
     Path((account_id, index_name)): Path<(String, String)>,
-    request: Request,
-) -> Response {
-    let context = match context(&request, V4Permission::ProductWrite) {
-        Ok(value) => value,
-        Err(response) => return response.into_response(),
-    };
-    if let Err(error) = require_no_query(&request) {
-        return error_response(error, context.request_id());
-    }
-    let (_, api, record) = match ready_index(&state, &account_id, &index_name) {
-        Ok(value) => value,
-        Err(error) => return error_response(error, context.request_id()),
-    };
+) -> Result<Response, ApiError> {
+    let (_, api, record) =
+        ready_index(&state, &account_id, &index_name).map_err(|error| req.err(error))?;
     let now = now_ms();
-    let result = ResourceController::new(
+    ResourceController::new(
         api.storage(),
         api.pins().clone(),
         VectorizeResourceDriver::recovery(api.storage(), api.busy_timeout_ms()),
@@ -201,25 +135,21 @@ pub(super) async fn delete(
     .delete(
         record.resource.instance_id,
         record.resource.id,
-        context.request_id(),
+        req.request_id(),
         now,
         api.delete_drain_timeout(),
     )
-    .await;
-    match result {
-        Ok(()) => success_response(context, Option::<()>::None),
-        Err(error) => error_response(V4Error::from(&error), context.request_id()),
-    }
+    .await
+    .map_err(|error| req.platform_err(&error))?;
+    Ok(success_response(req.context(), Option::<()>::None))
 }
 
 fn response(
     context: crate::cloudflare_v4::V4RequestContext,
     record: &VectorizeIndexRecord,
-) -> Response {
-    match value(record) {
-        Ok(value) => success_response(context, value),
-        Err(error) => error_response(error, context.request_id()),
-    }
+) -> Result<Response, ApiError> {
+    let value = value(record).map_err(|error| ApiError::new(error, context.request_id()))?;
+    Ok(success_response(context, value))
 }
 
 fn value(record: &VectorizeIndexRecord) -> Result<Index<'_>, V4Error> {

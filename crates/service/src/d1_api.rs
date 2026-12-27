@@ -1,6 +1,7 @@
 //! Shared D1 service composition without an HTTP transport contract.
 
-use crate::d1_backend::D1BindingService;
+use crate::d1_coordinator::D1Coordinator;
+use crate::runtime_bridge::WorkerdTransport;
 use open_compute_artifacts::ArtifactStore;
 use open_compute_core::D1Config;
 use open_compute_storage::PlatformStorage;
@@ -14,7 +15,7 @@ pub struct D1ApiState {
     pub(crate) storage: Arc<PlatformStorage>,
     pub(crate) artifacts: ArtifactStore,
     pins: ResourcePins,
-    pub(crate) backend: Arc<D1BindingService>,
+    pub(crate) coordinator: Arc<D1Coordinator>,
     pub(crate) config: D1Config,
     pub(crate) max_resources_per_instance: u32,
     delete_drain_timeout: Duration,
@@ -30,26 +31,39 @@ impl std::fmt::Debug for D1ApiState {
 }
 
 impl D1ApiState {
-    /// Bind central authority, system backup storage, shared operation lanes, and limits.
+    /// Bind central authority, system backup storage, `WorkerdTransport`, and limits.
     #[must_use]
     pub fn new(
         storage: Arc<PlatformStorage>,
         artifacts: ArtifactStore,
         pins: ResourcePins,
-        backend: Arc<D1BindingService>,
+        transport: WorkerdTransport,
         config: D1Config,
         max_resources_per_instance: u32,
         delete_drain_timeout: Duration,
     ) -> Self {
+        let coordinator = Arc::new(D1Coordinator::new(
+            storage.clone(),
+            pins.clone(),
+            transport,
+            config.clone(),
+        ));
         Self {
             storage,
             artifacts,
             pins,
-            backend,
+            coordinator,
             config,
             max_resources_per_instance,
             delete_drain_timeout,
         }
+    }
+
+    /// Attach the process fixed-series metrics registry to the D1 coordinator.
+    #[must_use]
+    pub fn with_metrics(self, metrics: Arc<crate::metrics::MetricsRegistry>) -> Self {
+        self.coordinator.set_metrics(metrics);
+        self
     }
 
     pub(crate) fn storage(&self) -> &Arc<PlatformStorage> {
@@ -60,10 +74,16 @@ impl D1ApiState {
         &self.pins
     }
 
-    /// Borrow the one shared D1 coordinator-backed service.
+    /// Borrow the shared `WorkerdTransport`-backed D1 management coordinator.
     #[must_use]
-    pub(crate) fn backend(&self) -> &Arc<D1BindingService> {
-        &self.backend
+    pub(crate) fn coordinator(&self) -> &Arc<D1Coordinator> {
+        &self.coordinator
+    }
+
+    /// Borrow the underlying `WorkerdTransport`.
+    #[must_use]
+    pub(crate) fn transport(&self) -> &WorkerdTransport {
+        self.coordinator.transport()
     }
 
     pub(crate) const fn config(&self) -> &D1Config {

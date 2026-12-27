@@ -418,6 +418,92 @@ impl ServiceInvocationRegistry {
         Ok(())
     }
 
+    /// Idempotently release the generation guard once a dispatch's `waitUntil` work completes.
+    pub fn complete_dispatch(
+        &self,
+        request: &ServiceDispatchCompleteRequest,
+    ) -> Result<(), PlatformError> {
+        if Uuid::parse_str(&request.request_id).is_err() {
+            return Err(denied());
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remove = if let Some(pending) = inner.pending_dispatches.get_mut(&request.request_id) {
+            pending.wait_until_done = true;
+            pending.body_done
+        } else {
+            false
+        };
+        if remove {
+            inner.pending_dispatches.remove(&request.request_id);
+        }
+        Ok(())
+    }
+
+    /// Track an in-flight HTTP dispatch's generation guard until body drain and `waitUntil` finish.
+    ///
+    /// Returns `Some(work_guard)` if the bounded map is full so the caller can fall back to
+    /// body-scoped guarding without failing valid traffic.
+    pub(crate) fn begin_dispatch(
+        &self,
+        request_id: String,
+        startup_id: Option<open_compute_core::StartupId>,
+        work_guard: open_compute_runtime::ActiveWorkGuard,
+    ) -> Option<open_compute_runtime::ActiveWorkGuard> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.pending_dispatches.len() >= MAX_PENDING_DISPATCHES {
+            return Some(work_guard);
+        }
+        inner.pending_dispatches.insert(
+            request_id,
+            PendingDispatch {
+                _work_guard: work_guard,
+                startup_id,
+                deadline: None,
+                body_done: false,
+                wait_until_done: false,
+            },
+        );
+        None
+    }
+
+    /// Reclaim a dispatch's `ActiveWorkGuard` without waiting for `waitUntil` completion.
+    pub(crate) fn take_dispatch_guard(
+        &self,
+        request_id: &str,
+    ) -> Option<open_compute_runtime::ActiveWorkGuard> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_dispatches
+            .remove(request_id)
+            .map(|pending| pending._work_guard)
+    }
+
+    /// Mark the HTTP response body as finished; starts the bounded `waitUntil` deadline
+    /// and drops the guard immediately if `waitUntil` is already done.
+    pub(crate) fn finish_dispatch_body(&self, request_id: &str) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remove = if let Some(pending) = inner.pending_dispatches.get_mut(request_id) {
+            pending.body_done = true;
+            pending.deadline = Some(Instant::now() + self.call_deadline);
+            pending.wait_until_done
+        } else {
+            false
+        };
+        if remove {
+            inner.pending_dispatches.remove(request_id);
+        }
+    }
+
     /// Current process-local counts for tests and bounded diagnostics.
     #[must_use]
     pub fn counts(&self) -> (usize, usize, usize) {
@@ -454,18 +540,26 @@ impl ServiceInvocationRegistry {
         for root_id in expired {
             remove_root(&mut inner, &root_id);
         }
+        inner
+            .pending_dispatches
+            .retain(|_, pending| !pending.body_done || pending.deadline.is_none_or(|d| d > now));
     }
 
-    /// Drop every invocation, capability, frame, and version pin after workerd exits.
-    ///
-    /// The process supervisor owns this unconditional transition and calls it only after the
-    /// previously running child is confirmed absent, or immediately before admitting a known
-    /// replacement child.
-    pub fn clear_after_child_exit(&self) {
-        *self
+    /// Drop every invocation, capability, frame, version pin, and pending dispatch belonging to
+    /// `startup_id` after workerd exits, preserving dispatches owned by a newer replacement child.
+    pub fn clear_after_child_exit(&self, startup_id: open_compute_core::StartupId) {
+        let mut inner = self
             .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Inner::default();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kept_dispatches = std::mem::take(&mut inner.pending_dispatches)
+            .into_iter()
+            .filter(|(_, pending)| pending.startup_id.is_some_and(|id| id != startup_id))
+            .collect();
+        *inner = Inner {
+            pending_dispatches: kept_dispatches,
+            ..Inner::default()
+        };
     }
 
     fn target_payload(

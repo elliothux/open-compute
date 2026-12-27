@@ -1,7 +1,8 @@
 //! Provider metadata and request-scoped credentials share one header authority.
 
 use super::AiProviderError;
-use crate::auth::resolve_admin_auth;
+use crate::auth::resolve_admin_auth_with_env;
+use crate::config_load::InstanceEnv;
 use hyper::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use open_compute_core::{AiAuthConfig, AiBackendConfig};
 
@@ -19,6 +20,7 @@ pub(crate) fn request_authorization_token(value: &str) -> Result<&str, AiProvide
 pub(super) fn resolve_backend_headers(
     backend: &AiBackendConfig,
     authorization: Option<&str>,
+    env: &InstanceEnv,
 ) -> Result<HeaderMap, AiProviderError> {
     let mut headers = HeaderMap::new();
     for (name, value) in &backend.headers {
@@ -48,8 +50,8 @@ pub(super) fn resolve_backend_headers(
     match &backend.auth {
         AiAuthConfig::None => {}
         AiAuthConfig::Bearer { secret } => {
-            let secret =
-                resolve_admin_auth(secret).map_err(|_| AiProviderError::ContractMismatch)?;
+            let secret = resolve_admin_auth_with_env(secret, env)
+                .map_err(|_| AiProviderError::ContractMismatch)?;
             let mut value = HeaderValue::from_str(&format!("Bearer {}", secret.expose()))
                 .map_err(|_| AiProviderError::ContractMismatch)?;
             value.set_sensitive(true);
@@ -58,8 +60,8 @@ pub(super) fn resolve_backend_headers(
         AiAuthConfig::Header { name, secret } => {
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| AiProviderError::ContractMismatch)?;
-            let secret =
-                resolve_admin_auth(secret).map_err(|_| AiProviderError::ContractMismatch)?;
+            let secret = resolve_admin_auth_with_env(secret, env)
+                .map_err(|_| AiProviderError::ContractMismatch)?;
             let mut value = HeaderValue::from_str(secret.expose())
                 .map_err(|_| AiProviderError::ContractMismatch)?;
             value.set_sensitive(true);

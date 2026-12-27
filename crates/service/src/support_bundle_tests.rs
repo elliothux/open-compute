@@ -231,9 +231,21 @@ fn ai_backend_catalog_digest_and_secret_needles_cover_all_model_and_auth_kinds()
     assert_eq!(digest.len(), 64);
 
     let needles = secret_needles(&loaded, &server, ServiceScope::User).unwrap();
-    assert!(needles.iter().any(|n| n == b"ai-bearer-canary-value"));
-    assert!(needles.iter().any(|n| n == b"ai-header-canary-value"));
-    assert!(needles.iter().any(|n| n == b"local-support-admin-secret"));
+    assert!(
+        needles
+            .iter()
+            .any(|n| n.as_slice() == b"ai-bearer-canary-value")
+    );
+    assert!(
+        needles
+            .iter()
+            .any(|n| n.as_slice() == b"ai-header-canary-value")
+    );
+    assert!(
+        needles
+            .iter()
+            .any(|n| n.as_slice() == b"local-support-admin-secret")
+    );
 
     // scan_secrets must reject archives containing any canary needle.
     assert_eq!(
@@ -243,4 +255,52 @@ fn ai_backend_catalog_digest_and_secret_needles_cover_all_model_and_auth_kinds()
         ErrorCode::SupportBundleInvalid
     );
     assert!(scan_secrets(b"clean archive bytes", &needles).is_ok());
+}
+
+#[test]
+fn tar_archive_is_deterministic_ustar_and_enforces_bounds_and_paths() {
+    let entries = vec![
+        (
+            "receipts/last-snapshot.json".to_owned(),
+            b"{\"ok\":true}".to_vec(),
+        ),
+        ("release.json".to_owned(), b"{\"v\":1}".to_vec()),
+    ];
+    let first = build_tar_archive(&entries, 16 * 1024).unwrap();
+    let second = build_tar_archive(&entries, 16 * 1024).unwrap();
+    assert_eq!(first, second, "support bundle tar must be deterministic");
+    assert_eq!(first.len() % 512, 0);
+
+    let mut reader = tar::Archive::new(first.as_slice());
+    let mut unpacked = Vec::new();
+    for item in reader.entries().unwrap() {
+        let mut entry = item.unwrap();
+        let header = entry.header();
+        assert_eq!(header.entry_type(), tar::EntryType::Regular);
+        assert_eq!(header.mode().unwrap(), 0o600);
+        assert_eq!(header.uid().unwrap(), 0);
+        assert_eq!(header.gid().unwrap(), 0);
+        assert_eq!(header.mtime().unwrap(), 0);
+        let path = entry.path().unwrap().to_string_lossy().into_owned();
+        let mut body = Vec::new();
+        entry.read_to_end(&mut body).unwrap();
+        unpacked.push((path, body));
+    }
+    assert_eq!(unpacked, entries);
+
+    assert_eq!(
+        build_tar_archive(&entries, first.len() - 1)
+            .unwrap_err()
+            .code(),
+        ErrorCode::SupportBundleInvalid
+    );
+    for bad_name in ["", "/abs.json", "../escape.json", &"a".repeat(101)] {
+        assert_eq!(
+            build_tar_archive(&[(bad_name.to_owned(), b"{}".to_vec())], 16 * 1024)
+                .unwrap_err()
+                .code(),
+            ErrorCode::SupportBundleInvalid,
+            "bad path must fail closed: {bad_name}"
+        );
+    }
 }

@@ -22,7 +22,7 @@ export default {
 } satisfies ExportedHandler<{ IMAGES: ImagesBinding }>;
 ```
 
-Declare it in `cloudflare.config.ts`. Images is not a resource id in `bindings`. Use top-level `"images": { "binding": "IMAGES" }` only:
+Declare it under `worker.env` in `cloudflare.config.ts` using `bindings.images()` (serialized as the `images` binding on the `/client/v4` upload wire contract):
 
 ```ts
 import { bindings, defineConfig } from "cf/config";
@@ -31,6 +31,7 @@ export default defineConfig({
   worker: {
     name: "img-app",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     env: {
       IMAGES: bindings.images(),
     },
@@ -51,6 +52,6 @@ See [bindings](/docs/workers/configuration/bindings/). Use project-local cf for 
 | URL transform    | Available                | Not provided                                                                        |
 | Video            | Available                | Not provided                                                                        |
 | AI upscale       | Available                | Not provided                                                                        |
-| Binding          | cf `images`              | `"images": { "binding": "IMAGES" }`                                                 |
+| Binding          | `bindings.images()`      | `worker.env.IMAGES = bindings.images()` (wire: `type: "images"`)                    |
 
 Next: [Develop with bindings](/docs/develop/) · [Compatibility and limits](/docs/reference/)

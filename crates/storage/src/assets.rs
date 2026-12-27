@@ -1,17 +1,10 @@
 //! Immutable version asset metadata and object-reference authority.
 
 use crate::control_db::ControlDb;
-use crate::worker_repository::VersionState;
-use open_compute_core::{ErrorCode, InstanceId, PlatformError, VersionId, WorkerId};
+use open_compute_core::{ErrorCode, PlatformError, VersionId};
 use rusqlite::{OptionalExtension, Transaction, params};
 
-mod uploads;
 mod wrangler_uploads;
-pub use uploads::{
-    BeginVersionUploadFinalize, NewVersionUpload, NewVersionUploadObject, VersionUploadFinalize,
-    VersionUploadFinalizeDisposition, VersionUploadObjectRecord, VersionUploadRecord,
-    VersionUploadRepository, VersionUploadStatus,
-};
 pub use wrangler_uploads::{
     AssetUploadEntry, AssetUploadRepository, AssetUploadSession, NewAssetUploadEntry,
 };
@@ -108,74 +101,6 @@ impl<'a> VersionAssetsRepository<'a> {
     /// Read one version's asset metadata, if it declares assets.
     pub fn get(&self, version_id: VersionId) -> Result<Option<VersionAssetsRecord>, PlatformError> {
         self.db.with_read(|conn| read_assets_conn(conn, version_id))
-    }
-
-    /// Authorize an asset backend read against a ready immutable version.
-    pub fn authorize_ready(
-        &self,
-        version_id: VersionId,
-        expected_descriptor_sha256: &[u8; 32],
-    ) -> Result<(InstanceId, WorkerId, VersionAssetsRecord), PlatformError> {
-        self.db.with_read(|conn| {
-            let state: Option<(String, Vec<u8>, WorkerId, InstanceId)> = conn
-                .query_row(
-                    "SELECT d.state, d.worker_code_sha256, d.worker_id, (SELECT instance_id FROM instance_identity)
-                     FROM worker_versions d
-                     JOIN workers w ON w.id = d.worker_id
-                     WHERE d.id = ?1 AND w.deleted_at_ms IS NULL",
-                    [version_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .optional()
-                .map_err(|_| db_error())?;
-            let Some((state, descriptor, worker, instance)) = state else {
-                return Err(not_found());
-            };
-            if VersionState::parse(&state)? != VersionState::Ready
-                || descriptor.as_slice() != expected_descriptor_sha256
-            {
-                return Err(invariant());
-            }
-            Ok((
-                instance,
-                worker,
-                read_assets_conn(conn, version_id)?.ok_or_else(not_found)?,
-            ))
-        })
-    }
-
-    /// Authorize one manifest member by immutable version, descriptor, digest, and length.
-    pub fn authorize_blob(
-        &self,
-        version_id: VersionId,
-        expected_descriptor_sha256: &[u8; 32],
-        sha256: &[u8; 32],
-        size: u64,
-    ) -> Result<(), PlatformError> {
-        self.db.with_read(|conn| {
-            let size = i64::try_from(size).map_err(|_| invariant())?;
-            let found: Option<i64> = conn
-                .query_row(
-                    "SELECT 1
-                     FROM worker_versions d
-                     JOIN workers w ON w.id = d.worker_id
-                     JOIN version_assets a ON a.version_id = d.id
-                     JOIN version_object_refs r ON r.version_id = d.id
-                     WHERE d.id = ?1 AND w.deleted_at_ms IS NULL
-                       AND d.state = 'ready' AND d.worker_code_sha256 = ?2
-                       AND r.object_kind = 'asset_blob' AND r.sha256 = ?3 AND r.size = ?4",
-                    params![
-                        version_id,
-                        expected_descriptor_sha256.as_slice(),
-                        sha256.as_slice(),
-                        size,
-                    ],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| db_error())?;
-            found.map(|_| ()).ok_or_else(not_found)
-        })
     }
 
     /// List immutable asset blob digests retained by one version.
@@ -337,10 +262,6 @@ pub(crate) fn read_assets_conn(
     )
     .optional()
     .map_err(|_| db_error())
-}
-
-fn not_found() -> PlatformError {
-    PlatformError::new(ErrorCode::VersionNotFound, "version assets were not found")
 }
 
 fn invariant() -> PlatformError {

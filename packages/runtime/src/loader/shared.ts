@@ -67,6 +67,7 @@ export const INTERNAL_HEADERS = Object.freeze([
   "x-open-compute-entrypoint",
   "x-open-compute-original-method",
   "x-open-compute-original-url",
+  "x-open-compute-wait-until-pending",
   "x-open-compute-route-generation",
   "x-open-compute-request-id",
   "x-open-compute-output-gate",
@@ -277,6 +278,9 @@ function dropWarmSnapshot(key: string): void {
 function rememberWarmSnapshot(key: string, snapshot: RuntimeSnapshot): void {
   dropWarmSnapshot(key);
   const size = snapshotBytes(snapshot);
+  // Do not pin snapshots larger than the cache budget (such as 64 MiB Workers
+  // whose base64 JSON exceeds 85 MiB) in the loader isolate's V8 heap.
+  if (size > WARM_RUNTIME_SNAPSHOT_BYTES) return;
   warmRuntimeSnapshots.set(key, snapshot);
   warmRuntimeSnapshotSizes.set(key, size);
   warmRuntimeSnapshotTotal += size;

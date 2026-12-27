@@ -79,11 +79,18 @@ impl<'a> VersionController<'a> {
 
     async fn create_version_with_id(
         &self,
-        request: CreateVersionRequest,
+        mut request: CreateVersionRequest,
         version_id: Option<VersionId>,
     ) -> Result<CreateVersionOutcome, PlatformError> {
         validate_idempotency_key(&request.idempotency_key)?;
-        let content = PreparedContent::prepare(&request.content, self.bundle_limits)?;
+        let raw_content = std::mem::replace(
+            &mut request.content,
+            VersionContent::Worker {
+                bundle: VersionBundle::Bytes(Vec::new()),
+                assets: None,
+            },
+        );
+        let content = PreparedContent::prepare_owned(raw_content, self.bundle_limits)?;
         let (canonical_vars, stored_vars) = canonicalize_vars(request.vars.clone())?;
         validate_secret_set(&request.secrets, &canonical_vars)?;
         validate_binding_set(&request.bindings, &canonical_vars, &request.secrets)?;
@@ -193,6 +200,7 @@ impl<'a> VersionController<'a> {
                 Ok(CreateVersionOutcome::Applied(result))
             }
             Err(error) => {
+                self.release_unused_workflow_reservations(&request);
                 repo.fail_idempotency(
                     request.instance_id,
                     "version.create",
@@ -207,7 +215,7 @@ impl<'a> VersionController<'a> {
     async fn create_reserved(
         &self,
         request: &CreateVersionRequest,
-        content: PreparedContent,
+        mut content: PreparedContent,
         canonical_vars: BTreeMap<String, serde_json::Value>,
         stored_vars: BTreeMap<String, Vec<u8>>,
         version_id: VersionId,
@@ -246,7 +254,7 @@ impl<'a> VersionController<'a> {
                 || request.services.contains_key(&descriptor.name)
                 || content
                     .assets()
-                    .and_then(|assets| assets.routing.binding.as_deref())
+                    .and_then(|assets| assets.routing.routing().binding.as_deref())
                     == Some(descriptor.name.as_str())
             {
                 return Err(PlatformError::new(
@@ -275,7 +283,7 @@ impl<'a> VersionController<'a> {
             }
         }
         let resource_limits = request.runtime_features.limits;
-        let descriptor = WorkerCodeDescriptorV1::new(
+        let descriptor = WorkerCodeDescriptor::new_with_validated_assets(
             request.instance_id,
             request.worker_id,
             version_id,
@@ -297,7 +305,6 @@ impl<'a> VersionController<'a> {
             service_descriptors,
             cache_policy,
             builtin_descriptors,
-            u32::try_from(LOADER_SCHEMA_VERSION).map_err(|_| invariant())?,
         )?;
         if content.kind() == VersionContentKind::AssetsOnly {
             cache_rows.clear();
@@ -318,7 +325,7 @@ impl<'a> VersionController<'a> {
         } else {
             None
         };
-        let prepared_assets = self.prepare_assets(content.assets()).await?;
+        let prepared_assets = self.prepare_assets(content.take_assets()).await?;
         let version = repo.insert_staging_version(
             &NewVersion {
                 id: version_id,
@@ -407,7 +414,9 @@ impl<'a> VersionController<'a> {
             if binding.kind == BindingKind::DoNamespace {
                 let namespace = DurableObjectRepository::new(self.storage)
                     .get_namespace(request.instance_id, binding.resource_id)?;
-                durable_object_classes.push(namespace.class_name);
+                if namespace.owner_worker_id == request.worker_id {
+                    durable_object_classes.push(namespace.class_name);
+                }
             }
         }
         durable_object_classes.sort();
@@ -528,20 +537,44 @@ impl<'a> VersionController<'a> {
                 ));
             }
         }
+        let staged_workflows = if version.state == VersionState::Validating {
+            self.stage_and_validate_reserved_workflows(request, &version, &repo)
+                .await?
+        } else {
+            Vec::new()
+        };
         if version.state == VersionState::Validating {
-            self.publish_reserved_workflows(request, &version, &repo)
-                .await?;
-        }
-        if version.state == VersionState::Validating {
-            if let Some(plan) = &self.durable_object_migration {
-                repo.mark_ready_with_durable_object_migration(
+            let mut seen = HashSet::with_capacity(staged_workflows.len());
+            let validating_ids: Vec<_> = staged_workflows
+                .iter()
+                .filter(|workflow| workflow.state == VersionState::Validating)
+                .map(|workflow| workflow.target.workflow_version_id)
+                .filter(|id| seen.insert(*id))
+                .collect();
+            if let Err(error) = repo.mark_ready_with_publications(
+                request.instance_id,
+                version.id,
+                request.worker_id,
+                self.durable_object_migration.as_ref(),
+                &validating_ids,
+                request.now_ms,
+            ) {
+                if !staged_workflows.is_empty() || !self.workflow_reservations.is_empty() {
+                    let workflows = WorkflowRepository::new(self.storage.db());
+                    self.reject_and_release_workflows(
+                        request,
+                        &version,
+                        &staged_workflows,
+                        workflows,
+                    );
+                }
+                let _ = repo.mark_rejected(
                     version.id,
-                    request.worker_id,
-                    plan,
+                    VersionState::Validating,
+                    error.code(),
                     request.now_ms,
-                )?;
-            } else {
-                repo.mark_ready(version.id, request.now_ms)?;
+                );
+                return Err(error);
             }
             version.state = VersionState::Ready;
             version.ready_at_ms = Some(request.now_ms);
@@ -609,20 +642,40 @@ impl<'a> VersionController<'a> {
         let repo = WorkerRepository::new(self.storage.db());
         let worker = repo.get_worker(instance_id, worker_id)?;
         let version = repo.get_version(instance_id, worker_id, version_id)?;
-        let admitted_generation = self
+        let candidate = ValidationCandidate {
+            instance_id,
+            worker_id,
+            version_id,
+            worker_code_sha256: version.worker_code_sha256,
+        };
+        let admission = self
             .validator
-            .validate_deployment(ValidationCandidate {
-                instance_id,
-                worker_id,
-                version_id,
-                worker_code_sha256: version.worker_code_sha256,
-            })
+            .validate_deployment_guarded(candidate.clone())
             .await?;
+        let admitted_generation = admission.startup_id();
         if self.validator.current_generation() != Some(admitted_generation) {
             return Err(PlatformError::new(
                 ErrorCode::RuntimeUnavailable,
                 "workerd generation changed before deployment commit",
             ));
+        }
+        let referenced_do_classes = DurableObjectRepository::new(self.storage)
+            .externally_referenced_classes_for_owner(worker_id)?;
+        for (_, class_name) in &referenced_do_classes {
+            self.validator
+                .validate_durable_object_class(candidate.clone(), class_name.clone())
+                .await
+                .map_err(|error| {
+                    let code = if error.code() == ErrorCode::DoClassNotFound {
+                        ErrorCode::DoClassNotFound
+                    } else {
+                        stable_validation_code(&error)
+                    };
+                    PlatformError::new(
+                        code,
+                        "deployment target does not satisfy externally referenced Durable Object classes",
+                    )
+                })?;
         }
         if worker.active_version_id == Some(version_id) && observability.is_none() {
             return repo.get_worker_deployment(
@@ -649,18 +702,25 @@ impl<'a> VersionController<'a> {
                 )
                 .await?;
         }
-        let committed = repo.create_deployment_checked(
-            instance_id,
-            worker_id,
+        let splits = [open_compute_storage::worker_repository::DeploymentSplit {
             version_id,
-            None,
-            Some(worker.route_generation),
-            source,
-            annotations,
-            observability,
-            request_id,
-            now_ms,
-            admitted_generation,
+            weight_percent: 100,
+        }];
+        let committed = repo.publish_deployment_with_do_refs(
+            &open_compute_storage::worker_repository::PublishDeploymentInput {
+                instance_id,
+                worker_id,
+                splits: &splits,
+                expected_active: None,
+                expected_route_generation: Some(worker.route_generation),
+                source,
+                annotations,
+                observability,
+                request_id,
+                now_ms,
+                runtime_startup_id: admitted_generation,
+            },
+            Some(&referenced_do_classes),
         );
         let (_, deployment) = match committed {
             Ok(value) => value,
@@ -685,21 +745,21 @@ impl<'a> VersionController<'a> {
                 "workerd generation changed while deployment admission committed",
             ));
         }
+        drop(admission);
 
         Ok(deployment)
     }
 
     async fn prepare_assets(
         &self,
-        assets: Option<&VersionAssets>,
+        assets: Option<PreparedAssets>,
     ) -> Result<Option<(NewVersionAssets, Vec<NewVersionObjectRef>)>, PlatformError> {
         let Some(assets) = assets else {
             return Ok(None);
         };
-        assets.manifest.validate()?;
-        assets.routing.validate()?;
-        let manifest_bytes = assets.manifest.canonical_bytes()?;
-        let manifest_digest: [u8; 32] = Sha256::digest(&manifest_bytes).into();
+        let (manifest, manifest_bytes, manifest_digest, logical_total_bytes) =
+            assets.manifest.into_parts();
+        let (routing, routing_config_json) = assets.routing.into_parts();
         let manifest_ref = self
             .artifacts
             .put_verified(
@@ -723,7 +783,7 @@ impl<'a> VersionController<'a> {
             size: manifest_bytes.len() as u64,
         }];
         let mut seen = BTreeMap::<[u8; 32], u64>::new();
-        for entry in &assets.manifest.entries {
+        for entry in &manifest.entries {
             let object = entry.artifact_ref()?;
             if let Some(size) = seen.insert(*object.sha256_bytes(), object.size()) {
                 if size != object.size() {
@@ -748,11 +808,11 @@ impl<'a> VersionController<'a> {
             NewVersionAssets {
                 manifest_sha256: manifest_digest,
                 manifest_json: manifest_bytes,
-                routing_config_json: assets.routing.canonical_bytes()?,
-                binding_name: assets.routing.binding.clone(),
-                logical_file_count: u32::try_from(assets.manifest.entries.len())
+                routing_config_json,
+                binding_name: routing.binding,
+                logical_file_count: u32::try_from(manifest.entries.len())
                     .map_err(|_| invariant())?,
-                logical_total_bytes: assets.manifest.total_bytes()?,
+                logical_total_bytes,
             },
             refs,
         )))

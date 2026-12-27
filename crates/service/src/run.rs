@@ -2,15 +2,12 @@
 
 use crate::D1ApiState;
 use crate::ai_search_backend::AiSearchBindingService;
-use crate::asset_backend::AssetBindingService;
 #[cfg(unix)]
 use crate::binding_backend::bind_binding_backend;
 use crate::binding_backend::serve_binding_backend_with_ai_search_and_snapshot_pins;
-use crate::cache_backend::CacheBindingService;
 use crate::cache_images_http::CacheImagesApiState;
-use crate::capabilities::{platform_capabilities, platform_release_metadata};
-use crate::config_load::LoadedConfig;
-use crate::d1_backend::D1BindingService;
+use crate::capabilities::{platform_capabilities, platform_release_metadata_from_release};
+use crate::config_load::{InstanceEnv, LoadedConfig};
 use crate::do_lifecycle::DurableObjectLifecycleService;
 use crate::document_parser_backend::DocumentParserBindingService;
 use crate::health::HealthCoordinator;
@@ -21,12 +18,8 @@ use crate::instance_registry::{
     DaemonArtifactsConfig, DaemonMetricsConfig, InstanceRecord, InstanceRegistry, ServiceScope,
 };
 use crate::kv_api::KvApiState;
-use crate::kv_backend::SqliteKvBindingExecutor;
 use crate::local_extensions::LocalExtensionRegistry;
-use crate::metrics::{
-    DoFacetReloadReason, KvMaintenance, MetricsRegistry, SqliteOp, StartResult, StartStage,
-};
-use crate::object_storage::connect_object_backend;
+use crate::metrics::{DoFacetReloadReason, MetricsRegistry, SqliteOp, StartResult, StartStage};
 use crate::observability::ObservabilityService;
 #[cfg(unix)]
 use crate::observability_backend::bind_observability_backend;
@@ -61,7 +54,6 @@ use open_compute_runtime::{
     WorkerdSupervisorOptions,
 };
 use open_compute_storage::PlatformStorage;
-use open_compute_storage::cache::CacheManager;
 use open_compute_storage::durable_objects::DurableObjectRepository;
 use open_compute_storage::observability::ObservabilityStore;
 use open_compute_storage::worker_repository::WorkerRepository;
@@ -82,11 +74,11 @@ mod startup;
 mod wait;
 pub(crate) use cache_clean::clean_global_cache;
 pub(crate) use daemon_lifecycle::OfflineInstanceOwner;
-pub(crate) use daemon_lifecycle::validate_registered_tokens;
+pub(crate) use daemon_lifecycle::validate_registered_tokens_with_env;
 use daemon_lifecycle::{DaemonPlan, handle_daemon_command, spawn_runtime};
 use execution::run_prepared;
+pub(crate) use maintenance::gc_worker_artifacts;
 use maintenance::run_worker_maintenance;
-pub(crate) use maintenance::{gc_worker_artifacts, run_kv_maintenance};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -142,6 +134,7 @@ pub struct RunOptions {
 #[derive(Clone, Default)]
 struct RunInner {
     daemon_server: DaemonServerConfig,
+    daemon_env: InstanceEnv,
     daemon_gateway: Option<DaemonGatewayConfig>,
     daemon_external_ingress: Option<open_compute_core::DaemonExternalIngressConfig>,
     /// Set while the optional external ingress listener serves.
@@ -190,7 +183,16 @@ pub async fn run_platform(
     scope: ServiceScope,
     registry: InstanceRegistry,
 ) -> Result<(), PlatformError> {
-    run_platform_inner(scope, registry, None).await
+    run_platform_inner(scope, registry, InstanceEnv::empty(), None).await
+}
+
+/// Run the selected OCD scope with an explicit daemon-level `.env` overlay.
+pub async fn run_platform_with_env(
+    scope: ServiceScope,
+    registry: InstanceRegistry,
+    daemon_env: InstanceEnv,
+) -> Result<(), PlatformError> {
+    run_platform_inner(scope, registry, daemon_env, None).await
 }
 
 /// Run the selected OCD scope until `external_shutdown` fires or an OS stop signal arrives.
@@ -199,16 +201,25 @@ pub async fn run_platform_with_shutdown(
     registry: InstanceRegistry,
     external_shutdown: watch::Receiver<bool>,
 ) -> Result<(), PlatformError> {
-    run_platform_inner(scope, registry, Some(external_shutdown)).await
+    run_platform_inner(
+        scope,
+        registry,
+        InstanceEnv::empty(),
+        Some(external_shutdown),
+    )
+    .await
 }
 
 async fn run_platform_inner(
     scope: ServiceScope,
     registry: InstanceRegistry,
+    daemon_env: InstanceEnv,
     external_shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<(), PlatformError> {
     validate_runtime_user()?;
+    crate::operator_log::register_instance_env(&daemon_env);
     let _daemon_lock = DaemonLock::acquire(registry.root_for(scope))?;
+    crate::release_upgrade::state::ensure_no_unfinished_cutover(registry.root_for(scope))?;
     crate::setup::recover_setup_staging(registry.root_for(scope))?;
     let records = registry.list_scope(scope)?;
     let daemon_server = registry.server_config(scope)?;
@@ -216,12 +227,12 @@ async fn run_platform_inner(
     let daemon_external_ingress = registry.external_ingress_config(scope)?;
     let daemon_artifacts = registry.artifacts_config(scope)?;
     let daemon_metrics = registry.metrics_config(scope)?;
-    let credentials = validate_registered_tokens(&records, &daemon_server)?;
+    let credentials = validate_registered_tokens_with_env(&records, &daemon_server, &daemon_env)?;
     let loaded_instances = records
         .iter()
         .filter(|record| record.autostart)
-        .map(|record| crate::config_load::load_absolute_platform_config(record.config_path()))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|record| daemon_lifecycle::load_with_effective_env(record.config_path(), &daemon_env))
+        .collect::<Result<Vec<_>, PlatformError>>()?;
     let root = registry.root_for(scope).to_path_buf();
     let cache_dir = root.join("cache");
     open_compute_storage::fs::ensure_dir_secure(&cache_dir)?;
@@ -249,6 +260,7 @@ async fn run_platform_inner(
     };
     let opts = RunInner {
         daemon_server,
+        daemon_env,
         daemon_gateway,
         daemon_external_ingress,
         daemon_artifacts,
@@ -366,11 +378,26 @@ async fn run_until_signal(
         })?;
     let (daemon_api, mut daemon_commands) = match plan.as_mut() {
         Some(plan) => {
-            let token = crate::auth::resolve_admin_auth(&opts.daemon_server.admin_auth)?;
-            let (api, commands) = daemon_control::DaemonApi::channel(
+            let token = crate::auth::resolve_admin_auth_with_env(
+                &opts.daemon_server.admin_auth,
+                &opts.daemon_env,
+            )?;
+            crate::operator_log::register_secret(&token);
+            let autostart_ids = plan
+                .records
+                .iter()
+                .filter(|record| {
+                    loaded_instances
+                        .iter()
+                        .any(|loaded| loaded.path == record.config_path())
+                })
+                .map(InstanceRecord::instance_id)
+                .collect::<Result<HashSet<_>, PlatformError>>()?;
+            let (api, commands) = daemon_control::DaemonApi::channel_with_autostart(
                 &plan.records,
                 std::mem::take(&mut plan.credentials),
                 token,
+                &autostart_ids,
             )?;
             (Some(api), Some(commands))
         }

@@ -1,3 +1,6 @@
+import { handleCacheAdminPurge, handleCacheAdminStats } from "../cache/host.js";
+import { D1_ADMIN_PATHS, handleD1Admin } from "../d1/admin.js";
+import { handleKvAdmin, KV_ADMIN_PATHS } from "../kv/admin.js";
 import { handleWorkflow } from "../workflows/host.js";
 import {
   handleDispatch,
@@ -9,14 +12,14 @@ import { revokeWorkerLoaders } from "./namespaces.js";
 import type { LoaderEnv } from "./protocol.js";
 import { preparePython } from "./python-prepare.js";
 
-export { KVNamespace } from "../kv/transport.js";
+export { BuiltinD1Entrypoint } from "../d1/host.js";
+export { BuiltinKvEntrypoint } from "../kv/host.js";
 
 export { modulesFor } from "./modules.js";
 export {
   AlarmIndex,
   ArtifactsTransport,
   AssetTransport,
-  D1Transport,
   DoTransport,
   ObservabilityTail,
   QueueTransport,
@@ -34,12 +37,14 @@ export {
   tenantGlobalOutbound,
 } from "./shared.js";
 export {
+  DispatchCompletion,
+  DynamicServiceDispatcher,
   ExtensionCacheTransport,
   PrivateHttpTransport,
-  ServiceTransport,
+  ServiceBackgroundSignal,
   ServiceFetchCompletion,
 } from "../services/transport.js";
-export { CacheTransport, CacheWriteTransport } from "../cache/host.js";
+export { ScopedCacheTransport } from "../cache/host.js";
 export { ImageTransport } from "../images/host.js";
 export { BrowserTransport } from "../browser/host.js";
 export { AiTransport } from "../ai/host.js";
@@ -59,6 +64,18 @@ export default {
       path === "/internal/worker-loaders/revoke"
     ) {
       return revokeWorkerLoaders(request, env.WORKER_LOADER_FACTORY);
+    }
+    if (request.method === "POST" && path === "/internal/admin/cache/purge") {
+      return handleCacheAdminPurge(request, env);
+    }
+    if (request.method === "POST" && path === "/internal/admin/cache/stats") {
+      return handleCacheAdminStats(request, env);
+    }
+    if (request.method === "POST" && KV_ADMIN_PATHS.has(path)) {
+      return handleKvAdmin(request, env);
+    }
+    if (request.method === "POST" && D1_ADMIN_PATHS.has(path)) {
+      return handleD1Admin(request, env);
     }
     if (
       request.method === "POST" &&

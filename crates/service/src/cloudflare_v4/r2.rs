@@ -181,9 +181,7 @@ async fn create(
     name: String,
     put_by_name: bool,
 ) -> Response {
-    let Some(api) = state.r2_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.r2_api();
     let request_id = context.request_id();
     let now = now_ms();
     let idempotency_key = if put_by_name {
@@ -238,9 +236,7 @@ async fn list_buckets(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(api) = state.r2_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.r2_api();
     let records = match R2BucketRepository::new(api.storage().db()).list(account_id) {
         Ok(value) => value,
         Err(error) => return error_response(V4Error::from(&error), context.request_id()),
@@ -340,9 +336,7 @@ async fn delete_bucket(
     if let Err(error) = require_no_query(&request) {
         return error_response(error, context.request_id());
     }
-    let Some(api) = state.r2_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.r2_api();
     let request_id = context.request_id();
     match api.delete_bucket(&bucket, request_id, now_ms()).await {
         Ok(()) => success_response(context, ()),
@@ -386,9 +380,7 @@ fn bucket(
     }
     let account_id = account(state, account_id)
         .map_err(|error| HttpError::from_response(error_response(error, context.request_id())))?;
-    let api = state
-        .r2_api()
-        .ok_or_else(|| error_response(V4Error::Unavailable, context.request_id()))?;
+    let api = state.r2_api();
     let record = R2BucketRepository::new(api.storage().db())
         .list(account_id)
         .map_err(|error| {

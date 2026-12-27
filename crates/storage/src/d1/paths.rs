@@ -275,6 +275,28 @@ impl D1Paths {
         resource: ResourceId,
         session_version: u64,
     ) -> Result<PathBuf, PlatformError> {
+        self.publish_snapshot_inner(staging, instance, resource, session_version, false)
+    }
+
+    /// Atomically publish one verified snapshot, replacing an unregistered orphan file.
+    pub fn publish_snapshot_replacing_orphan(
+        &self,
+        staging: &Path,
+        instance: InstanceId,
+        resource: ResourceId,
+        session_version: u64,
+    ) -> Result<PathBuf, PlatformError> {
+        self.publish_snapshot_inner(staging, instance, resource, session_version, true)
+    }
+
+    fn publish_snapshot_inner(
+        &self,
+        staging: &Path,
+        instance: InstanceId,
+        resource: ResourceId,
+        session_version: u64,
+        allow_replace_orphan: bool,
+    ) -> Result<PathBuf, PlatformError> {
         let history = self.ensure_history_dir(instance, resource)?;
         if staging.parent() != Some(history.as_path()) {
             return Err(identity_mismatch());
@@ -293,7 +315,9 @@ impl D1Paths {
             return Err(identity_mismatch());
         }
         let destination = history.join(format!("{session_version}.sqlite"));
-        if destination.exists() || std::fs::symlink_metadata(&destination).is_ok() {
+        if !allow_replace_orphan
+            && (destination.exists() || std::fs::symlink_metadata(&destination).is_ok())
+        {
             return Err(identity_mismatch());
         }
         std::fs::rename(staging, &destination)
@@ -341,7 +365,10 @@ impl D1Paths {
         instance: InstanceId,
         resource: ResourceId,
     ) -> Result<PathBuf, PlatformError> {
+        let _ = self.ensure_instance_dir(instance)?;
         let database = self.database_dir(instance, resource);
+        fs::create_dir_secure(&database).map_err(|_| identity_mismatch())?;
+        fs::validate_contained(&self.root, &database)?;
         fs::validate_owned_dir(&database).map_err(|_| identity_mismatch())?;
         let history = database.join(HISTORY_DIR);
         fs::create_dir_secure(&history)?;

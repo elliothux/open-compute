@@ -32,6 +32,7 @@ export default defineConfig({
   worker: {
     name: "d1-app",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     env: {
       DB: bindings.d1({ id: "<d1-database-id>", name: "app" }),
     },
@@ -39,7 +40,7 @@ export default defineConfig({
 });
 ```
 
-`database_id` identifies an existing database on this platform. Binding grammar: [bindings](/docs/workers/configuration/bindings/). Use project-local cf for types and `ocd cf deploy` for a real target.
+In `cloudflare.config.ts`, `bindings.d1({ id, name })` sets the existing database ID (`id`, serialized as `database_id` / `id` on the `/client/v4` upload wire contract). Binding grammar: [bindings](/docs/workers/configuration/bindings/). Use project-local cf for types and `ocd cf deploy` for a real target.
 
 ## Compatibility
 

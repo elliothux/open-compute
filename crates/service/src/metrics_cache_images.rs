@@ -4,6 +4,7 @@ use super::{Inner, MetricsRegistry, write_help};
 use open_compute_storage::cache::CacheStats;
 use std::fmt::Write as _;
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
 #[derive(Debug, Default)]
@@ -143,6 +144,7 @@ impl Drop for ImageTransformGuard {
 }
 
 impl MetricsRegistry {
+    #[cfg(test)]
     pub(crate) fn observe_response_cache(&self, operation: CacheMetricOperation, success: bool) {
         let mut inner = self.lock();
         let count =
@@ -154,6 +156,7 @@ impl MetricsRegistry {
         self.lock().cache_images.cache_stats = stats;
     }
 
+    #[cfg(test)]
     pub(crate) fn observe_response_cache_object(
         &self,
         operation: CacheObjectOperation,

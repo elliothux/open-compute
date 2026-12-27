@@ -77,22 +77,42 @@ pub(super) async fn upload(
         Ok(value) => value,
         Err(error) => return error_response(error, context.request_id()),
     };
-    let Some(account_authority) = state.v4_instance_context().cloned() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let Some(api) = state.worker_api().cloned() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
-    let request = match super::super::sdk_multipart::normalize_request(request).await {
+    let account_authority = state.v4_instance_context().clone();
+    let api = state.worker_api().clone();
+    let lease = match api.upload_admission.try_acquire() {
         Ok(value) => value,
         Err(error) => return platform_error(context.request_id(), &error),
     };
-    let Ok(multipart) = Multipart::from_request(request, &state).await else {
-        return error_response(V4Error::InvalidRequest, context.request_id());
-    };
-    let upload = match multipart::parse_worker_upload(multipart, api.bundle_limits).await {
-        Ok(value) => value,
-        Err(error) => return platform_error(context.request_id(), &error),
+    let upload = match tokio::time::timeout(multipart::UPLOAD_STREAM_TIMEOUT, async {
+        let request = super::super::sdk_multipart::normalize_request(request)
+            .await
+            .map_err(Ok)?;
+        let multipart = Multipart::from_request(request, &state)
+            .await
+            .map_err(|_| Err(V4Error::InvalidRequest))?;
+        multipart::parse_worker_upload_staged_with_lease(
+            multipart,
+            api.bundle_limits,
+            &api.storage.data_dir().version_staging_dir(),
+            lease,
+        )
+        .await
+        .map_err(Ok)
+    })
+    .await
+    {
+        Ok(Ok(value)) => value,
+        Ok(Err(Ok(error))) => return platform_error(context.request_id(), &error),
+        Ok(Err(Err(error))) => return error_response(error, context.request_id()),
+        Err(_) => {
+            return platform_error(
+                context.request_id(),
+                &PlatformError::new(
+                    open_compute_core::ErrorCode::BundleInvalid,
+                    "Worker multipart upload timed out",
+                ),
+            );
+        }
     };
     // cf redeploy carries this non-versioned policy in its Version upload,
     // then applies it through script-settings after creating the Deployment.

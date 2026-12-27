@@ -67,7 +67,11 @@ impl WorkerdTransport {
         max_response: usize,
         expected_generation: Option<&open_compute_core::StartupId>,
     ) -> Result<(T, open_compute_core::StartupId), PlatformError> {
-        let endpoint = self.endpoint()?;
+        let endpoint = if expected_generation.is_some() {
+            self.endpoint()?
+        } else {
+            self.ensure_endpoint().await?
+        };
         if expected_generation.is_some_and(|expected| self.current_generation() != Some(*expected))
         {
             return Err(runtime_unavailable());

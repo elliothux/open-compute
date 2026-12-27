@@ -5,7 +5,7 @@ description: "配置独立运维的 Broker，启用容器执行、快照与目�
 
 Containers 使用独立运维的 Broker 与通过资格检查的 rootful Linux Docker Engine。daemon 在 SQLite 中保存 application target 与 execution lease。Broker 拥有 Engine 访问权限。daemon 启动与 tenant 请求均不安装工具、拉取镜像或构建应用。
 
-运行时实现 Workers types `5.20260930.2` 的固定 65 项 Container API。API 包含进程生命周期、exec stream、HTTP 与 WebSocket、named images、inactivity policy、容器快照及目录恢复。运行时兼容性与管理 API 范围分别登记。
+运行时实现 `@cloudflare/workers-types@5.20261201.1` 的固定 65 项 Container API（在 `ocd capabilities --json` 中为 `supported`）。API 包含进程生命周期、exec stream、HTTP 与 WebSocket、named images、inactivity policy、容器快照及目录恢复。运行时兼容性、管理 SDK 覆盖与 Broker/provider 资格检查三者独立登记。
 
 ## 准备 Provider
 
@@ -57,14 +57,14 @@ code-only 部署保留当前 execution。镜像或资源变化会创建新的不
 
 ## 管理边界
 
-已实现的 `/client/v4/accounts/{account_id}/containers` 子集提供以下操作：
+已实现的 `/client/v4/accounts/{account_id}/containers` 子集共提供 13 个路由：
 
 - application 列表、创建、读取、修改、删除，以及 `/me` 的账号上限。
 - 固定 cf 部署流程所需的镜像准备与 registry credential。
 - rollout 列表、创建与读取。
 - `instances-v2` 实例列表与单个实例的状态读取。
 
-路由权威是 `openapi/cloudflare-subset-manifest.json` 的 `clientObservedOperations`。`ocd capabilities --json` 投影该清单。这些 cf 观察路由不属于固定上游 OpenAPI 子集。固定官方 SDK 未提供对应方法，因此生成的 `@open-compute/sdk` facade 不暴露 Container 管理方法；生成的 surface report 记录排除项。
+基于 `cloudflare@7.5.0`，生成的 `@open-compute/sdk` 暴露了这 13 个路由中的 **10** 个操作（`containers.applications.{list,create,get,edit,delete}`、`containers.applications.instances.{list,get}`、`containers.applications.rollouts.create`、`containers.images.prepare` 与 `containers.registries.credentials.generate`）。其余 **3** 个 cf 观察只读路由（`GET /containers/me`、`GET /rollouts` 与 `GET /rollouts/{rollout_id}`）在官方 SDK 中无对应方法，记录在 `packages/sdk/surface.json` 与 `openapi/cloudflare-subset-manifest.json` 的排除项中。`ocd capabilities --json` 投影完整的已实现路由清单。
 
 平台只提供 immediate rollout 和已实现的 rolling steps。`rollout_active_grace_period` 应为零。rollout 运行期间，新 target 发布返回 HTTP 409；物理配置未变时可复用 target。application 的 `observability.logs` 只保存配置意图，不采集主进程 stdout 或 stderr。Dashboard 未提供独立的 Container 管理页。
 
@@ -72,6 +72,6 @@ code-only 部署保留当前 execution。镜像或资源变化会创建新的不
 
 容器快照保留文件系统数据，排除易失的 `/run` 数据和注入的 helper mount。恢复会创建新的 execution。目录恢复在主进程启动前验证 archive 并还原路径。本地 `snapshotDirectory()` 创建入口仍为实验功能；九个 stable Directory 字段已有真实本地恢复路径。
 
-两项快照行为采用已接受的上游方向：`snapshotContainer()` 允许省略 options；恢复后的容器返回空的 `inspect().image`。平台不生成 Cloudflare 托管 registry 引用，也不声明已知托管 image-size 公式。[0.4.0 说明](https://github.com/elliothux/open-compute/blob/main/docs/releases/0.4.0.md)记录上游来源、候选检查及尚待执行的正式发布检查。
+两项快照行为采用已接受的上游方向：`snapshotContainer()` 允许省略 options；恢复后的容器返回空的 `inspect().image`。平台不生成 Cloudflare 托管 registry 引用，也不声明已知托管 image-size 公式。[v0.4.1 发布说明](https://github.com/elliothux/open-compute/blob/main/docs/releases/0.4.1.md)及其附件 `test-report.json` 记录了 v0.4.1 已执行的 Containers 覆盖率目标；该验证不代表所有 Docker provider 或非 Linux 宿主均已通过资格检查。
 
-operator 负责宿主网络过滤。平台不承诺每个 Container 独占虚拟机、多区域 placement，或 Worker 与实例 IP 网络隔离。Engine socket、私有 callback 与管理 API 分别验证权限。
+operator 负责宿主网络过滤。平台不承诺每个 Container 独占虚拟机、多区域 placement，或 Worker 与实例 IP 网络隔离。Engine socket、私有 callback 与管理 API 分别验证权限。独立 Containers 不属于 Browser Run 或 Cloudflare Sandbox。

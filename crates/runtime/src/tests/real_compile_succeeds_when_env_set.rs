@@ -45,6 +45,25 @@ async fn real_compile_succeeds_when_env_set() {
             .windows(b"do-storage".len())
             .any(|window| window == b"do-storage")
     );
+    assert!(
+        bytes
+            .windows(b"cache-dir".len())
+            .any(|window| window == b"cache-dir")
+    );
+    for name in [
+        b"builtin-kv".as_slice(),
+        b"builtin-d1".as_slice(),
+        b"kv-do-storage".as_slice(),
+        b"kv-blobs".as_slice(),
+        b"d1-do-storage".as_slice(),
+        b"assets-disk".as_slice(),
+    ] {
+        assert!(
+            bytes.windows(name.len()).any(|window| window == name),
+            "compiled runtime config must contain {}",
+            String::from_utf8_lossy(name)
+        );
+    }
     let mut prepare_request = compile_req(
         &runtime,
         &lock_path,
@@ -65,6 +84,16 @@ async fn real_compile_succeeds_when_env_set() {
         !prepared_bytes
             .windows(b"do-storage".len())
             .any(|window| window == b"do-storage")
+    );
+    assert!(
+        !prepared_bytes
+            .windows(b"kv-do-storage".len())
+            .any(|window| window == b"kv-do-storage")
+    );
+    assert!(
+        !prepared_bytes
+            .windows(b"d1-do-storage".len())
+            .any(|window| window == b"d1-do-storage")
     );
     assert!(
         prepared_bytes

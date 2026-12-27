@@ -288,7 +288,12 @@ fn assets_request(
     }
 }
 
-async fn single_asset(artifacts: &ArtifactStore, path: &str, content: &[u8]) -> VersionAssets {
+async fn single_asset(
+    artifacts: &ArtifactStore,
+    data_root: &std::path::Path,
+    path: &str,
+    content: &[u8],
+) -> VersionAssets {
     let digest = hex::encode(Sha256::digest(content));
     artifacts
         .put_verified(
@@ -297,6 +302,10 @@ async fn single_asset(artifacts: &ArtifactStore, path: &str, content: &[u8]) -> 
             content.len() as u64,
         )
         .await
+        .unwrap();
+    let assets_dir =
+        open_compute_service::workerd_assets::prepare_workerd_assets_dir(data_root).unwrap();
+    open_compute_service::workerd_assets::materialize_asset_bytes(&assets_dir, &digest, content)
         .unwrap();
     VersionAssets {
         manifest: AssetManifestV1 {

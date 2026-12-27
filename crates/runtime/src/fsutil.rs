@@ -119,7 +119,7 @@ fn fstatat_nofollow(
         .map_err(|_| path_invalid("path is not accessible"))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(test, feature = "test-support")))]
 pub(crate) fn require_regular_file(path: &Path) -> Result<fs::Metadata, PlatformError> {
     let file = open_file(path, false, false)?;
     let meta = file
@@ -508,13 +508,15 @@ pub(crate) fn remove_empty_dir_nofollow(path: &Path) -> Result<(), PlatformError
 mod windows;
 #[cfg(windows)]
 pub use windows::open_host_directory;
+#[cfg(all(windows, any(test, feature = "test-support")))]
+pub(crate) use windows::require_regular_file;
 #[cfg(windows)]
 #[allow(unused_imports)]
 pub(crate) use windows::{
     chmod, create_dir_secure, fsync_dir, list_files_sorted, normalize_disk_path, open_dir,
     open_file, open_optional_file, read_regular_file, read_regular_file_bounded,
     remove_empty_dir_nofollow, remove_file_nofollow, remove_file_strict, rename_noreplace,
-    require_regular_file, write_atomic_new, write_atomic_replace,
+    write_atomic_new, write_atomic_replace,
 };
 
 /// Same-directory workspace that is removed on drop unless published.

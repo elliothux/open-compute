@@ -164,7 +164,7 @@ request_timeout_ms = 1000
 #[tokio::test]
 async fn startup_reconciliation_finishes_creating_and_deleting_r2_generations() {
     let fixture = fixture().await;
-    let api = fixture.state.r2_api().unwrap();
+    let api = fixture.state.r2_api();
     assert!(format!("{api:?}").contains("R2ApiState"));
     let resources = ResourceRepository::new(fixture.storage.db());
     let now = super::now_ms();
@@ -728,7 +728,7 @@ async fn bucket_header_query_and_cursor_validation_is_closed_and_signed() {
     use base64::Engine as _;
 
     let fixture = fixture().await;
-    let api = fixture.state.r2_api().unwrap();
+    let api = fixture.state.r2_api();
 
     let mut headers = HeaderMap::new();
     assert!(super::jurisdiction(&headers).is_ok());

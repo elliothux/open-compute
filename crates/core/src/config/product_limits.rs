@@ -212,8 +212,8 @@ impl ObservabilityConfig {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct WorkersConfig {
-    /// Maximum canonical `WorkerBundleV1` bytes accepted by Control API.
-    pub max_bundle_bytes: u64,
+    /// Maximum total uncompressed raw module bytes admitted per Worker upload (`1..=64 MiB`).
+    pub max_total_module_bytes: u64,
     /// Deadline for waiting on in-flight version pins during delete.
     pub delete_drain_timeout_ms: u64,
     /// Minimum remote artifact orphan age before deletion.
@@ -233,7 +233,7 @@ pub struct WorkersConfig {
 impl Default for WorkersConfig {
     fn default() -> Self {
         Self {
-            max_bundle_bytes: 34 * 1024 * 1024,
+            max_total_module_bytes: Self::OFFICIAL_MAX_TOTAL_MODULE_BYTES,
             delete_drain_timeout_ms: 5_000,
             artifact_gc_grace_ms: 24 * 60 * 60 * 1_000,
             artifact_gc_interval_ms: 60_000,
@@ -246,8 +246,14 @@ impl Default for WorkersConfig {
 }
 
 impl WorkersConfig {
+    /// Official Cloudflare uncompressed Worker module size ceiling (64 MiB).
+    pub const OFFICIAL_MAX_TOTAL_MODULE_BYTES: u64 = 64 * 1024 * 1024;
+
     pub(super) fn validate(&self) -> Result<(), PlatformError> {
-        require_nonzero(self.max_bundle_bytes, "workers.max_bundle_bytes")?;
+        require_nonzero(
+            self.max_total_module_bytes,
+            "workers.max_total_module_bytes",
+        )?;
         require_nonzero(
             self.delete_drain_timeout_ms,
             "workers.delete_drain_timeout_ms",
@@ -273,7 +279,7 @@ impl WorkersConfig {
             self.version_min_retention_ms,
             "workers.version_min_retention_ms",
         )?;
-        if self.max_bundle_bytes > 64 * 1024 * 1024
+        if self.max_total_module_bytes > Self::OFFICIAL_MAX_TOTAL_MODULE_BYTES
             || self.delete_recovery_batch > 10_000
             || self.retain_ready_versions > 10_000
             || self.retain_rejected_versions > 10_000

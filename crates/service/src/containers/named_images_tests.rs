@@ -165,14 +165,10 @@ async fn durable_object_scheduling_preserves_named_version_images_and_requires_e
         declared_namespace(&fixture.service, &fixture._artifacts, images.clone());
     let namespace = declaration.namespace_resource_id;
     let instance = fixture.service.instance_id();
-    let public_namespace = fixture
-        .state
-        .v4_instance_context()
-        .unwrap()
-        .public_resource_id(
-            crate::cloudflare_v4::V4ResourceKind::DurableObjectNamespace,
-            namespace,
-        );
+    let public_namespace = fixture.state.v4_instance_context().public_resource_id(
+        crate::cloudflare_v4::V4ResourceKind::DurableObjectNamespace,
+        namespace,
+    );
     let router = router(&fixture);
     let version_path = format!(
         "/client/v4/accounts/{instance}/workers/scripts/{}/versions/{version}",

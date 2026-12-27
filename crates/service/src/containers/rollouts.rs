@@ -75,6 +75,7 @@ impl ContainerService {
                 }
             }
         }
+        let _ = self.collect_active_logs().await;
         Ok(())
     }
 

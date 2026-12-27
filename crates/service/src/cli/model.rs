@@ -7,6 +7,9 @@ pub struct Cli {
     /// Exact configuration path; relative values use the startup working directory.
     #[arg(long, global = true, conflicts_with = "instance")]
     pub config: Option<PathBuf>,
+    /// Explicit `.env` file supplying instance configuration values; never auto-discovered.
+    #[arg(long = "env-file", global = true)]
+    pub env_file: Option<PathBuf>,
     /// Exact registered instance ID.
     #[arg(long, global = true, conflicts_with = "config")]
     pub instance: Option<InstanceSelector>,
@@ -27,7 +30,7 @@ pub enum Command {
     /// Run the independently operated restricted Container engine Broker.
     ContainerBroker {
         /// Broker TOML configuration; separate from an instance configuration.
-        #[arg(long, conflicts_with_all = ["config", "instance", "system"])]
+        #[arg(long, conflicts_with_all = ["config", "env_file", "instance", "system"])]
         broker_config: PathBuf,
     },
     /// Start the platform process in the foreground.
@@ -35,7 +38,7 @@ pub enum Command {
     /// Run one standalone foreground instance backed by an isolated private root.
     Portable {
         /// Absolute path to the private instance root directory.
-        #[arg(long, conflicts_with_all = ["config", "instance", "system"])]
+        #[arg(long, conflicts_with_all = ["config", "env_file", "instance", "system"])]
         data_dir: PathBuf,
         /// Loopback bind address (`127.0.0.1:<port>` or `[::1]:<port>`).
         #[arg(long, default_value = "127.0.0.1:0")]
@@ -174,9 +177,13 @@ pub enum Command {
         /// Runbook name from the list, without the .md suffix.
         name: Option<String>,
     },
-    /// Replace this install with a newer formal release.
+    /// Replace this install with a newer formal release, or run staged same-host migration steps.
     Upgrade {
+        /// Optional staged migration subcommand (`plan`, `prepare`, `switch`, `recover`).
+        #[command(subcommand)]
+        command: Option<UpgradeCommand>,
         /// Exact stable `SemVer` to install; default is the latest stable release.
+        #[arg(conflicts_with_all = ["restore"])]
         version: Option<String>,
         /// Resolve and verify only; do not replace the binary.
         #[arg(long, default_value_t = false)]
@@ -209,12 +216,101 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
+    /// Deploy a Git repository or verified starter template through the unified P29 pipeline.
+    Deploy {
+        /// Public HTTPS Git URL or local Git repository/project path.
+        source: Option<String>,
+        /// Branch, tag, or exact 40-char commit OID.
+        #[arg(long = "ref")]
+        git_ref: Option<String>,
+        /// Relative subdirectory inside the repository.
+        #[arg(long)]
+        subdir: Option<String>,
+        /// Worker script name override.
+        #[arg(long)]
+        name: Option<String>,
+        /// Starter template ID from the signed catalog.
+        #[arg(long)]
+        template: Option<String>,
+        /// Build mode: `auto`, `direct_upload`, `local_build`, or `broker_build`.
+        #[arg(long, default_value = "auto")]
+        build_mode: String,
+        /// Emit the read-only `DeployPlan` without mutating resources or deploying.
+        #[arg(long, default_value_t = false)]
+        plan: bool,
+        /// Confirm execution of the resolved `DeployPlan`.
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+        /// Emit versioned JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Secret environment variable name(s) to forward via the secret API (never pass values on argv).
+        #[arg(long = "secret-env")]
+        secret_env: Vec<String>,
+        /// Running `ocd` base URL (e.g. `http://127.0.0.1:8787`).
+        #[arg(long)]
+        api_url: Option<String>,
+        /// Target account/instance public ID on the `ocd` server.
+        #[arg(long)]
+        account_id: Option<String>,
+        /// Environment variable holding the `ocd` API Bearer token (default `OPEN_COMPUTE_API_TOKEN`).
+        #[arg(long)]
+        token_env: Option<String>,
+    },
+    /// Inspect, sync, and deploy starter templates from the signed Ed25519 catalog.
+    Templates {
+        /// Template catalog subcommand.
+        #[command(subcommand)]
+        command: TemplatesCommand,
+    },
     /// Detached update-check helper (not for interactive use).
     #[command(name = "__update_check", hide = true)]
     UpdateCheck,
     /// Read-only target-binary upgrade compatibility check.
     #[command(name = "__upgrade_preflight", hide = true)]
-    UpgradePreflight,
+    UpgradePreflight {
+        /// Emit structured JSON preflight diagnostics.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+/// `ocd upgrade` 4-step same-host migration subcommands.
+#[derive(Clone, Debug, Subcommand)]
+pub enum UpgradeCommand {
+    /// Read-only compatibility plan across every registered instance in scope (or `--config`).
+    Plan {
+        /// Emit versioned JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Stage and verify copy-based migration in an isolated directory, emitting an `operation_id`.
+    Prepare {
+        /// Optional explicit isolated staging parent directory.
+        #[arg(long)]
+        staging_dir: Option<PathBuf>,
+        /// Emit versioned JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Quiesce writes, re-verify, and cut over using one verified `operation_id`.
+    Switch {
+        /// Verified `operation_id` returned by `ocd upgrade prepare`.
+        #[arg(long)]
+        operation_id: String,
+        /// Emit versioned JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Idempotently recover or roll back an interrupted pre-write cutover by `operation_id`.
+    Recover {
+        /// Verified `operation_id` returned by `ocd upgrade prepare`.
+        #[arg(long)]
+        operation_id: String,
+        /// Emit versioned JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 /// `ocd caddy` subcommands.
@@ -493,5 +589,68 @@ pub enum SchedulerCommand {
         /// Unique directory name created below `data/diagnostics/scheduler-recovery/`.
         #[arg(long)]
         backup_name: String,
+    },
+}
+
+/// `ocd templates` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum TemplatesCommand {
+    /// List verified templates from the offline or synced Ed25519-signed catalog.
+    List {
+        /// Filter by category (e.g. `storage`, `database`).
+        #[arg(long)]
+        category: Option<String>,
+        /// Free-text search query across template IDs, names, and summaries.
+        #[arg(long)]
+        query: Option<String>,
+        /// Show only templates compatible with this `ocd` release.
+        #[arg(long, default_value_t = false)]
+        compatible_only: bool,
+        /// Emit versioned JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show detailed metadata and binding requirements for one template.
+    Show {
+        /// Template ID (e.g. `kv-counter`, `d1-tasks`, `r2-files`).
+        id: String,
+        /// Emit versioned JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Explicitly fetch and Ed25519-verify the remote signed catalog with `ETag` support.
+    Sync {
+        /// Optional override URL for `catalog.json` (verifies `<url>.sig`).
+        #[arg(long)]
+        url: Option<String>,
+        /// Emit versioned JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Plan or deploy a starter template through the unified P29 deploy pipeline.
+    Deploy {
+        /// Template ID (e.g. `kv-counter`, `d1-tasks`, `r2-files`).
+        id: String,
+        /// Optional Worker script name override.
+        #[arg(long)]
+        name: Option<String>,
+        /// Emit the read-only `DeployPlan` without mutating resources.
+        #[arg(long = "plan", default_value_t = false)]
+        plan_only: bool,
+        /// Confirm execution of the resolved `DeployPlan`.
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+        /// Emit versioned JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Running `ocd` base URL (e.g. `http://127.0.0.1:8787`).
+        #[arg(long)]
+        api_url: Option<String>,
+        /// Target account/instance public ID on the `ocd` server.
+        #[arg(long)]
+        account_id: Option<String>,
+        /// Environment variable holding the `ocd` API Bearer token.
+        #[arg(long)]
+        token_env: Option<String>,
     },
 }

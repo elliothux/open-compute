@@ -20,7 +20,10 @@ pub use admission::{
     DOCUMENT_FORMATS, admit_document, ai_search_formats, canonical_content_type, decode_gzip_text,
     markdown_conversion_formats,
 };
-pub use frame::{decode_input_frame, decode_output_frame, encode_input_frame, encode_output_frame};
+pub use frame::{
+    decode_input_frame, decode_output_frame, encode_input_frame, encode_new_input_frame,
+    encode_output_frame,
+};
 pub use parser::{parse_document, run_child, run_child_async};
 pub use tessdata::{
     OCR_LANGUAGE_EXPRESSION, TESSDATA_CONTRACT_SHA256, materialize_tessdata, verify_tessdata_dir,

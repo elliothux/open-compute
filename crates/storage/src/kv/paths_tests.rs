@@ -75,10 +75,14 @@ fn staging_candidates_and_write_staging_fail_closed() {
             .is_empty()
     );
     let request = uuid::Uuid::now_v7().hyphenated().to_string();
-    let staged = paths.create_write_staging(resource, &request).unwrap();
+    let staged_dir = paths
+        .root()
+        .join(WRITE_STAGING_DIR)
+        .join(resource.to_string());
+    fs::create_dir_secure(&staged_dir).unwrap();
+    let staged = staged_dir.join(&request);
+    std::fs::write(&staged, b"staged").unwrap();
     assert!(staged.is_file());
-    assert!(paths.create_write_staging(resource, &request).is_err());
-    assert!(paths.create_write_staging(resource, "invalid").is_err());
     assert_eq!(paths.cleanup_write_staging().unwrap(), 1);
     assert!(!staged.exists());
 

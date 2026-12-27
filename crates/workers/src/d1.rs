@@ -183,14 +183,29 @@ impl ResourceDriver for D1ResourceDriver<'_> {
     }
 
     fn begin_delete(&self, resource: &ResourceRecord) -> Result<(), PlatformError> {
+        // Never allow tombstoning (either online or during startup reconciliation) while the
+        // Hybrid workerd D1 DO actor still contains user objects or import session metadata.
+        if open_compute_storage::d1::workerd_d1_actor_has_objects(
+            self.storage.data_dir().root(),
+            resource.instance_id,
+            resource.id,
+        )? {
+            return Err(PlatformError::new(
+                ErrorCode::ResourceNotReady,
+                "D1 Durable Object actor wipe has not completed",
+            ));
+        }
         let paths = self.paths()?;
         let live = paths.database_dir(resource.instance_id, resource.id);
         if !live.exists() {
             return Ok(());
         }
-        let record = self.catalog(resource)?;
-        let engine = D1Engine::from_record(live.join("data.sqlite"), &record)?;
-        engine.checkpoint(true)?;
+        let legacy_db = live.join("data.sqlite");
+        if legacy_db.exists() {
+            let record = self.catalog(resource)?;
+            let engine = D1Engine::from_record(legacy_db, &record)?;
+            engine.checkpoint(true)?;
+        }
         paths.quarantine(resource.instance_id, resource.id)?;
         Ok(())
     }

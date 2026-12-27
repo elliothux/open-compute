@@ -35,6 +35,7 @@ export default defineConfig({
   worker: {
     name: "r2-app",
     entrypoint: "src/index.ts",
+    compatibilityDate: "2026-09-08",
     env: {
       BUCKET: bindings.r2({ name: "files" }),
     },
@@ -42,7 +43,7 @@ export default defineConfig({
 });
 ```
 
-`bucket_name` names an existing logical bucket in the account. Binding grammar: [bindings](/docs/workers/configuration/bindings/). Use pinned cf or the official SDK for bucket and object operations.
+In `cloudflare.config.ts`, `bindings.r2({ name })` names an existing logical bucket in the account (serialized as `bucket_name` on the `/client/v4` upload wire contract). Binding grammar: [bindings](/docs/workers/configuration/bindings/). Use pinned cf or the official SDK for bucket and object operations.
 
 ## Compatibility
 

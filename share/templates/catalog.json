@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "catalog_version": 1,
+  "generated_at": "2026-12-26T00:00:00Z",
+  "templates": [
+    {
+      "id": "kv-counter",
+      "name": "KV Counter",
+      "summary_en": "Minimal HTTP counter backed by a Workers KV namespace with direct ESM upload.",
+      "summary_zh": "基于 Workers KV 命名空间的轻量计数器，支持直接 ESM 上传部署。",
+      "category": "storage",
+      "license": "Apache-2.0",
+      "source_url": "https://github.com/elliothux/open-compute.git",
+      "commit_oid": "2749b34000000000000000000000000000000001",
+      "subdir": "share/templates/kv-counter",
+      "min_ocd_version": "0.4.0",
+      "language": "javascript",
+      "build_mode": "direct_upload",
+      "required_capabilities": ["workers", "kv"],
+      "bindings": [
+        {
+          "name": "COUNTER_KV",
+          "kind": "kv_namespace"
+        }
+      ],
+      "variables": [
+        {
+          "name": "APP_TITLE",
+          "kind": "plain_text",
+          "required": false,
+          "description": "Display title returned in JSON responses."
+        }
+      ],
+      "has_d1_migrations": false
+    },
+    {
+      "id": "d1-tasks",
+      "name": "D1 Tasks API",
+      "summary_en": "REST task list backed by Cloudflare D1 with versioned SQL schema migrations.",
+      "summary_zh": "基于 Cloudflare D1 与版本化 SQL 迁移的任务列表接口。",
+      "category": "database",
+      "license": "Apache-2.0",
+      "source_url": "https://github.com/elliothux/open-compute.git",
+      "commit_oid": "2749b34000000000000000000000000000000001",
+      "subdir": "share/templates/d1-tasks",
+      "min_ocd_version": "0.4.0",
+      "language": "javascript",
+      "build_mode": "direct_upload",
+      "required_capabilities": ["workers", "d1"],
+      "bindings": [
+        {
+          "name": "DB",
+          "kind": "d1_database"
+        }
+      ],
+      "variables": [],
+      "has_d1_migrations": true
+    },
+    {
+      "id": "r2-files",
+      "name": "R2 File Store",
+      "summary_en": "Object upload, download, list, and delete API backed by an R2 bucket.",
+      "summary_zh": "基于 R2 存储桶的对象上传、下载、列表与删除接口。",
+      "category": "storage",
+      "license": "Apache-2.0",
+      "source_url": "https://github.com/elliothux/open-compute.git",
+      "commit_oid": "2749b34000000000000000000000000000000001",
+      "subdir": "share/templates/r2-files",
+      "min_ocd_version": "0.4.0",
+      "language": "javascript",
+      "build_mode": "direct_upload",
+      "required_capabilities": ["workers", "r2"],
+      "bindings": [
+        {
+          "name": "FILES",
+          "kind": "r2_bucket"
+        }
+      ],
+      "variables": [],
+      "has_d1_migrations": false
+    }
+  ]
+}

@@ -1172,3 +1172,35 @@ async fn chat_stream_rejects_malformed_choice_shapes_and_sends_bearer() {
     assert!(stream.next_delta().await.unwrap().is_none());
     let _ = fs::remove_file(token_path);
 }
+
+#[test]
+fn resolve_backend_headers_reads_explicit_instance_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let env_path = dir.path().join("instance.env");
+    fs::write(&env_path, "OC_AI_TEST_INSTANCE_KEY=from-instance-env\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    open_compute_host::set_private_file_permissions(&env_path).unwrap();
+    let instance_env = crate::config_load::load_instance_env_file(&env_path, dir.path()).unwrap();
+    let backend = AiBackendConfig {
+        protocol: AiBackendProtocol::OpenAiEmbeddingsV1,
+        endpoint: "https://provider.example.test/v1/embeddings".to_owned(),
+        auth: AiAuthConfig::Bearer {
+            secret: SecretReference {
+                env: Some("OC_AI_TEST_INSTANCE_KEY".to_owned()),
+                file: None,
+            },
+        },
+        headers: std::collections::BTreeMap::new(),
+    };
+    let headers = resolve_backend_headers(&backend, None, &instance_env).unwrap();
+    assert_eq!(
+        headers.get(hyper::header::AUTHORIZATION).unwrap(),
+        "Bearer from-instance-env"
+    );
+    assert!(resolve_backend_headers(&backend, None, &InstanceEnv::empty()).is_err());
+}

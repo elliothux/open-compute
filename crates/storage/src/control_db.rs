@@ -35,13 +35,12 @@ impl ControlDb {
             .map_err(|_| migration_failed("failed to configure upgrade preflight timeout"))?;
         let mut snapshot = Connection::open_in_memory()
             .map_err(|_| migration_failed("failed to create upgrade preflight snapshot"))?;
-        {
-            let backup = rusqlite::backup::Backup::new(&source, &mut snapshot)
-                .map_err(|_| migration_failed("failed to snapshot control database"))?;
-            backup
-                .run_to_completion(256, std::time::Duration::from_millis(5), None)
-                .map_err(|_| migration_failed("failed to snapshot control database"))?;
-        }
+        crate::upgrade_preflight::run_sqlite_backup_with_deadline(
+            &source,
+            &mut snapshot,
+            std::time::Duration::from_millis(busy_timeout_ms.max(30_000)),
+            "failed to snapshot control database",
+        )?;
         snapshot
             .pragma_update(None, "foreign_keys", "ON")
             .map_err(|_| migration_failed("failed to enable preflight foreign keys"))?;

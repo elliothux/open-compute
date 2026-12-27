@@ -6,7 +6,7 @@ async fn liveness_ready_status_and_bounds() {
     let state = test_state(health.clone(), None);
     let debug = format!("{state:?}");
     assert!(debug.contains("HttpState"));
-    assert!(debug.contains("worker_api: false"));
+    assert!(debug.contains("browser: false"));
     let app = http::merged_router(state.clone());
     let res = app
         .clone()
@@ -158,6 +158,23 @@ async fn liveness_ready_status_and_bounds() {
                 .method("POST")
                 .uri(version_path)
                 .header("content-length", 64 * 1024 * 1024 + 1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(version_path)
+                .header(
+                    "content-length",
+                    crate::workers_http::v4::multipart::MAX_BODY_BYTES + 1,
+                )
                 .body(Body::empty())
                 .unwrap(),
         )

@@ -7,7 +7,7 @@ pub use crate::backup_retention::{
 mod restore;
 use crate::capabilities::{platform_capabilities, platform_config_policy_sha256};
 use crate::config_load::LoadedConfig;
-use crate::object_storage::{connect_object_backend, discover_snapshot_backend};
+use crate::object_storage::{connect_object_backend_with_env, discover_snapshot_backend_with_env};
 use open_compute_artifacts::{
     ArtifactRef, ArtifactStore, ObjectBackend, R2BucketIdentity, R2ObjectStore,
     SnapshotObjectStore, preflight_object_storage, preflight_r2,
@@ -20,9 +20,7 @@ use open_compute_runtime::assert_no_live_orphan;
 use open_compute_storage::control_db::ControlDb;
 use open_compute_storage::data_dir::DataDir;
 use open_compute_storage::identity::StableIdentity;
-use open_compute_storage::inspect::{
-    inspect_control_db, inspect_master_key, inspect_snapshot_immutable_references,
-};
+use open_compute_storage::inspect::{inspect_control_db, inspect_snapshot_immutable_references};
 use open_compute_storage::platform_snapshot::{
     PreparePlatformSnapshotRequest, estimate_platform_snapshot_bytes, prepare_platform_snapshot,
     sign_snapshot_manifest, verify_snapshot_manifest_mac,
@@ -125,7 +123,10 @@ pub async fn backup_create(
     assert_runtime_quiescent(&data_dir)?;
     let grace_deadline = incomplete_snapshot_deadline(loaded)?;
     cleanup_stale_snapshot_staging(&data_dir, grace_deadline)?;
-    let key = inspect_master_key(&loaded.config.data)?;
+    let key =
+        open_compute_storage::master_key::inspect_existing_with_env(&loaded.config.data, |name| {
+            loaded.env.get_or_process(name)
+        })?;
     let (_, identity) = inspect_control_db(
         &data_dir.control_db_path(),
         loaded.config.data.sqlite_busy_timeout_ms,
@@ -252,7 +253,10 @@ pub async fn backup_list(loaded: &LoadedConfig) -> Result<Vec<BackupInspectResul
         &loaded.config.data.path.join("control.sqlite"),
         loaded.config.data.sqlite_busy_timeout_ms,
     )?;
-    let key = inspect_master_key(&loaded.config.data)?;
+    let key =
+        open_compute_storage::master_key::inspect_existing_with_env(&loaded.config.data, |name| {
+            loaded.env.get_or_process(name)
+        })?;
     let objects = SnapshotObjectStore::new(
         connect_snapshot_backend(loaded, &identity)?,
         identity.instance_id,
@@ -271,7 +275,10 @@ pub async fn backup_inspect(
     snapshot_id: &str,
     verify: bool,
 ) -> Result<BackupInspectResult, PlatformError> {
-    let key = inspect_master_key(&loaded.config.data)?;
+    let key =
+        open_compute_storage::master_key::inspect_existing_with_env(&loaded.config.data, |name| {
+            loaded.env.get_or_process(name)
+        })?;
     let objects = if loaded.config.data.path.join("control.sqlite").exists() {
         let (_, identity) = inspect_control_db(
             &loaded.config.data.path.join("control.sqlite"),
@@ -282,7 +289,8 @@ pub async fn backup_inspect(
             identity.instance_id,
         )
     } else {
-        let (backend, instance_id) = discover_snapshot_backend(&loaded.config, snapshot_id).await?;
+        let (backend, instance_id) =
+            discover_snapshot_backend_with_env(&loaded.config, snapshot_id, &loaded.env).await?;
         SnapshotObjectStore::new(backend, instance_id)
     };
     let manifest = load_manifest(loaded, &objects, snapshot_id, &key).await?;
@@ -299,7 +307,10 @@ pub async fn backup_delete(
 ) -> Result<BackupInspectResult, PlatformError> {
     let _data_dir = DataDir::acquire_existing_offline(&loaded.config.data)?;
     assert_runtime_quiescent(&_data_dir)?;
-    let key = inspect_master_key(&loaded.config.data)?;
+    let key =
+        open_compute_storage::master_key::inspect_existing_with_env(&loaded.config.data, |name| {
+            loaded.env.get_or_process(name)
+        })?;
     let (_, identity) = inspect_control_db(
         &loaded.config.data.path.join("control.sqlite"),
         loaded.config.data.sqlite_busy_timeout_ms,
@@ -366,7 +377,10 @@ pub(crate) async fn verified_snapshot(
     loaded: &LoadedConfig,
     snapshot_id: &str,
 ) -> Result<PlatformSnapshotManifestV1, PlatformError> {
-    let key = inspect_master_key(&loaded.config.data)?;
+    let key =
+        open_compute_storage::master_key::inspect_existing_with_env(&loaded.config.data, |name| {
+            loaded.env.get_or_process(name)
+        })?;
     let objects = if loaded.config.data.path.join("control.sqlite").exists() {
         let (_, identity) = inspect_control_db(
             &loaded.config.data.path.join("control.sqlite"),
@@ -377,7 +391,8 @@ pub(crate) async fn verified_snapshot(
             identity.instance_id,
         )
     } else {
-        let (backend, instance_id) = discover_snapshot_backend(&loaded.config, snapshot_id).await?;
+        let (backend, instance_id) =
+            discover_snapshot_backend_with_env(&loaded.config, snapshot_id, &loaded.env).await?;
         SnapshotObjectStore::new(backend, instance_id)
     };
     let manifest = load_manifest(loaded, &objects, snapshot_id, &key).await?;
@@ -591,7 +606,7 @@ pub(crate) fn connect_snapshot_backend(
     loaded: &LoadedConfig,
     identity: &StableIdentity,
 ) -> Result<ObjectBackend, PlatformError> {
-    let backend = connect_object_backend(&loaded.config, identity)?.backend;
+    let backend = connect_object_backend_with_env(&loaded.config, identity, &loaded.env)?.backend;
     if identity.object_backend_kind != Some(backend.kind())
         || identity.object_authority_sha256 != Some(backend.authority_sha256())
     {

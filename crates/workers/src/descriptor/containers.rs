@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl WorkerCodeDescriptorV1 {
+impl WorkerCodeDescriptor {
     /// Bind validated immutable Container declarations into the Worker source digest.
     pub fn with_containers(
         mut self,

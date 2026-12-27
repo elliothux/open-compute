@@ -326,9 +326,7 @@ async fn connect_tail(
     if !requested_protocol {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Some(api) = state.worker_api() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let api = state.worker_api();
     if InstanceId::from_str(&instance).ok() != Some(api.storage.identity().instance_id) {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -517,9 +515,7 @@ async fn connect_live_tail(
     Path((instance, tail, ticket)): Path<(String, String, String)>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some(api) = state.worker_api() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let api = state.worker_api();
     if InstanceId::from_str(&instance).ok() != Some(api.storage.identity().instance_id) {
         return StatusCode::NOT_FOUND.into_response();
     }

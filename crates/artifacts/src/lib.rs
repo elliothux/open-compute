@@ -35,8 +35,13 @@ pub use container_image::{
     verify_container_image_archive, write_container_directory_archive,
     write_container_docker_archive, write_container_image_archive, write_container_snapshot_image,
 };
-pub use credentials::{S3Credentials, resolve_s3_credentials};
-pub use git_repo::{GitObject, GitObjectKind, GitRepositoryStore};
+pub use credentials::{
+    CredentialEnv, MapEnv, S3Credentials, resolve_s3_credentials, resolve_s3_credentials_with,
+};
+pub use git_repo::{
+    CheckedOutSubtree, CheckoutLimits, GitObject, GitObjectKind, GitRepositoryStore,
+    checkout_pinned_subtree, resolve_commit_oid, validate_safe_remote_url,
+};
 pub use inspect::{CacheSample, probe_object_storage};
 pub use preflight::{PreflightOutcome, preflight_object_storage, verify_object_authority};
 pub use r2::R2ObjectStore;
@@ -45,16 +50,14 @@ pub use r2_model::{
     R2_MAX_CUSTOM_METADATA_JSON_BYTES, R2_MAX_DELETE_KEYS, R2_MAX_KEY_BYTES, R2_MAX_LIST_LIMIT,
     R2_MAX_MULTIPART_OBJECT_BYTES, R2_MAX_MULTIPART_PART_BYTES, R2_MAX_MULTIPART_PARTS,
     R2_MIN_MULTIPART_PART_BYTES, R2BucketIdentity, R2BucketLocator, R2ChecksumAlgorithm,
-    R2Checksums, R2ComputedChecksums, R2Condition, R2Download, R2EtagMatch, R2GetResult,
-    R2HttpMetadata, R2MultipartCreateOptions, R2ObjectMetadata, R2PartSource, R2PutOptions,
-    R2Range, R2SsecKey, R2StorageClass, R2UploadSource, R2UploadedPart, UserObjectKey,
+    R2ChecksumKind, R2Checksums, R2ComputedChecksums, R2Condition, R2Download, R2EtagMatch,
+    R2GetResult, R2HttpMetadata, R2MultipartCreateOptions, R2ObjectMetadata, R2PartSource,
+    R2PutOptions, R2Range, R2SsecKey, R2StorageClass, R2UploadSource, R2UploadedPart,
+    UserObjectKey,
 };
 pub use r2_preflight::{R2PreflightOutcome, preflight_r2};
 pub use snapshot::{CommittedSnapshot, IncompleteSnapshotCleanup, SnapshotObjectStore};
 pub use store::{ArtifactCandidate, ArtifactGcFence, ArtifactStore, ArtifactVersionReservation};
-
-#[cfg(any(test, feature = "test-support"))]
-pub use credentials::{MapEnv, resolve_s3_credentials_with};
 
 #[cfg(any(test, feature = "test-support"))]
 mod mock_s3;

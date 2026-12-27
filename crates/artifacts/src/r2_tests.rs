@@ -100,34 +100,34 @@ fn exposed_checksums_match_cloudflare_md5_plus_requested_algorithm_semantics() {
             },
         ),
         (
-            R2ChecksumAlgorithm::Sha1(computed.sha1),
+            R2ChecksumAlgorithm::Sha1(computed.sha1.unwrap()),
             R2Checksums {
                 md5: Some(hex::encode(computed.md5)),
-                sha1: Some(hex::encode(computed.sha1)),
+                sha1: Some(hex::encode(computed.sha1.unwrap())),
                 ..R2Checksums::default()
             },
         ),
         (
-            R2ChecksumAlgorithm::Sha256(computed.sha256),
+            R2ChecksumAlgorithm::Sha256(computed.sha256.unwrap()),
             R2Checksums {
                 md5: Some(hex::encode(computed.md5)),
-                sha256: Some(hex::encode(computed.sha256)),
+                sha256: Some(hex::encode(computed.sha256.unwrap())),
                 ..R2Checksums::default()
             },
         ),
         (
-            R2ChecksumAlgorithm::Sha384(computed.sha384),
+            R2ChecksumAlgorithm::Sha384(computed.sha384.unwrap()),
             R2Checksums {
                 md5: Some(hex::encode(computed.md5)),
-                sha384: Some(hex::encode(computed.sha384)),
+                sha384: Some(hex::encode(computed.sha384.unwrap())),
                 ..R2Checksums::default()
             },
         ),
         (
-            R2ChecksumAlgorithm::Sha512(computed.sha512),
+            R2ChecksumAlgorithm::Sha512(computed.sha512.unwrap()),
             R2Checksums {
                 md5: Some(hex::encode(computed.md5)),
-                sha512: Some(hex::encode(computed.sha512)),
+                sha512: Some(hex::encode(computed.sha512.unwrap())),
                 ..R2Checksums::default()
             },
         ),
@@ -697,6 +697,201 @@ async fn identical_user_keys_remain_isolated_between_logical_buckets() {
             panic!("expected isolated object body")
         };
         assert_eq!(object.body.collect().await.unwrap().into_bytes(), expected);
+    }
+}
+
+#[test]
+fn on_demand_hash_file_computes_only_md5_and_requested_algorithm() {
+    use crate::R2ChecksumKind;
+    let temp = tempfile::tempdir().unwrap();
+    for body in [b"".as_slice(), b"r2 on-demand checksum payload".as_slice()] {
+        let path = temp.path().join(format!("payload-{}.bin", body.len()));
+        std::fs::write(&path, body).unwrap();
+        let all = hash_bytes(body);
+
+        let default_only = hash_file(&path, body.len() as u64, None).unwrap();
+        assert_eq!(default_only.md5, all.md5);
+        assert!(default_only.sha1.is_none());
+        assert!(default_only.sha256.is_none());
+        assert!(default_only.sha384.is_none());
+        assert!(default_only.sha512.is_none());
+
+        let md5_only = hash_file(&path, body.len() as u64, Some(R2ChecksumKind::Md5)).unwrap();
+        assert_eq!(md5_only, default_only);
+        assert!(md5_only.matches(&R2ChecksumAlgorithm::Md5(all.md5)));
+        assert!(!md5_only.has_algorithm(R2ChecksumKind::Sha256));
+
+        let sha1 = hash_file(&path, body.len() as u64, Some(R2ChecksumKind::Sha1)).unwrap();
+        assert_eq!(sha1.md5, all.md5);
+        assert_eq!(sha1.sha1, all.sha1);
+        assert!(sha1.sha256.is_none() && sha1.sha384.is_none() && sha1.sha512.is_none());
+
+        let sha256 = hash_file(&path, body.len() as u64, Some(R2ChecksumKind::Sha256)).unwrap();
+        assert_eq!(sha256.md5, all.md5);
+        assert_eq!(sha256.sha256, all.sha256);
+        assert!(sha256.sha1.is_none() && sha256.sha384.is_none() && sha256.sha512.is_none());
+
+        let sha384 = hash_file(&path, body.len() as u64, Some(R2ChecksumKind::Sha384)).unwrap();
+        assert_eq!(sha384.md5, all.md5);
+        assert_eq!(sha384.sha384, all.sha384);
+        assert!(sha384.sha1.is_none() && sha384.sha256.is_none() && sha384.sha512.is_none());
+
+        let sha512 = hash_file(&path, body.len() as u64, Some(R2ChecksumKind::Sha512)).unwrap();
+        assert_eq!(sha512.md5, all.md5);
+        assert_eq!(sha512.sha512, all.sha512);
+        assert!(sha512.sha1.is_none() && sha512.sha256.is_none() && sha512.sha384.is_none());
+    }
+}
+
+#[tokio::test]
+async fn on_demand_r2_put_round_trips_all_five_algorithms_and_empty_body_on_s3_and_local() {
+    use crate::R2ChecksumKind;
+    let mock = crate::MockS3::spawn("bucket").await;
+    let s3_config = open_compute_core::S3Config {
+        endpoint: mock.endpoint.clone(),
+        bucket: "bucket".to_owned(),
+        ..open_compute_core::S3Config::default()
+    };
+    let env = crate::MapEnv::new()
+        .with("S3_ACCESS_KEY_ID", "test-access")
+        .with("S3_SECRET_ACCESS_KEY", "test-secret");
+    let credentials = crate::resolve_s3_credentials_with(&s3_config, &env).unwrap();
+    let s3_store = R2ObjectStore::new(
+        ObjectBackend::connect_s3(&s3_config, &credentials, 1024 * 1024).unwrap(),
+    );
+
+    let local_dir = tempfile::tempdir().unwrap();
+    let local_config = open_compute_core::LocalObjectStorageConfig {
+        path: local_dir.path().to_path_buf(),
+        prefix: "system/".to_owned(),
+        r2_prefix: "r2/".to_owned(),
+        free_space_soft_bytes: 1,
+        free_space_hard_bytes: 1,
+        ..open_compute_core::LocalObjectStorageConfig::default()
+    };
+    let local_store = R2ObjectStore::new(
+        ObjectBackend::open_local(&local_config, InstanceId::generate(), 1024 * 1024).unwrap(),
+    );
+
+    let staging = tempfile::tempdir().unwrap();
+    for (backend_name, store) in [("s3", &s3_store), ("local", &local_store)] {
+        let bucket_id = ResourceId::generate();
+        let locator = store
+            .locator(bucket_id, &store.physical_prefix(bucket_id))
+            .unwrap();
+        for (body_label, body) in [
+            ("empty", b"".as_slice()),
+            ("payload", b"on-demand-r2-body-0123456789".as_slice()),
+        ] {
+            let path = staging
+                .path()
+                .join(format!("{backend_name}-{body_label}.bin"));
+            std::fs::write(&path, body).unwrap();
+            let all = hash_bytes(body);
+            let cases: Vec<(&str, Option<R2ChecksumAlgorithm>)> = vec![
+                ("default", None),
+                ("md5", Some(R2ChecksumAlgorithm::Md5(all.md5))),
+                ("sha1", Some(R2ChecksumAlgorithm::Sha1(all.sha1.unwrap()))),
+                (
+                    "sha256",
+                    Some(R2ChecksumAlgorithm::Sha256(all.sha256.unwrap())),
+                ),
+                (
+                    "sha384",
+                    Some(R2ChecksumAlgorithm::Sha384(all.sha384.unwrap())),
+                ),
+                (
+                    "sha512",
+                    Some(R2ChecksumAlgorithm::Sha512(all.sha512.unwrap())),
+                ),
+            ];
+            for (label, requested) in cases {
+                let computed = hash_file(
+                    &path,
+                    body.len() as u64,
+                    requested.as_ref().map(R2ChecksumAlgorithm::kind),
+                )
+                .unwrap();
+                let source = R2UploadSource {
+                    path: path.clone(),
+                    length: body.len() as u64,
+                    checksums: computed.clone(),
+                    version: uuid::Uuid::now_v7().hyphenated().to_string(),
+                };
+                let key = UserObjectKey::parse(&format!("{body_label}/{label}")).unwrap();
+                let options = R2PutOptions {
+                    checksum: requested.clone(),
+                    ..R2PutOptions::default()
+                };
+                let written = store
+                    .put_file(&locator, &key, &source, &options, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(written.etag, hex::encode(all.md5));
+                assert_eq!(written.checksums, computed.exposed(requested.as_ref()));
+                let head = store.head(&locator, &key, None).await.unwrap().unwrap();
+                assert_eq!(head.etag, written.etag);
+                assert_eq!(head.checksums, written.checksums);
+                let R2GetResult::Body(download) =
+                    store.get(&locator, &key, None, None, None).await.unwrap()
+                else {
+                    panic!("expected object body for {backend_name}/{body_label}/{label}");
+                };
+                assert_eq!(download.metadata.etag, written.etag);
+                assert_eq!(download.metadata.checksums, written.checksums);
+                assert_eq!(download.body.collect().await.unwrap().into_bytes(), body);
+            }
+
+            // Wrong checksum fails closed with R2ChecksumMismatch.
+            let mut wrong_sha256 = all.sha256.unwrap();
+            wrong_sha256[0] ^= 0xff;
+            let computed =
+                hash_file(&path, body.len() as u64, Some(R2ChecksumKind::Sha256)).unwrap();
+            let bad_source = R2UploadSource {
+                path: path.clone(),
+                length: body.len() as u64,
+                checksums: computed,
+                version: uuid::Uuid::now_v7().hyphenated().to_string(),
+            };
+            let err = store
+                .put_file(
+                    &locator,
+                    &UserObjectKey::parse(&format!("{body_label}/bad-sha256")).unwrap(),
+                    &bad_source,
+                    &R2PutOptions {
+                        checksum: Some(R2ChecksumAlgorithm::Sha256(wrong_sha256)),
+                        ..R2PutOptions::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::R2ChecksumMismatch);
+
+            // Missing requested SHA algorithm fails closed with ResourceInvariantViolation.
+            let md5_only = hash_file(&path, body.len() as u64, None).unwrap();
+            let unhashed_source = R2UploadSource {
+                path,
+                length: body.len() as u64,
+                checksums: md5_only,
+                version: uuid::Uuid::now_v7().hyphenated().to_string(),
+            };
+            let missing_err = store
+                .put_file(
+                    &locator,
+                    &UserObjectKey::parse(&format!("{body_label}/missing-sha256")).unwrap(),
+                    &unhashed_source,
+                    &R2PutOptions {
+                        checksum: Some(R2ChecksumAlgorithm::Sha256(all.sha256.unwrap())),
+                        ..R2PutOptions::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(missing_err.code(), ErrorCode::ResourceInvariantViolation);
+        }
     }
 }
 

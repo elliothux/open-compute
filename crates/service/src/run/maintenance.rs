@@ -4,7 +4,7 @@ pub(super) async fn run_worker_maintenance(
     storage: &Arc<PlatformStorage>,
     store: &ArtifactStore,
     cache: &Arc<ArtifactCache>,
-    response_cache: &Arc<CacheManager>,
+    transport: &WorkerdTransport,
     pins: &VersionPins,
     config: &open_compute_core::WorkersConfig,
     snapshot_pins: &SnapshotPins,
@@ -41,13 +41,20 @@ pub(super) async fn run_worker_maintenance(
             return;
         }
     };
+    let rollback_policy = open_compute_storage::worker_repository::VersionRollbackPolicy {
+        now_ms: now,
+        min_age_ms: config.version_min_retention_ms,
+        retain_ready: config.retain_ready_versions,
+        retain_rejected: config.retain_rejected_versions,
+    };
     for candidate in candidates {
         let storage_for_begin = storage.clone();
         let begin = tokio::task::spawn_blocking(move || {
-            WorkerRepository::new(storage_for_begin.db()).begin_version_delete(
+            WorkerRepository::new(storage_for_begin.db()).begin_version_delete_checked(
                 candidate.instance_id,
                 candidate.worker_id,
                 candidate.version_id,
+                Some(rollback_policy),
             )
         })
         .await;
@@ -69,10 +76,11 @@ pub(super) async fn run_worker_maintenance(
         }
         let storage_for_finish = storage.clone();
         let finish = tokio::task::spawn_blocking(move || {
-            WorkerRepository::new(storage_for_finish.db()).finalize_version_delete(
+            WorkerRepository::new(storage_for_finish.db()).finalize_version_delete_checked(
                 candidate.instance_id,
                 candidate.worker_id,
                 candidate.version_id,
+                Some(rollback_policy),
                 RequestId::generate(),
                 now,
             )
@@ -84,15 +92,7 @@ pub(super) async fn run_worker_maintenance(
             tracing::warn!("Worker retention finalization failed");
         }
     }
-    if let Err(error) = gc_worker_artifacts(
-        storage,
-        store,
-        config,
-        snapshot_pins,
-        Some(response_cache.clone()),
-    )
-    .await
-    {
+    if let Err(error) = gc_worker_artifacts(storage, store, config, snapshot_pins).await {
         tracing::warn!(
             code = error.code().as_str(),
             "Worker artifact GC pass failed"
@@ -104,12 +104,22 @@ pub(super) async fn run_worker_maintenance(
             "Worker cache eviction pass failed"
         );
     }
-    match response_cache.stats(open_compute_core::wall_time_ms()) {
-        Ok(stats) => metrics.set_response_cache_stats(stats),
-        Err(error) => tracing::warn!(
-            code = error.code().as_str(),
-            "Response cache metrics inspection failed"
-        ),
+    if transport.is_runtime_running() {
+        match transport.cache_stats(None, None).await {
+            Ok(stats) => {
+                metrics.set_response_cache_stats(open_compute_storage::cache::CacheStats {
+                    entries: stats.entries,
+                    body_bytes: stats.body_bytes,
+                    metadata_bytes: stats.metadata_bytes,
+                    active_refreshes: 0,
+                    open_databases: 0,
+                });
+            }
+            Err(error) => tracing::warn!(
+                code = error.code().as_str(),
+                "Response cache metrics inspection failed"
+            ),
+        }
     }
 }
 
@@ -118,7 +128,6 @@ pub(crate) async fn gc_worker_artifacts(
     store: &ArtifactStore,
     config: &open_compute_core::WorkersConfig,
     snapshot_pins: &SnapshotPins,
-    response_cache: Option<Arc<CacheManager>>,
 ) -> Result<u64, PlatformError> {
     let gc_fence = store.fence_version_gc().await;
     let storage_for_refs = storage.clone();
@@ -142,124 +151,32 @@ pub(crate) async fn gc_worker_artifacts(
             retained.insert(reference);
         }
     }
-    if let Some(response_cache) = response_cache {
-        let cache_references =
-            match tokio::task::spawn_blocking(move || response_cache.referenced_bodies()).await {
-                Ok(Ok(references)) => references,
-                Ok(Err(error)) => return Err(error),
-                Err(_) => {
-                    return Err(PlatformError::new(
-                        ErrorCode::CacheUnavailable,
-                        "cache reference inspection failed",
-                    ));
-                }
-            };
-        for body in cache_references {
-            match ArtifactRef::new(ARTIFACT_KEY_VERSION, &body.sha256, body.size) {
-                Ok(reference) => {
-                    retained.insert(reference);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
     snapshot_pins.extend_artifacts(&mut retained)?;
     let grace = SystemTime::now()
         .checked_sub(Duration::from_millis(config.artifact_gc_grace_ms))
         .unwrap_or(SystemTime::UNIX_EPOCH);
-    store.gc_unreferenced(&gc_fence, &retained, grace).await
-}
-
-pub(crate) async fn run_kv_maintenance(
-    storage: &Arc<PlatformStorage>,
-    pins: &ResourcePins,
-    config: &open_compute_core::KvConfig,
-    metrics: &Arc<MetricsRegistry>,
-) {
-    let storage = storage.clone();
-    let pins = pins.clone();
-    let metrics = metrics.clone();
-    let batch = usize::try_from(config.max_connections.min(64)).unwrap_or(64);
-    let pass = tokio::task::spawn_blocking(move || {
-        let instance_id = storage.identity().instance_id;
-        let catalog = open_compute_storage::kv::KvNamespaceRepository::new(storage.db());
-        let resources = open_compute_storage::resources::ResourceRepository::new(storage.db());
-        let paths = open_compute_storage::kv::KvPaths::open(storage.data_dir().root())?;
-        let now = open_compute_core::wall_time_ms();
-        for record in catalog.list(instance_id)?.into_iter().take(batch) {
-            if record.resource.state != open_compute_core::ResourceState::Ready
-                || pins.count(record.resource.id) != 0
-            {
-                continue;
-            }
-            let path = paths.resolve_storage_key(
-                &record.storage_key,
-                record.resource.instance_id,
-                record.resource.id,
-            )?;
-            let engine = match open_compute_storage::kv::KvEngine::from_record(
-                path,
-                &record,
-                Arc::new(open_compute_storage::kv::KvConnectionPool::new(2)),
-            ) {
-                Ok(engine) => engine,
-                Err(error) => {
-                    metrics.inc_kv_corruption(2);
-                    let code = if error.code() == ErrorCode::KvCorrupt {
-                        "KV_CORRUPT"
-                    } else {
-                        "KV_UNAVAILABLE"
-                    };
-                    let _ = resources.set_availability(
-                        record.resource.instance_id,
-                        record.resource.id,
-                        open_compute_core::ResourceAvailability::Unavailable,
-                        Some(code),
-                        now,
-                    );
-                    continue;
-                }
-            };
-            if let Ok(wal_bytes) = engine.wal_bytes() {
-                metrics.observe_kv_wal_bytes(wal_bytes);
-            }
-            metrics.inc_kv_maintenance(KvMaintenance::Gc, engine.gc_expired(now, 256).is_ok());
-            if record
-                .last_quick_check_ms
-                .is_none_or(|last| now.saturating_sub(last) >= 60 * 60 * 1000)
-            {
-                match engine.quick_check() {
-                    Ok(()) => {
-                        let _ = catalog.record_quick_check(record.resource.id, now);
-                    }
-                    Err(error) => {
-                        metrics.inc_sqlite_check_failure();
-                        metrics.inc_kv_corruption(2);
-                        let code = if error.code() == ErrorCode::KvCorrupt {
-                            "KV_CORRUPT"
-                        } else {
-                            "KV_UNAVAILABLE"
-                        };
-                        let _ = resources.set_availability(
-                            record.resource.instance_id,
-                            record.resource.id,
-                            open_compute_core::ResourceAvailability::Unavailable,
-                            Some(code),
-                            now,
-                        );
-                    }
-                }
-            }
-            metrics.inc_kv_maintenance(KvMaintenance::Checkpoint, engine.checkpoint(false).is_ok());
-        }
-        Ok::<_, PlatformError>(())
+    let removed = store.gc_unreferenced(&gc_fence, &retained, grace).await?;
+    let retained_sha256s: HashSet<String> = retained
+        .iter()
+        .map(|artifact| artifact.sha256_hex().to_owned())
+        .collect();
+    let data_root = storage.data_dir().root().to_path_buf();
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        crate::workerd_assets::gc_unreferenced_workerd_assets(&data_root, &retained_sha256s, grace)
     })
-    .await;
-    match pass {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(code = error.code().as_str(), "KV maintenance pass failed");
-        }
-        Err(_) => tracing::warn!("KV maintenance task failed"),
+    .await
+    .map_err(|_| {
+        PlatformError::new(
+            ErrorCode::AssetStorageUnavailable,
+            "workerd assets GC task failed",
+        )
+    })
+    .and_then(|res| res)
+    {
+        tracing::warn!(
+            code = error.code().as_str(),
+            "Materialized workerd Static Assets GC failed"
+        );
     }
+    Ok(removed)
 }

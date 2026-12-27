@@ -219,3 +219,124 @@ fn routing_rejects_ambiguous_or_unsafe_rules() {
         assert!(result.is_err());
     }
 }
+
+#[test]
+fn validated_manifest_single_pass_rejects_corrupt_unsorted_and_routes_get_head_304() {
+    let manifest = AssetManifestV1 {
+        schema_version: 1,
+        entries: vec![entry("/a.txt", 'a', 5), entry("/index.html", 'b', 12)],
+    };
+    let validated = manifest.clone().into_validated().unwrap();
+    assert_eq!(validated.total_bytes(), 17);
+    assert_eq!(
+        validated.canonical_bytes(),
+        manifest.canonical_bytes().unwrap()
+    );
+    assert_eq!(validated.sha256(), &manifest.sha256().unwrap());
+
+    let parsed =
+        ValidatedAssetManifest::parse_and_verify(validated.canonical_bytes(), validated.sha256())
+            .unwrap();
+    assert_eq!(parsed, validated);
+
+    // Corrupt JSON, digest mismatch, and non-canonical whitespace all fail closed.
+    assert_eq!(
+        ValidatedAssetManifest::parse_and_verify(b"{not-json", validated.sha256())
+            .unwrap_err()
+            .code(),
+        ErrorCode::AssetManifestInvalid
+    );
+    let mut wrong_sha = *validated.sha256();
+    wrong_sha[0] ^= 1;
+    assert_eq!(
+        ValidatedAssetManifest::parse_and_verify(validated.canonical_bytes(), &wrong_sha)
+            .unwrap_err()
+            .code(),
+        ErrorCode::AssetManifestInvalid
+    );
+    let mut non_canonical = b" ".to_vec();
+    non_canonical.extend_from_slice(validated.canonical_bytes());
+    let non_canonical_sha: [u8; 32] = Sha256::digest(&non_canonical).into();
+    assert_eq!(
+        ValidatedAssetManifest::parse_and_verify(&non_canonical, &non_canonical_sha)
+            .unwrap_err()
+            .code(),
+        ErrorCode::AssetManifestInvalid
+    );
+
+    // Unsorted entries fail even if digest matches raw bytes.
+    let mut unsorted = manifest;
+    unsorted.entries.reverse();
+    let unsorted_json = serde_json::to_vec(&unsorted).unwrap();
+    let unsorted_sha: [u8; 32] = Sha256::digest(&unsorted_json).into();
+    assert_eq!(
+        ValidatedAssetManifest::parse_and_verify(&unsorted_json, &unsorted_sha)
+            .unwrap_err()
+            .code(),
+        ErrorCode::AssetManifestInvalid
+    );
+
+    let routing = AssetRoutingConfigV1 {
+        schema_version: 1,
+        binding: None,
+        run_worker_first: RunWorkerFirst::All(false),
+        html_handling: HtmlHandling::AutoTrailingSlash,
+        not_found_handling: NotFoundHandling::None,
+        headers: Vec::new(),
+        redirects: Vec::new(),
+    }
+    .into_validated()
+    .unwrap();
+    let get = plan_asset_response_validated(
+        &parsed,
+        &routing,
+        AssetRequest {
+            method: "GET",
+            path: "/a.txt",
+            query: None,
+            host: "example.com",
+            sec_fetch_mode: None,
+            if_none_match: None,
+            has_authorization: false,
+            has_range: false,
+        },
+    );
+    assert_eq!(get.status, 200);
+    assert!(!get.head);
+    assert!(get.entry.is_some());
+
+    let head = plan_asset_response_validated(
+        &parsed,
+        &routing,
+        AssetRequest {
+            method: "HEAD",
+            path: "/a.txt",
+            query: None,
+            host: "example.com",
+            sec_fetch_mode: None,
+            if_none_match: None,
+            has_authorization: false,
+            has_range: false,
+        },
+    );
+    assert_eq!(head.status, 200);
+    assert!(head.head);
+
+    let etag = get.headers.get("etag").unwrap();
+    let not_modified = plan_asset_response_validated(
+        &parsed,
+        &routing,
+        AssetRequest {
+            method: "GET",
+            path: "/a.txt",
+            query: None,
+            host: "example.com",
+            sec_fetch_mode: None,
+            if_none_match: Some(etag),
+            has_authorization: false,
+            has_range: false,
+        },
+    );
+    assert_eq!(not_modified.status, 304);
+    assert!(not_modified.entry.is_none());
+}

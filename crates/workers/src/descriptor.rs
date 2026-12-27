@@ -1,6 +1,8 @@
 //! Immutable `WorkerCode` descriptor and loader key grammar.
 
-use crate::assets::{AssetManifestV1, AssetRoutingConfigV1};
+use crate::assets::{
+    AssetManifestV1, AssetRoutingConfigV1, ValidatedAssetManifest, ValidatedAssetRoutingConfig,
+};
 use crate::bundle::{ModuleManifest, WorkerBundleManifest};
 use crate::environment::validate_env_name;
 use open_compute_core::{
@@ -15,8 +17,8 @@ use std::str::FromStr;
 
 /// Namespace reserved for platform-owned internal extension modules.
 pub const SYSTEM_MODULE_PREFIX: &str = "cloudflare-internal:";
-const SYSTEM_WORKER_MANIFEST: &[u8] =
-    include_bytes!("../../../packages/runtime/dist/manifest.json");
+/// Canonical schema version for decoupled `WorkerCodeDescriptor` digests.
+pub const CURRENT_DESCRIPTOR_SCHEMA_VERSION: u32 = 2;
 
 /// Immutable asset identity and routing included in the version descriptor.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -34,8 +36,10 @@ pub struct AssetDescriptorV1 {
 mod source_tests;
 
 mod containers;
+mod legacy;
 mod secrets;
 
+pub use legacy::{LegacyDescriptorSource, LegacyLoaderFormat, system_worker_manifest_sha256};
 pub use secrets::ciphertext_sha256;
 
 /// Secret identity included without plaintext.
@@ -211,11 +215,17 @@ impl BuiltinBindingDescriptorV1 {
         })
     }
 
-    /// Canonical typed JSON bytes persisted and hashed at staging.
-    pub fn canonical_bytes(&self) -> Result<Vec<u8>, PlatformError> {
+    /// Validate descriptor fields without serializing JSON.
+    pub fn validate(&self) -> Result<(), PlatformError> {
         if self.schema_version != 1 {
             return Err(binding_invariant());
         }
+        Ok(())
+    }
+
+    /// Canonical typed JSON bytes persisted and hashed at staging.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, PlatformError> {
+        self.validate()?;
         serde_json::to_vec(self).map_err(|_| binding_invariant())
     }
 
@@ -279,8 +289,8 @@ impl ServiceDescriptor {
         })
     }
 
-    /// Canonical typed JSON bytes persisted and hashed at staging.
-    pub fn canonical_bytes(&self) -> Result<Vec<u8>, PlatformError> {
+    /// Validate schema/policy versions and props canonicalization without serializing the outer descriptor.
+    pub fn validate(&self) -> Result<(), PlatformError> {
         if self.schema_version != 2 || self.policy_version != 1 {
             return Err(binding_invariant());
         }
@@ -289,6 +299,12 @@ impl ServiceDescriptor {
         {
             return Err(binding_invariant());
         }
+        Ok(())
+    }
+
+    /// Canonical typed JSON bytes persisted and hashed at staging.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, PlatformError> {
+        self.validate()?;
         serde_json::to_vec(self).map_err(|_| binding_invariant())
     }
 
@@ -470,11 +486,15 @@ impl QueueProducerBindingDescriptorV1 {
     }
 }
 
-/// Canonical hash input for every runtime-effective version field.
+/// Canonical hash input for every immutable deployment content and configuration field.
+///
+/// Platform build manifests (`bun.lock`, build scripts, generated system Workers) and
+/// Loader format versions are intentionally excluded so platform upgrades do not
+/// invalidate already-deployed Workers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WorkerCodeDescriptorV1 {
-    /// Descriptor schema.
+pub struct WorkerCodeDescriptor {
+    /// Descriptor schema (`CURRENT_DESCRIPTOR_SCHEMA_VERSION`).
     pub schema_version: u32,
     /// Canonical three-segment loader key.
     pub loader_key: String,
@@ -517,13 +537,37 @@ pub struct WorkerCodeDescriptorV1 {
     pub builtin_binding_descriptors: Vec<BuiltinBindingDescriptorV1>,
     /// Immutable Container namespace and application associations.
     pub container_declarations: Vec<open_compute_storage::containers::VersionContainerDeclaration>,
-    /// SHA-256 of the complete generated system Worker source manifest.
-    pub system_worker_sources_sha256: String,
-    /// Loader host schema.
-    pub loader_schema_version: u32,
 }
 
-impl WorkerCodeDescriptorV1 {
+enum DescriptorAssets<'a> {
+    Raw(&'a AssetManifestV1, &'a AssetRoutingConfigV1),
+    Validated(&'a ValidatedAssetManifest, &'a ValidatedAssetRoutingConfig),
+}
+
+impl<'a> DescriptorAssets<'a> {
+    fn into_descriptor(self) -> Result<AssetDescriptorV1, PlatformError> {
+        match self {
+            Self::Raw(manifest, routing) => {
+                routing.validate()?;
+                let (canonical_bytes, sha256, _) = manifest.validate_canonical()?;
+                Ok(AssetDescriptorV1 {
+                    manifest_sha256: hex::encode(sha256),
+                    manifest_size: u64::try_from(canonical_bytes.len())
+                        .map_err(|_| binding_invariant())?,
+                    routing: routing.clone(),
+                })
+            }
+            Self::Validated(manifest, routing) => Ok(AssetDescriptorV1 {
+                manifest_sha256: hex::encode(manifest.sha256()),
+                manifest_size: u64::try_from(manifest.canonical_bytes().len())
+                    .map_err(|_| binding_invariant())?,
+                routing: routing.routing().clone(),
+            }),
+        }
+    }
+}
+
+impl WorkerCodeDescriptor {
     /// Build and validate the canonical descriptor with every current product binding kind.
     pub fn new(
         instance_id: InstanceId,
@@ -536,6 +580,91 @@ impl WorkerCodeDescriptorV1 {
         artifact: Option<([u8; 32], &WorkerBundleManifest)>,
         assets: Option<(&AssetManifestV1, &AssetRoutingConfigV1)>,
         canonical_vars: BTreeMap<String, serde_json::Value>,
+        secret_revisions: Vec<SecretDescriptor>,
+        binding_descriptors: Vec<BindingDescriptorV1>,
+        queue_binding_descriptors: Vec<QueueProducerBindingDescriptorV1>,
+        workflow_binding_descriptors: Vec<
+            open_compute_storage::workflows::WorkflowBindingDescriptor,
+        >,
+        service_descriptors: Vec<ServiceDescriptor>,
+        cache_policy: CachePolicyDescriptorV1,
+        builtin_binding_descriptors: Vec<BuiltinBindingDescriptorV1>,
+    ) -> Result<Self, PlatformError> {
+        Self::build(
+            instance_id,
+            worker_id,
+            version_id,
+            created_at_ms,
+            compatibility_date,
+            compatibility_flags,
+            resource_limits,
+            artifact,
+            assets.map(|(manifest, routing)| DescriptorAssets::Raw(manifest, routing)),
+            canonical_vars,
+            secret_revisions,
+            binding_descriptors,
+            queue_binding_descriptors,
+            workflow_binding_descriptors,
+            service_descriptors,
+            cache_policy,
+            builtin_binding_descriptors,
+        )
+    }
+
+    /// Build the canonical descriptor reusing already-validated single-pass asset manifest bytes.
+    pub(crate) fn new_with_validated_assets(
+        instance_id: InstanceId,
+        worker_id: WorkerId,
+        version_id: VersionId,
+        created_at_ms: i64,
+        compatibility_date: String,
+        compatibility_flags: Vec<String>,
+        resource_limits: open_compute_storage::worker_repository::EffectiveResourceLimits,
+        artifact: Option<([u8; 32], &WorkerBundleManifest)>,
+        assets: Option<(&ValidatedAssetManifest, &ValidatedAssetRoutingConfig)>,
+        canonical_vars: BTreeMap<String, serde_json::Value>,
+        secret_revisions: Vec<SecretDescriptor>,
+        binding_descriptors: Vec<BindingDescriptorV1>,
+        queue_binding_descriptors: Vec<QueueProducerBindingDescriptorV1>,
+        workflow_binding_descriptors: Vec<
+            open_compute_storage::workflows::WorkflowBindingDescriptor,
+        >,
+        service_descriptors: Vec<ServiceDescriptor>,
+        cache_policy: CachePolicyDescriptorV1,
+        builtin_binding_descriptors: Vec<BuiltinBindingDescriptorV1>,
+    ) -> Result<Self, PlatformError> {
+        Self::build(
+            instance_id,
+            worker_id,
+            version_id,
+            created_at_ms,
+            compatibility_date,
+            compatibility_flags,
+            resource_limits,
+            artifact,
+            assets.map(|(manifest, routing)| DescriptorAssets::Validated(manifest, routing)),
+            canonical_vars,
+            secret_revisions,
+            binding_descriptors,
+            queue_binding_descriptors,
+            workflow_binding_descriptors,
+            service_descriptors,
+            cache_policy,
+            builtin_binding_descriptors,
+        )
+    }
+
+    fn build(
+        instance_id: InstanceId,
+        worker_id: WorkerId,
+        version_id: VersionId,
+        created_at_ms: i64,
+        compatibility_date: String,
+        compatibility_flags: Vec<String>,
+        resource_limits: open_compute_storage::worker_repository::EffectiveResourceLimits,
+        artifact: Option<([u8; 32], &WorkerBundleManifest)>,
+        assets: Option<DescriptorAssets<'_>>,
+        canonical_vars: BTreeMap<String, serde_json::Value>,
         mut secret_revisions: Vec<SecretDescriptor>,
         mut binding_descriptors: Vec<BindingDescriptorV1>,
         mut queue_binding_descriptors: Vec<QueueProducerBindingDescriptorV1>,
@@ -545,7 +674,6 @@ impl WorkerCodeDescriptorV1 {
         mut service_descriptors: Vec<ServiceDescriptor>,
         cache_policy: CachePolicyDescriptorV1,
         mut builtin_binding_descriptors: Vec<BuiltinBindingDescriptorV1>,
-        loader_schema_version: u32,
     ) -> Result<Self, PlatformError> {
         if created_at_ms < 0 {
             return Err(binding_invariant());
@@ -625,14 +753,14 @@ impl WorkerCodeDescriptorV1 {
         }
         workflow_binding_descriptors.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         for binding in &workflow_binding_descriptors {
-            binding.sha256()?;
+            binding.validate()?;
             if !env_names.insert(&binding.name) {
                 return Err(binding_invariant());
             }
         }
         service_descriptors.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         for service in &service_descriptors {
-            service.canonical_bytes()?;
+            service.validate()?;
             validate_env_name(&service.name)?;
             if !env_names.insert(&service.name) {
                 return Err(PlatformError::new(
@@ -644,7 +772,7 @@ impl WorkerCodeDescriptorV1 {
         cache_policy.validate()?;
         builtin_binding_descriptors.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         for binding in &builtin_binding_descriptors {
-            binding.canonical_bytes()?;
+            binding.validate()?;
             if !env_names.insert(&binding.name) {
                 return Err(PlatformError::new(
                     ErrorCode::BindingTypeMismatch,
@@ -652,17 +780,15 @@ impl WorkerCodeDescriptorV1 {
                 ));
             }
         }
-        if let Some((manifest, routing)) = assets {
-            manifest.validate()?;
-            routing.validate()?;
-            if let Some(binding) = routing.binding.as_deref()
-                && !env_names.insert(binding)
-            {
-                return Err(PlatformError::new(
-                    ErrorCode::BindingTypeMismatch,
-                    "asset binding name conflicts with version env",
-                ));
-            }
+        let assets = assets.map(DescriptorAssets::into_descriptor).transpose()?;
+        if let Some(asset_descriptor) = &assets
+            && let Some(binding) = asset_descriptor.routing.binding.as_deref()
+            && !env_names.insert(binding)
+        {
+            return Err(PlatformError::new(
+                ErrorCode::BindingTypeMismatch,
+                "asset binding name conflicts with version env",
+            ));
         }
         if content_kind == open_compute_storage::worker_repository::VersionContentKind::AssetsOnly
             && (!canonical_vars.is_empty()
@@ -675,7 +801,7 @@ impl WorkerCodeDescriptorV1 {
                 || !cache_policy.entrypoints.is_empty()
                 || !builtin_binding_descriptors.is_empty()
                 || matches!(
-                    assets.map(|(_, routing)| &routing.run_worker_first),
+                    assets.as_ref().map(|asset| &asset.routing.run_worker_first),
                     Some(
                         crate::assets::RunWorkerFirst::All(true)
                             | crate::assets::RunWorkerFirst::Rules(_)
@@ -696,18 +822,8 @@ impl WorkerCodeDescriptorV1 {
                     manifest.modules.clone(),
                 )
             });
-        let assets = assets
-            .map(|(manifest, routing)| {
-                Ok::<AssetDescriptorV1, PlatformError>(AssetDescriptorV1 {
-                    manifest_sha256: hex::encode(manifest.sha256()?),
-                    manifest_size: u64::try_from(manifest.canonical_bytes()?.len())
-                        .map_err(|_| binding_invariant())?,
-                    routing: routing.clone(),
-                })
-            })
-            .transpose()?;
         Ok(Self {
-            schema_version: 1,
+            schema_version: CURRENT_DESCRIPTOR_SCHEMA_VERSION,
             loader_key: loader_key(instance_id, worker_id, version_id),
             created_at_ms,
             compatibility_date,
@@ -723,18 +839,19 @@ impl WorkerCodeDescriptorV1 {
             secret_revisions,
             binding_descriptors,
             queue_binding_descriptors,
-            system_worker_sources_sha256: hex::encode(Sha256::digest(SYSTEM_WORKER_MANIFEST)),
             workflow_binding_descriptors,
             service_descriptors,
             cache_policy,
             builtin_binding_descriptors,
             container_declarations: Vec::new(),
-            loader_schema_version,
         })
     }
 
     /// Canonical JSON bytes used as the hash input.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, PlatformError> {
+        if self.schema_version != CURRENT_DESCRIPTOR_SCHEMA_VERSION {
+            return Err(binding_invariant());
+        }
         serde_json::to_vec(self).map_err(|_| {
             PlatformError::new(
                 ErrorCode::VersionInvariantViolation,

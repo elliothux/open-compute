@@ -35,8 +35,29 @@ use std::time::Duration;
 mod workflow;
 pub use workflow::{WorkflowDispatchResult, WorkflowOutcome, WorkflowRunRequest};
 mod browser_actions;
+mod cache;
+pub use cache::{
+    CacheAdminPurgeRequest, CacheAdminPurgeResponse, CacheAdminStats, CacheAdminStatsRequest,
+};
 mod custom_events;
+mod d1;
+#[cfg(all(test, unix))]
+pub(crate) mod d1_test_mock;
+pub use d1::{
+    D1AdminDeleteResponse, D1AdminExportResponse, D1AdminImportResponse, D1AdminQueryLimits,
+    D1AdminRestoreResponse, D1AdminStatsResponse, d1_admin_database_name,
+};
 mod dispatch;
+pub(crate) use dispatch::pin_response;
+mod kv;
+#[cfg(all(test, unix))]
+pub(crate) mod kv_test_mock;
+pub use kv::{
+    KvAdminBulkGetEntry, KvAdminBulkMutationResponse, KvAdminBulkPutItem,
+    KvAdminDeleteNamespaceResponse, KvAdminExportResponse, KvAdminImportResponse, KvAdminListKey,
+    KvAdminListKeysRequest, KvAdminListKeysResponse, KvAdminPutValueRequest, KvAdminSnapshotEntry,
+    KvAdminValueResponse, kv_admin_namespace_name,
+};
 pub(crate) mod python_preparation;
 mod websocket;
 #[path = "runtime_bridge/worker_loaders.rs"]

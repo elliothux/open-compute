@@ -6,7 +6,9 @@ use crate::backup_cli::{
     write_result,
 };
 use crate::capabilities::{platform_capabilities, write_capabilities};
-use crate::config_load::{LoadedConfig, load_platform_config, load_platform_config_from};
+#[cfg(all(test, unix))]
+use crate::config_load::load_platform_config_from;
+use crate::config_load::{LoadedConfig, load_platform_config};
 use crate::doctor::{DoctorMode, doctor_report};
 use crate::exit::{ExitClass, emit_failure, exit_class_for};
 use crate::instance_registry::{InstanceRegistry, ServiceScope};
@@ -33,6 +35,7 @@ use std::time::Duration;
 mod cache;
 mod container_broker;
 mod daemon;
+mod deploy;
 mod instance;
 mod loaded;
 /// `ocd` command line.
@@ -121,10 +124,14 @@ pub fn execute<'a>(
                 lifetime_stdin,
             } = cli.command
             {
-                if cli.system || cli.instance.is_some() || cli.config.is_some() {
+                if cli.system
+                    || cli.instance.is_some()
+                    || cli.config.is_some()
+                    || cli.env_file.is_some()
+                {
                     return Err(PlatformError::new(
                         ErrorCode::ConfigInvalid,
-                        "`ocd portable` does not accept --system, --instance, or --config",
+                        "`ocd portable` does not accept --system, --instance, --config, or --env-file",
                     ));
                 }
                 Box::pin(crate::run::portable::run_portable(
@@ -233,7 +240,7 @@ async fn run(
     let skip_reminder = matches!(
         &cli.command,
         Command::UpdateCheck
-            | Command::UpgradePreflight
+            | Command::UpgradePreflight { .. }
             | Command::Upgrade { .. }
             | Command::Uninstall { .. }
     );
@@ -273,8 +280,80 @@ async fn run(
         return Ok(ExitCode::from(ExitClass::Ok.code()));
     }
 
-    if matches!(&cli.command, Command::UpgradePreflight) {
-        return run_upgrade_preflight(&cli, stdout, startup_cwd);
+    match cli.command {
+        Command::Templates { command } => {
+            return deploy::run_templates(command, scope, stdout).await;
+        }
+        Command::Deploy {
+            source,
+            git_ref,
+            subdir,
+            name,
+            template,
+            build_mode,
+            plan,
+            yes,
+            json,
+            secret_env,
+            api_url,
+            account_id,
+            token_env,
+        } => {
+            let parsed_mode = match build_mode.as_str() {
+                "auto" => crate::deploy::RequestedBuildMode::Auto,
+                "direct_upload" => crate::deploy::RequestedBuildMode::DirectUpload,
+                "local_build" => crate::deploy::RequestedBuildMode::LocalBuild,
+                "broker_build" => crate::deploy::RequestedBuildMode::BrokerBuild,
+                _ => {
+                    return Err(PlatformError::new(
+                        ErrorCode::ConfigInvalid,
+                        "build-mode must be one of auto, direct_upload, local_build, broker_build",
+                    ));
+                }
+            };
+            return deploy::run_deploy(
+                deploy::DeployCliArgs {
+                    source,
+                    template,
+                    git_ref,
+                    subdir,
+                    name,
+                    build_mode: parsed_mode,
+                    plan_only: plan,
+                    yes,
+                    json,
+                    secrets_env: secret_env,
+                    api_url,
+                    account_id,
+                    token_env,
+                },
+                scope,
+                stdout,
+            )
+            .await;
+        }
+        other => {
+            let cli = Cli {
+                command: other,
+                ..cli
+            };
+            return run_remaining(cli, stdout, stderr, startup_cwd, deps, scope).await;
+        }
+    }
+}
+
+async fn run_remaining(
+    cli: Cli,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    startup_cwd: &Path,
+    deps: Option<&OperatorDeps>,
+    scope: ServiceScope,
+) -> Result<ExitCode, PlatformError> {
+    let _ = scope;
+
+    if let Command::UpgradePreflight { json } = &cli.command {
+        return run_upgrade_preflight(&cli, *json, stdout, stderr, startup_cwd).await;
     }
 
     if let Some(code) = run_project_command(&cli, stdout, stderr, startup_cwd, deps).await? {
@@ -282,6 +361,7 @@ async fn run(
     }
 
     if let Command::Upgrade {
+        command,
         version,
         dry_run,
         no_restart,
@@ -289,15 +369,117 @@ async fn run(
     } = &cli.command
     {
         let deps = require_operator_deps(deps)?;
+        let scope = if cli.system {
+            ServiceScope::System
+        } else {
+            ServiceScope::User
+        };
+        if let Some(subcommand) = command {
+            if version.is_some() || *dry_run || *no_restart || *restore {
+                return Err(PlatformError::new(
+                    ErrorCode::ConfigInvalid,
+                    "upgrade subcommands (`plan`, `prepare`, `switch`, `recover`) cannot be combined with a release version, --dry-run, --no-restart, or --restore",
+                ));
+            }
+            match subcommand {
+                UpgradeCommand::Plan { json } => {
+                    if cli.instance.is_some() {
+                        return Err(PlatformError::new(
+                            ErrorCode::ConfigPathInvalid,
+                            "`ocd upgrade plan` does not accept --instance; pass --config <path> or omit for full scope",
+                        ));
+                    }
+                    crate::release_upgrade::workflow::run_upgrade_plan_with_env(
+                        cli.config.as_deref(),
+                        cli.env_file.as_deref(),
+                        startup_cwd,
+                        &deps.registry,
+                        scope,
+                        *json,
+                        stdout,
+                    )
+                    .await?;
+                }
+                UpgradeCommand::Prepare { staging_dir, json } => {
+                    if cli.instance.is_some() {
+                        return Err(PlatformError::new(
+                            ErrorCode::ConfigPathInvalid,
+                            "`ocd upgrade prepare` does not accept --instance; pass --config <path> or omit for full scope",
+                        ));
+                    }
+                    let prepare_opts = crate::release_upgrade::workflow::PrepareOptions {
+                        config_path: cli.config.clone(),
+                        env_file: cli.env_file.clone(),
+                        startup_cwd: startup_cwd.to_owned(),
+                        staging_dir: staging_dir.clone(),
+                        json: *json,
+                        conversion_overrides: std::collections::HashMap::new(),
+                    };
+                    crate::release_upgrade::workflow::run_upgrade_prepare(
+                        &prepare_opts,
+                        &deps.registry,
+                        scope,
+                        deps.manager.as_ref(),
+                        stdout,
+                    )
+                    .await?;
+                }
+                UpgradeCommand::Switch { operation_id, json } => {
+                    if cli.config.is_some() || cli.instance.is_some() {
+                        return Err(PlatformError::new(
+                            ErrorCode::ConfigPathInvalid,
+                            "`ocd upgrade switch` accepts only --operation-id, not --config or --instance",
+                        ));
+                    }
+                    if let Some(env_path) = cli.env_file.as_deref() {
+                        let requested =
+                            crate::config_load::lexical_absolute(startup_cwd, env_path)?;
+                        let record = crate::release_upgrade::state::read_operation_record(
+                            deps.registry.root_for(scope),
+                            operation_id,
+                        )?;
+                        if record.env_file.as_ref() != Some(&requested) {
+                            return Err(PlatformError::new(
+                                ErrorCode::ConfigInvalid,
+                                "`ocd upgrade switch` --env-file must match the --env-file bound during `prepare`",
+                            ));
+                        }
+                    }
+                    crate::release_upgrade::workflow::run_upgrade_switch(
+                        operation_id,
+                        &deps.registry,
+                        scope,
+                        deps.manager.as_ref(),
+                        &std::collections::HashMap::new(),
+                        *json,
+                        stdout,
+                    )
+                    .await?;
+                }
+                UpgradeCommand::Recover { operation_id, json } => {
+                    if cli.config.is_some() || cli.instance.is_some() || cli.env_file.is_some() {
+                        return Err(PlatformError::new(
+                            ErrorCode::ConfigPathInvalid,
+                            "`ocd upgrade recover` accepts only --operation-id, not --config, --instance, or --env-file",
+                        ));
+                    }
+                    crate::release_upgrade::workflow::run_upgrade_recover(
+                        operation_id,
+                        &deps.registry,
+                        scope,
+                        deps.manager.as_ref(),
+                        *json,
+                        stdout,
+                    )?;
+                }
+            }
+            return Ok(ExitCode::from(ExitClass::Ok.code()));
+        }
         let options = crate::release_upgrade::UpgradeOptions::production(
             version.clone(),
             *dry_run,
             *no_restart,
-            if cli.system {
-                ServiceScope::System
-            } else {
-                ServiceScope::User
-            },
+            scope,
         )?;
         if *restore {
             crate::release_upgrade::run_upgrade_restore(
@@ -309,11 +491,17 @@ async fn run(
             return Ok(ExitCode::from(ExitClass::Ok.code()));
         }
         let http = crate::release_upgrade::LiveReleaseHttp::new()?;
-        crate::release_upgrade::run_upgrade(
+        let bound_env = cli
+            .env_file
+            .as_deref()
+            .map(|p| crate::config_load::lexical_absolute(startup_cwd, p))
+            .transpose()?;
+        crate::release_upgrade::run_upgrade_with_env(
             &options,
             &http,
             &deps.registry,
             deps.manager.as_ref(),
+            bound_env.as_deref(),
             stdout,
         )
         .await?;
@@ -379,7 +567,7 @@ async fn run(
         return Ok(ExitCode::from(ExitClass::Ok.code()));
     }
     if let Command::Caddy { command } = &cli.command {
-        if cli.config.is_some() || cli.instance.is_some() {
+        if cli.config.is_some() || cli.instance.is_some() || cli.env_file.is_some() {
             return Err(PlatformError::new(
                 ErrorCode::ConfigPathInvalid,
                 "`ocd caddy` selects only the user or explicit system OCD scope",
@@ -417,6 +605,12 @@ async fn run(
                 return Err(PlatformError::new(
                     ErrorCode::ConfigPathInvalid,
                     "`ocd setup` does not accept --config or --instance; use `ocd instance setup` for a chosen instance path",
+                ));
+            }
+            if cli.env_file.is_some() {
+                return Err(PlatformError::new(
+                    ErrorCode::ConfigPathInvalid,
+                    "`ocd setup` does not accept --env-file",
                 ));
             }
             validate_setup_scope(current_user_is_elevated()?, cli.system)?;
@@ -465,6 +659,7 @@ async fn run(
         Command::Capabilities { json } => {
             let loaded = resolve_loaded_config(
                 cli.config.as_deref(),
+                cli.env_file.as_deref(),
                 cli.instance.as_ref(),
                 startup_cwd,
                 deps.map(|deps| &deps.registry),
@@ -490,13 +685,25 @@ async fn run(
                 ServiceScope::User
             };
             let deps = require_operator_deps(deps)?;
-            Box::pin(run_platform(scope, deps.registry.clone())).await?;
+            if let Some(env_path) = cli.env_file.as_deref() {
+                let daemon_env = crate::config_load::load_instance_env_file(env_path, startup_cwd)?;
+                crate::operator_log::register_instance_env(&daemon_env);
+                Box::pin(crate::run::run_platform_with_env(
+                    scope,
+                    deps.registry.clone(),
+                    daemon_env,
+                ))
+                .await?;
+            } else {
+                Box::pin(run_platform(scope, deps.registry.clone())).await?;
+            }
             return Ok(ExitCode::SUCCESS);
         }
         _ => {}
     }
     let loaded = resolve_loaded_config(
         cli.config.as_deref(),
+        cli.env_file.as_deref(),
         cli.instance.as_ref(),
         startup_cwd,
         deps.map(|deps| &deps.registry),
@@ -520,9 +727,11 @@ async fn run(
     .await
 }
 
-fn run_upgrade_preflight(
+async fn run_upgrade_preflight(
     cli: &Cli,
+    json: bool,
     stdout: &mut impl Write,
+    stderr: &mut impl Write,
     startup_cwd: &Path,
 ) -> Result<ExitCode, PlatformError> {
     let config = cli.config.as_deref().ok_or_else(|| {
@@ -537,11 +746,32 @@ fn run_upgrade_preflight(
             "upgrade preflight does not accept --instance",
         ));
     }
-    let loaded = load_platform_config_from(config, startup_cwd)?;
-    open_compute_storage::PlatformStorage::preflight_upgrade(
-        &loaded.config.data,
-        &open_compute_core::SystemClock,
-    )?;
+    let report = crate::release_upgrade::preflight::preflight_instance_config_with_env(
+        config,
+        cli.env_file.as_deref(),
+        startup_cwd,
+        open_compute_storage::upgrade_preflight::PreflightLimits::default(),
+    )
+    .await?;
+    if json {
+        let bytes = serde_json::to_vec_pretty(&report).map_err(|_| {
+            PlatformError::new(ErrorCode::Internal, "failed to encode preflight report")
+        })?;
+        stdout.write_all(&bytes).map_err(|_| {
+            PlatformError::new(ErrorCode::Internal, "failed to write upgrade output")
+        })?;
+        writeln!(stdout).map_err(|_| {
+            PlatformError::new(ErrorCode::Internal, "failed to write upgrade output")
+        })?;
+        if let Some(error) = report.to_platform_error() {
+            return Err(error);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(error) = report.to_platform_error() {
+        let _ = report.write_text(stderr);
+        return Err(error);
+    }
     writeln!(stdout, "UPGRADE_PREFLIGHT_OK")
         .map_err(|_| PlatformError::new(ErrorCode::Internal, "failed to write upgrade output"))?;
     Ok(ExitCode::SUCCESS)

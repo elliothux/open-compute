@@ -28,12 +28,16 @@ async fn upgrade_restart_failure_stops_remaining() {
             SystemTime::now(),
         )
         .unwrap();
-    let manager = FakeServiceManager::with_daemon(registry.root_for(ServiceScope::User));
-    manager
+    let inner = FakeServiceManager::with_daemon(registry.root_for(ServiceScope::User));
+    inner
         .install(ServiceScope::User, None, &binary_path)
         .unwrap();
-    manager.start(ServiceScope::User).unwrap();
-    manager.set_fail_restart(true);
+    inner.start(ServiceScope::User).unwrap();
+    let fail_start = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let manager = FailStartManager {
+        inner: inner.clone(),
+        fail_start: fail_start.clone(),
+    };
     let options = base_options(
         &temp,
         &binary_path,
@@ -53,7 +57,7 @@ async fn upgrade_restart_failure_stops_remaining() {
     assert!(backup_path(&binary_path).unwrap().is_file());
     assert!(backup_path(&options.receipt_path).unwrap().is_file());
 
-    manager.set_fail_restart(false);
+    fail_start.store(false, std::sync::atomic::Ordering::SeqCst);
     let mut restore_out = Vec::new();
     run_upgrade_restore(&options, &registry, &manager, &mut restore_out).unwrap();
     assert!(
@@ -114,4 +118,63 @@ async fn upgrade_restart_failure_stops_remaining() {
         backup_path(Path::new(&invalid_utf)).unwrap_err().code(),
         ErrorCode::PathInvalid
     );
+}
+
+struct FailStartManager {
+    inner: FakeServiceManager,
+    fail_start: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ServiceManager for FailStartManager {
+    fn install(
+        &self,
+        scope: ServiceScope,
+        service_user: Option<&str>,
+        ocd_path: &Path,
+    ) -> Result<(), PlatformError> {
+        self.inner.install(scope, service_user, ocd_path)
+    }
+
+    fn enable(&self, scope: ServiceScope) -> Result<(), PlatformError> {
+        self.inner.enable(scope)
+    }
+
+    fn start(&self, scope: ServiceScope) -> Result<(), PlatformError> {
+        if self.fail_start.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PlatformError::new(
+                ErrorCode::PlatformUnavailable,
+                "fake start failure",
+            ));
+        }
+        self.inner.start(scope)
+    }
+
+    fn stop(&self, scope: ServiceScope) -> Result<(), PlatformError> {
+        self.inner.stop(scope)
+    }
+
+    fn restart(&self, scope: ServiceScope) -> Result<(), PlatformError> {
+        self.inner.restart(scope)
+    }
+
+    fn uninstall(&self, scope: ServiceScope) -> Result<(), PlatformError> {
+        self.inner.uninstall(scope)
+    }
+
+    fn is_active(&self, scope: ServiceScope) -> Result<bool, PlatformError> {
+        self.inner.is_active(scope)
+    }
+
+    fn logs(&self, scope: ServiceScope, follow: bool) -> Result<String, PlatformError> {
+        self.inner.logs(scope, follow)
+    }
+
+    fn stream_logs(
+        &self,
+        scope: ServiceScope,
+        follow: bool,
+        out: &mut dyn Write,
+    ) -> Result<(), PlatformError> {
+        self.inner.stream_logs(scope, follow, out)
+    }
 }

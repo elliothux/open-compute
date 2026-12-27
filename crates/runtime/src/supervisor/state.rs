@@ -63,12 +63,31 @@ impl Debug for IngressEndpoint {
     }
 }
 
+/// Active endpoint lease for one running workerd generation.
+///
+/// Dropping this value releases its in-flight work guard, allowing bounded
+/// graceful drain or lazy idle shutdown once all active requests complete.
+#[derive(Debug)]
+pub struct WorkerdEndpoint {
+    /// Private Unix ingress socket path (Unix).
+    #[cfg(unix)]
+    pub socket_path: std::path::PathBuf,
+    /// Private typed ingress endpoint (Unix socket or loopback mTLS HTTPS).
+    pub ingress: IngressEndpoint,
+    /// Running generation identifier.
+    pub startup_id: Option<StartupId>,
+    /// In-flight work guard preventing drain or idle shutdown while held.
+    pub work_guard: super::ActiveWorkGuard,
+}
+
 /// Documented workerd supervisor states.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum SupervisorState {
     /// No child is running.
     Stopped,
+    /// Runtime is verified and ready to start on demand; no child process is spawned.
+    Dormant,
     /// Spawn and readiness handshake in progress.
     Starting,
     /// Control-fd listen and probe succeeded.
@@ -89,6 +108,7 @@ impl SupervisorState {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Stopped => "STOPPED",
+            Self::Dormant => "DORMANT",
             Self::Starting => "STARTING",
             Self::Running => "RUNNING",
             Self::BackingOff => "BACKING_OFF",

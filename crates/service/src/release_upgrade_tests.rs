@@ -5,7 +5,7 @@ use crate::service_manager::FakeServiceManager;
 use open_compute_core::ErrorCode;
 use sha2::{Digest, Sha256};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 use tempfile::TempDir;
 
@@ -41,14 +41,44 @@ impl Write for NeedleFailWriter {
 
 struct FailFirstRestartManager {
     inner: FakeServiceManager,
-    failed_once: AtomicBool,
+    remaining_start_failures: AtomicUsize,
 }
 
 impl FailFirstRestartManager {
     fn new(inner: FakeServiceManager) -> Self {
         Self {
             inner,
-            failed_once: AtomicBool::new(false),
+            remaining_start_failures: AtomicUsize::new(1),
+        }
+    }
+
+    fn fail_all_starts(inner: FakeServiceManager) -> Self {
+        Self {
+            inner,
+            remaining_start_failures: AtomicUsize::new(usize::MAX),
+        }
+    }
+
+    fn take_start_failure(&self) -> bool {
+        let mut current = self.remaining_start_failures.load(Ordering::SeqCst);
+        loop {
+            if current == 0 {
+                return false;
+            }
+            let next = if current == usize::MAX {
+                usize::MAX
+            } else {
+                current - 1
+            };
+            match self.remaining_start_failures.compare_exchange(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
         }
     }
 }
@@ -68,6 +98,12 @@ impl ServiceManager for FailFirstRestartManager {
     }
 
     fn start(&self, scope: ServiceScope) -> Result<(), PlatformError> {
+        if self.take_start_failure() {
+            return Err(PlatformError::new(
+                ErrorCode::PlatformUnavailable,
+                "injected start failure",
+            ));
+        }
         self.inner.start(scope)
     }
 
@@ -76,7 +112,7 @@ impl ServiceManager for FailFirstRestartManager {
     }
 
     fn restart(&self, scope: ServiceScope) -> Result<(), PlatformError> {
-        if !self.failed_once.swap(true, Ordering::SeqCst) {
+        if self.take_start_failure() {
             return Err(PlatformError::new(
                 ErrorCode::PlatformUnavailable,
                 "injected first restart failure",
@@ -326,7 +362,7 @@ async fn upgrade_write_failures_and_preflight_spawn_error_fail_closed() {
     let temp = TempDir::new().unwrap();
     let config = write_config(temp.path());
     assert_eq!(
-        verify_staged_instance(&temp.path().join("missing-ocd"), &config)
+        verify_staged_instance(&temp.path().join("missing-ocd"), &config, None, false)
             .unwrap_err()
             .code(),
         ErrorCode::MigrationFailed
@@ -369,15 +405,28 @@ async fn upgrade_write_failures_and_preflight_spawn_error_fail_closed() {
             manager.set_fail_restart(true);
         }
         let options = make_options(&binary_path, receipt_path, "0.1.5", no_restart);
-        let err = run_upgrade(
-            &options,
-            &http,
-            &registry,
-            &manager,
-            &mut NeedleFailWriter::new(needle),
-        )
-        .await
-        .unwrap_err();
+        let err = if needle == "UPGRADE_ROLLBACK_FAILED" {
+            let failing = FailFirstRestartManager::fail_all_starts(manager);
+            run_upgrade(
+                &options,
+                &http,
+                &registry,
+                &failing,
+                &mut NeedleFailWriter::new(needle),
+            )
+            .await
+            .unwrap_err()
+        } else {
+            run_upgrade(
+                &options,
+                &http,
+                &registry,
+                &manager,
+                &mut NeedleFailWriter::new(needle),
+            )
+            .await
+            .unwrap_err()
+        };
         assert_eq!(err.code(), ErrorCode::Internal, "{needle}");
     }
 }

@@ -54,6 +54,14 @@ impl V4RequestContext {
     }
 }
 
+/// Context for token/HMAC-authenticated public v4 trigger and webhook endpoints.
+pub(super) const fn public_context(request_id: RequestId) -> V4RequestContext {
+    V4RequestContext {
+        role: V4Role::Deployer,
+        request_id,
+    }
+}
+
 /// Endpoint permission independent of the concrete token role.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum V4Permission {
@@ -310,7 +318,9 @@ impl From<&PlatformError> for V4Error {
             | ErrorCode::WorkflowStateQuotaExceeded
             | ErrorCode::WorkflowEventQueueFull => Self::RateLimited,
             ErrorCode::WorkerNotFound => Self::Official(V4OfficialError::WorkerNotFound),
-            ErrorCode::BundleRuntimeInvalid => Self::Official(V4OfficialError::WorkerValidation),
+            ErrorCode::BundleRuntimeInvalid | ErrorCode::DoClassNotFound => {
+                Self::Official(V4OfficialError::WorkerValidation)
+            }
             ErrorCode::WorkflowNotFound => Self::Official(V4OfficialError::WorkflowNotFound),
             ErrorCode::InstanceNotFound
             | ErrorCode::VersionNotFound
@@ -634,5 +644,18 @@ pub(super) async fn not_found(request: Request) -> Response {
     match request_context(&request) {
         Ok(context) => error_response(V4Error::NotFound, context.request_id),
         Err(response) => response.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    #[test]
+    fn do_class_not_found_maps_to_http_400_worker_validation() {
+        let error = PlatformError::new(ErrorCode::DoClassNotFound, "missing DO class");
+        let mapped = V4Error::from(&error);
+        assert_eq!(mapped, V4Error::Official(V4OfficialError::WorkerValidation));
+        assert_eq!(mapped.status(), StatusCode::BAD_REQUEST);
     }
 }

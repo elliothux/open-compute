@@ -140,6 +140,12 @@ impl RestoreTarget {
                     .map_err(|_| restore_invalid())?,
             )?;
         }
+        normalize_restored_hybrid_do_sqlite(&self.staging, manifest, sqlite_busy_timeout_ms)?;
+        reconcile_restored_d1_state(
+            &self.staging.join("control.sqlite"),
+            sqlite_busy_timeout_ms,
+            manifest.created_at_ms,
+        )?;
         crate::data_dir::initialize_restored_layout(&self.staging).map_err(|error| {
             restore_stage(
                 &error,
@@ -211,7 +217,9 @@ fn validate_staging(
         if !matches!(
             entry.role,
             SnapshotFileRole::DurableObjectFile | SnapshotFileRole::ArtifactGitFile
-        ) {
+        ) || entry.restore_path.starts_with("kv/workerd-do/")
+            || entry.restore_path.starts_with("d1/workerd-do/")
+        {
             sqlite_quick_check(&path, busy_timeout_ms)
                 .map_err(|error| restore_stage(&error, "restore staged SQLite file is invalid"))?;
         }
@@ -356,7 +364,7 @@ fn validate_resource_catalog(
     manifest: &PlatformSnapshotManifestV1,
 ) -> Result<(), PlatformError> {
     let control = ControlDb::open_readonly(&root.join("control.sqlite"), busy_timeout_ms)?;
-    let expected = control.with_read(|connection| {
+    let (catalog_rows, d1_snapshot_keys) = control.with_read(|connection| {
         let mut statement = connection
             .prepare(
                 "SELECT (SELECT instance_id FROM instance_identity), r.id, r.kind,
@@ -380,30 +388,109 @@ fn validate_resource_catalog(
                     row.get::<_, String>(3)?,
                 ))
             })
+            .map_err(|_| restore_invalid())?
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|_| restore_invalid())?;
-        let mut expected = BTreeMap::new();
-        for row in rows {
-            let (instance, resource, kind, storage_key) = row.map_err(|_| restore_invalid())?;
-            let instance = InstanceId::from_str(&instance).map_err(|_| restore_invalid())?;
-            let resource = ResourceId::from_str(&resource).map_err(|_| restore_invalid())?;
-            let product = match kind.as_str() {
-                "kv_namespace" => "kv",
-                "d1_database" => "d1",
-                "vectorize_index" => "vectorize",
-                "ai_search_instance" => "ai-search",
-                _ => return Err(restore_invalid()),
-            };
-            if storage_key != format!("v1/{instance}/{resource}/data.sqlite") {
-                return Err(restore_invalid());
+        let mut d1_keys = BTreeSet::new();
+        if crate::schema_migrations::table_exists(connection, "d1_snapshots").unwrap_or(false) {
+            let mut snap_stmt = connection
+                .prepare("SELECT snapshot_key FROM d1_snapshots ORDER BY snapshot_key")
+                .map_err(|_| restore_invalid())?;
+            let snap_rows = snap_stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|_| restore_invalid())?;
+            for row in snap_rows {
+                let key = row.map_err(|_| restore_invalid())?;
+                let rel = key.strip_prefix("v1/").ok_or_else(restore_invalid)?;
+                d1_keys.insert(format!("d1/{rel}"));
             }
-            expected.insert(
-                resource.to_string(),
-                format!("{product}/{instance}/{resource}/data.sqlite"),
-            );
         }
-        Ok(expected)
+        Ok((rows, d1_keys))
     })?;
-    let actual: BTreeMap<String, String> = manifest
+
+    let mut expected_legacy = BTreeMap::new();
+    let mut allowed_kv_actors: BTreeMap<String, String> = BTreeMap::new();
+    let mut allowed_d1_actors: BTreeMap<String, String> = BTreeMap::new();
+    let mut allowed_d1_history_resources: BTreeSet<(String, String)> = BTreeSet::new();
+    let has_hybrid_kv = manifest
+        .files
+        .iter()
+        .any(|entry| entry.restore_path.starts_with("kv/workerd-do/"));
+    let has_hybrid_d1 = manifest
+        .files
+        .iter()
+        .any(|entry| entry.restore_path.starts_with("d1/workerd-do/"));
+    let manifest_paths: BTreeSet<&str> = manifest
+        .files
+        .iter()
+        .map(|entry| entry.restore_path.as_str())
+        .collect();
+
+    for (instance, resource, kind, storage_key) in catalog_rows {
+        let instance = InstanceId::from_str(&instance).map_err(|_| restore_invalid())?;
+        let resource = ResourceId::from_str(&resource).map_err(|_| restore_invalid())?;
+        if storage_key != format!("v1/{instance}/{resource}/data.sqlite") {
+            return Err(restore_invalid());
+        }
+        match kind.as_str() {
+            "kv_namespace" => {
+                let ns_name = crate::kv::workerd_kv_namespace_name(instance, resource);
+                let actor_hex =
+                    crate::kv::workerd_actor_id_hex(crate::kv::KV_DO_UNIQUE_KEY, &ns_name);
+                let hybrid_path = format!(
+                    "kv/workerd-do/{}/{actor_hex}.sqlite",
+                    crate::kv::KV_DO_UNIQUE_KEY
+                );
+                let legacy_path = format!("kv/{instance}/{resource}/data.sqlite");
+                let has_hybrid = manifest_paths.contains(hybrid_path.as_str());
+                let has_legacy = manifest_paths.contains(legacy_path.as_str());
+                if has_hybrid && has_legacy {
+                    return Err(restore_invalid());
+                }
+                if has_hybrid {
+                    allowed_kv_actors.insert(actor_hex, resource.to_string());
+                } else if has_legacy || !has_hybrid_kv {
+                    expected_legacy.insert(resource.to_string(), legacy_path);
+                }
+            }
+            "d1_database" => {
+                allowed_d1_history_resources.insert((instance.to_string(), resource.to_string()));
+                let db_name = crate::d1::workerd_d1_database_name(instance, resource);
+                let actor_hex =
+                    crate::d1::workerd_actor_id_hex(crate::d1::D1_DO_UNIQUE_KEY, &db_name);
+                let hybrid_path = format!(
+                    "d1/workerd-do/{}/{actor_hex}.sqlite",
+                    crate::d1::D1_DO_UNIQUE_KEY
+                );
+                let legacy_path = format!("d1/{instance}/{resource}/data.sqlite");
+                let has_hybrid = manifest_paths.contains(hybrid_path.as_str());
+                let has_legacy = manifest_paths.contains(legacy_path.as_str());
+                if has_hybrid && has_legacy {
+                    return Err(restore_invalid());
+                }
+                if has_hybrid {
+                    allowed_d1_actors.insert(actor_hex, resource.to_string());
+                } else if has_legacy || !has_hybrid_d1 {
+                    expected_legacy.insert(resource.to_string(), legacy_path);
+                }
+            }
+            "vectorize_index" => {
+                expected_legacy.insert(
+                    resource.to_string(),
+                    format!("vectorize/{instance}/{resource}/data.sqlite"),
+                );
+            }
+            "ai_search_instance" => {
+                expected_legacy.insert(
+                    resource.to_string(),
+                    format!("ai-search/{instance}/{resource}/data.sqlite"),
+                );
+            }
+            _ => return Err(restore_invalid()),
+        }
+    }
+
+    let actual_legacy: BTreeMap<String, String> = manifest
         .files
         .iter()
         .filter(|entry| {
@@ -417,8 +504,13 @@ fn validate_resource_catalog(
         })
         .map(|entry| (entry.logical_id.clone(), entry.restore_path.clone()))
         .collect();
-    if expected != actual {
+    if expected_legacy != actual_legacy {
         return Err(restore_invalid());
+    }
+    for key in &d1_snapshot_keys {
+        if !manifest_paths.contains(key.as_str()) {
+            return Err(restore_invalid());
+        }
     }
     for entry in manifest.files.iter().filter(|entry| {
         matches!(
@@ -430,6 +522,83 @@ fn validate_resource_catalog(
         )
     }) {
         validate_owned_resource_db(root, entry, busy_timeout_ms)?;
+    }
+
+    let kv_blobs_root = crate::kv::workerd_kv_blobs_root(root);
+    for entry in manifest
+        .files
+        .iter()
+        .filter(|entry| entry.role == SnapshotFileRole::DurableObjectFile)
+    {
+        let segments = entry.restore_path.split('/').collect::<Vec<_>>();
+        match segments.as_slice() {
+            ["kv", "workerd-do", unique_key, file_name]
+                if *unique_key == crate::kv::KV_DO_UNIQUE_KEY =>
+            {
+                if *file_name == "metadata.sqlite" {
+                    continue;
+                }
+                let actor_hex = file_name
+                    .strip_suffix(".sqlite")
+                    .ok_or_else(restore_invalid)?;
+                if allowed_kv_actors.get(actor_hex).map(String::as_str)
+                    != Some(entry.logical_id.as_str())
+                {
+                    return Err(restore_invalid());
+                }
+                let path =
+                    crate::control_db::canonical_database_path(&root.join(&entry.restore_path))?;
+                let conn = Connection::open_with_flags(
+                    path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )
+                .map_err(|_| restore_invalid())?;
+                conn.busy_timeout(std::time::Duration::from_millis(busy_timeout_ms))
+                    .map_err(|_| restore_invalid())?;
+                crate::kv::verify_workerd_kv_do_preflight_snapshot(
+                    &conn,
+                    &kv_blobs_root,
+                    actor_hex,
+                )
+                .map_err(|_| restore_invalid())?;
+            }
+            ["kv", "workerd-blobs", actor_hex, "b", _] => {
+                if allowed_kv_actors.get(*actor_hex).map(String::as_str)
+                    != Some(entry.logical_id.as_str())
+                {
+                    return Err(restore_invalid());
+                }
+            }
+            ["d1", "workerd-do", unique_key, file_name]
+                if *unique_key == crate::d1::D1_DO_UNIQUE_KEY =>
+            {
+                if *file_name == "metadata.sqlite" {
+                    continue;
+                }
+                let actor_hex = file_name
+                    .strip_suffix(".sqlite")
+                    .ok_or_else(restore_invalid)?;
+                if allowed_d1_actors.get(actor_hex).map(String::as_str)
+                    != Some(entry.logical_id.as_str())
+                {
+                    return Err(restore_invalid());
+                }
+                let path =
+                    crate::control_db::canonical_database_path(&root.join(&entry.restore_path))?;
+                let compat = crate::d1::check_d1_compound_select_compatibility(&path)
+                    .map_err(|_| restore_invalid())?;
+                if !compat.is_compatible() {
+                    return Err(restore_invalid());
+                }
+            }
+            ["d1", inst, res, "history", _]
+                if !allowed_d1_history_resources
+                    .contains(&((*inst).to_owned(), (*res).to_owned())) =>
+            {
+                return Err(restore_invalid());
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -573,6 +742,73 @@ fn sqlite_quick_check(path: &Path, busy_timeout_ms: u64) -> Result<(), PlatformE
     if result != "ok" {
         return Err(restore_invalid());
     }
+    Ok(())
+}
+
+fn normalize_restored_hybrid_do_sqlite(
+    root: &Path,
+    manifest: &PlatformSnapshotManifestV1,
+    busy_timeout_ms: u64,
+) -> Result<(), PlatformError> {
+    for entry in &manifest.files {
+        if entry.role == SnapshotFileRole::DurableObjectFile
+            && (entry.restore_path.starts_with("kv/workerd-do/")
+                || entry.restore_path.starts_with("d1/workerd-do/"))
+            && entry.restore_path.ends_with(".sqlite")
+        {
+            let path = root.join(&entry.restore_path);
+            let open_path = crate::control_db::canonical_database_path(&path)?;
+            let conn = Connection::open_with_flags(
+                open_path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .map_err(|_| restore_invalid())?;
+            conn.busy_timeout(std::time::Duration::from_millis(busy_timeout_ms))
+                .map_err(|_| restore_invalid())?;
+            conn.pragma_update(None, "journal_mode", "WAL")
+                .and_then(|()| conn.pragma_update(None, "synchronous", "FULL"))
+                .map_err(|_| restore_invalid())?;
+            conn.close().map_err(|_| restore_invalid())?;
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_restored_d1_state(
+    control_path: &Path,
+    busy_timeout_ms: u64,
+    now_ms: i64,
+) -> Result<(), PlatformError> {
+    let open_path = crate::control_db::canonical_database_path(control_path)?;
+    let mut conn = Connection::open_with_flags(
+        open_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| restore_invalid())?;
+    conn.busy_timeout(std::time::Duration::from_millis(busy_timeout_ms))
+        .map_err(|_| restore_invalid())?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(|_| restore_invalid())?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| restore_invalid())?;
+    if crate::schema_migrations::table_exists(&tx, "d1_transfer_sessions").unwrap_or(false) {
+        tx.execute(
+            "UPDATE d1_transfer_sessions
+             SET state = 'failed',
+                 updated_at_ms = MAX(updated_at_ms, ?1),
+                 completed_at_ms = MAX(updated_at_ms, ?1),
+                 error_code = 'RESOURCE_UNAVAILABLE'
+             WHERE state IN ('preparing', 'uploading', 'uploaded', 'ingesting')",
+            [now_ms.max(0)],
+        )
+        .map_err(|_| restore_invalid())?;
+    }
+    if crate::schema_migrations::table_exists(&tx, "d1_restore_intents").unwrap_or(false) {
+        tx.execute("DELETE FROM d1_restore_intents", [])
+            .map_err(|_| restore_invalid())?;
+    }
+    tx.commit().map_err(|_| restore_invalid())?;
     Ok(())
 }
 

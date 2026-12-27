@@ -465,7 +465,8 @@ impl AiSearchBindingService {
             (
                 self.tokenizers.for_contract(&contract)?,
                 Some(Arc::new(
-                    OpenAiProviderClient::new(&self.ai, &contract).map_err(provider_error)?,
+                    OpenAiProviderClient::new_with_env(&self.ai, &contract, &self.env)
+                        .map_err(provider_error)?,
                 )
                     as Arc<dyn crate::ai_search_coordinator::AiSearchEmbedder>),
                 max_input_tokens,

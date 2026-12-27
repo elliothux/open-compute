@@ -55,7 +55,6 @@ async fn reused_old_artifact_commit_precedes_gc_reference_snapshot() {
             &gc_store,
             &workers,
             &crate::snapshot_pins::SnapshotPins::empty(),
-            None,
         )
         .await
         .unwrap();

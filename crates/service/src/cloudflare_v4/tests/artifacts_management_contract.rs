@@ -263,7 +263,7 @@ async fn artifacts_content_fork_and_token_routes_read_real_git_objects() {
         StatusCode::OK
     );
 
-    let api = state.artifact_api().unwrap();
+    let api = state.artifact_api();
     let repository = api
         .repository(authority.instance_id(), "apps", "source")
         .unwrap();

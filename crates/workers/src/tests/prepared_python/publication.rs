@@ -4,8 +4,7 @@ use super::*;
 
 #[tokio::test]
 async fn retained_restore_rechecks_version_authority_at_the_commit_fence() {
-    let base =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.temp/prepared-python-run");
+    let base = prepared_python_run_dir();
     fs::create_dir_all(&base).unwrap();
     let evidence = recovery::Evidence(Some(
         tempfile::Builder::new()
@@ -133,8 +132,7 @@ async fn retained_restore_rechecks_version_authority_at_the_commit_fence() {
 
 #[tokio::test]
 async fn concurrent_prepared_uploads_keep_one_sql_identity_and_collect_only_the_loser() {
-    let base =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.temp/prepared-python-run");
+    let base = prepared_python_run_dir();
     fs::create_dir_all(&base).unwrap();
     let evidence = recovery::Evidence(Some(
         tempfile::Builder::new()
@@ -233,8 +231,7 @@ async fn concurrent_prepared_uploads_keep_one_sql_identity_and_collect_only_the_
 
 #[tokio::test]
 async fn retained_restore_does_not_accept_or_repair_changed_prepared_authority() {
-    let base =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.temp/prepared-python-run");
+    let base = prepared_python_run_dir();
     fs::create_dir_all(&base).unwrap();
     let evidence = recovery::Evidence(Some(
         tempfile::Builder::new()
@@ -272,9 +269,13 @@ async fn retained_restore_does_not_accept_or_repair_changed_prepared_authority()
             let mut connection = rusqlite::Connection::open(config.path.join("control.sqlite"))
                 .unwrap();
             let update = "UPDATE version_python_prepared SET prepared_identity_sha256=?1 WHERE version_id=?2";
-            assert!(connection.execute(update, rusqlite::params![
-                corrupted_identity.as_slice(), identity.version_id,
-            ]).is_err(), "the production immutability guard remains enabled");
+            // Since V28 allows updating prepared_identity_sha256 for offline runtime-pin
+            // rebuilds while keeping version authority and metadata immutable when the
+            // prepared identity is unchanged, verify the guard still blocks in-place mutation.
+            assert!(connection.execute(
+                "UPDATE version_python_prepared SET artifact_size = artifact_size + 1 WHERE version_id=?1",
+                rusqlite::params![identity.version_id],
+            ).is_err(), "the production immutability guard remains enabled");
             let guard: String = connection.query_row(
                 "SELECT sql FROM sqlite_master WHERE name='version_python_prepared_update_guard'",
                 [], |row| row.get(0),

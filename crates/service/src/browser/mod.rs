@@ -57,6 +57,7 @@ pub struct BrowserService {
     active_actions: Mutex<BTreeSet<String>>,
     transport: Option<crate::runtime_bridge::WorkerdTransport>,
     ai: open_compute_core::AiConfig,
+    env: crate::config_load::InstanceEnv,
     ai_capacity: Arc<Semaphore>,
     live_key: zeroize::Zeroizing<[u8; 32]>,
     control_port: Option<u16>,
@@ -82,6 +83,27 @@ impl BrowserService {
         ai: open_compute_core::AiConfig,
         control_address: Option<std::net::SocketAddr>,
         metrics: Arc<MetricsRegistry>,
+    ) -> Result<Arc<Self>, PlatformError> {
+        Self::new_with_env(
+            storage,
+            config,
+            transport,
+            ai,
+            control_address,
+            metrics,
+            crate::config_load::InstanceEnv::empty(),
+        )
+    }
+
+    /// Validate capacity and reconcile ephemeral sessions with explicit instance `.env` values.
+    pub fn new_with_env(
+        storage: Arc<PlatformStorage>,
+        config: BrowserConfig,
+        transport: Option<crate::runtime_bridge::WorkerdTransport>,
+        ai: open_compute_core::AiConfig,
+        control_address: Option<std::net::SocketAddr>,
+        metrics: Arc<MetricsRegistry>,
+        env: crate::config_load::InstanceEnv,
     ) -> Result<Arc<Self>, PlatformError> {
         config.validate()?;
         ai.validate()?;
@@ -116,6 +138,7 @@ impl BrowserService {
             transport,
             ai_capacity: Arc::new(Semaphore::new(usize::from(ai.max_provider_in_flight))),
             ai,
+            env,
             live_key: zeroize::Zeroizing::new(rand::random()),
             public_origin,
             control_port: control_address

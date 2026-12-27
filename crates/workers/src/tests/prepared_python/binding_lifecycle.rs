@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
 async fn binding_and_flags_are_frozen_and_corrupt_authority_cannot_restore() {
-    let base =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.temp/prepared-python-run");
+    let base = prepared_python_run_dir();
     fs::create_dir_all(&base).unwrap();
     let evidence = recovery::Evidence(Some(
         tempfile::Builder::new()

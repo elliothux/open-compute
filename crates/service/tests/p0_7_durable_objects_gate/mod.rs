@@ -30,7 +30,7 @@ use open_compute_runtime::{
 use open_compute_service::runtime_bridge::{
     DispatchTarget, WorkerdTransport, serve_runtime_source,
 };
-use open_compute_service::{SqliteKvBindingExecutor, serve_binding_backend};
+use open_compute_service::serve_binding_backend;
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::durable_objects::{DO_NAMESPACE_SCHEMA_VERSION, DurableObjectRepository};
 use open_compute_storage::worker_repository::{VersionRecord, WorkerRepository};

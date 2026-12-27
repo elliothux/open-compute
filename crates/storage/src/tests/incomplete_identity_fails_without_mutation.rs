@@ -39,7 +39,8 @@ fn incomplete_identity_fails_without_mutation() {
         .unwrap();
     drop(conn);
     let err = PlatformStorage::bootstrap(&config, &SystemClock).expect_err("missing master key id");
-    assert_eq!(err.code(), ErrorCode::MigrationFailed);
+    // 1-R11: preflight now rejects missing master_key_id before key resolution/generation.
+    assert_eq!(err.code(), ErrorCode::ConfigInvalid);
 
     let conn = Connection::open(root.join("control.sqlite")).unwrap();
     conn.execute(

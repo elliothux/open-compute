@@ -172,15 +172,29 @@ impl ContainerService {
             target.spec.resources
         };
         resources.validate(self.provider.resources())?;
+        let (_, app_observability_logs, _) =
+            repo.application_settings(self.instance_id(), app.id)?;
+        let existing_observability_logs = existing
+            .as_ref()
+            .map(|lease| self.start_options(lease))
+            .transpose()?
+            .map(|opts| opts.observability_logs);
         let options = if request.startup.is_none() {
             frozen
                 .map(|lease| self.start_options(lease))
                 .transpose()?
+                .map(|mut opts| {
+                    if existing.is_none() {
+                        opts.observability_logs = app_observability_logs;
+                    }
+                    opts
+                })
                 .unwrap_or(crate::container_broker::BrokerStartOptions {
                     enable_internet: target.spec.enable_internet,
                     entrypoint: None,
                     environment_variables: Vec::new(),
                     labels: Vec::new(),
+                    observability_logs: app_observability_logs,
                 })
         } else {
             crate::container_broker::BrokerStartOptions {
@@ -190,6 +204,7 @@ impl ContainerService {
                 entrypoint: startup.entrypoint.clone(),
                 environment_variables: startup.environment_variables.clone().unwrap_or_default(),
                 labels: startup.labels.clone().unwrap_or_default(),
+                observability_logs: existing_observability_logs.unwrap_or(app_observability_logs),
             }
         };
         options.validate()?;

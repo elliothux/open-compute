@@ -137,47 +137,108 @@ fn classify_unix_statfs(stat: &rustix::fs::StatFs) -> FilesystemDurability {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
     {
-        let mut bytes = Vec::with_capacity(stat.f_fstypename.len());
-        for &ch in &stat.f_fstypename {
-            if ch == 0 {
-                break;
-            }
-            let Ok(byte) = u8::try_from(ch) else {
-                return FilesystemDurability::Unclassified;
-            };
-            bytes.push(byte);
-        }
-        let Ok(name) = std::str::from_utf8(&bytes) else {
-            return FilesystemDurability::Unclassified;
-        };
-        match name.to_ascii_lowercase().as_str() {
-            "apfs" | "hfs" | "ufs" | "tmpfs" => FilesystemDurability::ApparentlyLocal,
-            "nfs" | "smbfs" | "afpfs" | "webdav" | "osxfuse" | "macfuse" | "fuse" | "fusefs"
-            | "acfs" | "lifs" | "cifs" | "autofs" | "vmhgfs" | "virtiofs" => {
-                FilesystemDurability::NetworkOrRemote
-            }
-            _ => FilesystemDurability::Unclassified,
-        }
+        classify_fstypename(&stat.f_fstypename)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
     {
         let _ = stat;
         FilesystemDurability::Unclassified
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(any(
+    test,
+    all(
+        unix,
+        any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )
+    )
+))]
+fn classify_fstypename(raw: &[std::ffi::c_char]) -> FilesystemDurability {
+    let mut bytes = Vec::with_capacity(raw.len());
+    for &ch in raw {
+        if ch == 0 {
+            break;
+        }
+        let Ok(byte) = u8::try_from(ch) else {
+            return FilesystemDurability::Unclassified;
+        };
+        bytes.push(byte);
+    }
+    let Ok(name) = std::str::from_utf8(&bytes) else {
+        return FilesystemDurability::Unclassified;
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "apfs" | "hfs" | "ufs" | "tmpfs" => FilesystemDurability::ApparentlyLocal,
+        "nfs" | "smbfs" | "afpfs" | "webdav" | "osxfuse" | "macfuse" | "fuse" | "fusefs"
+        | "acfs" | "lifs" | "cifs" | "autofs" | "vmhgfs" | "virtiofs" => {
+            FilesystemDurability::NetworkOrRemote
+        }
+        _ => FilesystemDurability::Unclassified,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    fn c_chars(value: &str) -> Vec<std::ffi::c_char> {
+        let mut chars: Vec<std::ffi::c_char> = value.bytes().map(|b| b as _).collect();
+        chars.push(0);
+        chars
+    }
+
     #[test]
-    fn macos_temp_dir_is_apparently_local() {
+    fn classify_fstypename_maps_local_remote_and_empty_names() {
+        for local in ["apfs", "hfs", "APFS", "ufs", "tmpfs"] {
+            assert_eq!(
+                classify_fstypename(&c_chars(local)),
+                FilesystemDurability::ApparentlyLocal,
+                "{local}"
+            );
+        }
+        for remote in [
+            "nfs", "smbfs", "afpfs", "macfuse", "webdav", "cifs", "autofs", "vmhgfs", "virtiofs",
+        ] {
+            assert_eq!(
+                classify_fstypename(&c_chars(remote)),
+                FilesystemDurability::NetworkOrRemote,
+                "{remote}"
+            );
+        }
         assert_eq!(
-            classify_durability(&std::env::temp_dir()),
-            FilesystemDurability::ApparentlyLocal
+            classify_fstypename(&[0]),
+            FilesystemDurability::Unclassified
         );
+        #[cfg(target_os = "macos")]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            assert_eq!(
+                classify_durability(temp.path()),
+                FilesystemDurability::ApparentlyLocal
+            );
+        }
     }
 }

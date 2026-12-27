@@ -60,8 +60,6 @@ pub(super) async fn run() {
     });
     let binding_task = tokio::spawn({
         let backend_storage = storage.clone();
-        let executor_storage = storage.clone();
-
         let pins = resource_pins.clone();
         let scheduler = scheduler_store.clone();
         async move {
@@ -69,11 +67,6 @@ pub(super) async fn run() {
                 binding_listener,
                 backend_storage,
                 pins,
-                Arc::new(SqliteKvBindingExecutor::new(
-                    executor_storage,
-                    Arc::new(SystemClock),
-                )),
-                None,
                 None,
                 None,
                 durable_objects_config(),
@@ -102,13 +95,7 @@ pub(super) async fn run() {
     let supervisor_slot = Arc::new(Mutex::new(None));
     let transport = WorkerdTransport::new(supervisor_slot.clone())
         .with_test_request_body_limit(32 * 1024 * 1024);
-    let do_storage = storage
-        .data_dir()
-        .prepare_durable_object_storage(
-            &storage.identity().instance_id.to_string(),
-            runtime.version_output(),
-        )
-        .unwrap();
+    let directory_services = runtime_directory_services(&storage, runtime.version_output());
     #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
         WorkerdSupervisorOptions {
@@ -120,7 +107,7 @@ pub(super) async fn run() {
             lease_path: Some(storage.data_dir().runtime_dir().join("p0-8-gate.lease")),
         },
         external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        directory_services,
     ));
     #[cfg(windows)]
     let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
@@ -133,7 +120,7 @@ pub(super) async fn run() {
             lease_path: Some(storage.data_dir().runtime_dir().join("p0-8-gate.lease")),
         },
         external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        directory_services,
         Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
         mtls,
     ));

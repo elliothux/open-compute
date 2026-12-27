@@ -145,10 +145,25 @@ pub(crate) struct DaemonSocket {
 }
 
 impl DaemonApi {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn channel(
         records: &[InstanceRecord],
         credentials: Vec<RegisteredTokens>,
         admin_token: SecretString,
+    ) -> Result<(Self, mpsc::Receiver<DaemonCommand>), PlatformError> {
+        Self::channel_with_autostart(
+            records,
+            credentials,
+            admin_token,
+            &std::collections::HashSet::new(),
+        )
+    }
+
+    pub(crate) fn channel_with_autostart(
+        records: &[InstanceRecord],
+        credentials: Vec<RegisteredTokens>,
+        admin_token: SecretString,
+        autostart_ids: &std::collections::HashSet<InstanceId>,
     ) -> Result<(Self, mpsc::Receiver<DaemonCommand>), PlatformError> {
         let mut credentials = credentials
             .into_iter()
@@ -161,13 +176,18 @@ impl DaemonApi {
         for record in records {
             let id = record.instance_id()?;
             let tokens = credentials.remove(&id).ok_or_else(unavailable)?;
+            let initial_state = if autostart_ids.contains(&id) {
+                "starting"
+            } else {
+                "stopped"
+            };
             instances.insert(
                 id,
                 RegisteredInstance {
                     view: InstanceView {
                         instance_id: record.instance_id.clone(),
                         name: record.name.clone(),
-                        state: "stopped".to_owned(),
+                        state: initial_state.to_owned(),
                         error: None,
                     },
                     config_path: record.config_path().to_owned(),

@@ -11,6 +11,7 @@ mod directory_helper;
 mod engine;
 mod helper;
 mod journal;
+mod logs;
 mod policy;
 mod relay;
 mod server;
@@ -20,10 +21,12 @@ mod startup;
 
 pub use client::QualifiedContainerProvider;
 pub use contract::{
-    BrokerConfig, BrokerDirectoryArchive, BrokerDirectoryRestore, BrokerLease, ProviderContract,
+    BrokerConfig, BrokerContainerLogEntry, BrokerContainerLogs, BrokerDirectoryArchive,
+    BrokerDirectoryRestore, BrokerLease, BrokerLogStream, BrokerLogsQuery, ProviderContract,
     ProviderLeaseObservation,
 };
 pub use credentials::BrokerControlCredentials;
+pub(crate) use logs::{MAX_LOG_BYTES, MAX_LOG_LINES};
 pub use startup::{BrokerLabel, BrokerStartOptions};
 
 /// Run the explicitly selected Broker in the foreground without launching an engine.

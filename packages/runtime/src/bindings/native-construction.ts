@@ -2,7 +2,7 @@ import type { RuntimeBinding } from "../loader/protocol.js";
 
 /** Host-only construction wire. workerd validates the opaque Fetcher capability. */
 export type NativeBinding =
-  | { kind: "kvNamespace" | "r2Bucket" | "service" | "queue"; fetcher: unknown }
+  | { kind: "kvNamespace" | "r2Bucket" | "queue"; fetcher: unknown }
   | {
       kind: "wrapped";
       fetcher: unknown;
@@ -20,13 +20,10 @@ export type NativeBinding =
 
 /** Select the single native implementation for a validated product descriptor. */
 export function nativeBinding(
-  kind:
-    RuntimeBinding["kind"] | "images" | "ai" | "assets" | "service" | "browser",
+  kind: RuntimeBinding["kind"] | "images" | "ai" | "assets" | "browser",
   fetcher: unknown,
 ): NativeBinding | undefined {
   switch (kind) {
-    case "service":
-      return { kind: "service", fetcher };
     case "queue_producer":
       return { kind: "queue", fetcher };
     case "kv_namespace":

@@ -60,7 +60,10 @@ class GateTests(unittest.TestCase):
     def test_recorded_contract_gate_owns_the_local_runner_without_cloudflare_credentials(self):
         self.assertEqual(gate.CARGO_TARGETS['recorded'],
                          ('open-compute-service', 'recorded_contracts', True))
-        self.assertEqual(gate.ONCE['recorded'], ('portable_recordings_match_local_ocd',))
+        self.assertEqual(gate.ONCE['recorded'], (
+            'portable_contracts_cover_queues_dlq_do_alarm_rollback_and_errors',
+            'portable_recordings_match_local_ocd',
+        ))
         self.assertIn('recorded', gate.selection(['all']))
         source = (gate.ROOT / 'crates/service/tests/recorded_contracts.rs').read_text()
         self.assertIn('platform_process::spawn', source)
@@ -1020,7 +1023,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(gate.target_timing('runtime', 'win32'), win_timing)
         self.assertEqual(gate.target_once('runtime', 'linux'), gate.ONCE['runtime'])
         self.assertEqual(gate.target_timing('runtime', 'linux'), gate.TIMING['runtime'])
-        self.assertEqual(len(gate.target_once('runtime', 'linux')) + len(gate.target_timing('runtime', 'linux')), 36)
+        self.assertEqual(len(gate.target_once('runtime', 'linux')) + len(gate.target_timing('runtime', 'linux')), 39)
         with tempfile.TemporaryDirectory() as temp:
             log = Path(temp)/'list.log'
             targets = self.targets(['runtime'])

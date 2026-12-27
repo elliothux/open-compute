@@ -1,40 +1,8 @@
-use super::kv::MAX_FRAME_BODY_BYTES;
 use super::*;
 use crate::metrics::MetricsRegistry;
+use open_compute_core::RequestId;
 use open_compute_core::clock::SystemClock;
 use open_compute_core::config::{DataConfig, DurableObjectsConfig, MetricsConfig, QueuesConfig};
-use open_compute_core::{
-    CanonicalBindingConfig, CanonicalPermissions, InstanceId, RequestId, ResourceAvailability,
-    ResourceId, ResourceState,
-};
-use open_compute_storage::bindings::VersionBindingRecord;
-use open_compute_storage::resources::ResourceRecord;
-
-#[test]
-fn unavailable_executor_fails_closed() {
-    assert_eq!(unavailable().code(), ErrorCode::ResourceUnavailable);
-    let binding = authorized_binding();
-    let executor = UnavailableKvBindingExecutor;
-    assert_eq!(
-        executor
-            .execute(
-                &binding,
-                KvCommand::Delete {
-                    key: "key".to_owned()
-                }
-            )
-            .unwrap_err()
-            .code(),
-        ErrorCode::ResourceUnavailable
-    );
-    assert_eq!(
-        executor
-            .stream_get(&binding, "key", None, &mut |_| Ok(()))
-            .unwrap_err()
-            .code(),
-        ErrorCode::ResourceUnavailable
-    );
-}
 
 #[test]
 fn protocol_parsers_and_error_mapping_cover_every_stable_class() {
@@ -44,21 +12,14 @@ fn protocol_parsers_and_error_mapping_cover_every_stable_class() {
     headers.insert(VERSION_HEADER, version.to_string().parse().unwrap());
     headers.insert(REQUEST_HEADER, request.to_string().parse().unwrap());
     headers.insert(DESCRIPTOR_HEADER, "ab".repeat(32).parse().unwrap());
-    headers.insert(header::CONTENT_TYPE, FRAME_CONTENT_TYPE.parse().unwrap());
+    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
     assert_eq!(
         parse_header::<VersionId>(&headers, VERSION_HEADER).unwrap(),
         version
     );
     assert_eq!(parse_digest(&headers).unwrap(), [0xab; 32]);
     assert!(valid_request_id(&headers));
-    assert!(content_type_is(&headers, FRAME_CONTENT_TYPE));
-    for rejected in [
-        "application/vnd.open-compute.kv.v1+json",
-        "application/vnd.open-compute.kv.v1+octet-stream",
-    ] {
-        headers.insert(header::CONTENT_TYPE, rejected.parse().unwrap());
-        assert!(!content_type_is(&headers, FRAME_CONTENT_TYPE));
-    }
+    assert!(content_type_is(&headers, "application/json"));
     headers.insert(REQUEST_HEADER, "not-a-uuid".parse().unwrap());
     assert!(!valid_request_id(&headers));
     headers.remove(REQUEST_HEADER);
@@ -149,9 +110,7 @@ async fn error_envelope_exposes_only_stable_retry_semantics() {
         (ErrorCode::KvResultUnknown, false, true),
     ] {
         let response = platform_error(&PlatformError::new(code, "must not escape"));
-        let body = to_bytes(response.into_body(), MAX_FRAME_BODY_BYTES)
-            .await
-            .unwrap();
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["ok"], false);
         assert_eq!(value["error"]["code"], code.as_str());
@@ -166,27 +125,20 @@ async fn error_envelope_exposes_only_stable_retry_semantics() {
 }
 
 #[tokio::test]
-async fn private_boundary_rejects_before_lookup_and_observes_metrics() {
+async fn private_boundary_rejects_removed_and_unavailable_product_routes() {
     let (_temp, storage) = storage();
-
     let state = BackendState {
         storage,
-
         pins: ResourcePins::new(),
-        executor: Arc::new(UnavailableKvBindingExecutor),
         metrics: Some(Arc::new(
             MetricsRegistry::new(&MetricsConfig::default(), "test", "workerd").unwrap(),
         )),
-        stream_budget: StreamBudget::new(2, 1),
         r2: None,
-        d1: None,
         do_config: DurableObjectsConfig::default(),
         scheduler: None,
         queue: None,
         workflow: None,
-        assets: None,
         services: None,
-        cache: None,
         artifacts: None,
         browser: None,
         images: None,
@@ -194,82 +146,20 @@ async fn private_boundary_rejects_before_lookup_and_observes_metrics() {
         ai_search: None,
     };
     let binding_id = BindingId::generate();
-    let path = format!("/internal/bindings/v1/kv/{binding_id}/get");
+    let kv_path = format!("/internal/bindings/v1/kv/{binding_id}/get");
 
     let wrong_method = handle(
         State(state.clone()),
-        base_request(Method::GET, &path)
+        base_request(Method::GET, &kv_path)
             .body(Body::empty())
             .unwrap(),
     )
     .await;
     assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
 
-    let too_large = handle(
-        State(state.clone()),
-        base_request(Method::POST, &path)
-            .header(header::CONTENT_LENGTH, MAX_FRAME_BODY_BYTES + 1)
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
-
-    let invalid_path = handle(
-        State(state.clone()),
-        base_request(Method::POST, "/invalid")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(invalid_path.status(), StatusCode::NOT_FOUND);
-
-    let missing_version = handle(
-        State(state.clone()),
-        base_request(Method::POST, &path)
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(missing_version.status(), StatusCode::BAD_REQUEST);
-
-    let version = VersionId::generate();
-    let invalid_request_id = handle(
-        State(state.clone()),
-        base_request(Method::POST, &path)
-            .header(VERSION_HEADER, version.to_string())
-            .header(REQUEST_HEADER, "bad")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(invalid_request_id.status(), StatusCode::BAD_REQUEST);
-
-    let invalid_digest = handle(
-        State(state.clone()),
-        authorized_request(&path, version)
-            .header(DESCRIPTOR_HEADER, "bad")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(invalid_digest.status(), StatusCode::BAD_REQUEST);
-
-    let wrong_content_type = handle(
-        State(state.clone()),
-        authorized_request(&path, version)
-            .header(DESCRIPTOR_HEADER, "ab".repeat(32))
-            .header(header::CONTENT_TYPE, "text/plain")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(
-        wrong_content_type.status(),
-        StatusCode::UNSUPPORTED_MEDIA_TYPE
-    );
-
     for unavailable_product in [
+        "/invalid",
+        &kv_path,
         "/internal/ai/to-markdown/v1/parse",
         "/internal/ai-search/v1/call",
         "/internal/services/v1/call",
@@ -294,17 +184,6 @@ async fn private_boundary_rejects_before_lookup_and_observes_metrics() {
             "{unavailable_product}"
         );
     }
-
-    let missing_binding = handle(
-        State(state),
-        authorized_request(&path, version)
-            .header(DESCRIPTOR_HEADER, "ab".repeat(32))
-            .header(header::CONTENT_TYPE, FRAME_CONTENT_TYPE)
-            .body(Body::from(r#"{"key":"x"}"#))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(missing_binding.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -313,20 +192,14 @@ async fn alarm_and_durable_object_protocols_reject_malformed_frames() {
 
     let state = BackendState {
         storage,
-
         pins: ResourcePins::new(),
-        executor: Arc::new(UnavailableKvBindingExecutor),
         metrics: None,
-        stream_budget: StreamBudget::new(2, 1),
         r2: None,
-        d1: None,
         do_config: DurableObjectsConfig::default(),
         scheduler: None,
         queue: None,
         workflow: None,
-        assets: None,
         services: None,
-        cache: None,
         images: None,
         document_parser: None,
         ai_search: None,
@@ -486,8 +359,6 @@ async fn listener_wrappers_bind_and_shutdown_cleanly() {
         listener,
         storage,
         ResourcePins::new(),
-        Arc::new(UnavailableKvBindingExecutor),
-        None,
         None,
         None,
         open_compute_core::DurableObjectsConfig::default(),
@@ -510,12 +381,6 @@ async fn document_parser_composition_wrapper_binds_every_owned_product_authority
     )
     .await;
     let pins = open_compute_workers::VersionPins::new();
-    let assets = Arc::new(crate::asset_backend::AssetBindingService::new(
-        fixture.storage.clone(),
-        fixture.artifacts.clone(),
-        fixture.artifact_cache.clone(),
-        pins.clone(),
-    ));
     let services = Arc::new(crate::service_invocations::ServiceInvocationRegistry::new(
         fixture.storage.clone(),
         pins,
@@ -538,17 +403,13 @@ async fn document_parser_composition_wrapper_binds_every_owned_product_authority
         listener,
         fixture.storage,
         ResourcePins::new(),
-        Arc::new(UnavailableKvBindingExecutor),
-        None,
         None,
         None,
         DurableObjectsConfig::default(),
         QueuesConfig::default(),
         open_compute_core::WorkflowsConfig::default(),
         None,
-        assets,
         services,
-        None,
         None,
         parser,
         async {},
@@ -619,6 +480,7 @@ async fn service_invocation_boundary_rejects_unknown_and_malformed_requests() {
 
 #[tokio::test]
 async fn unavailable_optional_products_and_malformed_alarm_variants_fail_closed() {
+    use open_compute_core::{CanonicalBindingConfig, CanonicalPermissions};
     use open_compute_storage::bindings::NewVersionBinding;
     use open_compute_storage::durable_objects::DO_NAMESPACE_SCHEMA_VERSION;
     use open_compute_storage::resources::{
@@ -738,18 +600,13 @@ async fn unavailable_optional_products_and_malformed_alarm_variants_fail_closed(
     let state = BackendState {
         storage,
         pins: ResourcePins::new(),
-        executor: Arc::new(UnavailableKvBindingExecutor),
         metrics: None,
-        stream_budget: StreamBudget::new(2, 1),
         r2: None,
-        d1: None,
         do_config: DurableObjectsConfig::default(),
         scheduler: Some(Arc::new(scheduler)),
         queue: None,
         workflow: None,
-        assets: None,
         services: None,
-        cache: None,
         images: None,
         document_parser: None,
         ai_search: None,
@@ -819,7 +676,8 @@ async fn unavailable_optional_products_and_malformed_alarm_variants_fail_closed(
 }
 
 #[tokio::test]
-async fn kv_handle_rejects_wrong_binding_kind_and_read_only_write() {
+async fn removed_kv_route_fails_closed_and_do_ready_rejects_namespace_mismatch() {
+    use open_compute_core::{CanonicalBindingConfig, CanonicalPermissions};
     use open_compute_storage::bindings::NewVersionBinding;
     use open_compute_storage::resources::{
         ReserveResourceCreate, ResourceCreateReservation, ResourceRepository,
@@ -861,12 +719,37 @@ async fn kv_handle_rejects_wrong_binding_kind_and_read_only_write() {
         };
         resources.mark_ready(id, 2).unwrap();
     };
+    use open_compute_storage::durable_objects::DO_NAMESPACE_SCHEMA_VERSION;
     let r2_id = ResourceId::generate();
     let kv_id = ResourceId::generate();
     let do_id = ResourceId::generate();
     reserve(r2_id, BindingKind::R2Bucket, "bucket", "r2-key");
     reserve(kv_id, BindingKind::KvNamespace, "kv", "kv-key");
-    reserve(do_id, BindingKind::DoNamespace, "do-ns", "do-key");
+    let ResourceCreateReservation::Reserved(do_resource) = resources
+        .reserve_create(
+            &ReserveResourceCreate {
+                instance_id,
+                kind: BindingKind::DoNamespace,
+                name: "do-ns",
+                idempotency_key: "do-key",
+                fingerprint_key_id: storage.crypto().fingerprint_key_id(),
+                request_fingerprint: &[1; 32],
+                resource_id: do_id,
+                driver_schema_version: DO_NAMESPACE_SCHEMA_VERSION,
+                request_id: RequestId::generate(),
+                now_ms: 1,
+                expires_at_ms: i64::MAX,
+            },
+            100,
+        )
+        .unwrap()
+    else {
+        panic!("expected DO namespace reservation");
+    };
+    DurableObjectRepository::new(&storage)
+        .ensure_namespace(&do_resource, worker.id, "MyObject")
+        .unwrap();
+    resources.mark_ready(do_id, 2).unwrap();
 
     let version_id = VersionId::generate();
     let r2_binding_id = BindingId::generate();
@@ -950,18 +833,13 @@ async fn kv_handle_rejects_wrong_binding_kind_and_read_only_write() {
     let state = BackendState {
         storage,
         pins: ResourcePins::new(),
-        executor: Arc::new(UnavailableKvBindingExecutor),
         metrics: Some(Arc::new(metrics)),
-        stream_budget: StreamBudget::new(2, 1),
         r2: None,
-        d1: None,
         do_config: DurableObjectsConfig::default(),
         scheduler: None,
         queue: None,
         workflow: None,
-        assets: None,
         services: None,
-        cache: None,
         images: None,
         document_parser: None,
         ai_search: None,
@@ -972,25 +850,22 @@ async fn kv_handle_rejects_wrong_binding_kind_and_read_only_write() {
     let send_kv = |id: BindingId, op: &str, desc: [u8; 32]| {
         authorized_request(&format!("/internal/bindings/v1/kv/{id}/{op}"), version_id)
             .header(DESCRIPTOR_HEADER, hex::encode(desc))
-            .header(header::CONTENT_TYPE, FRAME_CONTENT_TYPE)
             .body(Body::empty())
             .unwrap()
     };
 
-    // Wrong binding kind (R2 binding hit on KV route) -> 422 BindingCapabilityUnsupported.
+    // Legacy KV backend routes were retired in R8.4 and must return 404.
     assert_eq!(
         handle(State(state.clone()), send_kv(r2_binding_id, "get", r2_desc))
             .await
             .status(),
-        StatusCode::UNPROCESSABLE_ENTITY
+        StatusCode::NOT_FOUND
     );
-
-    // Read-only KV binding hit with write op -> 403 BindingPermissionDenied.
     assert_eq!(
         handle(State(state.clone()), send_kv(kv_binding_id, "put", kv_desc))
             .await
             .status(),
-        StatusCode::FORBIDDEN
+        StatusCode::NOT_FOUND
     );
 
     // DO ready acknowledgement with mismatched namespace_resource_id -> 400 DoInternalProtocolError.
@@ -1047,39 +922,4 @@ pub(super) fn storage() -> (tempfile::TempDir, Arc<PlatformStorage>) {
     )
     .unwrap();
     (temp, Arc::new(storage))
-}
-
-pub(super) fn authorized_binding() -> AuthorizedBinding {
-    let account_id = InstanceId::generate();
-    let resource_id = ResourceId::generate();
-    AuthorizedBinding {
-        binding: VersionBindingRecord {
-            id: BindingId::generate(),
-            version_id: VersionId::generate(),
-            name: "KV".to_owned(),
-            kind: BindingKind::KvNamespace,
-            resource_id,
-            resource_spec_generation: 1,
-            capability_version: 1,
-            permissions: CanonicalPermissions::default(),
-            config: CanonicalBindingConfig::default(),
-            descriptor_sha256: [0; 32],
-            created_at_ms: 1,
-        },
-        resource: ResourceRecord {
-            id: resource_id,
-            instance_id: account_id,
-            kind: BindingKind::KvNamespace,
-            name: "cache".to_owned(),
-            state: ResourceState::Ready,
-            availability: ResourceAvailability::Healthy,
-            availability_code: None,
-            spec_generation: 1,
-            driver_schema_version: 1,
-            created_at_ms: 1,
-            updated_at_ms: 1,
-            deleted_at_ms: None,
-        },
-        instance_id: account_id,
-    }
 }

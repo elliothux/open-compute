@@ -9,5 +9,5 @@ fn db_fingerprint_mismatch_fails_closed() {
     fs::remove_file(&config.master_key_file).unwrap();
     let err = PlatformStorage::bootstrap(&config, &SystemClock).expect_err("new key vs db");
     assert_eq!(err.code(), ErrorCode::MasterKeyMismatch);
-    assert!(config.master_key_file.exists());
+    assert!(!config.master_key_file.exists());
 }

@@ -925,6 +925,7 @@ pub(super) fn runtime_config() -> RuntimeConfig {
         restart_window_ms: 60_000,
         restart_backoff_initial_ms: 10,
         restart_backoff_max_ms: 100,
+        ..RuntimeConfig::default()
     }
 }
 

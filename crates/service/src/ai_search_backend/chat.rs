@@ -71,11 +71,16 @@ impl AiSearchBindingService {
         let max_context_tokens = generation_max_context_tokens(&self.ai, alias)?;
         let messages = provider_messages(&payload.messages, &search, max_context_tokens)?;
         let _permit = self.provider_permit().await?;
-        let completion = OpenAiChatClient::new(&self.ai, alias, AiGenerationCapability::Chat)
-            .map_err(provider_error)?
-            .chat(&messages, 1_024)
-            .await
-            .map_err(provider_error)?;
+        let completion = OpenAiChatClient::new_with_env(
+            &self.ai,
+            alias,
+            AiGenerationCapability::Chat,
+            &self.env,
+        )
+        .map_err(provider_error)?
+        .chat(&messages, 1_024)
+        .await
+        .map_err(provider_error)?;
         let errors = search
             .get("errors")
             .cloned()
@@ -166,11 +171,16 @@ impl AiSearchBindingService {
         let max_context_tokens = generation_max_context_tokens(&self.ai, alias)?;
         let messages = provider_messages(&payload.messages, &search, max_context_tokens)?;
         let permit = self.provider_permit().await?;
-        let stream = OpenAiChatClient::new(&self.ai, alias, AiGenerationCapability::Chat)
-            .map_err(provider_error)?
-            .chat_stream(&messages, 1_024)
-            .await
-            .map_err(provider_error)?;
+        let stream = OpenAiChatClient::new_with_env(
+            &self.ai,
+            alias,
+            AiGenerationCapability::Chat,
+            &self.env,
+        )
+        .map_err(provider_error)?
+        .chat_stream(&messages, 1_024)
+        .await
+        .map_err(provider_error)?;
         let chunks = search.get("chunks").ok_or_else(corrupt)?;
         let chunks_event = chunks_sse_event(chunks)?;
         let completion_id = Uuid::now_v7().to_string();

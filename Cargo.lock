@@ -3648,7 +3648,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots 1.0.9",
 ]
 
 [[package]]
@@ -5050,7 +5049,6 @@ dependencies = [
  "http-body-util",
  "httpdate",
  "hyper",
- "hyper-rustls",
  "hyper-util",
  "image",
  "jiff",
@@ -5126,7 +5124,6 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
- "url",
  "uuid",
  "zeroize",
 ]

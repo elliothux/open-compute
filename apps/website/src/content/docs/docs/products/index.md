@@ -3,7 +3,7 @@ title: "Products"
 description: "Supported open-compute Workers, storage, compute, media, AI, and artifact capabilities."
 ---
 
-Product status comes from the current release capability contract and its compatibility evidence. `ocd capabilities --json` is authoritative for the running binary.
+Product status comes from the current release capability contract and its compatibility evidence. `ocd capabilities --json` is authoritative for a registered instance (pass `--config <absolute-path>` when no instance is registered). A product-level `blocked` status in the inventory means at least one tracked member lacks qualification evidence (for example, Cache soft invalidation `CacheContext.invalidate()` or Durable Object `retry`/`maxRetries`/`timeoutMs`), not that the whole product is absent; see [Compatibility](/docs/platform/compatibility/).
 
 ## Available with documented single-node differences
 
@@ -21,14 +21,14 @@ Operator-owned native extensions are not a Cloudflare product Binding. They use 
 
 ## Browser Run
 
-With an operator-configured managed browser or external CDP backend, Browser bindings, Quick Actions, DevTools and Live View are available. The browser is neither embedded nor downloaded automatically; download file delivery and some client behavior have documented limits. See [Browser Run](/docs/browser-run/).
+With an operator-configured managed browser or external CDP backend, Browser bindings, Quick Actions, DevTools and Live View are available for tested `@cloudflare/puppeteer` and `@cloudflare/playwright` paths (upstream `browser_rendering` members remain `blocked` at the inventory level). The browser is neither embedded nor downloaded automatically; download file delivery and some client behavior have documented limits. See [Browser Run](/docs/browser-run/).
 
 ## Containers
 
-The fixed 65-member Container API includes process lifecycle, exec, HTTP, WebSocket, snapshots and directory restore. Containers require an independently operated Broker and a qualified rootful Linux Docker Engine. The daemon does not install or start either service. See [Containers](/docs/containers/) for configuration and management limits.
+The fixed 65-member Container runtime API (`supported`) includes process lifecycle, exec, HTTP, WebSocket, snapshots and directory restore; 10 of 13 management routes are exposed in `@open-compute/sdk` (`cloudflare@7.5.0`). Containers require an independently operated Linux Broker and a qualified rootful Linux Docker Engine. The daemon does not install or start either service. Standalone Containers is a separate product and is not a Browser Run or Cloudflare Sandbox feature. See [Containers](/docs/containers/) for configuration, SDK coverage, and management limits.
 
 ## Not available
 
-Hyperdrive, Analytics Engine, full Workers for Platforms, general Workers AI inference, Pipelines, Rate Limiting, and mTLS certificates are not current products. Configuration that requires an unavailable capability fails closed.
+Cloudflare Sandbox, Hyperdrive, Analytics Engine, full Workers for Platforms, general Workers AI inference, Pipelines, Rate Limiting, and mTLS certificates are not current products. Configuration that requires an unavailable capability fails closed.
 
 See [Compatibility](/docs/platform/compatibility/), [Behavior differences](/docs/platform/deviations/), [Limits](/docs/platform/limits/), and [Not available](/docs/platform/unsupported/) for the current boundaries.

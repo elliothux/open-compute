@@ -143,28 +143,11 @@ pub(super) fn prepare_cron_config(
         declarations.push(NewCronDeclaration {
             id: CronActivationId::generate(),
             expression,
-            expression_sha256: Sha256::digest(parsed.normalized().as_bytes()).into(),
+            expression_sha256: open_compute_storage::cron::expression_sha256(&parsed),
             parser_version: CRON_PARSER_VERSION,
             scheduled_handler,
             workflow_bindings,
         });
     }
-    let descriptor = serde_json::json!({
-        "capabilityVersion": 1,
-        "declarations": declarations.iter().map(|declaration| serde_json::json!({
-            "expression": declaration.expression,
-            "expressionSha256": hex::encode(declaration.expression_sha256),
-            "parserVersion": declaration.parser_version,
-            "scheduledHandler": declaration.scheduled_handler,
-            "workflowBindings": declaration.workflow_bindings,
-        })).collect::<Vec<_>>(),
-    });
-    Ok(NewCronConfig {
-        capability_version: 1,
-        descriptor_sha256: Sha256::digest(
-            serde_json::to_vec(&descriptor).map_err(|_| invariant())?,
-        )
-        .into(),
-        declarations,
-    })
+    NewCronConfig::from_declarations(declarations)
 }

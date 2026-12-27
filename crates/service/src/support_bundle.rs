@@ -1,12 +1,11 @@
 //! Allowlisted, secret-scanned local P1 support bundle generation.
 
-use crate::auth::resolve_admin_auth_for_scope;
 use crate::capabilities::platform_release_metadata;
 use crate::config_load::LoadedConfig;
 use crate::doctor::{DoctorMode, doctor_report};
 use crate::metrics::MetricsRegistry;
 use base64::Engine as _;
-use open_compute_artifacts::{ObjectBackend, resolve_s3_credentials};
+use open_compute_artifacts::ObjectBackend;
 use open_compute_core::{
     AiAuthConfig, BindingKind, ErrorCode, ObjectStorageConfig, PlatformError, PlatformStatus,
     ResourceAvailability,
@@ -15,7 +14,7 @@ use open_compute_document_parser::{PARSER_CONTRACT_SHA256, TESSDATA_CONTRACT_SHA
 use open_compute_storage::ai_search::AI_SEARCH_SCHEMA_VERSION;
 use open_compute_storage::data_dir::read_operation_receipt;
 use open_compute_storage::inspect::{
-    inspect_control_db, inspect_master_key, inspect_operator_event_count, inspect_resources,
+    inspect_control_db, inspect_operator_event_count, inspect_resources,
 };
 use open_compute_storage::scheduler::inspect_scheduler_db_readonly as inspect_scheduler_db;
 use open_compute_storage::vectorize::VECTORIZE_SCHEMA_VERSION;
@@ -114,11 +113,7 @@ pub(crate) async fn create_support_bundle_for_scope(
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     let max_bytes = usize::try_from(loaded.config.hardening.max_support_bundle_bytes)
         .map_err(|_| bundle_invalid())?;
-    let mut archive = Vec::new();
-    for (name, bytes) in &entries {
-        append_tar_entry(&mut archive, name, bytes, max_bytes)?;
-    }
-    append_bounded(&mut archive, &[0_u8; 1024], max_bytes)?;
+    let archive = build_tar_archive(&entries, max_bytes)?;
     let needles = secret_needles(loaded, server, scope)?;
     scan_secrets(&archive, &needles)?;
     let mut file = create_bundle_output_nofollow(output)?;
@@ -503,55 +498,76 @@ fn secret_needles(
     loaded: &LoadedConfig,
     server: &open_compute_core::DaemonServerConfig,
     scope: crate::instance_registry::ServiceScope,
-) -> Result<Vec<Vec<u8>>, PlatformError> {
-    let key = inspect_master_key(&loaded.config.data)?;
+) -> Result<Vec<zeroize::Zeroizing<Vec<u8>>>, PlatformError> {
+    use zeroize::Zeroizing;
+    let key =
+        open_compute_storage::master_key::inspect_existing_with_env(&loaded.config.data, |name| {
+            loaded.env.get_or_process(name)
+        })?;
     let mut values = vec![
-        key.bytes().expose().to_vec(),
-        base64::engine::general_purpose::STANDARD
-            .encode(key.bytes().expose())
-            .into_bytes(),
+        Zeroizing::new(key.bytes().expose().to_vec()),
+        Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .encode(key.bytes().expose())
+                .into_bytes(),
+        ),
     ];
-    if let ObjectStorageConfig::S3(s3) = &loaded.config.object_storage {
-        let credentials = resolve_s3_credentials(s3)?;
-        values.push(credentials.access_key_id().expose().as_bytes().to_vec());
-        values.push(credentials.secret_access_key().expose().as_bytes().to_vec());
+    for (_, secret) in loaded.env.iter() {
+        values.push(Zeroizing::new(secret.expose().as_bytes().to_vec()));
     }
-    values.push(
-        resolve_admin_auth_for_scope(&server.admin_auth, scope)?
+    if let ObjectStorageConfig::S3(s3) = &loaded.config.object_storage {
+        let credentials = open_compute_artifacts::resolve_s3_credentials_with(s3, &loaded.env)?;
+        values.push(Zeroizing::new(
+            credentials.access_key_id().expose().as_bytes().to_vec(),
+        ));
+        values.push(Zeroizing::new(
+            credentials.secret_access_key().expose().as_bytes().to_vec(),
+        ));
+    }
+    values.push(Zeroizing::new(
+        crate::auth::resolve_admin_auth_for_scope_with_env(&server.admin_auth, scope, &loaded.env)?
             .expose()
             .as_bytes()
             .to_vec(),
-    );
+    ));
     for backend in loaded.config.ai.backends.values() {
         match &backend.auth {
             AiAuthConfig::Bearer { secret } | AiAuthConfig::Header { secret, .. } => {
-                values.push(
-                    resolve_admin_auth_for_scope(secret, scope)?
+                values.push(Zeroizing::new(
+                    crate::auth::resolve_admin_auth_for_scope_with_env(secret, scope, &loaded.env)?
                         .expose()
                         .as_bytes()
                         .to_vec(),
-                );
+                ));
             }
             AiAuthConfig::None => {}
         }
     }
     for provider in loaded.config.ai.source_providers.values() {
-        values.push(
-            resolve_admin_auth_for_scope(&provider.credential, scope)?
-                .expose()
-                .as_bytes()
-                .to_vec(),
-        );
+        values.push(Zeroizing::new(
+            crate::auth::resolve_admin_auth_for_scope_with_env(
+                &provider.credential,
+                scope,
+                &loaded.env,
+            )?
+            .expose()
+            .as_bytes()
+            .to_vec(),
+        ));
     }
     values.retain(|value| value.len() >= 4);
     Ok(values)
 }
 
-fn scan_secrets(bytes: &[u8], needles: &[Vec<u8>]) -> Result<(), PlatformError> {
-    if needles
-        .iter()
-        .any(|needle| bytes.windows(needle.len()).any(|window| window == needle))
-    {
+fn scan_secrets(
+    bytes: &[u8],
+    needles: &[zeroize::Zeroizing<Vec<u8>>],
+) -> Result<(), PlatformError> {
+    if needles.iter().any(|needle| {
+        bytes
+            .windows(needle.len())
+            .any(|window| window == needle.as_slice())
+    }) {
         return Err(PlatformError::new(
             ErrorCode::SupportBundleInvalid,
             "support bundle secret canary matched",
@@ -567,55 +583,69 @@ fn json_entry(name: &str, value: &impl Serialize) -> Result<(String, Vec<u8>), P
     ))
 }
 
-fn append_tar_entry(
-    archive: &mut Vec<u8>,
-    name: &str,
-    contents: &[u8],
+struct BoundedTarBuffer {
+    bytes: Vec<u8>,
     max_bytes: usize,
-) -> Result<(), PlatformError> {
-    if name.is_empty() || name.len() > 100 || name.starts_with('/') || name.contains("..") {
-        return Err(bundle_invalid());
-    }
-    let mut header = [0_u8; 512];
-    header[..name.len()].copy_from_slice(name.as_bytes());
-    write_octal(&mut header[100..108], 0o600)?;
-    write_octal(&mut header[108..116], 0)?;
-    write_octal(&mut header[116..124], 0)?;
-    write_octal(&mut header[124..136], contents.len() as u64)?;
-    write_octal(&mut header[136..148], 0)?;
-    header[148..156].fill(b' ');
-    header[156] = b'0';
-    header[257..263].copy_from_slice(b"ustar\0");
-    header[263..265].copy_from_slice(b"00");
-    let checksum: u64 = header.iter().map(|byte| u64::from(*byte)).sum();
-    let checksum_bytes = format!("{checksum:06o}\0 ");
-    header[148..156].copy_from_slice(checksum_bytes.as_bytes());
-    append_bounded(archive, &header, max_bytes)?;
-    append_bounded(archive, contents, max_bytes)?;
-    let padding = (512 - contents.len() % 512) % 512;
-    append_bounded(archive, &vec![0_u8; padding], max_bytes)
+    exceeded: bool,
 }
 
-fn write_octal(field: &mut [u8], value: u64) -> Result<(), PlatformError> {
-    let width = field.len().checked_sub(1).ok_or_else(bundle_invalid)?;
-    let value = format!("{value:0width$o}");
-    if value.len() != width {
-        return Err(bundle_invalid());
+impl std::io::Write for BoundedTarBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len().saturating_add(buf.len()) > self.max_bytes {
+            self.exceeded = true;
+            return Err(std::io::Error::other(
+                "support bundle exceeds the configured limit",
+            ));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
     }
-    field[..width].copy_from_slice(value.as_bytes());
-    field[width] = 0;
-    Ok(())
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
-fn append_bounded(output: &mut Vec<u8>, bytes: &[u8], max: usize) -> Result<(), PlatformError> {
-    if output.len().saturating_add(bytes.len()) > max {
-        return Err(PlatformError::new(
-            ErrorCode::SupportBundleInvalid,
-            "support bundle exceeds the configured limit",
-        ));
+fn build_tar_archive(
+    entries: &[(String, Vec<u8>)],
+    max_bytes: usize,
+) -> Result<Vec<u8>, PlatformError> {
+    let mut builder = tar::Builder::new(BoundedTarBuffer {
+        bytes: Vec::new(),
+        max_bytes,
+        exceeded: false,
+    });
+    for (name, contents) in entries {
+        if name.is_empty() || name.len() > 100 || name.starts_with('/') || name.contains("..") {
+            return Err(bundle_invalid());
+        }
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o600);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header.set_size(contents.len() as u64);
+        if builder
+            .append_data(&mut header, name, contents.as_slice())
+            .is_err()
+        {
+            return Err(if builder.get_ref().exceeded {
+                bundle_limit_exceeded()
+            } else {
+                bundle_invalid()
+            });
+        }
     }
-    output.extend_from_slice(bytes);
-    Ok(())
+    let buffer = builder.into_inner().map_err(|_| bundle_limit_exceeded())?;
+    Ok(buffer.bytes)
+}
+
+fn bundle_limit_exceeded() -> PlatformError {
+    PlatformError::new(
+        ErrorCode::SupportBundleInvalid,
+        "support bundle exceeds the configured limit",
+    )
 }
 
 fn validate_output(output: &Path) -> Result<(), PlatformError> {

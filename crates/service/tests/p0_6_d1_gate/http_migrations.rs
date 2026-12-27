@@ -83,11 +83,11 @@ async fn public_d1_schema_migrations_preserve_rows_across_daemon_restart() {
     assert_eq!(rebuilt.as_array().unwrap().len(), 4);
     assert_eq!(sql(readback).await[0]["results"], rows);
 
-    // The second statement also checks that ALTER's temporary schema access ends with that statement.
+    // A failing second statement in the batch rolls back the preceding ALTER TABLE atomically.
     query(
         json!({"batch": [
             {"sql": "ALTER TABLE items RENAME TO moved"},
-            {"sql": "SELECT sql FROM temp.sqlite_schema"}
+            {"sql": "UPDATE temp.sqlite_schema SET sql = NULL"}
         ]}),
         false,
     )

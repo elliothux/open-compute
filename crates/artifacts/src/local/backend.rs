@@ -72,7 +72,8 @@ impl LocalBackend {
         let authority_sha256 = authority_sha256(&marker);
         let backend = Self {
             root,
-            _lock: lock,
+            _lock: Some(lock),
+            read_only: false,
             prefix: Arc::from(config.prefix.as_str()),
             r2_prefix: Arc::from(config.r2_prefix.as_str()),
             authority_sha256,
@@ -84,6 +85,60 @@ impl LocalBackend {
             fault: Arc::new(AtomicU8::new(0)),
         };
         Ok(backend)
+    }
+
+    /// Open an existing local object authority strictly read-only without acquiring `backend.lock`.
+    ///
+    /// Safe while a live daemon owns the exclusive lock because object publication writes to
+    /// `.partial-*`, fsyncs, and atomically renames over `object.ocobj`. All mutating methods fail.
+    pub(crate) fn open_readonly(
+        config: &LocalObjectStorageConfig,
+        max_object_bytes: u64,
+    ) -> Result<(Self, InstanceId), PlatformError> {
+        if max_object_bytes == 0 {
+            return Err(PlatformError::new(
+                ErrorCode::LimitInvalid,
+                "object storage maximum object size must be nonzero",
+            ));
+        }
+        let root = Arc::new(open_local_root(&config.path, false)?);
+        validate_dir(&root).map_err(platform_integrity)?;
+        require_local_filesystem(&root)?;
+        let marker: FormatMarker =
+            read_json_bounded(&root, FORMAT_FILE, 64 * 1024).map_err(platform_integrity)?;
+        if marker.schema_version != FORMAT_SCHEMA
+            || marker.prefix != config.prefix
+            || marker.r2_prefix != config.r2_prefix
+            || !canonical_uuid_v7(&marker.root_id)
+        {
+            return Err(PlatformError::new(
+                ErrorCode::ObjectStorageAuthorityMismatch,
+                "local object authority marker does not match configuration",
+            ));
+        }
+        let instance_id = InstanceId::from_str(&marker.instance_id).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::ObjectStorageIntegrityError,
+                "local object authority marker is invalid",
+            )
+        })?;
+        validate_root_entries(&root).map_err(platform_integrity)?;
+        let authority_sha256 = authority_sha256(&marker);
+        let backend = Self {
+            root,
+            _lock: None,
+            read_only: true,
+            prefix: Arc::from(config.prefix.as_str()),
+            r2_prefix: Arc::from(config.r2_prefix.as_str()),
+            authority_sha256,
+            max_object_bytes,
+            free_space_hard_bytes: config.free_space_hard_bytes,
+            partial_grace_ms: config.partial_grace_ms,
+            key_locks: Arc::new((0..64).map(|_| RwLock::new(())).collect()),
+            #[cfg(test)]
+            fault: Arc::new(AtomicU8::new(0)),
+        };
+        Ok((backend, instance_id))
     }
 
     #[cfg(test)]
@@ -99,6 +154,9 @@ impl LocalBackend {
     }
 
     pub(crate) async fn recover(&self) -> Result<(), BackendError> {
+        if self.read_only {
+            return Err(BackendError::Unavailable);
+        }
         let backend = self.clone();
         tokio::task::spawn_blocking(move || backend.recover_owned_partials())
             .await
@@ -131,6 +189,9 @@ impl LocalBackend {
         source: ObjectSource,
         options: PutOptions,
     ) -> Result<ObjectMetadata, BackendError> {
+        if self.read_only {
+            return Err(BackendError::Unavailable);
+        }
         let lock_index = key_lock_index(key);
         let _guard = self.key_locks[lock_index].write().await;
         let backend = self.clone();
@@ -277,6 +338,9 @@ impl LocalBackend {
     }
 
     pub(crate) async fn delete(&self, key: &ObjectKey) -> Result<(), BackendError> {
+        if self.read_only {
+            return Err(BackendError::Unavailable);
+        }
         let lock_index = key_lock_index(key);
         let _guard = self.key_locks[lock_index].write().await;
         let backend = self.clone();
@@ -362,6 +426,9 @@ impl LocalBackend {
         metadata: ObjectMetadata,
         customer_key: Option<CustomerKey>,
     ) -> Result<String, BackendError> {
+        if self.read_only {
+            return Err(BackendError::Unavailable);
+        }
         let upload_id = uuid::Uuid::now_v7().hyphenated().to_string();
         let backend = self.clone();
         let key = key.clone();
@@ -402,6 +469,9 @@ impl LocalBackend {
     ) -> Result<UploadedPart, BackendError> {
         if !(1..=10_000).contains(&part_number) || source.length() > self.max_object_bytes {
             return Err(BackendError::MultipartInvalid);
+        }
+        if self.read_only {
+            return Err(BackendError::Unavailable);
         }
         let lock_index = key_lock_index(key);
         let _guard = self.key_locks[lock_index].write().await;
@@ -492,6 +562,9 @@ impl LocalBackend {
                 .any(|pair| pair[0].part_number >= pair[1].part_number)
         {
             return Err(BackendError::MultipartInvalid);
+        }
+        if self.read_only {
+            return Err(BackendError::Unavailable);
         }
         let lock_index = key_lock_index(key);
         let _guard = self.key_locks[lock_index].write().await;
@@ -587,6 +660,9 @@ impl LocalBackend {
         key: &ObjectKey,
         upload_id: &str,
     ) -> Result<(), BackendError> {
+        if self.read_only {
+            return Err(BackendError::Unavailable);
+        }
         let lock_index = key_lock_index(key);
         let _guard = self.key_locks[lock_index].write().await;
         let backend = self.clone();

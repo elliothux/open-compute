@@ -127,7 +127,7 @@ apps/dashboard/scripts/run-e2e.sh --external-proxy \
 ## Python Workers
 
 七个 `python-*` 目标共九个用例，用正式 workerd、SQLite 和 SigV4 fixture 比较 Python/JS。Main 测 admission、package/import、preparation 完整性与恢复。
-框架测 HTTP/WSGI/ASGI；产品测 binding/FFI、异常、流/取消及持久重放。Flask 普通 HTTP 保留，streaming 阻塞见 [workers-py#287](https://github.com/cloudflare/workers-py/issues/287)。
+框架测 HTTP/WSGI/ASGI 与流式响应（含 `workers-runtime-sdk@1.9.7` 下的 Flask `stream_with_context` 并发上下文与断开回收）；产品测 binding/FFI、异常、流/取消及持久重放。
 
 ## 显式资格测试
 

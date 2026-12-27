@@ -90,6 +90,6 @@ session history 只保留终态记录，同时受条数与保留时间限制。�
 
 - Playwright 下载策略、事件与元数据可用，但 Worker 侧 `saveAs()`、`createReadStream()` 不交付 Chrome 下载文件的字节。`path()` 不授予宿主文件访问权。
 - 两个客户端从 binding 收到的 `connectionStartTime` 均为 string。公开 v4 API 使用 number。
-- Browser/CDP 只声明已验证的客户端路径，不代表完整协议对齐。Containers 和 Cloudflare Sandbox 仍未提供。
+- Browser/CDP 只声明已验证的客户端路径，不代表完整协议对齐（能力清单中的全部 444 项 `browser_rendering` 上游成员仍保持 `blocked`）。Cloudflare Sandbox 仍未提供；独立 [Containers](/zh/docs/containers/) 是需要独立运维 Linux Broker 的单独产品，不属于 Browser Run。
 
-参见[兼容性](/zh/docs/platform/compatibility/)与[限制](/zh/docs/platform/limits/)。接入流量前用 `ocd capabilities --json` 核对运行中的所选版本。
+参见[兼容性](/zh/docs/platform/compatibility/)与[限制](/zh/docs/platform/limits/)。接入流量前用 `ocd capabilities --json`（未登记实例时传入 `--config`）核对运行中的所选版本。

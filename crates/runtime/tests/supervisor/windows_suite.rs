@@ -56,6 +56,7 @@ fn runtime_cfg() -> RuntimeConfig {
         restart_window_ms: 60_000,
         restart_backoff_initial_ms: 5,
         restart_backoff_max_ms: 20,
+        ..RuntimeConfig::default()
     }
 }
 
@@ -172,8 +173,18 @@ async fn real_workerd_mtls_control_probe_rotate_drain_reap() {
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("runtime");
     let do_storage = dir.path().join("do-storage");
+    let cache_dir = dir.path().join("cache-workerd");
+    let kv_do_storage = dir.path().join("kv-workerd-do");
+    let kv_blobs = dir.path().join("kv-workerd-blobs");
+    let d1_do_storage = dir.path().join("d1-workerd-do");
+    let assets_disk = dir.path().join("assets-workerd");
     fs::create_dir(&data).unwrap();
     fs::create_dir(&do_storage).unwrap();
+    fs::create_dir(&cache_dir).unwrap();
+    fs::create_dir(&kv_do_storage).unwrap();
+    fs::create_dir(&kv_blobs).unwrap();
+    fs::create_dir(&d1_do_storage).unwrap();
+    fs::create_dir(&assets_disk).unwrap();
 
     let mtls = Arc::new(GenerationMtls::generate().unwrap());
     let (src_addr, bind_addr, obs_addr, _listeners) = bind_callback_listeners().await;
@@ -203,7 +214,14 @@ async fn real_workerd_mtls_control_probe_rotate_drain_reap() {
             lease_path: Some(data.join("runtime.lease")),
         },
         external_services(src_addr, bind_addr, obs_addr),
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        vec![
+            DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+            DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+            DirectoryServicePath::kv_do_storage(&kv_do_storage).unwrap(),
+            DirectoryServicePath::kv_blobs(&kv_blobs).unwrap(),
+            DirectoryServicePath::d1_do_storage(&d1_do_storage).unwrap(),
+            DirectoryServicePath::assets_disk(&assets_disk).unwrap(),
+        ],
         Some(broker.clone()),
         mtls.clone(),
     );
@@ -321,9 +339,19 @@ async fn real_workerd_python_preparation_mtls_lifecycle() {
     let data = dir.path().join("runtime");
     let prep_dir = dir.path().join("prep").join("runtime");
     let do_storage = dir.path().join("do-storage");
+    let cache_dir = dir.path().join("cache-workerd");
+    let kv_do_storage = dir.path().join("kv-workerd-do");
+    let kv_blobs = dir.path().join("kv-workerd-blobs");
+    let d1_do_storage = dir.path().join("d1-workerd-do");
+    let assets_disk = dir.path().join("assets-workerd");
     fs::create_dir(&data).unwrap();
     fs::create_dir_all(&prep_dir).unwrap();
     fs::create_dir(&do_storage).unwrap();
+    fs::create_dir(&cache_dir).unwrap();
+    fs::create_dir(&kv_do_storage).unwrap();
+    fs::create_dir(&kv_blobs).unwrap();
+    fs::create_dir(&d1_do_storage).unwrap();
+    fs::create_dir(&assets_disk).unwrap();
 
     let main_mtls = Arc::new(GenerationMtls::generate().unwrap());
     let (src_addr, bind_addr, obs_addr, _listeners) = bind_callback_listeners().await;
@@ -354,7 +382,14 @@ async fn real_workerd_python_preparation_mtls_lifecycle() {
             lease_path: Some(data.join("runtime.lease")),
         },
         main_services.clone(),
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        vec![
+            DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+            DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+            DirectoryServicePath::kv_do_storage(&kv_do_storage).unwrap(),
+            DirectoryServicePath::kv_blobs(&kv_blobs).unwrap(),
+            DirectoryServicePath::d1_do_storage(&d1_do_storage).unwrap(),
+            DirectoryServicePath::assets_disk(&assets_disk).unwrap(),
+        ],
         Some(main_broker),
         main_mtls.clone(),
     );
@@ -462,8 +497,18 @@ async fn real_workerd_drop_reaps_child() {
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("runtime");
     let do_storage = dir.path().join("do-storage");
+    let cache_dir = dir.path().join("cache-workerd");
+    let kv_do_storage = dir.path().join("kv-workerd-do");
+    let kv_blobs = dir.path().join("kv-workerd-blobs");
+    let d1_do_storage = dir.path().join("d1-workerd-do");
+    let assets_disk = dir.path().join("assets-workerd");
     fs::create_dir(&data).unwrap();
     fs::create_dir(&do_storage).unwrap();
+    fs::create_dir(&cache_dir).unwrap();
+    fs::create_dir(&kv_do_storage).unwrap();
+    fs::create_dir(&kv_blobs).unwrap();
+    fs::create_dir(&d1_do_storage).unwrap();
+    fs::create_dir(&assets_disk).unwrap();
     let (src_addr, bind_addr, obs_addr, _listeners) = bind_callback_listeners().await;
     let compiler = StaticConfigCompiler::new(
         runtime.clone(),
@@ -489,7 +534,14 @@ async fn real_workerd_drop_reaps_child() {
             lease_path: Some(data.join("runtime.lease")),
         },
         external_services(src_addr, bind_addr, obs_addr),
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        vec![
+            DirectoryServicePath::local("do-storage", &do_storage).unwrap(),
+            DirectoryServicePath::cache_dir(&cache_dir).unwrap(),
+            DirectoryServicePath::kv_do_storage(&kv_do_storage).unwrap(),
+            DirectoryServicePath::kv_blobs(&kv_blobs).unwrap(),
+            DirectoryServicePath::d1_do_storage(&d1_do_storage).unwrap(),
+            DirectoryServicePath::assets_disk(&assets_disk).unwrap(),
+        ],
     );
     sup.start();
     let snap = wait_state_within(&sup, SupervisorState::Running, running_timeout).await;

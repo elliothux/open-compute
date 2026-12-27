@@ -3201,7 +3201,7 @@
     }
   },
   "cf": {
-    "version": "1.0.0-rc.7",
+    "version": "1.4.0",
     "configSchemaSha256": "314bec7058aa125364fb3c4addf524bc7af3fd8c50afa4a2d31c4f9105b60860",
     "fields": [
       {

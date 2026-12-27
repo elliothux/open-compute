@@ -41,6 +41,9 @@ export interface HomeMessages {
     features: Record<CapabilityId, CapabilityCopy>;
   };
   changelog: {
+    fallbackDate: string;
+    fallbackSummary: string;
+    fallbackTitle: string;
     heading: string;
     label: string;
     released: string;
@@ -298,6 +301,10 @@ const en = {
     heading: "Recent releases.",
     viewAll: "VIEW ALL",
     released: "RELEASED",
+    fallbackTitle: "GitHub Releases",
+    fallbackDate: "OFFICIAL",
+    fallbackSummary:
+      "Formal release notes, checksums, test reports, and binaries for macOS ARM64 and Linux x64/ARM64 (glibc 2.34+) are published on GitHub Releases.",
     summaryTemplate: null,
   },
   footer: {
@@ -498,6 +505,10 @@ const zh = {
     heading: "最近更新。",
     viewAll: "查看全部",
     released: "已发布",
+    fallbackTitle: "GitHub Releases",
+    fallbackDate: "官方发布",
+    fallbackSummary:
+      "正式版本说明、校验和、测试报告与 macOS ARM64 / Linux x64、ARM64（glibc 2.34+）二进制发布在 GitHub Releases。",
     summaryTemplate: null,
   },
   footer: {

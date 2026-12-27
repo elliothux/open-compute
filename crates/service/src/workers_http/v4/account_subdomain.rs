@@ -1,7 +1,7 @@
 //! Read-only account subdomain prerequisite used by fixed Wrangler Workflow deploys.
 
 use super::handlers::authorize;
-use crate::cloudflare_v4::{V4Error, V4Permission, error_response, success_response};
+use crate::cloudflare_v4::{V4Permission, error_response, success_response};
 use crate::http::HttpState;
 use axum::Router;
 use axum::extract::{Path, Request, State};
@@ -31,7 +31,7 @@ async fn get_account_subdomain(
         Err(response) => return response.into_response(),
     };
     let result = (|| {
-        let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
+        let authority = state.v4_instance_context();
         authority.resolve(&public_account)?;
         Ok(AccountSubdomain {
             subdomain: authority.workers_dev_prerequisite_label(),

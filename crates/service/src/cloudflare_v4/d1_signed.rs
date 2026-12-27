@@ -3,7 +3,6 @@
 use super::*;
 use axum::body::Body;
 use axum::routing::put;
-use md5::Digest as _;
 use open_compute_storage::d1::D1_MAX_TRANSFER_SQL_BYTES;
 
 pub(super) fn router() -> Router<HttpState> {
@@ -31,11 +30,9 @@ async fn upload_import(
         Ok(value) => value,
         Err(error) => return raw_error(error_status(error), request_id),
     };
-    let Some(api) = state.d1_api() else {
-        return raw_error(StatusCode::SERVICE_UNAVAILABLE, request_id);
-    };
+    let api = state.d1_api();
     if let Err(error) = api
-        .backend()
+        .coordinator()
         .authorize_import_upload(account, database, session_id.clone(), token.clone())
         .await
     {
@@ -51,15 +48,18 @@ async fn upload_import(
         _ => return raw_error(StatusCode::PAYLOAD_TOO_LARGE, request_id),
     };
     match api
-        .backend()
-        .upload_import(account, database, session_id, token, bytes.to_vec())
+        .coordinator()
+        .upload_import(account, database, session_id, token, bytes.into())
         .await
     {
-        Ok(_) => {
+        Ok(transfer) => {
+            let Some(etag_md5) = transfer.etag_md5 else {
+                return raw_error(StatusCode::INTERNAL_SERVER_ERROR, request_id);
+            };
             let mut response = StatusCode::OK.into_response();
             response.headers_mut().insert(
                 header::ETAG,
-                HeaderValue::from_str(&format!("\"{}\"", hex::encode(md5::Md5::digest(&bytes))))
+                HeaderValue::from_str(&format!("\"{}\"", hex::encode(etag_md5)))
                     .unwrap_or_else(|_| HeaderValue::from_static("invalid")),
             );
             attach_request_id(&mut response, request_id);
@@ -82,11 +82,9 @@ async fn download_export(
         Ok(value) => value,
         Err(error) => return raw_error(error_status(error), request_id),
     };
-    let Some(api) = state.d1_api() else {
-        return raw_error(StatusCode::SERVICE_UNAVAILABLE, request_id);
-    };
+    let api = state.d1_api();
     match api
-        .backend()
+        .coordinator()
         .download_export(account, database, session_id, token)
         .await
     {

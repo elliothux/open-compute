@@ -59,8 +59,8 @@ impl D1SnapshotRepository<'_> {
         })
     }
 
-    /// Read the pending restore fence for a database.
-    pub fn pending_restore(
+    /// Read the active restore intent for a database, if any.
+    pub fn active_restore(
         &self,
         instance_id: InstanceId,
         resource_id: ResourceId,
@@ -68,6 +68,30 @@ impl D1SnapshotRepository<'_> {
         self.db.with_read(|conn| {
             ensure_instance_database(conn, instance_id, resource_id)?;
             read_restore_optional(conn, resource_id)
+        })
+    }
+
+    /// Clear a restore fence after a proven pre-commit failure (before mutation could apply).
+    pub fn abort_restore(
+        &self,
+        instance_id: InstanceId,
+        resource_id: ResourceId,
+        intent_id: &str,
+    ) -> Result<(), PlatformError> {
+        self.db.with_immediate(|tx| {
+            ensure_instance_database(tx, instance_id, resource_id)?;
+            let Some(intent) = read_restore_optional(tx, resource_id)? else {
+                return Ok(());
+            };
+            if intent.id != intent_id {
+                return Err(idempotency_conflict());
+            }
+            tx.execute(
+                "DELETE FROM d1_restore_intents WHERE resource_id = ?1 AND id = ?2",
+                params![resource_id, intent_id],
+            )
+            .map_err(|_| invariant())?;
+            Ok(())
         })
     }
 

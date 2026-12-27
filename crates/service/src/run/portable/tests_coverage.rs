@@ -757,7 +757,8 @@ fn ready_routes_for_test(instance_id: InstanceId) -> (SharedRoutes, RouteLease) 
         deployer_auth: write_secret("deployer.token", "portable-deployer-secret\n"),
         read_only_auth: write_secret("read-only.token", "portable-readonly-secret\n"),
     };
-    let state = HttpState::new(health, metrics, false, false, &server, &auth).unwrap();
+    let state =
+        HttpState::for_test_with_auth(health, metrics, false, false, &server, &auth).unwrap();
     let routes = SharedRoutes::new(None, 1024);
     let lease = routes.insert(instance_id, state, None).unwrap();
     (routes, lease)

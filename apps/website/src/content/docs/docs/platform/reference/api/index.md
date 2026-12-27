@@ -25,13 +25,15 @@ Worker signatures follow [Workers runtime APIs](https://developers.cloudflare.co
 | Vectorize             | [Vectorize](/docs/vectorize/)                                          |
 | AI Search             | [AI Search](/docs/ai-search/)                                          |
 | Artifacts             | [Artifacts](/docs/artifacts/)                                          |
+| Browser Run           | [Browser Run](/docs/browser-run/) (operator-provided browser backend)  |
+| Containers            | [Containers](/docs/containers/) (operator-owned Linux Broker)          |
 | Version Metadata      | [Bindings](/docs/workers/runtime-apis/bindings/)                       |
 | WebSocket hibernation | [WebSockets](/docs/workers/runtime-apis/websockets/)                   |
 
-Release identity comes from `ocd capabilities --json` on the running binary.
+Release identity and live runtime/management inventory come from `ocd capabilities --json` on a registered instance (pass `--config <absolute-path>` when no instance is registered).
 
 ## Management API and SDK
 
-The Cloudflare-compatible management API is served under `/client/v4`. Use the [Management SDK](/docs/platform/reference/sdk/) for the typed TypeScript client. The committed `openapi/open-compute-sdk.json` and `packages/sdk/surface.json` files describe the generated SDK surface. `ocd capabilities --json` also lists implemented management routes outside that surface. This page is the human-readable product index.
+The Cloudflare-compatible management API is served under `/client/v4` on the control-plane listener (`[server].public_bind` / `[server].admin_bind`), separate from managed Gateway Worker/R2 origins and the tenant-only `[external_ingress]` reverse-proxy listener. Use the [Management SDK](/docs/platform/reference/sdk/) (`cloudflare@7.5.0`) for the typed TypeScript client. The committed `openapi/open-compute-sdk.json` and `packages/sdk/surface.json` files describe the generated SDK surface (159 official delegated operations, 18 Artifacts operations, 46 `client.openCompute` operations, and 5 exclusions). `ocd capabilities --json` also lists implemented management routes outside that surface.
 
-The `clientObservedOperations` list in `openapi/cloudflare-subset-manifest.json` owns the Container management inventory. The generator projects that list into `ocd capabilities --json`. They are outside the pinned upstream OpenAPI subset and the generated SDK method surface. See [Containers](/docs/containers/) for the implemented route subset and limits.
+For Containers, 10 of the 13 implemented `/client/v4/accounts/{account_id}/containers/...` routes are part of the pinned upstream OpenAPI subset and generated `@open-compute/sdk` surface; the remaining 3 cf-observed read routes (`GET /containers/me`, `GET /rollouts`, `GET /rollouts/{rollout_id}`) remain excluded from the SDK facade and are recorded in `packages/sdk/surface.json` and `openapi/cloudflare-subset-manifest.json`. See [Containers](/docs/containers/) for the separate runtime API, SDK, and Broker/provider boundaries.

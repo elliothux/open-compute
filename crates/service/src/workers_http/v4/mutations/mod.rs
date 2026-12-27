@@ -130,9 +130,7 @@ pub(super) async fn get_script_settings(
         Ok(value) => value,
         Err(response) => return response.into_response(),
     };
-    let Some(api) = state.worker_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.worker_api();
     match WorkerRepository::new(api.storage.db())
         .get_observability_settings(worker.instance_id, worker.id)
     {
@@ -164,9 +162,7 @@ pub(super) async fn patch_script_settings(
     {
         return error_response(V4Error::Unsupported, context.request_id());
     }
-    let Some(api) = state.worker_api() else {
-        return error_response(V4Error::Unavailable, context.request_id());
-    };
+    let api = state.worker_api();
     let repo = WorkerRepository::new(api.storage.db());
     let current = match repo.get_observability_settings(worker.instance_id, worker.id) {
         Ok(value) => value,
@@ -378,7 +374,7 @@ pub(super) async fn get_settings(
     };
     let result = settings_snapshot(&state, &account, &script).and_then(|(_, snapshot)| {
         let api = worker_api(&state)?;
-        let authority = state.v4_instance_context().ok_or(V4Error::Unavailable)?;
+        let authority = state.v4_instance_context();
         Ok(VersionSettings {
             annotations: snapshot.annotations.clone(),
             bindings: super::projection::public_bindings(api, authority, &snapshot)
@@ -491,9 +487,7 @@ pub(super) async fn patch_settings(
             Ok(value) => value,
             Err(error) => return error_response(error, context.request_id()),
         };
-        let Some(authority) = state.v4_instance_context() else {
-            return error_response(V4Error::Unavailable, context.request_id());
-        };
+        let authority = state.v4_instance_context();
         let bindings = patch.bindings.map(|bindings| (authority, bindings));
         match domain::clone_version(
             api,
@@ -541,12 +535,7 @@ fn settings_response(
                     Ok(value) => value,
                     Err(error) => return error_response(error, context.request_id()),
                 },
-                match state.v4_instance_context() {
-                    Some(value) => value,
-                    None => {
-                        return error_response(V4Error::Unavailable, context.request_id());
-                    }
-                },
+                state.v4_instance_context(),
                 &snapshot,
             ) {
                 Ok(value) => value,
@@ -746,7 +735,7 @@ async fn mutate(
 ) -> Result<(), PlatformError> {
     let (worker, snapshot) =
         settings_snapshot(state, account, script).map_err(v4_platform_error)?;
-    let api = state.worker_api().ok_or_else(unavailable)?;
+    let api = state.worker_api();
     match domain::clone_version(
         api,
         &worker,
@@ -783,10 +772,6 @@ fn v4_platform_error(error: V4Error) -> PlatformError {
         },
         "v4 request authority is unavailable",
     )
-}
-
-fn unavailable() -> PlatformError {
-    PlatformError::new(ErrorCode::PlatformUnavailable, "Worker API is unavailable")
 }
 
 #[cfg(test)]

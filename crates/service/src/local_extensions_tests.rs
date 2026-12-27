@@ -189,7 +189,9 @@ fn registry_load_and_private_http_reject_invalid_inputs() {
         file: Some(secret.clone()),
     });
     assert_eq!(
-        load_private_http(&bad_header).unwrap_err().code(),
+        load_private_http(&bad_header, &crate::config_load::InstanceEnv::empty())
+            .unwrap_err()
+            .code(),
         ErrorCode::ConfigInvalid
     );
 
@@ -199,7 +201,7 @@ fn registry_load_and_private_http_reject_invalid_inputs() {
         env: None,
         file: Some(temp.path().join("missing-secret")),
     });
-    assert!(load_private_http(&missing_secret).is_err());
+    assert!(load_private_http(&missing_secret, &crate::config_load::InstanceEnv::empty()).is_err());
 
     let bad_value_secret = temp.path().join("bad-value-secret");
     write_private_secret(&bad_value_secret, b"abc\x07def\n");
@@ -210,7 +212,9 @@ fn registry_load_and_private_http_reject_invalid_inputs() {
         file: Some(bad_value_secret),
     });
     assert_eq!(
-        load_private_http(&bad_value).unwrap_err().code(),
+        load_private_http(&bad_value, &crate::config_load::InstanceEnv::empty())
+            .unwrap_err()
+            .code(),
         ErrorCode::ConfigInvalid
     );
 }
